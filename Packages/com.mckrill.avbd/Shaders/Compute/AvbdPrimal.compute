@@ -358,8 +358,11 @@ void StampManifold(uint manifold, ContactPairRecord pair, uint slot, float3 self
         float3 b2 = basis[2];
         float3 penalty = ContactPointPenalty(p);
 
-        float3 rAWorld = AvbdQuatRotate(rotA, p.anchorA.xyz);
-        float3 rBWorld = AvbdQuatRotate(rotB, p.anchorB.xyz);
+        // A sphere contact takes its lever arms at the rotation of the start of the step (three-avbd): a rolling sphere turns about 0.1 rad per step,
+        // and a lever arm that turned with it would put a false separation into the normal row. The angular displacement is still measured from the start.
+        bool sphere = ContactPointKey(p) == AVBD_SPHERE_FEATURE;
+        float3 rAWorld = AvbdQuatRotate(sphere ? stateA.startRotation : rotA, p.anchorA.xyz);
+        float3 rBWorld = AvbdQuatRotate(sphere ? stateB.startRotation : rotB, p.anchorB.xyz);
         float3 C = AvbdContactValue(b0, b1, b2, dLin, dqAAng, dqBAng, rAWorld, rBWorld, ContactPointC0(p), AVBD_ALPHA);
 
         // Force: normal force <= 0, friction clamped to the cone (as AvbdEvaluateContactInBasis).

@@ -243,8 +243,10 @@ void DualContact(uint3 id : SV_DispatchThreadID)
         float3 lambda = ContactPointLambda(p);
         bool sticking = (stick & (1u << k)) != 0u;
 
-        float3 rAWorld = AvbdQuatRotate(stateA.rotation, p.anchorA.xyz);
-        float3 rBWorld = AvbdQuatRotate(stateB.rotation, p.anchorB.xyz);
+        // The lever arms of a sphere point are taken at the start-of-step rotation, as in the primal stage (a sphere has no orientation of its own to follow)
+        bool sphere = ContactPointKey(p) == AVBD_SPHERE_FEATURE;
+        float3 rAWorld = AvbdQuatRotate(sphere ? stateA.startRotation : stateA.rotation, p.anchorA.xyz);
+        float3 rBWorld = AvbdQuatRotate(sphere ? stateB.startRotation : stateB.rotation, p.anchorB.xyz);
         float3 C = AvbdContactValue(basis[0], basis[1], basis[2], dLin, dqAAng, dqBAng, rAWorld, rBWorld, ContactPointC0(p), AVBD_ALPHA);
 
         // The poses do not change between the updates of a pair that no sweep touched, so C stays and the force follows the penalty and the multiplier.
