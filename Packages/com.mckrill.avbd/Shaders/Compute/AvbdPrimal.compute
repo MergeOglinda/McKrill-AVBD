@@ -71,7 +71,6 @@ StructuredBuffer<ContactPairRecord>    _ContactPairs;   // manifolds of the pool
 StructuredBuffer<ContactPointRecord>   _ContactPoints;
 #endif
 StructuredBuffer<uint>                 _ConstraintList; // entries, grouped per body (see _BodyRange): a joint or spring id, or AVBD_LIST_CONTACT_FLAG | manifold slot
-StructuredBuffer<uint>                 _ConstraintOther; // per list entry: the body on the other side (AVBD_INVALID for a world pin), from the same stage G as the list
 StructuredBuffer<uint>                 _ColorBodies;    // solved body slots, grouped per color
 StructuredBuffer<uint>                 _ColorWork;      // stage C's work buffer: the size and the start of every color
 RWStructuredBuffer<uint>               _Status;         // x = number of failed solves
@@ -93,41 +92,32 @@ struct PrimalSystem
     float3 rhsAng;
 };
 
-// The pose of the body on the other side of an entry, from the compact pose array (a joint or spring needs nothing else of the neighbor, and 32 B records put
-// twice as many bodies in a cache line as the 64 B state records). `other` is the entry's word of _ConstraintOther, known as soon as the entry is, so this
-// read is issued together with the read of the constraint record and not after it (the record would have to be read first to tell the neighbor). A body of
-// AVBD_INVALID is the world: origin and identity rotation. A manifold also needs the start-of-step pose of both bodies, which only the state record has, so
-// StampManifold reads the state records itself.
-void LoadOtherPose(uint other, out float3 pos, out float4 rot)
+// Pose of body slot `id`. The body being solved is passed in, the others are read from the compact pose array (a joint or spring needs nothing else of
+// the neighbor, and 32 B records put twice as many bodies in a cache line as the 64 B state records). A manifold also needs the start-of-step pose
+// of both bodies, which only the state record has, so StampManifold reads the state record of both bodies once, and one line serves both.
+// A body A of AVBD_INVALID is the world: origin and identity rotation.
+void LoadPose(uint id, uint self, float3 selfPos, float4 selfRot, out float3 pos, out float4 rot)
 {
-    if (other == AVBD_INVALID)
+    if (id == self)
+    {
+        pos = selfPos;
+        rot = selfRot;
+    }
+    else if (id == AVBD_INVALID)
     {
         pos = float3(0.0, 0.0, 0.0);
         rot = float4(0.0, 0.0, 0.0, 1.0);
     }
     else
     {
-        BodyPoseRecord p = _BodyPose[other];
+        BodyPoseRecord p = _BodyPose[id];
         pos = p.position.xyz;
         rot = p.rotation;
     }
 }
 
-// The poses of the two bodies of a joint or spring: the body being solved has its pose in registers, and the other body is the one loaded by LoadOtherPose
-// (the world for a pin). The list names the other body of the entry, so it is the one of the record that is not `slot`.
-void SelectPoses(uint idA, uint idB, uint slot, float3 selfPos, float4 selfRot, float3 otherPos, float4 otherRot,
-                 out float3 posA, out float4 rotA, out float3 posB, out float4 rotB)
-{
-    bool aIsSelf = idA == slot;
-    posA = aIsSelf ? selfPos : otherPos;
-    rotA = aIsSelf ? selfRot : otherRot;
-    bool bIsSelf = idB == slot;
-    posB = bIsSelf ? selfPos : otherPos;
-    rotB = bIsSelf ? selfRot : otherRot;
-}
-
 // `entry` is the index of the record in _Constraints. With AVBD_FUSED_DUAL the joint is first brought up to date, if this body is the first to see it in the sweep.
-void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, float3 selfPos, float4 selfRot, float3 otherPos, float4 otherRot, inout PrimalSystem sys)
+void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
 {
     float alpha = AVBD_ALPHA;
     bool hasA = c.ident.x != AVBD_INVALID;
@@ -135,7 +125,8 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
 
     float3 posA, posB;
     float4 rotA, rotB;
-    SelectPoses(c.ident.x, c.ident.y, slot, selfPos, selfRot, otherPos, otherRot, posA, rotA, posB, rotB);
+    LoadPose(c.ident.x, slot, selfPos, selfRot, posA, rotA);
+    LoadPose(c.ident.y, slot, selfPos, selfRot, posB, rotB);
 
     float4 rest = float4(0.0, 0.0, 0.0, 1.0); // rest rotation of the angular row: loaded below, or returned by the dual update that has just made it
     bool haveRest = false;
@@ -257,13 +248,14 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     }
 }
 
-void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, float3 otherPos, float4 otherRot, inout PrimalSystem sys)
+void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
 {
     bool isA = c.ident.x == slot;
 
     float3 posA, posB;
     float4 rotA, rotB;
-    SelectPoses(c.ident.x, c.ident.y, slot, selfPos, selfRot, otherPos, otherRot, posA, rotA, posB, rotB);
+    LoadPose(c.ident.x, slot, selfPos, selfRot, posA, rotA);
+    LoadPose(c.ident.y, slot, selfPos, selfRot, posB, rotB);
 
     float stiffness = c.anchorA.w;
     float rest = c.anchorB.w;
@@ -312,26 +304,21 @@ struct SelfDisplacement
     bool known;
 };
 
-void StampManifold(uint manifold, uint slot, uint other, float3 selfPos, float4 selfRot, inout SelfDisplacement selfShift, inout PrimalSystem sys)
+void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, inout SelfDisplacement selfShift, inout PrimalSystem sys)
 {
-    // The pair record and the state records of both bodies are requested together: the list entry gives the manifold and `other` (the body on the other side,
-    // _ConstraintOther), and the body being solved is `slot`, so none of the three reads waits for another. They used to be a chain: the pair, then the bodies
-    // it names. The list is built from these same pair records (after the narrow phase, in the same step), so the body that is not `slot` is `other`.
     ContactPairRecord pair = _ContactPairs[manifold];
-    BodyStateRecord stateSelf = (BodyStateRecord)0;
-    if (!selfShift.known)
-        stateSelf = _BodyState[slot]; // only its start pose is used, and only once per lane
-    BodyStateRecord stateOther = _BodyState[other == AVBD_INVALID ? slot : other]; // never AVBD_INVALID for a manifold: the guard only keeps the index in range
     uint count = min(pair.ident.z, AVBD_MAX_CONTACTS);
     if (pair.ident.x == AVBD_INVALID || count == 0u)
         return; // a manifold that is gone: nothing to stamp
 
     bool isA = pair.ident.x == slot;
 
-    // The state record of the other body is read once: the pose and the start-of-step pose come from the same line. The body being solved has its own
-    // pose in registers, which is what the record holds as well (the sweep writes it back at the end), and its displacement is made once per lane (above).
+    // The state record of the other body (the pair names it) is read once: the pose and the start-of-step pose come from the same line. The body being solved
+    // has its own pose in registers, which is what the record holds as well (the sweep writes it back at the end), and its displacement is made once per lane.
+    BodyStateRecord stateOther = _BodyState[isA ? pair.ident.y : pair.ident.x];
     if (!selfShift.known)
     {
+        BodyStateRecord stateSelf = _BodyState[slot]; // only its start pose is used, and only once per lane
         selfShift.dLin = selfPos - stateSelf.startPosition.xyz;
         selfShift.dAng = AvbdQuatDifference(selfRot, stateSelf.startRotation);
         selfShift.known = true;
@@ -683,36 +670,22 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         for (uint e = lane; e < range.y; e += AVBD_PRIMAL_LANES * AVBD_PRIMAL_BATCH)
         {
             uint entries[AVBD_PRIMAL_BATCH];
-            uint others[AVBD_PRIMAL_BATCH];
             ConstraintRecord records[AVBD_PRIMAL_BATCH];
-            float3 otherPositions[AVBD_PRIMAL_BATCH];
-            float4 otherRotations[AVBD_PRIMAL_BATCH];
 
             [unroll]
             for (uint b0 = 0; b0 < AVBD_PRIMAL_BATCH; b0++)
             {
                 entries[b0] = 0u;
-                others[b0] = AVBD_INVALID;
                 if (e + b0 * AVBD_PRIMAL_LANES < range.y)
-                {
-                    // The entry and the body on its other side are two reads of the same position of two arrays, issued together.
                     entries[b0] = _ConstraintList[range.x + e + b0 * AVBD_PRIMAL_LANES];
-                    others[b0] = _ConstraintOther[range.x + e + b0 * AVBD_PRIMAL_LANES];
-                }
             }
 
             [unroll]
             for (uint b1 = 0; b1 < AVBD_PRIMAL_BATCH; b1++)
             {
                 records[b1] = (ConstraintRecord)0;
-                otherPositions[b1] = float3(0.0, 0.0, 0.0);
-                otherRotations[b1] = float4(0.0, 0.0, 0.0, 1.0);
                 if (e + b1 * AVBD_PRIMAL_LANES < range.y && !(entries[b1] & AVBD_LIST_CONTACT_FLAG))
-                {
-                    // The record and the pose of the neighbor are requested together (a manifold issues its own reads in StampManifold).
                     records[b1] = _Constraints[entries[b1]];
-                    LoadOtherPose(others[b1], otherPositions[b1], otherRotations[b1]);
-                }
             }
 
             [unroll]
@@ -723,7 +696,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                     uint entry = entries[b2];
                     if (entry & AVBD_LIST_CONTACT_FLAG)
                     {
-                        StampManifold(entry & ~AVBD_LIST_CONTACT_FLAG, slot, others[b2], position, rotation, selfShift, sys);
+                        StampManifold(entry & ~AVBD_LIST_CONTACT_FLAG, slot, position, rotation, selfShift, sys);
                     }
                     else
                     {
@@ -731,9 +704,9 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                         uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
                         uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
                         if (kind == AVBD_CONSTRAINT_KIND_JOINT)
-                            StampJoint(c, flags, entry, slot, position, rotation, otherPositions[b2], otherRotations[b2], sys);
+                            StampJoint(c, flags, entry, slot, position, rotation, sys);
                         else if (kind == AVBD_CONSTRAINT_KIND_SPRING)
-                            StampSpring(c, slot, position, rotation, otherPositions[b2], otherRotations[b2], sys);
+                            StampSpring(c, slot, position, rotation, sys);
                     }
                 }
             }
