@@ -1,5 +1,6 @@
 // Stage V: primal update. AVBD_PRIMAL_LANES threads cooperate on one body: each assembles the 6x6 system of its share of the constraints in
-// the body's list (lane 0 also adds the inertia term), the shares are added up in groupshared memory, and lane 0 solves the sum with an LDL^T
+// the body's list (lane 0 also adds the inertia term), the shares are added up (with wave shuffles where the device has waves of 32 or 64 lanes, else in
+// groupshared memory), and lane 0 solves the sum with an LDL^T
 // factorization and applies the Newton step (Eqs. 4-6). A body with many constraints (a contact-heavy body has dozens of entries) is then
 // walked by several threads instead of one, which is what bounds the time of a color when the colors are small.
 // Dispatched (indirectly) once per graph color and iteration: the bodies of one color share no constraint, so a body writes only its own
@@ -14,13 +15,27 @@
 // body B at the joint's rest rotation relative to body A. See AvbdDual.compute.
 #pragma multi_compile_local _ AVBD_PLASTIC_JOINTS
 
-// Compiled in when the solver fuses the dual update of the joints into the sweeps (AvbdSolver.FuseDualUpdate): the dual update of a joint after sweep k
+// Compiled in when the solver fuses the dual update of the joints and the contacts into the sweeps (AvbdSolver.FuseDualUpdate): the dual update of a joint after sweep k
 // then runs at the start of sweep k + 1, in the thread of the first body of the joint that is solved in that sweep, which writes the joint and marks it
 // with the id of the sweep (c0Ang.w), and the other body finds the mark and only stamps. The first body is the one with the lower color, and when it
 // runs, neither body of the joint has moved in sweep k + 1, so the joint sees the poses of the end of sweep k, as it does in the separate dual dispatch.
 // A dispatch (_DualSweep) of 0 does no dual update: the first sweep of a step, and the sweeps a test dispatches alone. The Dual kernel runs once after
 // the last sweep (AvbdDual.compute), for the sweep that has no sweep after it, and clears the marks.
+// A contact pair does the same (StampManifold): the first body of the pair that is solved in the sweep runs the dual update of all the points of the pair
+// before it stamps them, and marks the pair with the id of the sweep in the bits of ident.w above the stick bits. The DualContact kernel runs once after the
+// last sweep, like the Dual kernel.
 #pragma multi_compile_local _ AVBD_FUSED_DUAL
+
+// Compiled in on a device whose waves have 32 or 64 lanes (Unity picks the variant at run time from the device, on DX12, Vulkan and Metal): the lanes of a body, which
+// are adjacent threads of one wave, add their partial systems with shuffles inside the wave (AVBD_PRIMAL_WAVE_REDUCE below) and not through groupshared memory
+// and three barriers of the whole group. Without it (DX11, a device without wave operations, or a wave of another size) the groupshared path below is used.
+#pragma multi_compile _ UNITY_DEVICE_SUPPORTS_WAVE_32 UNITY_DEVICE_SUPPORTS_WAVE_64
+
+#if defined(UNITY_DEVICE_SUPPORTS_WAVE_32) || defined(UNITY_DEVICE_SUPPORTS_WAVE_64)
+// The shuffles of the sum pair the lane l of a body with lane l ^ k (k < AVBD_PRIMAL_LANES), which is a lane of the same body when the lanes of a body are
+// aligned in the wave: AVBD_PRIMAL_LANES a power of two that divides the wave size (32 or 64), and thread t of the group on lane t % wave size.
+#define AVBD_PRIMAL_WAVE_REDUCE 1
+#endif
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
@@ -48,8 +63,13 @@ StructuredBuffer<ConstraintRecord>     _Constraints;    // joints and springs
 StructuredBuffer<PlasticRecord>        _Plastic;        // rest rotation of the joints with the PLASTIC flag, by ident.w
 #endif
 #endif
+#if defined(AVBD_FUSED_DUAL)
+RWStructuredBuffer<ContactPairRecord>  _ContactPairs;   // manifolds of the pool (a list entry with AVBD_LIST_CONTACT_FLAG names one); the dual update of the first body of a pair writes its stick bits and its mark
+RWStructuredBuffer<ContactPointRecord> _ContactPoints;  // and the penalty and multiplier of its points
+#else
 StructuredBuffer<ContactPairRecord>    _ContactPairs;   // manifolds of the pool (a list entry with AVBD_LIST_CONTACT_FLAG names one)
 StructuredBuffer<ContactPointRecord>   _ContactPoints;
+#endif
 StructuredBuffer<uint>                 _ConstraintList; // entries, grouped per body (see _BodyRange): a joint or spring id, or AVBD_LIST_CONTACT_FLAG | manifold slot
 StructuredBuffer<uint>                 _ColorBodies;    // solved body slots, grouped per color
 StructuredBuffer<uint>                 _ColorWork;      // stage C's work buffer: the size and the start of every color
@@ -271,7 +291,7 @@ void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, 
     sys.rhsAng += jAng * f;
 }
 
-// The contact points of manifold slot `manifold` (see Include/AvbdContactSolve.hlsl). The bodies, their displacements from the start of the step
+// The contact points of manifold slot `manifold` (the math of Include/AvbdContactSolve.hlsl, written out for the one body that is solved). The bodies, their displacements from the start of the step
 // and the contact basis are the same for every point of the pair, so they are loaded and made once; both bodies' displacements enter the
 // constraint value: the body being solved is passed in, the other is read from the state array.
 void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
@@ -301,30 +321,91 @@ void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, ino
         posB = selfPos;
         rotB = selfRot;
     }
-    float3 dqALin = posA - stateA.startPosition.xyz;
-    float3 dqBLin = posB - stateB.startPosition.xyz;
+    // The constraint value of a point is c0 (1 - alpha) + J_A dq_A + J_B dq_B with J_A = [B; r_A x B] and J_B = [-B; -(r_B x B)] (B the contact basis,
+    // one row per direction). Row k of each body contributes b_k . dqLin + (r x b_k) . dqAng = b_k . (dqLin + dqAng x r) (with the sign of the body), so the whole product is the basis times
+    // one vector, w = dqALin - dqBLin + dqAAng x rA - dqBAng x rB (a scalar triple product moved around: (r x b) . d = b . (d x r)). w is made once per point,
+    // and the four 3x3 Jacobians of AvbdEvaluateContactInBasis (36 floats, two of which are thrown away by the stamp) are never built.
+    float3 dLin = (posA - stateA.startPosition.xyz) - (posB - stateB.startPosition.xyz);
     float3 dqAAng = AvbdQuatDifference(rotA, stateA.startRotation);
     float3 dqBAng = AvbdQuatDifference(rotB, stateB.startRotation);
 
+#if defined(AVBD_FUSED_DUAL)
+    // The dual update of the pair after the sweep before, by the first body of the pair that gets here (see the top of the file): neither body has moved in
+    // this sweep yet, so the displacements above are those of the end of the sweep before, which the separate DualContact dispatch would see. The other
+    // body finds the mark and only stamps. The pair is written back after the points: the stick bits and the mark of this sweep.
+    uint stickBits = pair.ident.w & AVBD_CONTACT_STICK_MASK;
+    bool dualNow = _DualSweep != 0u && ((pair.ident.w >> AVBD_CONTACT_MARK_SHIFT) & AVBD_CONTACT_MARK_MASK) != _DualSweep;
+#endif
+
     float3x3 basis = AvbdContactBasis(pair.normalFriction.xyz);
+    float3 b0 = basis[0];
+    float3 b1 = basis[1];
+    float3 b2 = basis[2];
     float friction = pair.normalFriction.w;
+    float sgn = isA ? 1.0 : -1.0; // the linear Jacobian of the body being solved is sgn * basis
 
     uint first = manifold * AVBD_MAX_CONTACTS;
     for (uint k = 0; k < count; k++)
     {
         ContactPointRecord p = _ContactPoints[first + k];
         float3 penalty = ContactPointPenalty(p);
-        AvbdContactEval e = AvbdEvaluateContactInBasis(
-            basis, ContactPointC0(p), penalty, ContactPointLambda(p), friction, p.anchorA.xyz, p.anchorB.xyz, rotA, rotB,
-            dqALin, dqAAng, dqBLin, dqBAng, AVBD_ALPHA);
-        AvbdContactStamp s = AvbdStampContact(e, penalty, isA);
 
-        sys.lhsLin += s.lhsLin;
-        sys.lhsAng += s.lhsAng;
-        sys.lhsCross += s.lhsCross;
-        sys.rhsLin += s.rhsLin;
-        sys.rhsAng += s.rhsAng;
+        float3 rAWorld = AvbdQuatRotate(rotA, p.anchorA.xyz);
+        float3 rBWorld = AvbdQuatRotate(rotB, p.anchorB.xyz);
+        float3 C = AvbdContactValue(b0, b1, b2, dLin, dqAAng, dqBAng, rAWorld, rBWorld, ContactPointC0(p), AVBD_ALPHA);
+
+        // Force: normal force <= 0, friction clamped to the cone (as AvbdEvaluateContactInBasis).
+        float3 lambda = ContactPointLambda(p);
+        AvbdContactForce force = AvbdContactForceFromC(C, penalty, lambda, friction);
+
+#if defined(AVBD_FUSED_DUAL)
+        if (dualNow)
+        {
+            // The dual update with the force at the old penalty and multiplier, stored in the point; the stamp then uses the force at the new ones, at the
+            // same poses (C does not change). Only the two words that change are written, as the DualContact kernel does.
+            AvbdContactDualResult dual = AvbdContactDualOfForce(force, penalty, (stickBits & (1u << k)) != 0u, AVBD_BETA_LIN, AVBD_PENALTY_MAX);
+            if (dual.stick)
+                stickBits |= 1u << k;
+            else
+                stickBits &= ~(1u << k);
+            penalty = dual.penalty;
+            _ContactPoints[first + k].c0Penalty = float4(p.c0Penalty.xy, penalty.xy);
+            _ContactPoints[first + k].penaltyLambda = float4(penalty.z, dual.lambda);
+            force = AvbdContactForceFromC(C, penalty, dual.lambda, friction);
+        }
+#endif
+        float3 F = force.F;
+
+        // The terms for the body being solved, with its angular Jacobian rows sgn * a_k, a_k = r x b_k (sgn cancels in every product of two Jacobian
+        // rows): lhsLin = sum_k p_k b_k b_k^T, lhsAng = sum_k p_k a_k a_k^T, lhsCross[i][j] = sum_k p_k a_k[i] b_k[j], rhs = sgn sum_k F_k (b_k | a_k).
+        float3 r = isA ? rAWorld : rBWorld;
+        float3 a0 = cross(r, b0);
+        float3 a1 = cross(r, b1);
+        float3 a2 = cross(r, b2);
+        float3 pb0 = penalty.x * b0;
+        float3 pb1 = penalty.y * b1;
+        float3 pb2 = penalty.z * b2;
+        float3 pa0 = penalty.x * a0;
+        float3 pa1 = penalty.y * a1;
+        float3 pa2 = penalty.z * a2;
+
+        sys.lhsLin[0] += b0.x * pb0 + b1.x * pb1 + b2.x * pb2;
+        sys.lhsLin[1] += b0.y * pb0 + b1.y * pb1 + b2.y * pb2;
+        sys.lhsLin[2] += b0.z * pb0 + b1.z * pb1 + b2.z * pb2;
+        sys.lhsAng[0] += a0.x * pa0 + a1.x * pa1 + a2.x * pa2;
+        sys.lhsAng[1] += a0.y * pa0 + a1.y * pa1 + a2.y * pa2;
+        sys.lhsAng[2] += a0.z * pa0 + a1.z * pa1 + a2.z * pa2;
+        sys.lhsCross[0] += pa0.x * b0 + pa1.x * b1 + pa2.x * b2;
+        sys.lhsCross[1] += pa0.y * b0 + pa1.y * b1 + pa2.y * b2;
+        sys.lhsCross[2] += pa0.z * b0 + pa1.z * b1 + pa2.z * b2;
+        sys.rhsLin += sgn * (F.x * b0 + F.y * b1 + F.z * b2);
+        sys.rhsAng += sgn * (F.x * a0 + F.y * a1 + F.z * a2);
     }
+
+#if defined(AVBD_FUSED_DUAL)
+    if (dualNow)
+        _ContactPairs[manifold].ident.w = (_DualSweep << AVBD_CONTACT_MARK_SHIFT) | stickBits;
+#endif
 }
 
 // The terms of a body's system that the lanes add up. The solver reads only the lower triangle of the 6x6 matrix, and the linear and the angular block are
@@ -344,9 +425,11 @@ void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, ino
 // H = AVBD_PRIMAL_LANES / 2) writes its terms, the lower half adds them to its own, and then the lower half writes the result and every sum over its H lanes is
 // formed by one thread. A slot holds the terms of one lane of the lower half: slot b * H + l is lane l of body b of the group, and the terms of a slot are
 // term-major, term t of slot s at t * AVBD_PRIMAL_SLOTS + s, so the neighboring threads of a warp write neighboring words.
+#if !defined(AVBD_PRIMAL_WAVE_REDUCE)
 #define AVBD_PRIMAL_HALF_LANES (AVBD_PRIMAL_LANES / 2u)
 #define AVBD_PRIMAL_SLOTS (AVBD_GROUP_SIZE / 2u)
 groupshared float gsTerms[AVBD_PRIMAL_TERMS * AVBD_PRIMAL_SLOTS];
+#endif
 
 // Index of the element (r, c), c <= r, in a packed lower triangle.
 uint TriIndex(uint r, uint c)
@@ -377,6 +460,7 @@ void PackSystem(PrimalSystem sys, out float p[AVBD_PRIMAL_TERMS])
     }
 }
 
+#if !defined(AVBD_PRIMAL_WAVE_REDUCE)
 void StoreTerms(uint slot, float p[AVBD_PRIMAL_TERMS])
 {
     [unroll]
@@ -390,6 +474,7 @@ void AddTerms(uint slot, inout float p[AVBD_PRIMAL_TERMS])
     for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++)
         p[t] += gsTerms[t * AVBD_PRIMAL_SLOTS + slot];
 }
+#endif
 
 // The summed system of every body of the group, term-major like gsTerms, but with the body as the fast index: term t of body b is at t * AVBD_PRIMAL_BODIES + b.
 // The lanes write the sums here and lane 0 of each body factorizes it where it is. The LDL^T used to run on a local array of 36 + 6 floats, which stayed in
@@ -606,6 +691,31 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         }
     }
 
+#if defined(AVBD_PRIMAL_WAVE_REDUCE)
+    // Add up the partial systems of the body's lanes inside the wave: three butterfly steps, in which lane l adds the terms of lane l ^ 4, then l ^ 2, then l ^ 1
+    // (for 8 lanes), so that every lane of the body ends with the whole sum. The two lanes of a pair hold the same two numbers and addition commutes, so the
+    // lanes of a body hold the same sum bit for bit, and the order of the additions is fixed (it does not depend on timing). No barrier and no groupshared
+    // terms: the lanes are in one wave, which runs them in lockstep, and every thread reaches the shuffles (nothing returns before them). A lane of a body that
+    // has no entry adds zeros. Lane 0 then writes the sums where it solves them; it reads only what it wrote, so there is no barrier after that either.
+    float terms[AVBD_PRIMAL_TERMS];
+    PackSystem(sys, terms);
+
+    uint laneInWave = WaveGetLaneIndex();
+    [unroll]
+    for (uint offset = AVBD_PRIMAL_LANES / 2u; offset > 0u; offset >>= 1u)
+    {
+        [unroll]
+        for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++)
+            terms[t] += WaveReadLaneAt(terms[t], laneInWave ^ offset);
+    }
+
+    if (!active || lane != 0u)
+        return;
+
+    [unroll]
+    for (uint w = 0; w < AVBD_PRIMAL_TERMS; w++)
+        gsSums[w * AVBD_PRIMAL_BODIES + body] = terms[w];
+#else
     // Add up the partial systems of the body's lanes in two steps (see AVBD_PRIMAL_HALF_LANES), then into the body's column of gsSums. The order of the
     // additions is fixed, so the sum does not depend on timing: lane l of the lower half adds lane l + H to its own terms, and the sum is made in lane order.
     uint slotOfLane = body * AVBD_PRIMAL_HALF_LANES + (lane % AVBD_PRIMAL_HALF_LANES);
@@ -644,6 +754,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
 
     if (!active || lane != 0u)
         return;
+#endif
 
     if (SolveLdlt6(body))
     {

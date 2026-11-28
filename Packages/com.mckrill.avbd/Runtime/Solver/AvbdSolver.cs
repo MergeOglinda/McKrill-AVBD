@@ -37,7 +37,10 @@ namespace McKrill.Avbd
         readonly int npAllocateKernel = -1;
         readonly int dualContactKernel = -1;
         AvbdSolverSettings settings;
-        uint dualSweepCounter; // ids of the sweeps that run a fused dual update: 1, 2, ..., never 0 (see DispatchPrimalSweep)
+        /// <summary>The largest id of a sweep that runs a fused dual update. It must fit the mark of a contact pair (<c>AVBD_CONTACT_MARK_MASK</c>, 24 bits above the stick bits); the ids count up and wrap to 1.</summary>
+        internal const uint MaxSweepId = ContactCodec.MarkMask;
+
+        uint dualSweepCounter; // ids of the sweeps that run a fused dual update: 1, 2, ..., MaxSweepId, never 0 (see DispatchPrimalSweep)
         uint lastDualSweep;    // the id of the last of them in this step, 0 if the step has none
 
         /// <summary>
@@ -47,7 +50,8 @@ namespace McKrill.Avbd
         /// 30 iterations that is 1 dual dispatch instead of 30, and 29 fewer reads of every joint record and of both of its poses. The result is the same as
         /// without, to rounding (a joint that no solved body touches, such as one between two static bodies, gets all its updates in the last dispatch, one
         /// after the other). It adds the update to the register-bound primal kernel, so it is a switch: compare both in a GPU trace. Takes effect at the
-        /// next step. Contacts are not affected (<see cref="DispatchDualContacts"/> still runs after every sweep).
+        /// next step. The contacts do the same: the first solved body of a manifold runs the dual update of its points in the stamp, and marks the pair in
+        /// <c>ident.w</c> (above the stick bits); <c>DualContact</c> runs once after the last sweep instead of after every one.
         /// </summary>
         public bool FuseDualUpdate { get; set; } = true;
 
@@ -210,14 +214,16 @@ namespace McKrill.Avbd
             }
             DispatchConstraintInit();
             DispatchSolveHeader();
-            bool fused = FuseDualUpdate && constraints.RecordCount > 0;
+            bool fused = FuseDualUpdate && (constraints.RecordCount > 0 || constraints.HasContacts);
             lastDualSweep = 0u;
             for (int it = 0; it < settings.iterations; it++)
             {
                 DispatchPrimalSweep(fused, fused && it > 0); // the first sweep has no dual update before it
                 if (!fused)
+                {
                     DispatchDual();
-                DispatchDualContacts();
+                    DispatchDualContacts(false);
+                }
             }
             if (fused && settings.iterations > 0)
                 DispatchFinalDual(); // the update of the last sweep, which no sweep follows, and the marks of the sweeps
@@ -511,8 +517,9 @@ namespace McKrill.Avbd
             if (fusedDual && dualOfPreviousSweep)
             {
                 // A joint that a sweep has updated holds this id, so the next sweep does not take it for updated. The marks are cleared at the end of every
-                // step, so a wrap-around cannot meet an old one; ids stay below 2^31 (the mark is a float word, and a NaN is better avoided).
-                dualSweepCounter = dualSweepCounter >= 0x7FFFFFFFu ? 1u : dualSweepCounter + 1u;
+                // step, so a wrap-around cannot meet an old one. The ids fit the 24 bits of the mark of a contact pair (and a joint's mark is a float word, so they
+                // keep clear of the exponent bits that make a NaN).
+                dualSweepCounter = dualSweepCounter >= MaxSweepId ? 1u : dualSweepCounter + 1u;
                 sweepId = dualSweepCounter;
                 lastDualSweep = sweepId;
             }
@@ -559,19 +566,25 @@ namespace McKrill.Avbd
         // Stage D, after every primal sweep: multiplier, penalty and fracture update of every joint.
         internal void DispatchDual()
         {
-            shaders.Dual.SetInt(ClearMarksId, 0);
-            DispatchConstraintKernel(dualKernel);
+            DispatchConstraintKernel(dualKernel, false);
+        }
+
+        // The words that make a dispatch of the Dual or DualContact kernel the last one of a step that fused the dual update (or not): see DispatchFinalDual.
+        void SetFinalDualUniforms(bool final)
+        {
+            ComputeShader shader = shaders.Dual;
+            shader.SetInt(ClearMarksId, final ? 1 : 0);
+            shader.SetInt(LastSweepId, final ? (int)lastDualSweep : 0);
+            shader.SetInt(FinalUpdatesId, final ? settings.iterations : 0);
         }
 
         // Stage D, after the last sweep of a step that fused the update into the sweeps: the update of that last sweep, the clearing of the marks the sweeps
-        // left in the records, and for a joint that no sweep touched (no solved body is on it) the updates of all the iterations.
+        // left in the records and in the contact pairs, and for a joint or a manifold that no sweep touched (no solved body is on it) the updates of all the
+        // iterations. Joints first, then contacts: they do not depend on each other.
         internal void DispatchFinalDual()
         {
-            ComputeShader shader = shaders.Dual;
-            shader.SetInt(ClearMarksId, 1);
-            shader.SetInt(LastSweepId, (int)lastDualSweep);
-            shader.SetInt(FinalUpdatesId, settings.iterations);
-            DispatchConstraintKernel(dualKernel);
+            DispatchConstraintKernel(dualKernel, true);
+            DispatchDualContacts(true);
         }
 
         // Stage B: with contacts it is created at the first step, with capacities that go with the contact capacity. Runs on the poses of the end
@@ -632,14 +645,16 @@ namespace McKrill.Avbd
 
         static uint NpArgsOffset(int entry) => (uint)(entry * AvbdIndirect.ArgsStride);
 
-        // Stage D for the contacts, after every primal sweep: one thread per manifold slot below the pool's high-water mark (a free slot skips), which
-        // updates the points of its pair. Dispatched indirectly with the arguments the narrow phase of this step planned.
-        internal void DispatchDualContacts()
+        // Stage D for the contacts, after every primal sweep (or, for a step that fused the update into the sweeps, once after the last: `final`, see
+        // DispatchFinalDual): one thread per manifold slot below the pool's high-water mark (a free slot skips), which updates the points of its pair.
+        // Dispatched indirectly with the arguments the narrow phase of this step planned.
+        internal void DispatchDualContacts(bool final = false)
         {
             if (constraints == null || !constraints.HasContacts)
                 return;
 
             ComputeShader shader = shaders.Dual;
+            SetFinalDualUniforms(final);
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, dualContactKernel);
             shader.SetBuffer(dualContactKernel, ContactPairsId, constraints.ContactPairsBuffer);
@@ -650,12 +665,14 @@ namespace McKrill.Avbd
         }
 
         // One thread per constraint. Constraints are independent, so there is no coloring and one dispatch covers them all.
-        void DispatchConstraintKernel(int kernel)
+        void DispatchConstraintKernel(int kernel, bool final = false)
         {
             if (constraints == null || constraints.RecordCount == 0)
                 return;
 
             ComputeShader shader = shaders.Dual;
+            if (kernel == dualKernel)
+                SetFinalDualUniforms(final);
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, kernel);
             shader.SetBuffer(kernel, RecordsId, constraints.Records);
