@@ -294,17 +294,7 @@ void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, 
 // The contact points of manifold slot `manifold` (the math of Include/AvbdContactSolve.hlsl, written out for the one body that is solved). The bodies, their displacements from the start of the step
 // and the contact basis are the same for every point of the pair, so they are loaded and made once; both bodies' displacements enter the
 // constraint value: the body being solved is passed in, the other is read from the state array.
-// The displacement of the body being solved from the start of the step, as a manifold needs it: the same for every manifold of the body, so a lane makes it
-// for the first manifold it stamps (`known` false until then) and the manifolds after it reuse it: one state-record read and one quaternion difference (an
-// inverse, a product and a normalization) per lane instead of one per manifold, 7 registers kept alive in return.
-struct SelfDisplacement
-{
-    float3 dLin; // position - start position
-    float3 dAng; // AvbdQuatDifference(rotation, start rotation)
-    bool known;
-};
-
-void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, inout SelfDisplacement selfShift, inout PrimalSystem sys)
+void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
 {
     ContactPairRecord pair = _ContactPairs[manifold];
     uint count = min(pair.ident.z, AVBD_MAX_CONTACTS);
@@ -313,29 +303,31 @@ void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, ino
 
     bool isA = pair.ident.x == slot;
 
-    // The state record of the other body (the pair names it) is read once: the pose and the start-of-step pose come from the same line. The body being solved
-    // has its own pose in registers, which is what the record holds as well (the sweep writes it back at the end), and its displacement is made once per lane.
-    BodyStateRecord stateOther = _BodyState[isA ? pair.ident.y : pair.ident.x];
-    if (!selfShift.known)
+    // The state record of each body is read once: the pose and the start-of-step pose come from the same line. The body being solved has its own
+    // pose in registers, which is what the record holds as well (the sweep writes it back at the end), so that one is not taken from the record.
+    BodyStateRecord stateA = _BodyState[pair.ident.x];
+    BodyStateRecord stateB = _BodyState[pair.ident.y];
+    float3 posA = stateA.position.xyz;
+    float4 rotA = stateA.rotation;
+    float3 posB = stateB.position.xyz;
+    float4 rotB = stateB.rotation;
+    if (pair.ident.x == slot)
     {
-        BodyStateRecord stateSelf = _BodyState[slot]; // only its start pose is used, and only once per lane
-        selfShift.dLin = selfPos - stateSelf.startPosition.xyz;
-        selfShift.dAng = AvbdQuatDifference(selfRot, stateSelf.startRotation);
-        selfShift.known = true;
+        posA = selfPos;
+        rotA = selfRot;
     }
-    float3 posA = isA ? selfPos : stateOther.position.xyz;
-    float4 rotA = isA ? selfRot : stateOther.rotation;
-    float3 posB = isA ? stateOther.position.xyz : selfPos;
-    float4 rotB = isA ? stateOther.rotation : selfRot;
+    if (pair.ident.y == slot)
+    {
+        posB = selfPos;
+        rotB = selfRot;
+    }
     // The constraint value of a point is c0 (1 - alpha) + J_A dq_A + J_B dq_B with J_A = [B; r_A x B] and J_B = [-B; -(r_B x B)] (B the contact basis,
     // one row per direction). Row k of each body contributes b_k . dqLin + (r x b_k) . dqAng = b_k . (dqLin + dqAng x r) (with the sign of the body), so the whole product is the basis times
     // one vector, w = dqALin - dqBLin + dqAAng x rA - dqBAng x rB (a scalar triple product moved around: (r x b) . d = b . (d x r)). w is made once per point,
     // and the four 3x3 Jacobians of AvbdEvaluateContactInBasis (36 floats, two of which are thrown away by the stamp) are never built.
-    float3 otherLin = stateOther.position.xyz - stateOther.startPosition.xyz;
-    float3 otherAng = AvbdQuatDifference(stateOther.rotation, stateOther.startRotation);
-    float3 dLin = isA ? selfShift.dLin - otherLin : otherLin - selfShift.dLin; // (posA - startA) - (posB - startB)
-    float3 dqAAng = isA ? selfShift.dAng : otherAng;
-    float3 dqBAng = isA ? otherAng : selfShift.dAng;
+    float3 dLin = (posA - stateA.startPosition.xyz) - (posB - stateB.startPosition.xyz);
+    float3 dqAAng = AvbdQuatDifference(rotA, stateA.startRotation);
+    float3 dqBAng = AvbdQuatDifference(rotB, stateB.startRotation);
 
 #if defined(AVBD_FUSED_DUAL)
     // The dual update of the pair after the sweep before, by the first body of the pair that gets here (see the top of the file): neither body has moved in
@@ -638,10 +630,6 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     sys.lhsCross = sys.lhsLin;
     sys.rhsLin = float3(0.0, 0.0, 0.0);
     sys.rhsAng = float3(0.0, 0.0, 0.0);
-    SelfDisplacement selfShift;
-    selfShift.dLin = float3(0.0, 0.0, 0.0);
-    selfShift.dAng = float3(0.0, 0.0, 0.0);
-    selfShift.known = false;
 
     if (active)
     {
@@ -686,7 +674,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                     uint entry = entries[b2];
                     if (entry & AVBD_LIST_CONTACT_FLAG)
                     {
-                        StampManifold(entry & ~AVBD_LIST_CONTACT_FLAG, slot, position, rotation, selfShift, sys);
+                        StampManifold(entry & ~AVBD_LIST_CONTACT_FLAG, slot, position, rotation, sys);
                     }
                     else
                     {
