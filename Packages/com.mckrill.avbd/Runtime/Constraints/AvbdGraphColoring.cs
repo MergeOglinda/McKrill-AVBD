@@ -71,13 +71,13 @@ namespace McKrill.Avbd
         public const int MaxPrimalLanes = 64;
 
         /// <summary>Mirrors AVBD_PRIMAL_LANES_FROM_4: the size of a color from which 8 threads solve a body.</summary>
-        public const int PrimalLanesFrom8 = 128;
+        public const int PrimalLanesFrom8 = 512;
 
         /// <summary>Mirrors AVBD_PRIMAL_LANES_FROM_4: the size of a color from which 4 threads solve a body.</summary>
-        public const int PrimalLanesFrom4 = 512;
+        public const int PrimalLanesFrom4 = 340;
 
         /// <summary>Mirrors AVBD_PRIMAL_LANES_FROM_2: the size of a color from which 2 threads solve a body.</summary>
-        public const int PrimalLanesFrom2 = 4096;
+        public const int PrimalLanesFrom2 = 8192;
 
         /// <summary>
         /// Threads that solve one body in the primal sweep over a color of <paramref name="bodies"/> bodies (AvbdPrimalLanes in the HLSL): 8, then 4 from

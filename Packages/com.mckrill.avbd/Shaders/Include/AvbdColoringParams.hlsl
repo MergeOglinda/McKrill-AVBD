@@ -37,9 +37,9 @@
 // AVBD_PRIMAL_LANES_FROM_2 bodies. Never 1. Always a power of two that divides AVBD_GROUP_SIZE, so the lanes of a body are in one group.
 // ColorPlan sizes the dispatch with this function and the Primal kernel reads the same number from the size of its color.
 #define AVBD_PRIMAL_LANES_MAX    64u
-#define AVBD_PRIMAL_LANES_FROM_8 128u
-#define AVBD_PRIMAL_LANES_FROM_4 512u
-#define AVBD_PRIMAL_LANES_FROM_2 4096u
+#define AVBD_PRIMAL_LANES_FROM_8 340u
+#define AVBD_PRIMAL_LANES_FROM_4 900u
+#define AVBD_PRIMAL_LANES_FROM_2 8192u
 
 uint AvbdPrimalLanes(uint bodies)
 {
