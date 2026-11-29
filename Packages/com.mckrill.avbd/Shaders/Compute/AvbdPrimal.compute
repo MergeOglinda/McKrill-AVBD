@@ -381,8 +381,15 @@ void StampManifold(uint manifold, uint slot, uint other, float3 selfPos, float4 
             else
                 stickBits &= ~(1u << k);
             penalty = dual.penalty;
-            _ContactPoints[first + k].c0Penalty = float4(p.c0Penalty.xy, penalty.xy);
-            _ContactPoints[first + k].penaltyLambda = float4(penalty.z, dual.lambda);
+            // A word that the update leaves as it was is not written: a point that is not touching has no force and its penalty does not ramp, so neither store
+            // is issued for it (the bits are compared, so a skipped store would have written the very same words). The Nsight profile had the two stores, one
+            // 16 B request per lane to a line of its own, as 5.5% of the kernel's samples (Texture Throttle).
+            float4 newC0Penalty = float4(p.c0Penalty.xy, penalty.xy);
+            float4 newPenaltyLambda = float4(penalty.z, dual.lambda);
+            if (any(asuint(newC0Penalty) != asuint(p.c0Penalty)))
+                _ContactPoints[first + k].c0Penalty = newC0Penalty;
+            if (any(asuint(newPenaltyLambda) != asuint(p.penaltyLambda)))
+                _ContactPoints[first + k].penaltyLambda = newPenaltyLambda;
             force = AvbdContactForceFromC(C, penalty, dual.lambda, friction);
         }
 #endif
