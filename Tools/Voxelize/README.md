@@ -135,7 +135,7 @@ The voxels are boxes, so an object made of them looks like a pile of cubes. With
 How a chunk is made (`smooth_chunks.py`):
 
 1. The triangles are clipped (exactly, Sutherland-Hodgman) against the cell boxes they cross. The corner normals are smoothed over the neighbors of a corner (angle weighted, up to `--crease` degrees) before the clipping, so the normals are continuous across the cells.
-2. The triangles of closed cavities (the script fills them) are left out: they cannot be seen.
+2. The triangles of closed cavities (the script fills them) are left out: they cannot be seen. A mesh of several shells is the union of them, as in the voxel fill: the winding of every shell is turned outward on its own, the inside tests of the caps are made shell by shell (inside any of them), and the pieces of a shell that are inside another shell are left out like a cavity wall. A piece that the surface of another shell crosses is split into small triangles and each is judged by its center, so along the line in which two shells meet a chunk can be open by a sliver (a few percent of a cell face at most).
 3. Mesh in a cell that has no voxel (the surface bulges past the voxels' edge, with `--surface center`) goes to the nearest voxel around it, so it is not lost. That piece can lie up to one cell away from its block.
 4. On every face of a cell that borders a cell of **another chunk** that is solid there, the chunk gets a flat cap: the cross-section of the mesh with that face, triangulated. Both neighbors get a cap, so each chunk is closed and, alone, a solid piece.
 
@@ -172,8 +172,8 @@ The tests check that the voxels, joints and chunks of the shipped files are what
 - The mesh should be **closed** (watertight). For an open mesh the flood fill can leak into the inside and leave it
   empty; the script warns when it finds open edges.
 - Pieces that share vertices with each other (two boxes that touch in a corner or along an edge, with the vertices at the same place) are one shell, so
-  the overlap rule does not apply between them. `--smooth` decides the cut of its chunks with a ray count over the whole mesh, so a mesh whose pieces overlap
-  can still get chunks that disagree with the voxels in the overlap.
+  the overlap rule does not apply between them, in the voxel fill and in `--smooth` alike.
+- With `--smooth`, a mesh whose shells overlap gets chunks that make up the union, except along the line in which the surfaces meet, where a chunk can be open by a sliver (see *Smooth surface*). A face of the mesh that lies on the plane between two cells (within about a ten-thousandth of a cell) next to a cell that the other shell makes solid can get a doubled face there; the offset of the mesh that the baking applies (`GUARD`) keeps most meshes clear of it.
 - Features thinner than about one voxel can vanish with `--surface center`; use `--surface touch` or a smaller voxel.
 - The grid has to fit in memory: `--max-cells` stops runs that would not.
 - Large voxel counts mean many bodies and joints. At `--connectivity 6` there are about 3 joints per voxel.

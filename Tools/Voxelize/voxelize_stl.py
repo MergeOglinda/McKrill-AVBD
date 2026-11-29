@@ -28,6 +28,7 @@ voxel centers, which is where the faces meet for the 6-neighborhood.
 With --smooth the script also bakes the smooth surface of the mesh into the blocks (see smooth_chunks.py): for every voxel on the surface, the piece of the mesh
 that belongs to it, closed into a solid of its own with flat faces where it touches its neighbors. The demo draws these chunks instead of the boxes, so an object looks
 like the mesh while it is whole, and a block that breaks off is still a block (with the curved outside of the mesh). It makes the file much larger.
+A mesh of several shells is the union of them here too: the chunks are cut shell by shell, so overlapping pieces do not take each other's inside away.
 
 Output (JSON, see README.md for the format): the grid (origin, voxel size, dimensions), the voxel indices as one flat list of (i, j, k) triples, and the
 joints as one flat list of pairs of voxel numbers (positions in the voxel list). The center of voxel (i, j, k) is origin + (i + 0.5, j + 0.5, k + 0.5) * voxelSize.
