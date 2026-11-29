@@ -294,9 +294,16 @@ void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, 
 // The contact points of manifold slot `manifold` (the math of Include/AvbdContactSolve.hlsl, written out for the one body that is solved). The bodies, their displacements from the start of the step
 // and the contact basis are the same for every point of the pair, so they are loaded and made once; both bodies' displacements enter the
 // constraint value: the body being solved is passed in, the other is read from the state array.
-void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
+// `pair` is the pair record of `manifold`, which the caller has requested a batch before (see the lane loop of the Primal kernel).
+void StampManifold(uint manifold, ContactPairRecord pair, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
 {
-    ContactPairRecord pair = _ContactPairs[manifold];
+    // The first point is requested before the test that drops a manifold that is gone, and the pair is already here: the point's address
+    // (manifold * AVBD_MAX_CONTACTS) does not depend on the pair record, so its load is in flight while the pair's fields are tested and the two body states
+    // it names are requested (a manifold that is gone has a slot in the pool all the same, and the load is just not used). The Nsight trace of the sweep
+    // showed a quarter of all samples waiting for the point loaded at the top of the loop below, once per point. `p` is the point of the iteration of the
+    // loop below: the next one is read at the end of the iteration, so no second record is alive during the math of a point.
+    uint first = manifold * AVBD_MAX_CONTACTS;
+    ContactPointRecord p = _ContactPoints[first];
     uint count = min(pair.ident.z, AVBD_MAX_CONTACTS);
     if (pair.ident.x == AVBD_INVALID || count == 0u)
         return; // a manifold that is gone: nothing to stamp
@@ -337,17 +344,18 @@ void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, ino
     bool dualNow = _DualSweep != 0u && ((pair.ident.w >> AVBD_CONTACT_MARK_SHIFT) & AVBD_CONTACT_MARK_MASK) != _DualSweep;
 #endif
 
-    float3x3 basis = AvbdContactBasis(pair.normalFriction.xyz);
-    float3 b0 = basis[0];
-    float3 b1 = basis[1];
-    float3 b2 = basis[2];
+    float3 normal = pair.normalFriction.xyz; // the basis is made from it in the loop (see there): 3 registers across the loop instead of 9
     float friction = pair.normalFriction.w;
     float sgn = isA ? 1.0 : -1.0; // the linear Jacobian of the body being solved is sgn * basis
 
-    uint first = manifold * AVBD_MAX_CONTACTS;
     for (uint k = 0; k < count; k++)
     {
-        ContactPointRecord p = _ContactPoints[first + k];
+        // The contact basis: the normal is row 0, the tangents are derived from it (a few instructions, the same function and the same numbers as when it was
+        // made once before the loop). Made here, the nine floats of the basis are not kept alive across the loop.
+        float3x3 basis = AvbdContactBasis(normal);
+        float3 b0 = basis[0];
+        float3 b1 = basis[1];
+        float3 b2 = basis[2];
         float3 penalty = ContactPointPenalty(p);
 
         float3 rAWorld = AvbdQuatRotate(rotA, p.anchorA.xyz);
@@ -369,8 +377,15 @@ void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, ino
             else
                 stickBits &= ~(1u << k);
             penalty = dual.penalty;
-            _ContactPoints[first + k].c0Penalty = float4(p.c0Penalty.xy, penalty.xy);
-            _ContactPoints[first + k].penaltyLambda = float4(penalty.z, dual.lambda);
+            // A word that the update leaves as it was is not written: a point that is not touching has no force and its penalty does not ramp, so neither store
+            // is issued for it (the bits are compared, so a skipped store would have written the very same words). The Nsight profile had the two stores, one
+            // 16 B request per lane to a line of its own, as 5.5% of the kernel's samples (Texture Throttle).
+            float4 newC0Penalty = float4(p.c0Penalty.xy, penalty.xy);
+            float4 newPenaltyLambda = float4(penalty.z, dual.lambda);
+            if (any(asuint(newC0Penalty) != asuint(p.c0Penalty)))
+                _ContactPoints[first + k].c0Penalty = newC0Penalty;
+            if (any(asuint(newPenaltyLambda) != asuint(p.penaltyLambda)))
+                _ContactPoints[first + k].penaltyLambda = newPenaltyLambda;
             force = AvbdContactForceFromC(C, penalty, dual.lambda, friction);
         }
 #endif
@@ -400,6 +415,9 @@ void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, ino
         sys.lhsCross[2] += pa0.z * b0 + pa1.z * b1 + pa2.z * b2;
         sys.rhsLin += sgn * (F.x * b0 + F.y * b1 + F.z * b2);
         sys.rhsAng += sgn * (F.x * a0 + F.y * a1 + F.z * a2);
+
+        if (k + 1u < count)
+            p = _ContactPoints[first + k + 1u];
     }
 
 #if defined(AVBD_FUSED_DUAL)
@@ -645,17 +663,49 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
 
         // This lane's share of the constraints of the body, AVBD_PRIMAL_BATCH entries at a time: the entries, then the records of the joints and springs
         // among them (both requested before any stamp starts), then the stamps.
-        for (uint e = lane; e < range.y; e += AVBD_PRIMAL_LANES * AVBD_PRIMAL_BATCH)
+        //
+        // The first entry of a batch is also requested a batch ahead (a lookahead of one batch, and it is the only overlap between the stamps of two
+        // manifolds: with AVBD_PRIMAL_BATCH 1 the stamps are one at a time). The list word of the first entry of the batch after next is
+        // read at the top of a batch; the pair record of the first entry of the next batch, if it is a manifold, is read there too, from the word read
+        // one batch before. They arrive during the stamps of this batch, so a manifold finds its pair record in registers when its turn comes, and its other loads
+        // (the first point and the two body states it names, in StampManifold) are then the only wait of its prologue: before, the list word, the pair
+        // record and those loads followed one another. The carried registers are 8 for the pair record and 2 for the words, alive across the stamps, for a joint as well.
+        const uint batchStride = AVBD_PRIMAL_LANES * AVBD_PRIMAL_BATCH; // the distance between the first entries of two batches
+        uint curEntry = 0u;   // list word of the first entry of the batch that runs now (arrived), and its pair record if a manifold
+        ContactPairRecord curPair = (ContactPairRecord)0;
+        uint nextEntry = 0u;  // the same words for the first entry of the next batch (arrived by the top of this batch), whose pair record is read at the top
+        if (lane < range.y)
+            curEntry = _ConstraintList[range.x + lane];
+        if (lane + batchStride < range.y)
+            nextEntry = _ConstraintList[range.x + lane + batchStride];
+        if (lane < range.y && (curEntry & AVBD_LIST_CONTACT_FLAG))
+            curPair = _ContactPairs[curEntry & ~AVBD_LIST_CONTACT_FLAG];
+
+        for (uint e = lane; e < range.y; e += batchStride)
         {
             uint entries[AVBD_PRIMAL_BATCH];
             ConstraintRecord records[AVBD_PRIMAL_BATCH];
+
+            // The lookahead: the pair record of the next batch's first entry (its word is here), the words of the one after it.
+            ContactPairRecord nextPair = (ContactPairRecord)0;
+            if (e + batchStride < range.y && (nextEntry & AVBD_LIST_CONTACT_FLAG))
+                nextPair = _ContactPairs[nextEntry & ~AVBD_LIST_CONTACT_FLAG];
+            uint afterEntry = 0u;
+            if (e + 2u * batchStride < range.y)
+                afterEntry = _ConstraintList[range.x + e + 2u * batchStride];
 
             [unroll]
             for (uint b0 = 0; b0 < AVBD_PRIMAL_BATCH; b0++)
             {
                 entries[b0] = 0u;
-                if (e + b0 * AVBD_PRIMAL_LANES < range.y)
+                if (b0 == 0u)
+                {
+                    entries[0] = curEntry; // read a batch ago
+                }
+                else if (e + b0 * AVBD_PRIMAL_LANES < range.y)
+                {
                     entries[b0] = _ConstraintList[range.x + e + b0 * AVBD_PRIMAL_LANES];
+                }
             }
 
             [unroll]
@@ -674,7 +724,11 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                     uint entry = entries[b2];
                     if (entry & AVBD_LIST_CONTACT_FLAG)
                     {
-                        StampManifold(entry & ~AVBD_LIST_CONTACT_FLAG, slot, position, rotation, sys);
+                        uint manifold = entry & ~AVBD_LIST_CONTACT_FLAG;
+                        ContactPairRecord pair = curPair; // the first entry of the batch has it already; the others of a larger batch read it now
+                        if (b2 != 0u)
+                            pair = _ContactPairs[manifold];
+                        StampManifold(manifold, pair, slot, position, rotation, sys);
                     }
                     else
                     {
@@ -688,6 +742,10 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                     }
                 }
             }
+
+            curEntry = nextEntry;
+            curPair = nextPair;
+            nextEntry = afterEntry;
         }
     }
 
