@@ -447,6 +447,19 @@ class SmoothChunkTests(unittest.TestCase):
             mesh = np.concatenate([box_mesh(tuple(lo), tuple(hi)), box_mesh(tuple(lo2), tuple(hi2))])
             self.assert_closed_and_adds_up(mesh, 0.5, expected_volume=union, open_by=0.06)
 
+    def test_a_wedge_that_tapers_to_a_thin_edge_has_closed_chunks(self):
+        # A wing, a stabilizer: it tapers to an edge much thinner than a voxel, so most of the surface is in cells that have no voxel around them. Such cells
+        # are not clipped, but the surface in them is still there for the inside test of the caps (a ray that misses it turns the inside out), and a cell next
+        # to them still needs its cap where the object goes on. The chunks were open (a cap on the wrong side or missing, up to a face of a cell).
+        for thickness in (0.47, 0.53, 0.71):
+            for voxel_size in (0.25, 0.2):
+                lo, hi = (0.1, 0.13, 0.07), (2.1, 1.13, 4.07)
+                mesh = box_mesh(lo, hi).copy()
+                taper = (mesh[..., 2] - lo[2]) / (hi[2] - lo[2])
+                mesh[..., 1] = np.where(mesh[..., 1] > 0.5, lo[1] + thickness * (1.0 - 0.93 * taper), mesh[..., 1])
+                with self.subTest(thickness=thickness, voxel_size=voxel_size):
+                    self.assert_closed_and_adds_up(mesh, voxel_size, relative=0.05)
+
     def test_the_winding_of_each_shell_is_turned_on_its_own(self):
         a = box_mesh((0, 0, 0), (3, 3, 3))
         b = box_mesh((1.5, 1, 1), (4.5, 2.5, 2.5))

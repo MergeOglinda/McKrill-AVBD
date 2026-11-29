@@ -490,6 +490,24 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
                     if polygon is not None:
                         pieces[cell].append((t, polygon))
 
+    # 1a. the triangles of closed cavities: a triangle is part of the outside if one of its pieces is in a cell that is not a voxel or that has an empty cell
+    #     next to it (also across an edge or a corner). The wall of a cavity only touches cells that are surrounded by voxels. A triangle that is in no cell
+    #     that is worth a look has no piece at all, and is part of the outside as well.
+    def on_the_outside(cell):
+        if cell not in solid_cells:
+            return True
+        return any((cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]) not in solid_cells for d in NEIGHBORS_26)
+
+    in_a_cell = set()
+    touches_outside = set()
+    for cell, cell_pieces in pieces.items():
+        numbers = [t for t, _ in cell_pieces]
+        in_a_cell.update(numbers)
+        if on_the_outside(cell):
+            touches_outside.update(numbers)
+    cavity_walls = np.zeros(len(tris), dtype=bool)
+    cavity_walls[sorted(in_a_cell - touches_outside)] = True
+
     # 1b. a mesh of several shells is the union of them: the pieces of a shell that are inside another shell are inside the object, so they are not
     #     part of its surface (a piece that the surface of another shell crosses is split, see outside_of_other_shells)
     inside_other_shells = 0
@@ -506,22 +524,13 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
             else:
                 del pieces[cell]
 
-    # 2. leave out the triangles of closed cavities: a triangle is part of the outside if one of its pieces is in a cell that is not a voxel or that has
-    #    an empty cell next to it (also across an edge or a corner). The wall of a cavity only touches cells that are surrounded by voxels.
-    def on_the_outside(cell):
-        if cell not in solid_cells:
-            return True
-        return any((cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]) not in solid_cells for d in NEIGHBORS_26)
-
+    # 2. leave out the triangles of closed cavities (see above)
     outer = set()
     for cell, cell_pieces in pieces.items():
         if on_the_outside(cell):
             outer.update(t for t, _ in cell_pieces)
     pieces = {cell: [p for p in cell_pieces if p[0] in outer] for cell, cell_pieces in pieces.items()}
     pieces = {cell: cell_pieces for cell, cell_pieces in pieces.items() if cell_pieces}
-    outer_order = sorted(outer)
-    outer_tris = tris[outer_order] if outer else np.zeros((0, 3, 3))
-    outer_labels = labels[outer_order]
 
     # 3. who owns what: a cell that is a voxel is its own chunk's; a cell with pieces that is not a voxel goes to the nearest voxel around it
     owner = {}                   # cell -> the voxel cell that owns its pieces
@@ -556,7 +565,9 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
     chunk_of.update(owner)
 
     # 4. the geometry of every chunk: its pieces, and the caps of the cells' faces that border another solid
-    parity = ShellPointParity(outer_tris, outer_labels) if len(outer_tris) else None
+    # the inside test of the caps looks at every triangle that is not the wall of a cavity, also those that have no piece (the part of the surface that is not
+    # near a voxel, such as a thin wing, or that is inside another shell): a ray that misses a surface it crosses would turn the inside out
+    parity = ShellPointParity(tris[~cavity_walls], labels[~cavity_walls]) if not cavity_walls.all() else None
     chunks = defaultdict(lambda: {"vertices": [], "triangles": []})   # voxel cell -> lists of (position, normal) and of triples of vertex numbers
     cap_count = 0
 
@@ -579,8 +590,10 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
             across = (cell[0] + step[0], cell[1] + step[1], cell[2] + step[2])
             if chunk_of.get(across) == owner[cell]:
                 continue                                   # the same chunk goes on there: no face
-            if across not in solid_cells and across not in pieces:
+            if across not in solid_cells and across not in pieces and across in relevant:
                 continue                                   # no solid there: the surface of the mesh is the end
+            # (a cell that is not worth a look is not clipped: the object can go on there although it has no piece, a thin part that is not near a voxel. The
+            # face is capped where the object goes on, and the cap is empty where it does not.)
             plane = cell[axis] + (1.0 if side > 0 else 0.0)
             u, v = (axis + 1) % 3, (axis + 2) % 3
             segments = slice_segments(polygons, axis, plane - side * CAP_SLICE)
@@ -672,7 +685,7 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
         "cap_triangles": cap_count,
         "outside_cells_given_to_a_voxel": reassigned,
         "pieces_lost": dropped,
-        "cavity_triangles_left_out": int(len(tris) - len(outer)),
+        "cavity_triangles_left_out": int(cavity_walls.sum()),
         "pieces_inside_other_shells": inside_other_shells,
     }
     return result
