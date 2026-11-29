@@ -297,13 +297,8 @@ void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, 
 // constraint value: the body being solved is passed in, the other is read from the state array.
 void StampManifold(uint manifold, uint slot, uint other, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
 {
-    // The first point is requested before the pair: its address (manifold * AVBD_MAX_CONTACTS) does not depend on the pair record, so the two loads are in
-    // flight together instead of one after the other (a manifold that is gone has a slot in the pool all the same, and the load is just not used). The Nsight
-    // trace of the sweep showed a quarter of all samples waiting for the point loaded at the top of the loop below, once per point.
-    uint first = manifold * AVBD_MAX_CONTACTS;
-    ContactPointRecord nextPoint = _ContactPoints[first];
     ContactPairRecord pair = _ContactPairs[manifold];
-    // The state records of the two bodies are requested with the pair and the first point: the body being solved is `slot` and the other is `other` (the
+    // The state records of the two bodies are requested with the pair: the body being solved is `slot` and the other is `other` (the
     // list entry's word of _ConstraintOther, loaded with the entry), so neither read waits for the pair record, which used to name them. The list is built from
     // these same pair records (after the narrow phase, in the same step), so the body of the pair that is not `slot` is `other`. `other` is never
     // AVBD_INVALID for a manifold: the guard only keeps the index in range.
@@ -346,16 +341,13 @@ void StampManifold(uint manifold, uint slot, uint other, float3 selfPos, float4 
     float friction = pair.normalFriction.w;
     float sgn = isA ? 1.0 : -1.0; // the linear Jacobian of the body being solved is sgn * basis
 
+    uint first = manifold * AVBD_MAX_CONTACTS;
     for (uint k = 0; k < count; k++)
     {
-        // The point of this iteration was requested one iteration (or, for the first, the pair and the bodies) ago; the next one is requested now, so its
-        // latency overlaps the math of this one. It costs the registers of one record (16) and a load that is not wasted: the last iteration does not issue it.
-        ContactPointRecord p = nextPoint;
-        if (k + 1u < count)
-            nextPoint = _ContactPoints[first + k + 1u];
+        ContactPointRecord p = _ContactPoints[first + k];
 
         // The contact basis: the normal is row 0, the tangents are derived from it (a few instructions, the same function and the same numbers as when it was
-        // made once before the loop). Made here, the nine floats of the basis are not kept alive across the loop and its prefetched point.
+        // made once before the loop). Made here, the nine floats of the basis are not kept alive across the loop.
         float3x3 basis = AvbdContactBasis(normal);
         float3 b0 = basis[0];
         float3 b1 = basis[1];
