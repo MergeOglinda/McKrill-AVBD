@@ -296,6 +296,11 @@ void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, 
 // constraint value: the body being solved is passed in, the other is read from the state array.
 void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
 {
+    // The first point is requested before the pair: its address (manifold * AVBD_MAX_CONTACTS) does not depend on the pair record, so the two loads are in
+    // flight together instead of one after the other (a manifold that is gone has a slot in the pool all the same, and the load is just not used). The Nsight
+    // trace of the sweep showed a quarter of all samples waiting for the point loaded at the top of the loop below, once per point.
+    uint first = manifold * AVBD_MAX_CONTACTS;
+    ContactPointRecord nextPoint = _ContactPoints[first];
     ContactPairRecord pair = _ContactPairs[manifold];
     uint count = min(pair.ident.z, AVBD_MAX_CONTACTS);
     if (pair.ident.x == AVBD_INVALID || count == 0u)
@@ -344,10 +349,13 @@ void StampManifold(uint manifold, uint slot, float3 selfPos, float4 selfRot, ino
     float friction = pair.normalFriction.w;
     float sgn = isA ? 1.0 : -1.0; // the linear Jacobian of the body being solved is sgn * basis
 
-    uint first = manifold * AVBD_MAX_CONTACTS;
     for (uint k = 0; k < count; k++)
     {
-        ContactPointRecord p = _ContactPoints[first + k];
+        // The point of this iteration was requested one iteration (or, for the first, the pair and the bodies) ago; the next one is requested now, so its
+        // latency overlaps the math of this one. It costs the registers of one record (16) and a load that is not wasted: the last iteration does not issue it.
+        ContactPointRecord p = nextPoint;
+        if (k + 1u < count)
+            nextPoint = _ContactPoints[first + k + 1u];
         float3 penalty = ContactPointPenalty(p);
 
         float3 rAWorld = AvbdQuatRotate(rotA, p.anchorA.xyz);
