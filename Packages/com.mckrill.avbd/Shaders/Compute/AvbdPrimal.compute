@@ -705,6 +705,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                 else if (e + b0 * AVBD_PRIMAL_LANES < range.y)
                 {
                     entries[b0] = _ConstraintList[range.x + e + b0 * AVBD_PRIMAL_LANES];
+                }
             }
 
             [unroll]
