@@ -1622,16 +1622,6 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label(grabActive ? "Holding at " + grabDistance.ToString("0.0") + " m from the camera" : grabStatus);
             }
 
-            // Air drag: the controls are always drawn (greyed out when it is off).
-            GUILayout.Space(4f);
-            airDrag = GUILayout.Toggle(airDrag, "Air drag on the voxels");
-            bool airEnabled = GUI.enabled;
-            GUI.enabled = airEnabled && airDrag;
-            GUILayout.Label("Drag k: " + dragCoefficient.ToString("0.000") + " N s^2/m^2   (terminal speed of a voxel ~ " + Mathf.Sqrt(voxelMass * 9.81f / dragCoefficient).ToString("0") + " m/s)");
-            dragCoefficient = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(dragCoefficient), Mathf.Log10(0.0005f), 0f)), 0.0005f, 1f);
-            shieldBuriedVoxels = GUILayout.Toggle(shieldBuriedVoxels, "Shield voxels inside a chunk (by their joints)");
-            GUI.enabled = airEnabled;
-
             GUILayout.Space(4f);
             GUILayout.BeginHorizontal();
             if (GUILayout.Button(paused ? "Play" : "Pause")) paused = !paused;
@@ -1757,6 +1747,15 @@ namespace McKrill.Avbd.Samples
 
             fuseDualUpdate = GUILayout.Toggle(fuseDualUpdate, "Dual update inside the primal sweeps   (same result, fewer dispatches)");
 
+            // Air drag: the controls are always drawn (greyed out when it is off).
+            GUILayout.Space(4f);
+            airDrag = GUILayout.Toggle(airDrag, "Air drag on the voxels");
+            bool airEnabled = GUI.enabled;
+            GUI.enabled = airEnabled && airDrag;
+            GUILayout.Label("Drag k: " + dragCoefficient.ToString("0.000") + " N s^2/m^2   (terminal speed of a voxel ~ " + Mathf.Sqrt(voxelMass * 9.81f / dragCoefficient).ToString("0") + " m/s)");
+            dragCoefficient = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(dragCoefficient), Mathf.Log10(0.0005f), 0f)), 0.0005f, 1f);
+            GUI.enabled = airEnabled;
+            
             if (GUILayout.Button("Default solver settings"))
             {
                 AvbdSolverSettings d = AvbdSolverSettings.Default;
