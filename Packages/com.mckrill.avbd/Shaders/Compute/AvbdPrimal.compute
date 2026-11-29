@@ -342,10 +342,7 @@ void StampManifold(uint manifold, uint slot, uint other, float3 selfPos, float4 
     bool dualNow = _DualSweep != 0u && ((pair.ident.w >> AVBD_CONTACT_MARK_SHIFT) & AVBD_CONTACT_MARK_MASK) != _DualSweep;
 #endif
 
-    float3x3 basis = AvbdContactBasis(pair.normalFriction.xyz);
-    float3 b0 = basis[0];
-    float3 b1 = basis[1];
-    float3 b2 = basis[2];
+    float3 normal = pair.normalFriction.xyz; // the basis is made from it in the loop (see there): 3 registers across the loop instead of 9
     float friction = pair.normalFriction.w;
     float sgn = isA ? 1.0 : -1.0; // the linear Jacobian of the body being solved is sgn * basis
 
@@ -356,6 +353,13 @@ void StampManifold(uint manifold, uint slot, uint other, float3 selfPos, float4 
         ContactPointRecord p = nextPoint;
         if (k + 1u < count)
             nextPoint = _ContactPoints[first + k + 1u];
+
+        // The contact basis: the normal is row 0, the tangents are derived from it (a few instructions, the same function and the same numbers as when it was
+        // made once before the loop). Made here, the nine floats of the basis are not kept alive across the loop and its prefetched point.
+        float3x3 basis = AvbdContactBasis(normal);
+        float3 b0 = basis[0];
+        float3 b1 = basis[1];
+        float3 b2 = basis[2];
         float3 penalty = ContactPointPenalty(p);
 
         float3 rAWorld = AvbdQuatRotate(rotA, p.anchorA.xyz);
