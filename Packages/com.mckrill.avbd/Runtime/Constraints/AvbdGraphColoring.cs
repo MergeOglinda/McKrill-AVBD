@@ -68,20 +68,23 @@ namespace McKrill.Avbd
         public const int RowGroups = AvbdIndirect.RowGroups;
 
         /// <summary>Mirrors AVBD_PRIMAL_LANES_MAX: the most threads that solve one body in the primal sweep (colors of fewer than <see cref="PrimalLanesFrom4"/> bodies).</summary>
-        public const int MaxPrimalLanes = 8;
+        public const int MaxPrimalLanes = 64;
+
+        /// <summary>Mirrors AVBD_PRIMAL_LANES_FROM_4: the size of a color from which 8 threads solve a body.</summary>
+        public const int PrimalLanesFrom8 = 128;
 
         /// <summary>Mirrors AVBD_PRIMAL_LANES_FROM_4: the size of a color from which 4 threads solve a body.</summary>
-        public const int PrimalLanesFrom4 = 4096;
+        public const int PrimalLanesFrom4 = 512;
 
         /// <summary>Mirrors AVBD_PRIMAL_LANES_FROM_2: the size of a color from which 2 threads solve a body.</summary>
-        public const int PrimalLanesFrom2 = 32768;
+        public const int PrimalLanesFrom2 = 4096;
 
         /// <summary>
         /// Threads that solve one body in the primal sweep over a color of <paramref name="bodies"/> bodies (AvbdPrimalLanes in the HLSL): 8, then 4 from
         /// <see cref="PrimalLanesFrom4"/> bodies and 2 from <see cref="PrimalLanesFrom2"/>. A small color is bound by the longest serial chain of loads of its
         /// busiest body, which more lanes shorten; a big color fills the GPU with fewer lanes and then pays less for the reduction. After three-avbd's rule.
         /// </summary>
-        public static int PrimalLanesFor(long bodies) => bodies >= PrimalLanesFrom2 ? 2 : bodies >= PrimalLanesFrom4 ? 4 : MaxPrimalLanes;
+        public static int PrimalLanesFor(long bodies) => bodies >= PrimalLanesFrom2 ? 8 : bodies >= PrimalLanesFrom4 ? 16 : bodies >= PrimalLanesFrom8 ? 32 : MaxPrimalLanes;
 
         /// <summary>Mirrors AVBD_COLOR_LANES: threads that look at the neighbors of one body in a coloring round.</summary>
         public const int RoundLanes = 8;
