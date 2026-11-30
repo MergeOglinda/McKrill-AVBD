@@ -20,7 +20,7 @@ namespace McKrill.Avbd.Samples
     /// With <c>smoothSurface</c> on, the blocks on the surface of an object are drawn as the pieces of the smooth surface that the voxelizer baked for them (a file
     /// written with <c>--smooth</c>): one mesh for all pieces, each moved rigidly with its block by the vertex shader, in one more draw call. Intact, the object
     /// looks smooth. A block that breaks off still is a block: its curved outside and its flat cut faces. The physics does not change, the bodies are the same boxes
-    /// (or the same spheres with <c>sphereVoxels</c>: the pieces are drawn the same way, since a piece moves with the pose of its block, not with its shape).
+    /// (or the same spheres with <c>sphereVoxels</c>: they are drawn as the boxes are, the pieces and the cubes, since a piece moves with the pose of its block, not with its shape).
     /// The scene is y-up, so solver positions and rotations are used as Unity world positions and rotations. Input is read through IMGUI events, so it works
     /// with the Input Manager and with the Input System package.
     /// </summary>
@@ -81,7 +81,7 @@ namespace McKrill.Avbd.Samples
 
         [Header("Objects (applied on Reset)")]
         [SerializeField] bool smoothSurface = true;
-        [Tooltip("Off: every voxel is a box. On: every voxel is a sphere whose diameter is the edge of the box it replaces (the voxel size less the gap), with the same mass (the density follows from the volume). The joints are the same. The smooth surface is drawn as for boxes (the spheres of the blocks on the surface are not drawn then; the other spheres are). The ground and the shots stay boxes.")]
+        [Tooltip("Off: every voxel is a box. On: every voxel is a sphere whose diameter is the edge of the box it replaces (the voxel size less the gap), with the same mass (the density follows from the volume). The joints are the same. The objects are drawn exactly as the box objects (a cube of the box's edge for every voxel, the smooth surface on the surface), so only the physics differs. The ground and the shots stay boxes.")]
         [SerializeField] bool sphereVoxels = false;
         [Tooltip("Mass of one voxel in kg.")]
         [SerializeField, Min(0.001f)] float voxelMass = 0.161f;
@@ -210,12 +210,6 @@ namespace McKrill.Avbd.Samples
         readonly List<string> objectLines = new List<string>();                  // one line per file of the folder for the panel: what was read, or why not
         Material boxMaterial;
         Material chunkMaterial;
-        // Spheres: the draw of the voxels (the instances after the ground) with the sphere mesh, and the draw of the shots after them with the cube mesh; both
-        // use the instance buffer of the boxes from another instance on (the material's _InstanceOffset).
-        Material sphereMaterial;
-        Material shotMaterial;
-        Mesh sphereMesh;
-        bool spheresInScene; // sphereVoxels as the scene was built (the toggle applies on Reset)
         Mesh cubeMesh;
         // The smooth pieces: one record (slot, color) for each block that is drawn as a chunk, and one mesh of all the chunks.
         GraphicsBuffer chunkInstanceBuffer;
@@ -314,8 +308,6 @@ namespace McKrill.Avbd.Samples
                 return;
             }
             boxMaterial = new Material(boxShader) { hideFlags = HideFlags.HideAndDontSave };
-            sphereMaterial = new Material(boxShader) { hideFlags = HideFlags.HideAndDontSave };
-            shotMaterial = new Material(boxShader) { hideFlags = HideFlags.HideAndDontSave };
 
             // Optional: without the chunk shader (or where it is not supported) every block is a cube.
             Shader chunkShader = AvbdShaderSet.Load()?.BlockChunks;
@@ -327,8 +319,6 @@ namespace McKrill.Avbd.Samples
             // The cube mesh comes from a primitive that is destroyed again: it keeps the demo free of mesh assets.
             meshSource = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cubeMesh = meshSource.GetComponent<MeshFilter>().sharedMesh;
-            // The sphere mesh is built here: a sphere of diameter 1 (so that the instance size is the diameter) with few triangles (Unity's own has 768).
-            sphereMesh = CreateSphereMesh(SphereSegments, SphereRings);
             meshSource.SetActive(false);
 
             SetUpCameraAndLight();
@@ -346,12 +336,6 @@ namespace McKrill.Avbd.Samples
             boxMaterial = null;
             if (chunkMaterial != null) Destroy(chunkMaterial);
             chunkMaterial = null;
-            if (sphereMaterial != null) Destroy(sphereMaterial);
-            sphereMaterial = null;
-            if (shotMaterial != null) Destroy(shotMaterial);
-            shotMaterial = null;
-            if (sphereMesh != null) Destroy(sphereMesh);
-            sphereMesh = null;
 
             if (createdLight != null) Destroy(createdLight);
             createdLight = null;
@@ -618,7 +602,7 @@ namespace McKrill.Avbd.Samples
                 // The box is a little smaller than the cell: neighbors that are not joined (those that touch along an edge or at a corner) start apart.
                 float edge = data.voxelSize - Mathf.Min(VoxelGap, MaxGapFraction * data.voxelSize);
                 var size = new float3(edge);
-                // A sphere has the edge as its diameter (the instance size of a sphere is its diameter) and the same mass: the density follows from the volume.
+                // A sphere has the edge as its diameter and the same mass: the density follows from the volume. It is drawn as the box of that edge is.
                 float volume = sphereVoxels ? Mathf.PI / 6f * edge * edge * edge : edge * edge * edge;
                 float density = voxelMass / volume;
                 for (int n = 0; n < data.voxelCount; n++)
@@ -840,14 +824,6 @@ namespace McKrill.Avbd.Samples
 
             boxMaterial.SetBuffer("_Poses", bodies.State);
             boxMaterial.SetBuffer("_Instances", instanceBuffer);
-            spheresInScene = sphereVoxels;
-            // Sphere mode: the ground is instance 0, the voxels 1 to staticCount - 1 and the shots follow.
-            sphereMaterial.SetBuffer("_Poses", bodies.State);
-            sphereMaterial.SetBuffer("_Instances", instanceBuffer);
-            sphereMaterial.SetFloat("_InstanceOffset", 1f);
-            shotMaterial.SetBuffer("_Poses", bodies.State);
-            shotMaterial.SetBuffer("_Instances", instanceBuffer);
-            shotMaterial.SetFloat("_InstanceOffset", staticCount);
         }
 
         // The solver's constants as the panel has them. A value that would not pass the solver's check is brought into range (the highest penalty is not below the lowest).
@@ -1447,8 +1423,6 @@ namespace McKrill.Avbd.Samples
             }
             Color ambient = new Color(0.35f, 0.37f, 0.40f);
             SetLight(boxMaterial, toLight, lightColor, ambient);
-            SetLight(sphereMaterial, toLight, lightColor, ambient);
-            SetLight(shotMaterial, toLight, lightColor, ambient);
 
             var renderParams = new RenderParams(boxMaterial)
             {
@@ -1458,23 +1432,7 @@ namespace McKrill.Avbd.Samples
                 receiveShadows = false,
                 layer = gameObject.layer,
             };
-            if (!spheresInScene)
-            {
-                Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, staticCount + shots.Count);
-            }
-            else
-            {
-                Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, 1); // the ground
-                renderParams.material = sphereMaterial;
-                if (staticCount > 1)
-                    Graphics.RenderMeshPrimitives(renderParams, sphereMesh, 0, staticCount - 1); // the voxels
-                if (shots.Count > 0)
-                {
-                    renderParams.material = shotMaterial;
-                    Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, shots.Count);
-                }
-                renderParams.material = boxMaterial;
-            }
+            Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, staticCount + shots.Count);
 
             // The smooth pieces of the blocks on the surface: the same light, one more draw call for all of them.
             if (chunkMesh != null)
@@ -1492,53 +1450,6 @@ namespace McKrill.Avbd.Samples
             material.SetVector("_LightDirection", toLight);
             material.SetColor("_LightColor", lightColor);
             material.SetColor("_AmbientColor", ambient);
-        }
-
-        // ---- sphere mesh -------------------------------------------------------------------------------
-
-        const int SphereSegments = 12; // around the vertical axis
-        const int SphereRings = 8;     // from pole to pole: 2 * 12 * 7 + 2 * 12 = 192 triangles
-
-        // A sphere of diameter 1 (radius 0.5) with smooth normals: the shader scales it by the instance size, which is the diameter.
-        static Mesh CreateSphereMesh(int segments, int rings)
-        {
-            var vertices = new Vector3[(rings + 1) * (segments + 1)];
-            var normals = new Vector3[vertices.Length];
-            for (int ring = 0; ring <= rings; ring++)
-            {
-                float polar = ring / (float)rings * Mathf.PI;
-                float y = Mathf.Cos(polar);
-                float radial = Mathf.Sin(polar);
-                for (int seg = 0; seg <= segments; seg++)
-                {
-                    float azimuth = seg / (float)segments * 2f * Mathf.PI;
-                    var n = new Vector3(radial * Mathf.Cos(azimuth), y, radial * Mathf.Sin(azimuth));
-                    int i = ring * (segments + 1) + seg;
-                    normals[i] = n;
-                    vertices[i] = n * 0.5f;
-                }
-            }
-
-            var triangles = new List<int>(rings * segments * 6);
-            for (int ring = 0; ring < rings; ring++)
-                for (int seg = 0; seg < segments; seg++)
-                {
-                    int a = ring * (segments + 1) + seg; // this ring, this segment
-                    int b = a + segments + 1;            // the next ring, this segment
-                    int c = a + 1;                       // this ring, the next segment
-                    int d = b + 1;
-                    // Unity draws the triangles that are clockwise seen from outside. The two triangles at a pole are degenerate (the vertices of a pole
-                    // coincide) and draw nothing.
-                    triangles.Add(a); triangles.Add(c); triangles.Add(b);
-                    triangles.Add(c); triangles.Add(d); triangles.Add(b);
-                }
-
-            var mesh = new Mesh { name = "AVBD Sphere", hideFlags = HideFlags.HideAndDontSave };
-            mesh.vertices = vertices;
-            mesh.normals = normals;
-            mesh.SetTriangles(triangles, 0);
-            mesh.bounds = new Bounds(Vector3.zero, Vector3.one);
-            return mesh;
         }
 
         // ---- camera and light --------------------------------------------------------------------------
