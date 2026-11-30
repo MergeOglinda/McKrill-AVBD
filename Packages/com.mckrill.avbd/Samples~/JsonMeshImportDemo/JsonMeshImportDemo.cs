@@ -81,7 +81,7 @@ namespace McKrill.Avbd.Samples
         [Header("Objects (applied on Reset)")]
         [SerializeField] bool smoothSurface = true;
         [Tooltip("Mass of one voxel in kg.")]
-        [SerializeField, Min(0.001f)] float voxelMass = 0.25f;
+        [SerializeField, Min(0.001f)] float voxelMass = 0.161f;
         [SerializeField] bool rigidJoints = true;
         [Tooltip("Stiffness of the joints' linear part when they are not rigid. The angle lock is always rigid: only a rigid angle lock stores the multiplier that fracture tests.")]
         [SerializeField, Min(1f)] float jointStiffness = 5e3f;
@@ -100,19 +100,19 @@ namespace McKrill.Avbd.Samples
         [Header("Linear fracture and plasticity (applied on Reset; need rigid joints)")]
         [Tooltip("A joint breaks when the norm of its linear multiplier (the force it carries) is above the threshold below. Needs rigid joints.")]
         [SerializeField] bool linearFracture = true;
-        [SerializeField, Min(0.01f)] float linearFractureThreshold = 600f;
+        [SerializeField, Min(0.01f)] float linearFractureThreshold = 900f;
         [Tooltip("Joints yield in the linear row too: above the yield threshold the joint gives way and keeps the stretch. Needs rigid joints.")]
         [SerializeField] bool linearYield = true;
         [SerializeField, Min(0.1f)] float linearYieldThreshold = 400f;
         [Tooltip("A joint that has yielded linearly breaks once its anchors have moved apart further than the distance below.")]
         [SerializeField] bool stretchBreak = true;
-        [SerializeField, Range(0.01f, 2f)] float stretchBreakMeters = 0.04f;
+        [SerializeField, Range(0.01f, 2f)] float stretchBreakMeters = 0.09f;
 
         [Header("Solver")]
         [Tooltip("The solver's constants (AvbdSolverSettings). They are in the panel at the right of the screen and take effect at the next step, no Reset needed. The defaults are the package's, except the lowest penalty (2000, as the demo always used).")]
         [SerializeField, Range(15f, 240f)] float stepsPerSecond = 60f;
         [SerializeField] Vector3 gravity = new Vector3(0f, -10f, 0f);
-        [SerializeField, Range(1, 30)] int iterations = 10;
+        [SerializeField, Range(1, 30)] int iterations = 30;
         [Tooltip("Passes of color reduction after each coloring from scratch (AvbdConstraintBuffers.ColoringReductionPasses). Every graph color is one dispatch of the primal sweep, and for a few thousand voxels per color a dispatch costs the latency of one body, not its work, so fewer colors are a faster sweep: about a sixth fewer colors on a voxel lattice with 4 passes. Zero is off. Takes effect at Reset.")]
         [SerializeField, Range(0, 8)] int colorReductionPasses = 4;
         [SerializeField, Range(0f, 1f)] float alpha = 0.925f;
@@ -122,7 +122,7 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(1e-3f)] float penaltyMin = 2000f;
         [SerializeField, Min(1e-3f)] float penaltyMax = 1e10f;
         [Tooltip("The most steps run in one frame; a frame that needs more runs slower than real time.")]
-        [SerializeField, Range(1, 4)] int maxStepsPerFrame = 2;
+        [SerializeField, Range(1, 4)] int maxStepsPerFrame = 1;
         [Tooltip("Run the dual update of the joints and the contacts inside the primal sweeps and once more after the last one (AvbdSolver.FuseDualUpdate), instead of a dispatch after every sweep. The same result; compare the frame time of both.")]
         [SerializeField] bool fuseDualUpdate = true;
 
@@ -142,25 +142,25 @@ namespace McKrill.Avbd.Samples
 
         [Header("Explosion")]
         [SerializeField, Range(1f, 50f)] float explosionRadius = 5f;
-        [SerializeField, Range(0.1f, 1000f)] float explosionForce = 10f;
+        [SerializeField, Range(0.1f, 1000f)] float explosionForce = 5.1f;
         [SerializeField, Range(0f, 20f)] float explosionDepth = 0.5f;
 
         [Header("Grab")]
         [SerializeField, Range(0.1f, 10f)] float grabRadius = 1.5f;
-        [SerializeField, Range(10f, 2000f)] float grabForce = 100f;
+        [SerializeField, Range(10f, 2000f)] float grabForce = 10f;
         [Tooltip("Damping ratio of the velocity of each grabbed block. 0 is a spring that swings, 1 is critical damping.")]
         [SerializeField, Range(0f, 3f)] float grabDamping = 1f;
         [Tooltip("How much the force grows with the distance of the grabbed blocks from the center of the screen, per meter: the stiffness is Force times (1 + gain times the distance in meters of the blocks from the line of sight through the held point). 0 is a constant stiffness.")]
-        [SerializeField, Range(0f, 5f)] float grabOffsetGain = 0.5f;
+        [SerializeField, Range(0f, 5f)] float grabOffsetGain = 0f;
 
         [Tooltip("Off: the grabbed blocks are pulled with a spring force (Force, Damping ratio and Offset gain). On: each block is placed directly, every frame, at its own place relative to the held point.")]
         [SerializeField] bool grabDirect = false;
 
         [Header("Air")]
         [Tooltip("Drag on every voxel of the demo: a force against its velocity that grows with the square of the speed, F = k |v| v (a ForceFieldDescriptor.Drag field on DemoGroup). It takes effect at the next step, without a Reset.")]
-        [SerializeField] bool airDrag = false;
+        [SerializeField] bool airDrag = true;
         [Tooltip("k in N s^2/m^2: half the air density times the drag coefficient times the area of a voxel. 0.024 is a 0.2 m voxel in air (1.2 kg/m^3) with a coefficient of 1; a voxel of 0.25 kg then has a terminal velocity of about 10 m/s.")]
-        [SerializeField, Range(0.0005f, 1f)] float dragCoefficient = 0.024f;
+        [SerializeField, Range(0.0005f, 1f)] float dragCoefficient = 0.003f;
         [Tooltip("A voxel with many joints is inside a chunk and is out of the wind: its drag falls from full at the joints of a voxel on a flat face (13 of 18) to none at the joints of a buried voxel (18). A voxel that broke off feels all of it. Off: every voxel has the full drag.")]
         [SerializeField] bool shieldBuriedVoxels = true;
 
@@ -170,7 +170,7 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
-        const float GroundHalfExtent = 100f;
+        const float GroundHalfExtent = 1000f;
         const float VoxelGap = 0.01f;       // meters between the faces of neighboring boxes (less for tiny voxels): the objects start almost at rest, and
                                             // voxels that touch only along an edge or at a corner do not start inside each other
         const float MaxGapFraction = 0.05f; // of the voxel size
