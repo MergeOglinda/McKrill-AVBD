@@ -19,7 +19,8 @@ namespace McKrill.Avbd.Samples
     ///
     /// With <c>smoothSurface</c> on, the blocks on the surface of an object are drawn as the pieces of the smooth surface that the voxelizer baked for them (a file
     /// written with <c>--smooth</c>): one mesh for all pieces, each moved rigidly with its block by the vertex shader, in one more draw call. Intact, the object
-    /// looks smooth. A block that breaks off still is a block: its curved outside and its flat cut faces. The physics does not change, the bodies are the same boxes.
+    /// looks smooth. A block that breaks off still is a block: its curved outside and its flat cut faces. The physics does not change, the bodies are the same boxes
+    /// (or the same spheres with <c>sphereVoxels</c>: the pieces are drawn the same way, since a piece moves with the pose of its block, not with its shape).
     /// The scene is y-up, so solver positions and rotations are used as Unity world positions and rotations. Input is read through IMGUI events, so it works
     /// with the Input Manager and with the Input System package.
     /// </summary>
@@ -80,7 +81,7 @@ namespace McKrill.Avbd.Samples
 
         [Header("Objects (applied on Reset)")]
         [SerializeField] bool smoothSurface = true;
-        [Tooltip("Off: every voxel is a box. On: every voxel is a sphere whose diameter is the edge of the box it replaces (the voxel size less the gap), with the same mass (the density follows from the volume). The joints are the same. The smooth surface is not drawn, the spheres are. The ground and the shots stay boxes.")]
+        [Tooltip("Off: every voxel is a box. On: every voxel is a sphere whose diameter is the edge of the box it replaces (the voxel size less the gap), with the same mass (the density follows from the volume). The joints are the same. The smooth surface is drawn as for boxes (the spheres of the blocks on the surface are not drawn then; the other spheres are). The ground and the shots stay boxes.")]
         [SerializeField] bool sphereVoxels = false;
         [Tooltip("Mass of one voxel in kg.")]
         [SerializeField, Min(0.001f)] float voxelMass = 0.161f;
@@ -636,7 +637,7 @@ namespace McKrill.Avbd.Samples
             // The blocks that are drawn as chunks (those of a file with chunks, with the smooth surface on) are not cubes in the instance list: they get a record in
             // the chunk instance buffer instead. Index in the list of descriptors: 1 + the voxel's number in the whole scene.
             bool[] drawnAsChunk = new bool[spawned.Length];
-            bool chunksWanted = smoothSurface && chunkMaterial != null && !sphereVoxels; // spheres are drawn as spheres, not as pieces of a smooth surface
+            bool chunksWanted = smoothSurface && chunkMaterial != null; // the same for a sphere body as for a box: a piece moves with the pose of its block, whatever the shape
             if (chunksWanted)
             {
                 first = 0;
@@ -1739,7 +1740,7 @@ namespace McKrill.Avbd.Samples
 
             // Mass, stiffness and the threshold on log scales.
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
-            sphereVoxels = GUILayout.Toggle(sphereVoxels, "Spheres instead of boxes   (applied on Reset; no smooth surface)");
+            sphereVoxels = GUILayout.Toggle(sphereVoxels, "Spheres instead of boxes   (applied on Reset)");
 
             GUILayout.Label("Voxel mass: " + voxelMass.ToString(voxelMass < 1f ? "0.000" : "0.0") + " kg");
             voxelMass = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(voxelMass), -2f, 1f)), 0.01f, 10f);
