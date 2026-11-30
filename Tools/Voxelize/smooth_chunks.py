@@ -505,14 +505,21 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
         in_a_cell.update(numbers)
         if on_the_outside(cell):
             touches_outside.update(numbers)
+    shells = ShellPointParity(tris, labels) if shell_count > 1 else None
     cavity_walls = np.zeros(len(tris), dtype=bool)
     cavity_walls[sorted(in_a_cell - touches_outside)] = True
+    cavity_triangles = int(cavity_walls.sum())
+    # For the inside test of the caps, a triangle that is inside another shell stays: it is not the wall of a cavity of its own shell but, for example, the
+    # root of a wing that is buried in the fuselage, and a ray through the wing that leaves it there has to count it.
+    if shells is not None:
+        for t in np.nonzero(cavity_walls)[0]:
+            if shells.inside(tris[t].mean(axis=0), skip=int(labels[t])):
+                cavity_walls[t] = False
 
     # 1b. a mesh of several shells is the union of them: the pieces of a shell that are inside another shell are inside the object, so they are not
     #     part of its surface (a piece that the surface of another shell crosses is split, see outside_of_other_shells)
     inside_other_shells = 0
-    if shell_count > 1:
-        shells = ShellPointParity(tris, labels)
+    if shells is not None:
         for cell in list(pieces):
             kept = []
             for t, polygon in pieces[cell]:
@@ -685,7 +692,7 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
         "cap_triangles": cap_count,
         "outside_cells_given_to_a_voxel": reassigned,
         "pieces_lost": dropped,
-        "cavity_triangles_left_out": int(cavity_walls.sum()),
+        "cavity_triangles_left_out": cavity_triangles,
         "pieces_inside_other_shells": inside_other_shells,
     }
     return result

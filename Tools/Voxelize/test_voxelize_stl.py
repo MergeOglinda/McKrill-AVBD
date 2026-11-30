@@ -460,6 +460,17 @@ class SmoothChunkTests(unittest.TestCase):
                 with self.subTest(thickness=thickness, voxel_size=voxel_size):
                     self.assert_closed_and_adds_up(mesh, voxel_size, relative=0.05)
 
+    def test_a_thin_part_that_is_buried_in_another_shell_has_closed_chunks(self):
+        # A stabilizer whose root is inside the fuselage: the inside test of the caps looks along +z, so for the stabilizer on the -z side of the fuselage the ray
+        # leaves it through the root, a triangle that is inside the other shell. Left out (it has no piece outside), the inside of the part was turned out.
+        for voxel_size in (0.25, 0.21):
+            body = box_mesh((0.03, 0.02, 2.03), (3.0, 2.0, 4.5))
+            part = box_mesh((0.61, 0.57, 0.07), (2.4, 0.57 + 0.31, 2.6))
+            overlap = (2.4 - 0.61) * 0.31 * (2.6 - 2.03)
+            union = (3.0 - 0.03) * 1.98 * 2.47 + (2.4 - 0.61) * 0.31 * (2.6 - 0.07) - overlap
+            with self.subTest(voxel_size=voxel_size):
+                self.assert_closed_and_adds_up(np.concatenate([body, part]), voxel_size, expected_volume=union, relative=0.03, open_by=0.06)
+
     def test_the_winding_of_each_shell_is_turned_on_its_own(self):
         a = box_mesh((0, 0, 0), (3, 3, 3))
         b = box_mesh((1.5, 1, 1), (4.5, 2.5, 2.5))
