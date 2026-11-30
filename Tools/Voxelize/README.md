@@ -21,7 +21,7 @@ python3 Tools/Voxelize/voxelize_stl.py model.stl -o model.voxels.json --voxel-si
 | `-o`, `--output` | Output file. Default: the mesh file's name with `.voxels.json`. |
 | `--voxel-size S` | Grid size as the edge length of a voxel, in output units (mesh units times `--scale`). |
 | `--resolution N` | Grid size as the number of voxels along the longest side of the mesh. Exactly one of `--voxel-size` and `--resolution` is required. |
-| `--surface center` (default) | A voxel is solid if its **center** is inside the mesh. The voxel volume is close to the mesh volume. |
+| `--surface center` (default) | A voxel is solid if its **center** is inside the mesh, that is inside at least one of its shells (see *How the fill works*). The voxel volume is close to the mesh volume. |
 | `--surface touch` | A voxel is solid if it touches or is inside the mesh. Conservative: the result contains the mesh. |
 | `--connectivity 6` (default) | Joint every voxel to its 6 face neighbors. `18` adds the 12 edge neighbors, `26` adds the 8 corner neighbors. |
 | `--scale F` | Multiplies the mesh first, for example `0.001` for a mesh in millimeters. |
@@ -45,6 +45,11 @@ Only the vertices (`v`) and the faces (`f`) of an OBJ are used. A face corner ca
    inside the mesh (there is no way to get in, so they are treated as solid).
 4. With `--surface center`, voxels on the boundary whose center is outside the mesh are removed again. Whether a center
    is inside is decided by counting ray crossings, which does not depend on the winding (orientation) of the triangles.
+   The crossings are counted **for every shell on its own**, and a center is inside if it is inside any shell. A shell
+   is a set of triangles that are connected through shared vertices (vertices at the same place, to a ten-millionth of the
+   size of the mesh); a mesh built from several pieces has one shell per piece. Pieces that are put partly inside each
+   other therefore make up the *union* of the pieces: counted together, the crossings in the overlap would cancel each
+   other and the voxels there, next to the outside, would be missing.
 
 ## Output format
 
@@ -130,7 +135,7 @@ The voxels are boxes, so an object made of them looks like a pile of cubes. With
 How a chunk is made (`smooth_chunks.py`):
 
 1. The triangles are clipped (exactly, Sutherland-Hodgman) against the cell boxes they cross. The corner normals are smoothed over the neighbors of a corner (angle weighted, up to `--crease` degrees) before the clipping, so the normals are continuous across the cells.
-2. The triangles of closed cavities (the script fills them) are left out: they cannot be seen.
+2. The triangles of closed cavities (the script fills them) are left out: they cannot be seen. A mesh of several shells is the union of them, as in the voxel fill: the winding of every shell is turned outward on its own, the inside tests of the caps are made shell by shell (inside any of them), and the pieces of a shell that are inside another shell are left out like a cavity wall. A piece that the surface of another shell crosses is split into small triangles and each is judged by its center, so along the line in which two shells meet a chunk can be open by a sliver (a few percent of a cell face at most).
 3. Mesh in a cell that has no voxel (the surface bulges past the voxels' edge, with `--surface center`) goes to the nearest voxel around it, so it is not lost. That piece can lie up to one cell away from its block.
 4. On every face of a cell that borders a cell of **another chunk** that is solid there, the chunk gets a flat cap: the cross-section of the mesh with that face, triangulated. Both neighbors get a cap, so each chunk is closed and, alone, a solid piece.
 
@@ -166,6 +171,9 @@ The tests check that the voxels, joints and chunks of the shipped files are what
 
 - The mesh should be **closed** (watertight). For an open mesh the flood fill can leak into the inside and leave it
   empty; the script warns when it finds open edges.
+- Pieces that share vertices with each other (two boxes that touch in a corner or along an edge, with the vertices at the same place) are one shell, so
+  the overlap rule does not apply between them, in the voxel fill and in `--smooth` alike.
+- With `--smooth`, a mesh whose shells overlap gets chunks that make up the union, except along the line in which the surfaces meet, where a chunk can be open by a sliver (see *Smooth surface*). A face of the mesh that lies on the plane between two cells (within about a ten-thousandth of a cell) next to a cell that the other shell makes solid can get a doubled face there; the offset of the mesh that the baking applies (`GUARD`) keeps most meshes clear of it.
 - Features thinner than about one voxel can vanish with `--surface center`; use `--surface touch` or a smaller voxel.
 - The grid has to fit in memory: `--max-cells` stops runs that would not.
 - Large voxel counts mean many bodies and joints. At `--connectivity 6` there are about 3 joints per voxel.

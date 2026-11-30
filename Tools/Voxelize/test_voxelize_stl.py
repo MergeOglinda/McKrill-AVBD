@@ -149,6 +149,65 @@ class VoxelizerTests(unittest.TestCase):
         b, _, _ = vox.voxelize(mesh[:, ::-1], voxel_size=0.1)
         np.testing.assert_array_equal(a, b)
 
+    # ---- a mesh of several pieces that overlap -------------------------------------------------------------------
+
+    @staticmethod
+    def union_of_boxes(boxes, origin, size, shape):
+        """The cells whose centers are inside at least one of the boxes (lo, hi)."""
+        centers = origin + (np.indices(shape).reshape(3, -1).T + 0.5) * size
+        inside = np.zeros(len(centers), dtype=bool)
+        for lo, hi in boxes:
+            inside |= np.all((centers > lo) & (centers < hi), axis=1)
+        return inside.reshape(shape)
+
+    def test_the_shells_are_the_pieces_that_share_no_vertex(self):
+        a = box_mesh((0, 0, 0), (3, 3, 3))
+        b = box_mesh((1.5, 1.5, 1.5), (4.5, 4.5, 4.5))
+        labels, count = vox.shell_labels(np.concatenate([a, b]))
+        self.assertEqual(count, 2)
+        self.assertEqual(labels.tolist(), [0] * len(a) + [1] * len(b))
+        self.assertEqual(vox.shell_labels(icosphere(1.0, 2))[1], 1)
+        # triangles that are listed in another order are still one shell, and a chain of triangles is one
+        sphere = icosphere(1.0, 2)
+        shuffled = sphere[np.random.default_rng(1).permutation(len(sphere))]
+        self.assertEqual(vox.shell_labels(shuffled)[1], 1)
+
+    def test_overlapping_pieces_make_up_their_union(self):
+        # a box that is partly inside another: counted over the whole mesh, the crossings in the overlap cancel, and the cells there (next to the outside, where
+        # the center test runs) would be taken out of the solid
+        # (the numbers are not on the 0.1 grid, so that no center is on a face)
+        boxes = [((0.173, 0.493, 1.604), (1.591, 1.213, 2.812)), ((0.962, 0.321, 1.473), (1.724, 1.468, 2.791))]
+        mesh = np.concatenate([box_mesh(lo, hi) for lo, hi in boxes])
+        solid, origin, size = vox.voxelize(mesh, voxel_size=0.1)
+        expected = self.union_of_boxes(boxes, origin, size, solid.shape)
+        np.testing.assert_array_equal(solid, expected)
+
+        # the same test on the whole mesh at once (what the center test was before) misses cells
+        tris_u = (mesh - origin) / size + vox.ALIGNMENT_SHIFT
+        dims = solid.shape
+        i, j, k = (a.reshape(-1) for a in np.indices(dims))
+        whole = vox.RayParity(tris_u, dims[0], dims[1]).inside(i, j, k).reshape(dims)
+        self.assertTrue(np.any(expected & ~whole), "the case is one that a single parity count gets wrong")
+
+    def test_overlapping_pieces_give_the_union_in_random_cases_and_do_not_depend_on_the_winding(self):
+        rng = np.random.default_rng(3)
+        for trial in range(6):
+            boxes = []
+            for _ in range(3):
+                lo = rng.uniform(0, 2, 3)
+                boxes.append((tuple(lo), tuple(lo + rng.uniform(0.6, 2, 3))))
+            parts = [box_mesh(lo, hi, inward=(n == 1)) for n, (lo, hi) in enumerate(boxes)]  # the middle one is turned inside out
+            solid, origin, size = vox.voxelize(np.concatenate(parts), voxel_size=0.1)
+            np.testing.assert_array_equal(solid, self.union_of_boxes(boxes, origin, size, solid.shape), "trial %d" % trial)
+
+    def test_a_piece_on_its_own_and_a_sphere_with_a_cube_inside_are_as_before(self):
+        sphere = icosphere(1.0, 2)
+        before = vox.voxelize(sphere, voxel_size=0.1)[0]
+        np.testing.assert_array_equal(before, vox.voxelize(sphere[::-1], voxel_size=0.1)[0])
+        # a cube that lies wholly inside a sphere: the union is the sphere, so the voxels are those of the sphere alone
+        both = np.concatenate([sphere, box_mesh((-0.3, -0.3, -0.3), (0.3, 0.3, 0.3))])
+        np.testing.assert_array_equal(vox.voxelize(both, voxel_size=0.1)[0], before)
+
     def test_resolution_sets_the_number_of_voxels_along_the_longest_side(self):
         mesh = box_mesh((0, 0, 0), (4, 2, 1))
         solid, _, size = vox.voxelize(mesh, resolution=16)
@@ -326,7 +385,7 @@ def volume_and_area_vector(chunks, i):
 
 
 class SmoothChunkTests(unittest.TestCase):
-    def assert_closed_and_adds_up(self, mesh, voxel_size, surface="center", relative=2e-3, expected_volume=None):
+    def assert_closed_and_adds_up(self, mesh, voxel_size, surface="center", relative=2e-3, expected_volume=None, open_by=1e-3):
         chunks, voxels, size = bake(mesh, voxel_size, surface)
         self.assertGreater(chunks.count, 0)
         total = 0.0
@@ -334,7 +393,7 @@ class SmoothChunkTests(unittest.TestCase):
             volume, area_vector = volume_and_area_vector(chunks, i)
             self.assertGreater(volume, 0.0, "chunk %d faces outward" % i)
             # the cap is cut a hair (1e-4 of a cell) inside the cell, so the area vector is not exactly zero; a missing face would be about a tenth of a cell face
-            self.assertLess(np.linalg.norm(area_vector), 1e-3 * size ** 2, "chunk %d is closed (the area vector of a closed surface is zero)" % i)
+            self.assertLess(np.linalg.norm(area_vector), open_by * size ** 2, "chunk %d is closed (the area vector of a closed surface is zero)" % i)
             total += volume
         total += (len(voxels) - chunks.count) * size ** 3     # the voxels without a chunk are whole boxes
         expected = vox.mesh_volume(mesh) if expected_volume is None else expected_volume
@@ -363,6 +422,65 @@ class SmoothChunkTests(unittest.TestCase):
         mesh = np.concatenate([box_mesh((0, 0, 0), (3, 3, 3)), box_mesh((1, 1, 1), (2, 2, 2), inward=True)])
         chunks, _, _ = self.assert_closed_and_adds_up(mesh, 0.5, expected_volume=27.0)   # the object is solid: the volume without the cavity
         self.assertEqual(chunks.stats["cavity_triangles_left_out"], 12)
+
+    # ---- a mesh of several shells that overlap: the object is their union (the rule of the voxelizer, ShellParity) -------------------------------------
+
+    def test_overlapping_shells_make_up_their_union_with_closed_chunks(self):
+        # Boxes on the planes of the cells, one partly inside the other. Counted over the whole mesh, the crossings of the two in the overlap cancel: the chunks
+        # there were open and the volume was a seventh short (0.86 of the union). The faces of each box that are inside the other are not part of the surface.
+        mesh = np.concatenate([box_mesh((0, 0, 0), (3, 3, 3)), box_mesh((1.5, 1, 1), (4.5, 2.5, 2.5))])
+        union = 27.0 + 6.75 - 3.375
+        chunks, _, _ = self.assert_closed_and_adds_up(mesh, 0.5, expected_volume=union)
+        self.assertGreater(chunks.stats["pieces_inside_other_shells"], 0)
+
+    def test_overlapping_shells_in_general_position_make_up_their_union(self):
+        # Faces that cut the cells anywhere: a piece that a surface of the other shell crosses is split and judged in parts, so the chunks along the line in which
+        # the boxes meet are open by a sliver (at most a few percent of a cell face), and the volumes add up all the same.
+        rng = np.random.default_rng(5)
+        for _ in range(3):
+            lo = rng.uniform(0.01, 0.45, 3)
+            hi = lo + rng.uniform(2.2, 3.2, 3)
+            lo2 = lo + rng.uniform(0.7, 1.6, 3) * rng.choice([-1, 1], 3) * 0.5 + 0.6
+            hi2 = lo2 + rng.uniform(1.5, 3.0, 3)
+            overlap = np.prod(np.maximum(np.minimum(hi, hi2) - np.maximum(lo, lo2), 0.0))
+            union = np.prod(hi - lo) + np.prod(hi2 - lo2) - overlap
+            mesh = np.concatenate([box_mesh(tuple(lo), tuple(hi)), box_mesh(tuple(lo2), tuple(hi2))])
+            self.assert_closed_and_adds_up(mesh, 0.5, expected_volume=union, open_by=0.06)
+
+    def test_a_wedge_that_tapers_to_a_thin_edge_has_closed_chunks(self):
+        # A wing, a stabilizer: it tapers to an edge much thinner than a voxel, so most of the surface is in cells that have no voxel around them. Such cells
+        # are not clipped, but the surface in them is still there for the inside test of the caps (a ray that misses it turns the inside out), and a cell next
+        # to them still needs its cap where the object goes on. The chunks were open (a cap on the wrong side or missing, up to a face of a cell).
+        for thickness in (0.47, 0.53, 0.71):
+            for voxel_size in (0.25, 0.2):
+                lo, hi = (0.1, 0.13, 0.07), (2.1, 1.13, 4.07)
+                mesh = box_mesh(lo, hi).copy()
+                taper = (mesh[..., 2] - lo[2]) / (hi[2] - lo[2])
+                mesh[..., 1] = np.where(mesh[..., 1] > 0.5, lo[1] + thickness * (1.0 - 0.93 * taper), mesh[..., 1])
+                with self.subTest(thickness=thickness, voxel_size=voxel_size):
+                    self.assert_closed_and_adds_up(mesh, voxel_size, relative=0.05)
+
+    def test_a_thin_part_that_is_buried_in_another_shell_has_closed_chunks(self):
+        # A stabilizer whose root is inside the fuselage: the inside test of the caps looks along +z, so for the stabilizer on the -z side of the fuselage the ray
+        # leaves it through the root, a triangle that is inside the other shell. Left out (it has no piece outside), the inside of the part was turned out.
+        for voxel_size in (0.25, 0.21):
+            body = box_mesh((0.03, 0.02, 2.03), (3.0, 2.0, 4.5))
+            part = box_mesh((0.61, 0.57, 0.07), (2.4, 0.57 + 0.31, 2.6))
+            overlap = (2.4 - 0.61) * 0.31 * (2.6 - 2.03)
+            union = (3.0 - 0.03) * 1.98 * 2.47 + (2.4 - 0.61) * 0.31 * (2.6 - 0.07) - overlap
+            with self.subTest(voxel_size=voxel_size):
+                self.assert_closed_and_adds_up(np.concatenate([body, part]), voxel_size, expected_volume=union, relative=0.03, open_by=0.06)
+
+    def test_the_winding_of_each_shell_is_turned_on_its_own(self):
+        a = box_mesh((0, 0, 0), (3, 3, 3))
+        b = box_mesh((1.5, 1, 1), (4.5, 2.5, 2.5))
+        union = 27.0 + 6.75 - 3.375
+        for mesh in (np.concatenate([a, b[:, ::-1]]), np.concatenate([a[:, ::-1], b]), np.concatenate([a[:, ::-1], b[:, ::-1]])):
+            self.assert_closed_and_adds_up(mesh, 0.5, expected_volume=union)
+
+    def test_a_mesh_of_one_shell_has_no_piece_inside_another(self):
+        chunks, _, _ = bake(icosphere(1.0, 2), 0.25)
+        self.assertEqual(chunks.stats["pieces_inside_other_shells"], 0)
 
     def test_the_winding_and_the_normals_agree_and_face_outward(self):
         chunks, _, size = bake(icosphere(1.0, 2), 0.25)
