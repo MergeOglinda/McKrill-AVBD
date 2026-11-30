@@ -1,7 +1,7 @@
 // Stage B: broadphase. Finds the pairs of bodies whose bounding spheres overlap, with a two-level counting-sort grid like three-avbd's, and drops
 // the ones whose boxes are visibly apart.
 //
-// A body's bounding sphere is centered on its position and has the radius |size| / 2 (half the box diagonal), which is what the
+// A body's bounding sphere is centered on its position and has the radius |size| / 2 (half the box diagonal; for a sphere body its radius), which is what the
 // reference solver's broadphase uses: two bodies are a pair when |dp|^2 <= (rA + rB)^2 and no constraint joins them.
 // The bounding spheres of boxes overlap far more often than the boxes do (a long bar and its neighbor, a ground slab under everything), and
 // every such candidate costs a manifold lookup and a full collision test in the narrow phase, again every step. So a candidate that passes
@@ -112,9 +112,24 @@ uint Classify(uint slot)
     return CLASS_STATIC;
 }
 
+bool IsSphere(uint slot)
+{
+    return AvbdBodyKind(_BodyFlags[slot]) == AVBD_KIND_SPHERE;
+}
+
+// The radius of the bounding sphere: half the diagonal of a box, the radius of a sphere (half of its diameter, which is in size.x). The kind is an
+// argument so that the candidate loop can take it from the grid word (AVBD_BP_SPHERE_FLAG) instead of reading the flags word of every candidate.
+float RadiusOf(uint slot, bool sphere)
+{
+    float3 size = _BodyShape[slot].sizeFriction.xyz;
+    if (sphere)
+        return size.x * 0.5;
+    return length(size * 0.5);
+}
+
 float Radius(uint slot)
 {
-    return length(_BodyShape[slot].sizeFriction.xyz * 0.5);
+    return RadiusOf(slot, IsSphere(slot));
 }
 
 // The radius bin of a radius: AVBD_BP_BINS_PER_OCTAVE bins per doubling, centered on 1 m.
@@ -208,17 +223,41 @@ struct BpBox
     float3 aabb;
 };
 
-BpBox MakeBpBox(uint slot)
+BpBox MakeBpBox(uint slot, bool sphere)
 {
     BodyPoseRecord pose = _BodyPose[slot];
     BpBox box;
     box.center = pose.position.xyz;
     box.halfSize = _BodyShape[slot].sizeFriction.xyz * 0.5;
-    box.axis0 = AvbdQuatRotate(pose.rotation, float3(1.0, 0.0, 0.0));
-    box.axis1 = AvbdQuatRotate(pose.rotation, float3(0.0, 1.0, 0.0));
-    box.axis2 = AvbdQuatRotate(pose.rotation, float3(0.0, 0.0, 1.0));
+    // A sphere is tested as the cube around it, along the world axes (its rotation changes nothing): its bounding box and its "face axes" are then
+    // exact for the world axes and a little too wide for the others, so a sphere is never rejected wrongly. The axes of that cube are the unit vectors and its
+    // bounding box is its half size: no rotation to compute (the same numbers as rotating by the identity quaternion).
+    if (sphere)
+    {
+        box.axis0 = float3(1.0, 0.0, 0.0);
+        box.axis1 = float3(0.0, 1.0, 0.0);
+        box.axis2 = float3(0.0, 0.0, 1.0);
+        box.aabb = box.halfSize;
+        return box;
+    }
+    float4 rotation = pose.rotation;
+    box.axis0 = AvbdQuatRotate(rotation, float3(1.0, 0.0, 0.0));
+    box.axis1 = AvbdQuatRotate(rotation, float3(0.0, 1.0, 0.0));
+    box.axis2 = AvbdQuatRotate(rotation, float3(0.0, 0.0, 1.0));
     box.aabb = abs(box.axis0) * box.halfSize.x + abs(box.axis1) * box.halfSize.y + abs(box.axis2) * box.halfSize.z;
     return box;
+}
+
+// True if a sphere is apart from a box by more than AVBD_BP_SEPARATION_PAD: the distance from the center of the sphere to the closest point of the box (in the
+// frame of the box) against the radius, which is what the narrow phase tests (AvbdCollideSphereBox) with the pad added. A center inside the box has distance 0.
+// A NaN never separates.
+bool SphereBoxSeparated(float3 sphereCenter, float radius, BpBox box)
+{
+    float3 d = sphereCenter - box.center;
+    float3 p = float3(dot(d, box.axis0), dot(d, box.axis1), dot(d, box.axis2));
+    float3 e = p - clamp(p, -box.halfSize, box.halfSize);
+    float reach = radius + AVBD_BP_SEPARATION_PAD;
+    return dot(e, e) > reach * reach;
 }
 
 // Half width of the box along the unit vector n.
@@ -246,7 +285,7 @@ bool BoxesSeparated(BpBox a, BpBox b)
         || AxisSeparates(a, b, d, b.axis0) || AxisSeparates(a, b, d, b.axis1) || AxisSeparates(a, b, d, b.axis2);
 }
 
-void Emit(uint bodyA, uint bodyB, uint kind)
+void Emit(uint bodyA, uint bodyB, uint kind, uint shapeBits)
 {
     uint counterWord = kind == AVBD_PAIR_DYNAMIC_DYNAMIC ? AVBD_BP_DYNAMIC_PAIRS : AVBD_BP_STATIC_PAIRS;
     uint capacity = kind == AVBD_PAIR_DYNAMIC_DYNAMIC ? _DynamicPairCapacity : _StaticPairCapacity;
@@ -257,7 +296,7 @@ void Emit(uint bodyA, uint bodyB, uint kind)
     if (index < capacity)
     {
         PairRecord record;
-        record.pair = uint4(bodyA, bodyB, kind, 0u);
+        record.pair = uint4(bodyA, bodyB, kind, shapeBits);
         _Pairs[binStart + index] = record;
     }
 }
@@ -403,7 +442,7 @@ void BpCount(uint3 id : SV_DispatchThreadID)
     _BodySphere[slot] = float4(position, radius);
 
     BpGrid grid = LoadGrid();
-    uint flags = kind == CLASS_STATIC ? AVBD_BP_STATIC_FLAG : 0u;
+    uint flags = (kind == CLASS_STATIC ? AVBD_BP_STATIC_FLAG : 0u) | (IsSphere(slot) ? AVBD_BP_SPHERE_FLAG : 0u);
     uint bin = RadiusBin(radius);
     if (bin > grid.smallBin)
     {
@@ -499,6 +538,7 @@ struct BpProbe
     bool solved;
     float3 position;
     float radius;
+    bool sphere;
     BpBox box;
 };
 
@@ -507,30 +547,53 @@ BpProbe MakeProbe(uint slot, bool solved)
     BpProbe probe;
     probe.slot = slot;
     probe.solved = solved;
-    float4 sphere = _BodySphere[slot];
-    probe.position = sphere.xyz;
-    probe.radius = sphere.w;
-    probe.box = MakeBpBox(slot); // once per body, not once per candidate
+    float4 sphereRecord = _BodySphere[slot];
+    probe.position = sphereRecord.xyz;
+    probe.radius = sphereRecord.w;
+    probe.sphere = IsSphere(slot);
+    probe.box = MakeBpBox(slot, probe.sphere); // once per body, not once per candidate
     return probe;
 }
 
 // `other` is a body of the grid or of the large list (live, finite position). Emits the pair if the tests pass. The tests nest, so that the box
-// tests are only evaluated for a pair whose spheres overlap, whether or not && short-circuits, and the lists only for a pair whose boxes touch.
+// tests are only evaluated for a pair whose spheres overlap, whether or not && short-circuits, and the lists only for a pair whose boxes touch (a pair of two
+// spheres has no box test, see below).
 void TestPair(BpProbe probe, uint other)
 {
-    bool otherStatic = (_BodyCell[other].w & AVBD_BP_STATIC_FLAG) != 0u;
+    uint otherWord = _BodyCell[other].w;
+    bool otherStatic = (otherWord & AVBD_BP_STATIC_FLAG) != 0u;
     if (!probe.solved && otherStatic)
         return; // two static bodies make no pair
 
-    float4 otherSphere = _BodySphere[other];
-    if (SpheresOverlap(probe.position, probe.radius, otherSphere.xyz, otherSphere.w))
+    float4 otherRecord = _BodySphere[other];
+    bool otherSphere = (otherWord & AVBD_BP_SPHERE_FLAG) != 0u; // from the grid word: no flags read per candidate
+    if (SpheresOverlap(probe.position, probe.radius, otherRecord.xyz, otherRecord.w))
     {
-        if (!BoxesSeparated(probe.box, MakeBpBox(other)))
+        // Two spheres: the sphere test above is the exact test of the narrow phase, and the box test could not reject a pair that passes it (the cube
+        // around a sphere contains the sphere, and the box test has the pad besides), so it is not made: no box for the other body, no axis tests.
+        // A sphere and a box: the sphere against the box exactly, not the cube around the sphere (a cube is 1.9 times the volume of its sphere, so the
+        // cube lets through the candidates near its corners, which the narrow phase then finds apart).
+        bool boxesApart = false;
+        if (probe.sphere != otherSphere)
+        {
+            if (probe.sphere)
+                boxesApart = SphereBoxSeparated(probe.position, probe.radius, MakeBpBox(other, false));
+            else
+                boxesApart = SphereBoxSeparated(otherRecord.xyz, otherRecord.w, probe.box);
+        }
+        else if (!probe.sphere)
+            boxesApart = BoxesSeparated(probe.box, MakeBpBox(other, false));
+        if (!boxesApart)
         {
             // The list of the solved body of the pair has the joints and springs that exclude it.
             bool excluded = probe.solved ? Constrained(probe.slot, other) : Constrained(other, probe.slot);
             if (!excluded)
-                Emit(max(probe.slot, other), min(probe.slot, other), (probe.solved && !otherStatic) ? AVBD_PAIR_DYNAMIC_DYNAMIC : AVBD_PAIR_DYNAMIC_STATIC);
+            {
+                // Body A of the pair is the higher slot.
+                bool probeIsA = probe.slot > other;
+                uint shapeBits = ((probeIsA ? probe.sphere : otherSphere) ? AVBD_PAIR_SPHERE_A : 0u) | ((probeIsA ? otherSphere : probe.sphere) ? AVBD_PAIR_SPHERE_B : 0u);
+                Emit(max(probe.slot, other), min(probe.slot, other), (probe.solved && !otherStatic) ? AVBD_PAIR_DYNAMIC_DYNAMIC : AVBD_PAIR_DYNAMIC_STATIC, shapeBits);
+            }
         }
     }
 }

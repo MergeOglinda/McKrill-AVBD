@@ -336,6 +336,18 @@ void StampManifold(uint manifold, ContactPairRecord pair, uint slot, float3 self
     float3 dqAAng = AvbdQuatDifference(rotA, stateA.startRotation);
     float3 dqBAng = AvbdQuatDifference(rotB, stateB.startRotation);
 
+    // A sphere contact takes its lever arms at the rotation of the start of the step (three-avbd): a rolling sphere turns about 0.1 rad per step,
+    // and a lever arm that turned with it would put a false separation into the normal row. The angular displacement is still measured from the start.
+    // Decided once per manifold, before the loop (a sphere pair has one point, which carries the key and is the one already loaded; a box pair has none with
+    // this key), so that the start rotations are dead after this and cost a box manifold neither registers nor a select per point and iteration.
+    float4 leverRotA = rotA;
+    float4 leverRotB = rotB;
+    if (ContactPointKey(p) == AVBD_SPHERE_FEATURE)
+    {
+        leverRotA = stateA.startRotation;
+        leverRotB = stateB.startRotation;
+    }
+
 #if defined(AVBD_FUSED_DUAL)
     // The dual update of the pair after the sweep before, by the first body of the pair that gets here (see the top of the file): neither body has moved in
     // this sweep yet, so the displacements above are those of the end of the sweep before, which the separate DualContact dispatch would see. The other
@@ -358,8 +370,8 @@ void StampManifold(uint manifold, ContactPairRecord pair, uint slot, float3 self
         float3 b2 = basis[2];
         float3 penalty = ContactPointPenalty(p);
 
-        float3 rAWorld = AvbdQuatRotate(rotA, p.anchorA.xyz);
-        float3 rBWorld = AvbdQuatRotate(rotB, p.anchorB.xyz);
+        float3 rAWorld = AvbdQuatRotate(leverRotA, p.anchorA.xyz);
+        float3 rBWorld = AvbdQuatRotate(leverRotB, p.anchorB.xyz);
         float3 C = AvbdContactValue(b0, b1, b2, dLin, dqAAng, dqBAng, rAWorld, rBWorld, ContactPointC0(p), AVBD_ALPHA);
 
         // Force: normal force <= 0, friction clamped to the cone (as AvbdEvaluateContactInBasis).

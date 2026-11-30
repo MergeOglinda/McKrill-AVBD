@@ -19,7 +19,8 @@ namespace McKrill.Avbd.Samples
     ///
     /// With <c>smoothSurface</c> on, the blocks on the surface of an object are drawn as the pieces of the smooth surface that the voxelizer baked for them (a file
     /// written with <c>--smooth</c>): one mesh for all pieces, each moved rigidly with its block by the vertex shader, in one more draw call. Intact, the object
-    /// looks smooth. A block that breaks off still is a block: its curved outside and its flat cut faces. The physics does not change, the bodies are the same boxes.
+    /// looks smooth. A block that breaks off still is a block: its curved outside and its flat cut faces. The physics does not change, the bodies are the same boxes
+    /// (or the same spheres with <c>sphereVoxels</c>: they are drawn as the boxes are, the pieces and the cubes, since a piece moves with the pose of its block, not with its shape).
     /// The scene is y-up, so solver positions and rotations are used as Unity world positions and rotations. Input is read through IMGUI events, so it works
     /// with the Input Manager and with the Input System package.
     /// </summary>
@@ -80,6 +81,8 @@ namespace McKrill.Avbd.Samples
 
         [Header("Objects (applied on Reset)")]
         [SerializeField] bool smoothSurface = true;
+        [Tooltip("Off: every voxel is a box. On: every voxel is a sphere whose diameter is the edge of the box it replaces (the voxel size less the gap), with the same mass (the density follows from the volume). The joints are the same. The objects are drawn exactly as the box objects (a cube of the box's edge for every voxel, the smooth surface on the surface), so only the physics differs. The ground and the shots stay boxes.")]
+        [SerializeField] bool sphereVoxels = false;
         [Tooltip("Mass of one voxel in kg.")]
         [SerializeField, Min(0.001f)] float voxelMass = 0.161f;
         [SerializeField] bool rigidJoints = true;
@@ -599,12 +602,14 @@ namespace McKrill.Avbd.Samples
                 // The box is a little smaller than the cell: neighbors that are not joined (those that touch along an edge or at a corner) start apart.
                 float edge = data.voxelSize - Mathf.Min(VoxelGap, MaxGapFraction * data.voxelSize);
                 var size = new float3(edge);
-                float density = voxelMass / (edge * edge * edge);
+                // A sphere has the edge as its diameter and the same mass: the density follows from the volume. It is drawn as the box of that edge is.
+                float volume = sphereVoxels ? Mathf.PI / 6f * edge * edge * edge : edge * edge * edge;
+                float density = voxelMass / volume;
                 for (int n = 0; n < data.voxelCount; n++)
                 {
                     float3 position = data.VoxelCenter(n) + o.offset;
                     positions[first + n] = position;
-                    descriptors.Add(DemoBox(size, density, position));
+                    descriptors.Add(sphereVoxels ? DemoSphere(0.5f * edge, density, position) : DemoBox(size, density, position));
                     instanceSizes.Add(size);
                     instanceColors.Add(VoxelColor(i, data.voxels[3 * n], data.voxels[3 * n + 1], data.voxels[3 * n + 2]));
                 }
@@ -616,7 +621,7 @@ namespace McKrill.Avbd.Samples
             // The blocks that are drawn as chunks (those of a file with chunks, with the smooth surface on) are not cubes in the instance list: they get a record in
             // the chunk instance buffer instead. Index in the list of descriptors: 1 + the voxel's number in the whole scene.
             bool[] drawnAsChunk = new bool[spawned.Length];
-            bool chunksWanted = smoothSurface && chunkMaterial != null;
+            bool chunksWanted = smoothSurface && chunkMaterial != null; // the same for a sphere body as for a box: a piece moves with the pose of its block, whatever the shape
             if (chunksWanted)
             {
                 first = 0;
@@ -837,6 +842,14 @@ namespace McKrill.Avbd.Samples
                 penaltyMin = lowest,
                 penaltyMax = Mathf.Max(penaltyMax, lowest),
             };
+        }
+
+        // A sphere of the demo: in DemoGroup only.
+        static BodyDescriptor DemoSphere(float radius, float density, float3 position)
+        {
+            BodyDescriptor d = BodyDescriptor.Sphere(radius, density, position);
+            d.groupMask = DemoGroup;
+            return d;
         }
 
         // A box of the demo: in DemoGroup only.
@@ -1408,9 +1421,8 @@ namespace McKrill.Avbd.Samples
                 toLight = -sun.transform.forward;
                 lightColor = sun.color * sun.intensity;
             }
-            boxMaterial.SetVector("_LightDirection", toLight);
-            boxMaterial.SetColor("_LightColor", lightColor);
-            boxMaterial.SetColor("_AmbientColor", new Color(0.35f, 0.37f, 0.40f));
+            Color ambient = new Color(0.35f, 0.37f, 0.40f);
+            SetLight(boxMaterial, toLight, lightColor, ambient);
 
             var renderParams = new RenderParams(boxMaterial)
             {
@@ -1431,6 +1443,13 @@ namespace McKrill.Avbd.Samples
                 renderParams.material = chunkMaterial;
                 Graphics.RenderMeshPrimitives(renderParams, chunkMesh, 0, 1);
             }
+        }
+
+        static void SetLight(Material material, Vector3 toLight, Color lightColor, Color ambient)
+        {
+            material.SetVector("_LightDirection", toLight);
+            material.SetColor("_LightColor", lightColor);
+            material.SetColor("_AmbientColor", ambient);
         }
 
         // ---- camera and light --------------------------------------------------------------------------
@@ -1632,6 +1651,7 @@ namespace McKrill.Avbd.Samples
 
             // Mass, stiffness and the threshold on log scales.
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
+            sphereVoxels = GUILayout.Toggle(sphereVoxels, "Spheres instead of boxes   (applied on Reset)");
 
             GUILayout.Label("Voxel mass: " + voxelMass.ToString(voxelMass < 1f ? "0.000" : "0.0") + " kg");
             voxelMass = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(voxelMass), -2f, 1f)), 0.01f, 10f);
