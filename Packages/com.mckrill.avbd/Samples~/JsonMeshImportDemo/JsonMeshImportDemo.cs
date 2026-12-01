@@ -297,6 +297,19 @@ namespace McKrill.Avbd.Samples
         Rect panelScreenRect;
         Rect objectsPanelScreenRect;   // the panel of the objects, top right
         GUIStyle boldLabel;
+        GUIStyle foldoutStyle;
+
+        // The categories of the panels that fold away. A click on a header only asks (requestFold); the section opens or closes in Update, like the other
+        // requests, because a section that comes or goes in the middle of an event changes the IMGUI control count between its Layout and its Repaint.
+        enum Fold
+        {
+            ClickOptions, Blocks, Joints, Plastic, Linear, Help,     // the left panel
+            Objects, Stepping, Stabilization, Gravity                // the right panel
+        }
+
+        // One entry per category, in the order of Fold. Open at the start: what the first minutes need (the click mode, the blocks, the controls, the objects and the time step). The rest is a click away.
+        readonly bool[] foldOpen = { true, true, false, false, false, true, true, true, false, false };
+        int requestFold = -1;          // the section whose header was clicked, or -1
 
         // ---- lifecycle ---------------------------------------------------------------------------------
 
@@ -389,6 +402,11 @@ namespace McKrill.Avbd.Samples
                 }
                 clickMode = (ClickMode)requestMode;
                 requestMode = -1;
+            }
+            if (requestFold >= 0)
+            {
+                foldOpen[requestFold] = !foldOpen[requestFold];
+                requestFold = -1;
             }
             if (selectedShot.IsValid && !bodies.IsAlive(selectedShot))
                 ClearSelection(); // the shot was removed
@@ -1609,6 +1627,8 @@ namespace McKrill.Avbd.Samples
 
             if (boldLabel == null)
                 boldLabel = new GUIStyle(GUI.skin.label) { fontStyle = FontStyle.Bold };
+            if (foldoutStyle == null)
+                foldoutStyle = new GUIStyle(GUI.skin.button) { alignment = TextAnchor.MiddleLeft, fontStyle = FontStyle.Bold };
 
             Event e = Event.current;
             if (e.type == EventType.Repaint)
@@ -1655,6 +1675,108 @@ namespace McKrill.Avbd.Samples
             }
             GUILayout.EndHorizontal();
 
+            if (Foldout(Fold.ClickOptions, "Options of the click mode"))
+                DrawClickModeOptions();
+
+            GUILayout.Space(4f);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button(paused ? "Play" : "Pause")) paused = !paused;
+            if (GUILayout.Button("Step")) { paused = true; requestStep = true; }
+            if (GUILayout.Button("Clear shots")) requestClearShots = true;
+            if (GUILayout.Button("Reset")) requestReset = true;
+            GUILayout.EndHorizontal();
+
+            // Mass, stiffness and the threshold on log scales. A category is folded away with its header.
+            if (Foldout(Fold.Blocks, "Blocks"))
+                DrawBlockSettings();
+            if (Foldout(Fold.Joints, "Joints and fracture"))
+                DrawJointSettings();
+            if (Foldout(Fold.Plastic, "Plastic yield (bending)"))
+                DrawPlasticSettings();
+            if (Foldout(Fold.Linear, "Linear fracture and yield (stretching)"))
+                DrawLinearSettings();
+
+            GUILayout.Space(4f);
+            GUILayout.Label("bodies " + (staticCount + chunkBlockCount + shots.Count) + "   shots " + shots.Count + "/" + maxShots);
+            GUILayout.Label("joints broken " + (constraints != null ? constraints.BrokenCount : 0) + " / " + jointCount);
+
+            GUILayout.Space(4f);
+            if (Foldout(Fold.Help, "Controls"))
+                GUILayout.Label("Left click: shoot, explode, click to select and click again to throw, or hold to grab (the mode buttons)\nSpace: pause   R: reset\nRight drag: look   W A S D Q E: move (Shift: faster)\nMouse wheel: move forward and back");
+
+            GUILayout.EndVertical();
+            Rect used = GUILayoutUtility.GetLastRect();
+            GUILayout.EndArea();
+
+            if (Event.current.type == EventType.Repaint)
+                panelScreenRect = new Rect(0f, 0f, (width + 2f * margin) * scale, (used.yMax + 2f * margin) * scale);
+
+            GUI.matrix = oldMatrix;
+        }
+
+        // The objects and, below them, the solver's settings, in a panel of their own at the top right of the screen.
+        void DrawObjectsPanel()
+        {
+            const float margin = 8f;
+            const float width = 340f;
+            float scale = Mathf.Clamp(Screen.height / 800f, 1f, 2.5f);
+
+            Matrix4x4 oldMatrix = GUI.matrix;
+            GUI.matrix = Matrix4x4.Scale(new Vector3(scale, scale, 1f));
+
+            GUILayout.BeginArea(new Rect(Screen.width / scale - width - margin, margin, width, Screen.height / scale - 2f * margin));
+            GUILayout.BeginVertical(GUI.skin.box);
+            GUILayout.Label("step " + stepMs.ToString("0.00") + " ms (CPU side)   frame " + frameMs.ToString("0.0") + " ms");
+            if (behindRealTime)
+                GUILayout.Label("running slower than real time");
+            if (Foldout(Fold.Objects, "Objects (Reset reads the files again)"))
+            {
+                foreach (string line in objectLines)
+                    GUILayout.Label(line);
+            }
+            GUILayout.EndVertical();
+
+            // Below it, the solver's settings (AvbdSolverSettings). The controls never come and go, and none of them needs a Reset.
+            GUILayout.Space(4f);
+            GUILayout.BeginVertical(GUI.skin.box);
+            GUILayout.Label("AVBD solver settings (apply at the next step)", boldLabel);
+            if (Foldout(Fold.Stepping, "Time step and iterations"))
+                DrawSteppingSettings();
+            if (Foldout(Fold.Stabilization, "Stabilization and penalties"))
+                DrawStabilizationSettings();
+            if (Foldout(Fold.Gravity, "Gravity and forces"))
+                DrawGravityAndForces();
+
+            if (GUILayout.Button("Default solver settings"))
+            {
+                AvbdSolverSettings d = AvbdSolverSettings.Default;
+                stepsPerSecond = 1f / d.dt;
+                gravity = d.gravity;
+                iterations = d.iterations;
+                alpha = d.alpha;
+                betaLin = d.betaLin;
+                betaAng = d.betaAng;
+                gamma = d.gamma;
+                penaltyMin = 2000f; // the demo's own lowest penalty
+                penaltyMax = d.penaltyMax;
+                sphereRollingDamping = 5f; // the demo's own default (the solver's is off)
+                maxStepsPerFrame = 2;
+                fuseDualUpdate = true;
+            }
+            GUILayout.EndVertical();
+
+            Rect used = GUILayoutUtility.GetLastRect();
+            GUILayout.EndArea();
+
+            if (Event.current.type == EventType.Repaint)
+                objectsPanelScreenRect = new Rect(Screen.width - (width + 2f * margin) * scale, 0f, (width + 2f * margin) * scale, (used.yMax + 2f * margin) * scale);
+
+            GUI.matrix = oldMatrix;
+        }
+
+        // The options of the click mode that is on.
+        void DrawClickModeOptions()
+        {
             if (clickMode == ClickMode.Shoot)
             {
                 GUILayout.Label("Speed: " + shotSpeed.ToString("0") + " m/s");
@@ -1720,31 +1842,33 @@ namespace McKrill.Avbd.Samples
 
                 GUILayout.Label(grabActive ? "Holding at " + grabDistance.ToString("0.0") + " m from the camera" : grabStatus);
             }
+        }
 
-            GUILayout.Space(4f);
-            GUILayout.BeginHorizontal();
-            if (GUILayout.Button(paused ? "Play" : "Pause")) paused = !paused;
-            if (GUILayout.Button("Step")) { paused = true; requestStep = true; }
-            if (GUILayout.Button("Clear shots")) requestClearShots = true;
-            if (GUILayout.Button("Reset")) requestReset = true;
-            GUILayout.EndHorizontal();
-
-            // Mass, stiffness and the threshold on log scales.
+        // The blocks of the objects (the voxels).
+        void DrawBlockSettings()
+        {
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
             sphereVoxels = GUILayout.Toggle(sphereVoxels, "Spheres instead of boxes   (applied on Reset)");
 
             GUILayout.Label("Voxel mass: " + voxelMass.ToString(voxelMass < 1f ? "0.000" : "0.0") + " kg");
             voxelMass = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(voxelMass), -2f, 1f)), 0.01f, 10f);
+        }
 
+        // The joints between the blocks and the fracture threshold.
+        void DrawJointSettings()
+        {
             rigidJoints = GUILayout.Toggle(rigidJoints, "Rigid joints");
             GUILayout.Label("Joint stiffness: " + (rigidJoints ? "rigid (the slider is not used)" : jointStiffness.ToString("0.0e+0")));
             jointStiffness = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(jointStiffness), 2f, 8f)), 1e2f, 1e8f);
 
             GUILayout.Label("Fracture threshold: " + fractureThreshold.ToString(fractureThreshold < 10f ? "0.0" : "0"));
             fractureThreshold = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(fractureThreshold), 0f, 4f)), 1f, 1e4f);
+        }
 
-            // Plastic joints. The controls are always drawn (greyed out when plastic joints are off): a control that comes and goes while the panel
-            // is being laid out is an IMGUI error, and a click on the toggle changes the state in the middle of an event.
+        // Plastic joints. The controls are always drawn (greyed out when plastic joints are off): a control that comes and goes while the panel
+        // is being laid out is an IMGUI error, and a click on the toggle changes the state in the middle of an event.
+        void DrawPlasticSettings()
+        {
             GUILayout.Space(4f);
             plasticJoints = GUILayout.Toggle(plasticJoints, "Plastic yield: joints give way and keep the bend");
             bool wasEnabled = GUI.enabled;
@@ -1757,9 +1881,12 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Bend limit: " + bendBreakDegrees.ToString("0") + " degrees");
             bendBreakDegrees = Mathf.Round(GUILayout.HorizontalSlider(bendBreakDegrees, 1f, 180f));
             GUI.enabled = wasEnabled;
+        }
 
-            // Linear fracture and plasticity: only for rigid joints (greyed out otherwise).
-            GUILayout.Space(4f);
+        // Linear fracture and plasticity: only for rigid joints (greyed out otherwise).
+        void DrawLinearSettings()
+        {
+            bool wasEnabled = GUI.enabled;
             bool linearEnabled = wasEnabled && rigidJoints;
             GUI.enabled = linearEnabled;
             linearFracture = GUILayout.Toggle(linearFracture, "Linear fracture: a joint breaks under force" + (rigidJoints ? "" : "   (needs rigid joints)"));
@@ -1777,59 +1904,26 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Stretch limit: " + stretchBreakMeters.ToString("0.00") + " m");
             stretchBreakMeters = Mathf.Round(GUILayout.HorizontalSlider(stretchBreakMeters, 0.01f, 2f) * 100f) / 100f;
             GUI.enabled = wasEnabled;
-            GUILayout.Space(4f);
-            GUILayout.Label("bodies " + (staticCount + chunkBlockCount + shots.Count) + "   shots " + shots.Count + "/" + maxShots);
-            GUILayout.Label("joints broken " + (constraints != null ? constraints.BrokenCount : 0) + " / " + jointCount);
-
-            GUILayout.Space(4f);
-            GUILayout.Label("Left click: shoot, explode, click to select and click again to throw, or hold to grab (the mode buttons)\nSpace: pause   R: reset\nRight drag: look   W A S D Q E: move (Shift: faster)\nMouse wheel: move forward and back");
-
-            GUILayout.EndVertical();
-            Rect used = GUILayoutUtility.GetLastRect();
-            GUILayout.EndArea();
-
-            if (Event.current.type == EventType.Repaint)
-                panelScreenRect = new Rect(0f, 0f, (width + 2f * margin) * scale, (used.yMax + 2f * margin) * scale);
-
-            GUI.matrix = oldMatrix;
         }
 
-        // The objects and, below them, the solver's settings, in a panel of their own at the top right of the screen.
-        void DrawObjectsPanel()
+        // Time step, iterations and the cost of a frame.
+        void DrawSteppingSettings()
         {
-            const float margin = 8f;
-            const float width = 340f;
-            float scale = Mathf.Clamp(Screen.height / 800f, 1f, 2.5f);
-
-            Matrix4x4 oldMatrix = GUI.matrix;
-            GUI.matrix = Matrix4x4.Scale(new Vector3(scale, scale, 1f));
-
-            GUILayout.BeginArea(new Rect(Screen.width / scale - width - margin, margin, width, Screen.height / scale - 2f * margin));
-            GUILayout.BeginVertical(GUI.skin.box);
-            GUILayout.Label("step " + stepMs.ToString("0.00") + " ms (CPU side)   frame " + frameMs.ToString("0.0") + " ms");
-            if (behindRealTime)
-                GUILayout.Label("running slower than real time");
-            GUILayout.Label("Objects (Reset reads the files again)", boldLabel);
-            foreach (string line in objectLines)
-                GUILayout.Label(line);
-            GUILayout.EndVertical();
-
-            // Below it, the solver's settings (AvbdSolverSettings). The controls never come and go, and none of them needs a Reset.
-            GUILayout.Space(4f);
-            GUILayout.BeginVertical(GUI.skin.box);
-            GUILayout.Label("AVBD solver settings (apply at the next step)", boldLabel);
-
             GUILayout.Label("Time step: " + (1f / stepsPerSecond * 1000f).ToString("0.0") + " ms   (" + stepsPerSecond.ToString("0") + " steps per second)");
             stepsPerSecond = Mathf.Round(GUILayout.HorizontalSlider(stepsPerSecond, 15f, 240f));
 
             GUILayout.Label("Iterations: " + iterations + "   (a primal and a dual pass each)");
             iterations = Mathf.RoundToInt(GUILayout.HorizontalSlider(iterations, 1, 30));
 
-            GUILayout.Label("Gravity: (" + gravity.x.ToString("0.0") + ", " + gravity.y.ToString("0.0") + ", " + gravity.z.ToString("0.0") + ") m/s^2");
-            gravity.x = GUILayout.HorizontalSlider(gravity.x, -30f, 30f);
-            gravity.y = GUILayout.HorizontalSlider(gravity.y, -30f, 30f);
-            gravity.z = GUILayout.HorizontalSlider(gravity.z, -30f, 30f);
+            GUILayout.Label("Max steps per frame: " + maxStepsPerFrame + "   (more is slower than real time)");
+            maxStepsPerFrame = Mathf.RoundToInt(GUILayout.HorizontalSlider(maxStepsPerFrame, 1, 4));
 
+            fuseDualUpdate = GUILayout.Toggle(fuseDualUpdate, "Dual update inside the primal sweeps   (same result, fewer dispatches)");
+        }
+
+        // Stabilization and the penalties.
+        void DrawStabilizationSettings()
+        {
             GUILayout.Label("Alpha: " + alpha.ToString("0.000") + "   (stabilization: 1 none, 0 full)");
             alpha = GUILayout.HorizontalSlider(alpha, 0f, 1f);
 
@@ -1841,14 +1935,18 @@ namespace McKrill.Avbd.Samples
 
             penaltyMin = LogSlider("Penalty min", penaltyMin, 1f, 1e8f, "   (lowest penalty of a row)");
             penaltyMax = LogSlider("Penalty max", penaltyMax, 1f, 1e12f, "   (highest penalty of a row)");
+        }
+
+        // Gravity, the rolling damping of spheres and the air drag. The controls are always drawn (greyed out when a force is off).
+        void DrawGravityAndForces()
+        {
+            GUILayout.Label("Gravity: (" + gravity.x.ToString("0.0") + ", " + gravity.y.ToString("0.0") + ", " + gravity.z.ToString("0.0") + ") m/s^2");
+            gravity.x = GUILayout.HorizontalSlider(gravity.x, -30f, 30f);
+            gravity.y = GUILayout.HorizontalSlider(gravity.y, -30f, 30f);
+            gravity.z = GUILayout.HorizontalSlider(gravity.z, -30f, 30f);
 
             GUILayout.Label("Sphere rolling damping: " + sphereRollingDamping.ToString("0.0") + " /s   (spin decay of a free sphere that touches something; 0 is off)");
             sphereRollingDamping = GUILayout.HorizontalSlider(sphereRollingDamping, 0f, 20f);
-
-            GUILayout.Label("Max steps per frame: " + maxStepsPerFrame + "   (more is slower than real time)");
-            maxStepsPerFrame = Mathf.RoundToInt(GUILayout.HorizontalSlider(maxStepsPerFrame, 1, 4));
-
-            fuseDualUpdate = GUILayout.Toggle(fuseDualUpdate, "Dual update inside the primal sweeps   (same result, fewer dispatches)");
 
             // Air drag: the controls are always drawn (greyed out when it is off).
             GUILayout.Space(4f);
@@ -1858,32 +1956,16 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Drag k: " + dragCoefficient.ToString("0.000") + " N s^2/m^2   (terminal speed of a voxel ~ " + Mathf.Sqrt(voxelMass * 9.81f / dragCoefficient).ToString("0") + " m/s)");
             dragCoefficient = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(dragCoefficient), Mathf.Log10(0.0005f), 0f)), 0.0005f, 1f);
             GUI.enabled = airEnabled;
-            
-            if (GUILayout.Button("Default solver settings"))
-            {
-                AvbdSolverSettings d = AvbdSolverSettings.Default;
-                stepsPerSecond = 1f / d.dt;
-                gravity = d.gravity;
-                iterations = d.iterations;
-                alpha = d.alpha;
-                betaLin = d.betaLin;
-                betaAng = d.betaAng;
-                gamma = d.gamma;
-                penaltyMin = 2000f; // the demo's own lowest penalty
-                penaltyMax = d.penaltyMax;
-                sphereRollingDamping = 5f; // the demo's own default (the solver's is off)
-                maxStepsPerFrame = 2;
-                fuseDualUpdate = true;
-            }
-            GUILayout.EndVertical();
+        }
 
-            Rect used = GUILayoutUtility.GetLastRect();
-            GUILayout.EndArea();
-
-            if (Event.current.type == EventType.Repaint)
-                objectsPanelScreenRect = new Rect(Screen.width - (width + 2f * margin) * scale, 0f, (width + 2f * margin) * scale, (used.yMax + 2f * margin) * scale);
-
-            GUI.matrix = oldMatrix;
+        // The header of a category: a button that shows whether the category is open ("[-]") or folded away ("[+]"). Returns whether it is open, and the controls of
+        // the category are drawn only then. The click only asks (see Fold).
+        bool Foldout(Fold category, string title)
+        {
+            bool open = foldOpen[(int)category];
+            if (GUILayout.Button((open ? "[-]  " : "[+]  ") + title, foldoutStyle))
+                requestFold = (int)category;
+            return open;
         }
 
         // A slider on a log scale (the value in [min, max]) with its label.

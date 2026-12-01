@@ -50,6 +50,8 @@ The same as in the *GPU Fracture Wall Demo*, except for the volley (there is no 
 
 The click mode buttons (Shot, Explosion, Throw and Grab) and their shot, explosion, throw and grab settings, the joint settings are as in the fracture wall demo (the solver's settings are in the panel at the right). The object and joint settings take effect on **Reset**, because the package cannot change a joint after it was added.
 
+**The panels fold by category.** Every group of controls has a header with `[-]` (open) or `[+]` (folded away); a click on it folds or unfolds the group, and the panel gets shorter. Left panel: the options of the click mode, Blocks, Joints and fracture, Plastic yield (bending), Linear fracture and yield (stretching), Controls. Right panel: Objects, Time step and iterations, Stabilization and penalties, Gravity and forces. At the start the options of the click mode, Blocks, Controls, Objects and Time step and iterations are open and the rest is folded away. The values of a folded group keep working (a fold only hides the controls), the click mode buttons, Play, Pause, Step, Clear shots, Reset and the button back to the default solver settings are always there, and the state of the folds is not saved (it is the same at every start).
+
 | Control | What it does |
 | --- | --- |
 | Objects (a panel of its own, top right of the screen) | One line for each file of the `Resources/JsonMeshImportDemo` folder: the number of voxels and joints, the size of the object and whether the file has a smooth surface, or why it was not loaded |
