@@ -6,6 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [0.1.0] - Unreleased
 
 ### Added
+- Shadows in the Universal Render Pipeline: `AvbdInstancedBoxes` and `AvbdBlockChunks` each get a SubShader for URP (tag `RenderPipeline = UniversalPipeline`) in front of the existing one, which stays for the built-in pipeline and is unchanged. It has a lit pass (`UniversalForward`; the same lighting, and the shadow of the main light multiplies only the directional term, so with no shadow the image is the one as before) and a `ShadowCaster` pass, so the boxes, the spheres and the smooth surface cast and receive shadows. Soft shadows, cascades, the shadow distance with its fade and screen space shadows follow the URP asset. Shared code is in `Shaders/Include/AvbdUrpShadows.hlsl`. The draw has to ask for it (`RenderParams.shadowCastingMode = On`, `receiveShadows = true`): the five demos that use the shaders (brick ring, fracture wall, fracture wall with spheres, voxel impact, JSON mesh import) get a `shadows` field (default on), and the JSON Mesh Import Demo a *Shadows (URP)* toggle in the panel that applies at once. The shadow pass draws every box again for each cascade. There is no `DepthOnly` or `DepthNormals` pass, as before. Written without a Unity editor against URP's shader library; not compiled, run or measured.
 
 - Package skeleton: manifest, assembly definitions, folder layout and documentation stubs.
 - Smoke compute kernel and tests that prove assemblies compile, the shader is found and a dispatch works.

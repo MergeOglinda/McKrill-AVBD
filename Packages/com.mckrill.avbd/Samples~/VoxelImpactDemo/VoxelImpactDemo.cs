@@ -19,7 +19,7 @@ namespace McKrill.Avbd.Samples
     /// push a voxel through the skin of the other object, and a few voxels get through. Raise the iterations or lower the speed to see fewer.
     ///
     /// The simulation runs entirely through the package's public API; drawing never leaves the GPU: one instanced draw call draws every box, and the vertex
-    /// shader (<c>AvbdInstancedBoxes</c>) reads each box's pose from the solver's own body state buffer, as in the GPU Brick Ring Demo. The shader has no shadows.
+    /// shader (<c>AvbdInstancedBoxes</c>) reads each box's pose from the solver's own body state buffer, as in the GPU Brick Ring Demo. In URP the boxes cast and receive the shadows of the scene's main light (<c>shadows</c>).
     /// You can shoot boxes from the camera as well. Settings marked "Reset to apply" are read when the scene is built.
     ///
     /// The scene is y-up (the package default), so solver positions and rotations are used as Unity world positions and rotations.
@@ -98,6 +98,8 @@ namespace McKrill.Avbd.Samples
         [Header("View")]
         [Tooltip("Fly camera: right drag to look, W A S D to move, Q and E for down and up, Shift for faster, mouse wheel to dolly.")]
         [SerializeField] bool controlCamera = true;
+        [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade.")]
+        [SerializeField] bool shadows = true;
         [SerializeField, Min(0.1f)] float moveSpeed = 12f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
@@ -581,8 +583,8 @@ namespace McKrill.Avbd.Samples
             {
                 // The bodies move on the GPU, so the CPU does not know where they are: a bounds that contains the scene keeps them from being culled.
                 worldBounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f)),
-                shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off,
-                receiveShadows = false,
+                shadowCastingMode = shadows ? UnityEngine.Rendering.ShadowCastingMode.On : UnityEngine.Rendering.ShadowCastingMode.Off,
+                receiveShadows = shadows,
                 layer = gameObject.layer,
             };
             Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, staticCount + shots.Count);
