@@ -605,13 +605,14 @@ namespace McKrill.Avbd.Samples
                 // A sphere has the edge as its diameter and the same mass: the density follows from the volume. It is drawn as the box of that edge is.
                 float volume = sphereVoxels ? Mathf.PI / 6f * edge * edge * edge : edge * edge * edge;
                 float density = voxelMass / volume;
+                int[] depths = VoxelDepths(data, out int deepest);
                 for (int n = 0; n < data.voxelCount; n++)
                 {
                     float3 position = data.VoxelCenter(n) + o.offset;
                     positions[first + n] = position;
                     descriptors.Add(sphereVoxels ? DemoSphere(0.5f * edge, density, position) : DemoBox(size, density, position));
                     instanceSizes.Add(size);
-                    instanceColors.Add(VoxelColor(i, data.voxels[3 * n], data.voxels[3 * n + 1], data.voxels[3 * n + 2]));
+                    instanceColors.Add(VoxelColor(i, depths[n], deepest));
                 }
                 first += data.voxelCount;
             }
@@ -772,11 +773,87 @@ namespace McKrill.Avbd.Samples
                 jointCount++;
         }
 
-        // Each object has its own hue, and the voxels alternate a little in brightness so that you can see them.
-        static Color VoxelColor(int objectIndex, int i, int j, int k)
+        // Brightness of a block on the surface of an object, and of the blocks deepest inside it (an object that is one block thick is all surface).
+        const float SurfaceBrightness = 0.92f;
+        const float CoreBrightness = 0.12f;
+
+        // Each object has its own hue, and a block is darker the deeper it is inside the object: depth 0 is a block with an empty cell next to it (also across an
+        // edge or a corner), and the brightness falls in a line from SurfaceBrightness to CoreBrightness at the deepest block of the object.
+        static Color VoxelColor(int objectIndex, int depth, int deepest)
         {
             float hue = Mathf.Repeat(0.02f + 0.17f * objectIndex, 1f);
-            return Color.HSVToRGB(hue, 0.55f, ((i + j + k) & 1) == 0 ? 0.88f : 0.78f);
+            float t = deepest > 0 ? (float)depth / deepest : 0f;
+            return Color.HSVToRGB(hue, 0.55f, Mathf.Lerp(SurfaceBrightness, CoreBrightness, t));
+        }
+
+        // The depth of every voxel of the file: the number of blocks between it and the nearest empty cell. A breadth-first sweep from the blocks that have an empty
+        // cell among their 26 neighbors (depth 0); each step inward is 1 more, so it is the distance in cells counted with the largest coordinate difference. The
+        // grid is padded by one cell on each side, so that every voxel has all 26 neighbors in it.
+        static int[] VoxelDepths(VoxelMeshData data, out int deepest)
+        {
+            int count = data.voxelCount;
+            var depths = new int[count];
+            deepest = 0;
+            if (count == 0)
+                return depths;
+
+            int minI = int.MaxValue, minJ = int.MaxValue, minK = int.MaxValue, maxI = int.MinValue, maxJ = int.MinValue, maxK = int.MinValue;
+            for (int n = 0; n < count; n++)
+            {
+                int i = data.voxels[3 * n], j = data.voxels[3 * n + 1], k = data.voxels[3 * n + 2];
+                minI = Mathf.Min(minI, i); maxI = Mathf.Max(maxI, i);
+                minJ = Mathf.Min(minJ, j); maxJ = Mathf.Max(maxJ, j);
+                minK = Mathf.Min(minK, k); maxK = Mathf.Max(maxK, k);
+            }
+            int sizeI = maxI - minI + 3, sizeJ = maxJ - minJ + 3, sizeK = maxK - minK + 3;
+            // cell (i, j, k) is at ((i - minI + 1) * sizeJ + (j - minJ + 1)) * sizeK + (k - minK + 1)
+            var voxelAt = new int[sizeI * sizeJ * sizeK]; // 0 = empty, else the voxel's number + 1
+            var cellOf = new int[count];
+            for (int n = 0; n < count; n++)
+            {
+                int cell = ((data.voxels[3 * n] - minI + 1) * sizeJ + (data.voxels[3 * n + 1] - minJ + 1)) * sizeK + (data.voxels[3 * n + 2] - minK + 1);
+                cellOf[n] = cell;
+                voxelAt[cell] = n + 1;
+            }
+
+            var offsets = new int[26];
+            int count26 = 0;
+            for (int di = -1; di <= 1; di++)
+                for (int dj = -1; dj <= 1; dj++)
+                    for (int dk = -1; dk <= 1; dk++)
+                        if (di != 0 || dj != 0 || dk != 0)
+                            offsets[count26++] = (di * sizeJ + dj) * sizeK + dk;
+
+            var queue = new int[count];
+            int head = 0, tail = 0;
+            for (int n = 0; n < count; n++)
+            {
+                depths[n] = -1;
+                for (int o = 0; o < 26; o++)
+                {
+                    if (voxelAt[cellOf[n] + offsets[o]] == 0)
+                    {
+                        depths[n] = 0;
+                        queue[tail++] = n;
+                        break;
+                    }
+                }
+            }
+            while (head < tail)
+            {
+                int n = queue[head++];
+                for (int o = 0; o < 26; o++)
+                {
+                    int next = voxelAt[cellOf[n] + offsets[o]] - 1;
+                    if (next >= 0 && depths[next] < 0)
+                    {
+                        depths[next] = depths[n] + 1;
+                        deepest = Mathf.Max(deepest, depths[next]);
+                        queue[tail++] = next;
+                    }
+                }
+            }
+            return depths;
         }
 
         // A block that is drawn as a chunk stays in the list of static instances (the selection of Throw works on it), but its cube has size 0: the cube shader
