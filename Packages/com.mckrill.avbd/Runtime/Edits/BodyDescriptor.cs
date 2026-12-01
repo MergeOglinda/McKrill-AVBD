@@ -47,7 +47,7 @@ namespace McKrill.Avbd
                 size = new float3(radius * 2f),
                 sphere = true,
                 density = density,
-                friction = 0.5f,
+                friction = 0.8f,
                 groupMask = 0xFFFFFFFFu,
             };
         }

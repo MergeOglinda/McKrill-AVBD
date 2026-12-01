@@ -34,7 +34,7 @@ namespace McKrill.Avbd
         /// physics but is drawn as a cube, such as a voxel of an object made of spheres, is then hit where the picture is: a ray can no longer pass through the
         /// gaps between neighboring spheres, which a block of the same size would not have either, and hit something far behind. Applies to every sphere, at
         /// every cast from now on. The hit is on the surface of the cube, so the distance is never longer than the one to the sphere, and the local point and direction are in the frame of the sphere, as always.
-        </summary>
+        /// </summary>
         public bool SpheresAsBoxes { get; set; }
 
         public AvbdRaycaster(AvbdBodyBuffers bodies, AvbdShaderSet shaderSet = null)
