@@ -24,7 +24,7 @@ The project needs a render pipeline that draws a `Universal Render Pipeline/Lit`
 
 ## Drawing
 
-Two instanced draw calls draw everything with the package's `AvbdInstancedBoxes` shader, which reads each body's pose from the solver's body state buffer: one for the wall with a sphere mesh (a low-polygon sphere of 192 triangles, built by the demo, whose instance size is the diameter), and one for the ground and the shots with a cube mesh. There is no pose readback and no GameObject per body. The shader is unlit-style, with one directional light and ambient, and **has no shadows**: the spheres are tinted by row, and as a sphere has no visible texture, its rotation can only be seen from how the wall breaks up.
+Two instanced draw calls draw everything with the package's `AvbdInstancedBoxes` shader, which reads each body's pose from the solver's body state buffer: one for the wall with a sphere mesh (a low-polygon sphere of 192 triangles, built by the demo, whose instance size is the diameter), and one for the ground and the shots with a cube mesh. There is no pose readback and no GameObject per body. The shader is unlit-style, with one directional light and ambient, and in URP the boxes and spheres cast and receive the shadows of the main light (the `shadows` field; the built-in pipeline draws none). The spheres are tinted by row, and as a sphere has no visible texture, its rotation can only be seen from how the wall breaks up.
 
 ## Limits
 

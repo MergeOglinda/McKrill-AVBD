@@ -25,7 +25,7 @@ namespace McKrill.Avbd.Samples
     ///
     /// Drawing never leaves the GPU: two instanced draw calls (<c>Graphics.RenderMeshPrimitives</c>), one for the spheres with a sphere mesh and one for the
     /// ground and the shots with a cube mesh. The vertex shader (<c>AvbdInstancedBoxes</c>) reads each body's pose from the solver's own body state buffer;
-    /// for a sphere the instance size is its diameter, which scales the unit sphere uniformly. There is no readback and no object per body. The shader has no shadows.
+    /// for a sphere the instance size is its diameter, which scales the unit sphere uniformly. There is no readback and no object per body. In URP the boxes and spheres cast and receive the shadows of the scene's main light (<c>shadows</c>).
     ///
     /// The scene is y-up (the package default), so solver positions and rotations are used as Unity world positions and rotations.
     /// Input is read through IMGUI events, so it works with the Input Manager and with the Input System package.
@@ -112,6 +112,8 @@ namespace McKrill.Avbd.Samples
         [Header("View")]
         [Tooltip("Fly camera: right drag to look, W A S D to move, Q and E for down and up, Shift for faster, mouse wheel to dolly.")]
         [SerializeField] bool controlCamera = true;
+        [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade.")]
+        [SerializeField] bool shadows = true;
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
@@ -683,8 +685,8 @@ namespace McKrill.Avbd.Samples
             var boxParams = new RenderParams(boxMaterial)
             {
                 worldBounds = bounds,
-                shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off,
-                receiveShadows = false,
+                shadowCastingMode = shadows ? UnityEngine.Rendering.ShadowCastingMode.On : UnityEngine.Rendering.ShadowCastingMode.Off,
+                receiveShadows = shadows,
                 layer = gameObject.layer,
             };
             var sphereParams = boxParams;
