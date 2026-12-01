@@ -99,6 +99,57 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(before, bodies.Motion[2], "a free slot keeps its record");
         }
 
+        // ---- the rolling resistance of spheres ---------------------------------------------------------------------------
+
+        // A body that turned 0.1 rad about z in the step, so that stage U derives an angular velocity of 2 sin(0.05) / dt.
+        static float SpinOfATurnedBody(BodyDescriptor d, AvbdSolverSettings s, bool[] touching)
+        {
+            CpuBodyArrays bodies = Spawn(out BodyHandle h, d);
+            bodies.State[h.Slot].startRotation = new float4(0f, 0f, 0f, 1f);
+            bodies.State[h.Slot].rotation = new float4(0f, 0f, math.sin(0.05f), math.cos(0.05f));
+            CpuVelocity.Run(bodies, s, 1, touching);
+            return bodies.Motion[h.Slot].angularVel.z;
+        }
+
+        [Test]
+        public void Oracle_ASphereThatTouchesSomething_LosesSpinAtTheRateOfTheSetting()
+        {
+            AvbdSolverSettings s = AvbdSolverSettings.Default;
+            s.sphereContactAngularDamping = 6f;
+            float plain = 2f * math.sin(0.05f) / s.dt;
+
+            float damped = SpinOfATurnedBody(BodyDescriptor.Sphere(0.5f, 1f, float3.zero), s, new[] { true });
+
+            Assert.AreEqual(plain * math.exp(-6f * s.dt), damped, 1e-4f * plain, "angular velocity times exp(-rate dt)");
+        }
+
+        [Test]
+        public void Oracle_RollingResistance_OnlyDampsASphereThatTouchesSomething()
+        {
+            AvbdSolverSettings s = AvbdSolverSettings.Default;
+            s.sphereContactAngularDamping = 6f;
+            float plain = 2f * math.sin(0.05f) / s.dt;
+
+            Assert.AreEqual(plain, SpinOfATurnedBody(BodyDescriptor.Sphere(0.5f, 1f, float3.zero), s, new[] { false }), 1e-4f * plain, "a sphere in the air");
+            Assert.AreEqual(plain, SpinOfATurnedBody(BodyDescriptor.Sphere(0.5f, 1f, float3.zero), s, null), 1e-4f * plain, "no contact data: nothing is damped");
+            Assert.AreEqual(plain, SpinOfATurnedBody(BodyDescriptor.Box(new float3(1f), 1f, float3.zero), s, new[] { true }), 1e-4f * plain, "a box that touches something");
+
+            s.sphereContactAngularDamping = 0f;
+            Assert.AreEqual(plain, SpinOfATurnedBody(BodyDescriptor.Sphere(0.5f, 1f, float3.zero), s, new[] { true }), 1e-4f * plain, "rate 0 is off");
+        }
+
+        [Test]
+        public void Settings_RejectANegativeOrNonFiniteRollingResistance()
+        {
+            AvbdSolverSettings s = AvbdSolverSettings.Default;
+            s.sphereContactAngularDamping = -1f;
+            Assert.Throws<System.ArgumentException>(() => s.Validate());
+            s.sphereContactAngularDamping = float.NaN;
+            Assert.Throws<System.ArgumentException>(() => s.Validate());
+            s.sphereContactAngularDamping = 0f;
+            Assert.DoesNotThrow(() => s.Validate());
+        }
+
         // ---- the whole step: oracle against the reference solver ----------------------------------------------------
 
         [TestCase("rope", 60)]

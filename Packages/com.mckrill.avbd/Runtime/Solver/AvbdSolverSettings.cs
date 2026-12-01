@@ -37,6 +37,15 @@ namespace McKrill.Avbd
         public float penaltyMax;
 
         /// <summary>
+        /// Rolling resistance of spheres: the rate in 1/s at which the angular velocity of a sphere body decays while the sphere touches another body (a manifold
+        /// with at least one contact point in its constraint list) and is not joined to anything: a sphere with a joint or a spring is part of a structure, and
+        /// its spin is the structure's, so the voxels of an object, which touch their neighbors all the time, are not damped until they break off. At the end of each step the angular velocity is multiplied by exp(-rate dt). A rolling sphere
+        /// then slips a little against the ground, friction takes the slip out of its linear velocity, and it comes to rest instead of rolling on. 0 is off (the
+        /// default: the velocity update is then exactly the plain stage U). Boxes, and spheres in the air, are not damped.
+        /// </summary>
+        public float sphereContactAngularDamping;
+
+        /// <summary>
         /// 60 Hz, 10 iterations, upstream's stabilization constants, and gravity (0, -10, 0) for Unity's y-up world.
         /// Upstream's demo scenes are z-up and need gravity (0, 0, -10).
         /// </summary>
@@ -51,6 +60,7 @@ namespace McKrill.Avbd
             gamma = 0.999f,
             penaltyMin = 1f,
             penaltyMax = 1e10f,
+            sphereContactAngularDamping = 0f,
         };
 
         /// <summary>Throws ArgumentException if a value is out of range.</summary>
@@ -74,6 +84,8 @@ namespace McKrill.Avbd
                 throw new ArgumentException("penaltyMin must be finite and positive.", nameof(penaltyMin));
             if (!(penaltyMax >= penaltyMin) || !math.isfinite(penaltyMax))
                 throw new ArgumentException("penaltyMax must be finite and at least penaltyMin.", nameof(penaltyMax));
+            if (!(sphereContactAngularDamping >= 0f) || !math.isfinite(sphereContactAngularDamping))
+                throw new ArgumentException("sphereContactAngularDamping must be finite and not negative.", nameof(sphereContactAngularDamping));
         }
     }
 }

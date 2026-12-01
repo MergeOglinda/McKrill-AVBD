@@ -15,7 +15,7 @@ namespace McKrill.Avbd
         public static void Bind(ComputeShader shader, in AvbdSolverSettings s)
         {
             shader.SetVector(Params0Id, new Vector4(s.dt, s.alpha, s.betaLin, s.betaAng));
-            shader.SetVector(Params1Id, new Vector4(s.gamma, s.penaltyMin, s.penaltyMax, 0f));
+            shader.SetVector(Params1Id, new Vector4(s.gamma, s.penaltyMin, s.penaltyMax, s.sphereContactAngularDamping));
             shader.SetVector(GravityId, new Vector4(s.gravity.x, s.gravity.y, s.gravity.z, 0f));
         }
     }
