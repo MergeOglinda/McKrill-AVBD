@@ -97,6 +97,48 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
+        public void Cast_SpheresAsBoxes_HitsTheCubeAroundASphere_NotWhatIsBehindIt()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var raycaster = new AvbdRaycaster(buffers))
+            {
+                // A sphere of diameter 1 (a voxel drawn as a cube of 1 m) and a big static sphere 2 m behind it, whose front is at z = 7.
+                buffers.Spawn(BodyDescriptor.Sphere(0.5f, 1f, new float3(0f, 0f, 5f)));
+                buffers.Spawn(BodyDescriptor.Sphere(5f, 0f, new float3(0f, 0f, 12f)));
+                float3 ahead = new float3(0f, 0f, 1f);
+                float3 nearCorner = new float3(0.45f, 0.45f, 0f); // 0.64 m from the axis of the small sphere: past its rim, inside its cube
+
+                // Off by default: the ray through the corner of the cube misses the sphere, and hits the big one far behind it.
+                Assert.IsTrue(Cast(buffers, raycaster, nearCorner, ahead, Max) > 6.9f, "as a sphere: the ray misses the small one");
+                Assert.AreEqual(5f - 0.4f, Cast(buffers, raycaster, new float3(0.3f, 0f, 0f), ahead, Max), 1e-4f, "as a sphere: 0.3 m off the axis, the sphere's surface");
+
+                raycaster.SpheresAsBoxes = true;
+                Assert.AreEqual(4.5f, Cast(buffers, raycaster, nearCorner, ahead, Max), 1e-4f, "as a box: the ray through the corner hits the front face of the cube");
+                Assert.AreEqual(4.5f, Cast(buffers, raycaster, new float3(0.3f, 0f, 0f), ahead, Max), 1e-4f, "as a box: the face of the cube, not the curve of the sphere");
+                Assert.IsTrue(float.IsNaN(Cast(buffers, raycaster, new float3(0.6f, 0f, 0f), ahead, 4.9f)), "outside the cube it is still a miss");
+
+                raycaster.SpheresAsBoxes = false;
+                Assert.AreEqual(5f - 0.4f, Cast(buffers, raycaster, new float3(0.3f, 0f, 0f), ahead, Max), 1e-4f, "off again");
+            }
+        }
+
+        [Test]
+        public void Cast_SpheresAsBoxes_TurnsTheCubeWithTheSphere_AndKeepsTheHitInItsFrame()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var raycaster = new AvbdRaycaster(buffers) { SpheresAsBoxes = true })
+            {
+                BodyDescriptor d = BodyDescriptor.Sphere(0.5f, 1f, new float3(0f, 0f, 5f));
+                d.rotation = quaternion.RotateY(math.radians(45f)); // the cube is turned: its edge, not its face, is toward the ray, at 5 - 0.5 sqrt(2)
+                buffers.Spawn(d);
+
+                Assert.AreEqual(5f - 0.5f * math.sqrt(2f), Cast(buffers, raycaster, new float3(0f), new float3(0f, 0f, 1f), Max), 1e-4f, "a cube turned by 45 degrees");
+            }
+        }
+
+        [Test]
         public void Cast_RejectsBadRays()
         {
             RequireCompute();

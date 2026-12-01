@@ -27,6 +27,15 @@ namespace McKrill.Avbd
         static readonly int RayHitId = Shader.PropertyToID("_RayHit");
         static readonly int RayOriginId = Shader.PropertyToID("_RayOrigin");
         static readonly int RayDirectionId = Shader.PropertyToID("_RayDirection");
+        static readonly int RaySpheresAsBoxesId = Shader.PropertyToID("_RaySpheresAsBoxes");
+
+        /// <summary>
+        /// Hit a sphere as the cube around it (side = its diameter, turning with the sphere) instead of as a sphere; false by default. A body that is a sphere in the
+        /// physics but is drawn as a cube, such as a voxel of an object made of spheres, is then hit where the picture is: a ray can no longer pass through the
+        /// gaps between neighboring spheres, which a block of the same size would not have either, and hit something far behind. Applies to every sphere, at
+        /// every cast from now on. The hit is on the surface of the cube, so the distance is never longer than the one to the sphere, and the local point and direction are in the frame of the sphere, as always.
+        </summary>
+        public bool SpheresAsBoxes { get; set; }
 
         public AvbdRaycaster(AvbdBodyBuffers bodies, AvbdShaderSet shaderSet = null)
         {
@@ -117,6 +126,7 @@ namespace McKrill.Avbd
             shader.SetVector(RayOriginId, new Vector4(origin.x, origin.y, origin.z, maxDistance));
             float3 unit = direction / length;
             shader.SetVector(RayDirectionId, new Vector4(unit.x, unit.y, unit.z, 0f));
+            shader.SetInt(RaySpheresAsBoxesId, SpheresAsBoxes ? 1 : 0);
 
             shader.SetBuffer(clearKernel, RayHitId, result);
             shader.Dispatch(clearKernel, 1, 1, 1);

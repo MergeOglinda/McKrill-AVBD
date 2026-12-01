@@ -594,7 +594,9 @@ namespace McKrill.Avbd.Samples
             constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, (plasticJoints || (linearYield && rigidJoints)) ? jointCapacity : 0);
             constraints.ColoringReductionPasses = colorReductionPasses;
             solver = new AvbdSolver(bodies, settings, null, constraints);
-            raycaster = new AvbdRaycaster(bodies);
+            // With spheres for voxels the rays (the explosion, the selection of a throw and the grab) hit the cube that is drawn around each sphere: a ray that goes
+            // through the gaps between the spheres would hit something far behind the surface that is on the screen. The only spheres of the demo are the voxels.
+            raycaster = new AvbdRaycaster(bodies) { SpheresAsBoxes = sphereVoxels };
             labeler = new AvbdGroupLabeler(bodies);
             mover = new AvbdGroupMover(bodies);
             simulationVersion++;
