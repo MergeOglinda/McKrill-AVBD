@@ -1,28 +1,41 @@
 // Stage U: velocity update. Derives each body's velocity from how far it moved during the step (BDF1) and snapshots the
 // linear velocity for the next step's adaptive warm start.
 // Mirrored by Reference/Stages/CpuVelocity.cs, which the tests compare against.
+//
+// Two kernels, the same arithmetic:
+//   Velocity         the plain update. Needs only the body arrays.
+//   VelocityContact  the same, and then the angular velocity of a sphere that touches another body (a manifold of its list with at least one contact point)
+//                    and has no joint or spring in its list is multiplied by exp(-rate dt), the rate being sphereContactAngularDamping of the solver settings:
+//                    the rolling resistance that lets a ball come to rest. (A sphere that is joined to others is part of a structure, and its spin is the
+//                    structure's: the voxels of an object touch their neighbors all the time, and damping them would brake the object's rotation in the air.)
+//                    The host picks it only with a rate above 0 and a manifold pool, because it also reads the constraint lists and the pairs.
 
 #pragma kernel Velocity
+#pragma kernel VelocityContact AVBD_VELOCITY_CONTACT
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSolverParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdMath.hlsl"
+#ifdef AVBD_VELOCITY_CONTACT
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContactRecords.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdListParams.hlsl"
+#endif
 
 StructuredBuffer<BodyStateRecord>   _BodyState;
 RWStructuredBuffer<BodyMotionRecord> _BodyMotion;
 StructuredBuffer<BodyMassRecord>    _BodyMass;
 StructuredBuffer<uint>               _BodyFlags;
+#ifdef AVBD_VELOCITY_CONTACT
+StructuredBuffer<BodyRangeRecord>   _BodyRange;      // y = entries of the body's list, z = the contacts among them (the first z)
+StructuredBuffer<uint>               _ConstraintList; // the list entries, grouped per body
+StructuredBuffer<ContactPairRecord> _ContactPairs;   // ident.z = number of points of a manifold
+#endif
 
 uint _Base;
 uint _Count; // slots to process: [0, _Count)
 
-[numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void Velocity(uint3 id : SV_DispatchThreadID)
+void UpdateVelocity(uint slot)
 {
-    uint slot = _Base + id.x;
-    if (slot >= _Count)
-        return;
-
     // Free slots hold no body and stay cleared.
     uint flags = _BodyFlags[slot];
     if (flags & AVBD_BODY_FLAG_FREE)
@@ -40,7 +53,42 @@ void Velocity(uint3 id : SV_DispatchThreadID)
         float dt = AVBD_DT;
         v.linearVel = float4((s.position.xyz - s.startPosition.xyz) / dt, 0.0);
         v.angularVel = float4(AvbdQuatDifference(s.rotation, s.startRotation) / dt, 0.0);
+
+#ifdef AVBD_VELOCITY_CONTACT
+        if (AvbdBodyKind(flags) == AVBD_KIND_SPHERE)
+        {
+            // The sphere is free (no entry of its list but contacts: range.y == range.z) and touches something if one of its manifolds has points.
+            // Its contacts are the first entries of its list.
+            uint4 range = _BodyRange[slot].range;
+            bool touching = false;
+            for (uint e = 0u; range.y == range.z && e < range.z && !touching; e++)
+            {
+                uint entry = _ConstraintList[range.x + e];
+                touching = (entry & AVBD_LIST_CONTACT_FLAG) != 0u && _ContactPairs[entry & ~AVBD_LIST_CONTACT_FLAG].ident.z > 0u;
+            }
+            if (touching)
+                v.angularVel.xyz *= exp(-AVBD_SPHERE_CONTACT_ANGULAR_DAMPING * dt);
+        }
+#endif
     }
 
     _BodyMotion[slot] = v;
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void Velocity(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+    UpdateVelocity(slot);
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void VelocityContact(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+    UpdateVelocity(slot);
 }

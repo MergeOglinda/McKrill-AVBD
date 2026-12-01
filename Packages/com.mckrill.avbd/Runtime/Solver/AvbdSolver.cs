@@ -30,6 +30,7 @@ namespace McKrill.Avbd
         readonly int initKernel;
         readonly int dualKernel;
         readonly int velocityKernel;
+        readonly int velocityContactKernel;
         readonly int narrowphaseKernel = -1;
         readonly int npClearKernel = -1;
         readonly int npPlanKernel = -1;
@@ -150,6 +151,7 @@ namespace McKrill.Avbd
             if (shaders.Velocity == null)
                 throw new System.InvalidOperationException("The AvbdShaderSet has no velocity shader.");
             velocityKernel = shaders.Velocity.FindKernel("Velocity");
+            velocityContactKernel = shaders.Velocity.FindKernel("VelocityContact");
 
             // The contact kernels are only needed with contacts, but an asset that has the dual shader has the kernel.
             dualContactKernel = shaders.Dual.FindKernel("DualContact");
@@ -488,12 +490,21 @@ namespace McKrill.Avbd
         }
 
         // Stage U over every slot that has ever been used. Reads the pose and the start-of-step pose, writes the Motion record.
+        // With sphereContactAngularDamping above 0 and a manifold pool, the kernel that also damps the spin of the spheres that touch something (it reads the
+        // constraint lists and the pairs, which the plain kernel does not need, so the plain one stays the one that every other scene runs).
         internal void DispatchVelocity()
         {
             ComputeShader shader = shaders.Velocity;
             SolverUniforms.Bind(shader, settings);
-            bodies.BindTo(shader, velocityKernel);
-            AvbdDispatch.Linear(shader, velocityKernel, bodies.HighWaterMark);
+            bool damping = settings.sphereContactAngularDamping > 0f && constraints != null && constraints.HasContacts;
+            int kernel = damping ? velocityContactKernel : velocityKernel;
+            bodies.BindTo(shader, kernel);
+            if (damping)
+            {
+                shader.SetBuffer(kernel, ListId, constraints.List);
+                shader.SetBuffer(kernel, ContactPairsId, constraints.ContactPairsBuffer);
+            }
+            AvbdDispatch.Linear(shader, kernel, bodies.HighWaterMark);
         }
 
         // Stage V: one primal sweep. One dispatch per color; the dispatches of one sweep run in order, because a body reads the

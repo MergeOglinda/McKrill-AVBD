@@ -124,6 +124,8 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Range(0f, 1f)] float gamma = 0.999f;
         [SerializeField, Min(1e-3f)] float penaltyMin = 2000f;
         [SerializeField, Min(1e-3f)] float penaltyMax = 1e10f;
+        [Tooltip("Rolling resistance of spheres (AvbdSolverSettings.sphereContactAngularDamping), in 1/s: the spin of a sphere that touches something decays at this rate, so a ball comes to rest instead of rolling for a long time; a rolling ball slows down at about a third of it. Only a sphere that is not joined to anything is damped (the voxels of an object are not, until they break off), and only with Spheres instead of boxes. 0 is off.")]
+        [SerializeField, Min(0f)] float sphereRollingDamping = 5f;
         [Tooltip("The most steps run in one frame; a frame that needs more runs slower than real time.")]
         [SerializeField, Range(1, 4)] int maxStepsPerFrame = 1;
         [Tooltip("Run the dual update of the joints and the contacts inside the primal sweeps and once more after the last one (AvbdSolver.FuseDualUpdate), instead of a dispatch after every sweep. The same result; compare the frame time of both.")]
@@ -918,6 +920,7 @@ namespace McKrill.Avbd.Samples
                 gamma = Mathf.Clamp01(gamma),
                 penaltyMin = lowest,
                 penaltyMax = Mathf.Max(penaltyMax, lowest),
+                sphereContactAngularDamping = Mathf.Max(sphereRollingDamping, 0f),
             };
         }
 
@@ -1839,6 +1842,9 @@ namespace McKrill.Avbd.Samples
             penaltyMin = LogSlider("Penalty min", penaltyMin, 1f, 1e8f, "   (lowest penalty of a row)");
             penaltyMax = LogSlider("Penalty max", penaltyMax, 1f, 1e12f, "   (highest penalty of a row)");
 
+            GUILayout.Label("Sphere rolling damping: " + sphereRollingDamping.ToString("0.0") + " /s   (spin decay of a free sphere that touches something; 0 is off)");
+            sphereRollingDamping = GUILayout.HorizontalSlider(sphereRollingDamping, 0f, 20f);
+
             GUILayout.Label("Max steps per frame: " + maxStepsPerFrame + "   (more is slower than real time)");
             maxStepsPerFrame = Mathf.RoundToInt(GUILayout.HorizontalSlider(maxStepsPerFrame, 1, 4));
 
@@ -1865,6 +1871,7 @@ namespace McKrill.Avbd.Samples
                 gamma = d.gamma;
                 penaltyMin = 2000f; // the demo's own lowest penalty
                 penaltyMax = d.penaltyMax;
+                sphereRollingDamping = 5f; // the demo's own default (the solver's is off)
                 maxStepsPerFrame = 2;
                 fuseDualUpdate = true;
             }

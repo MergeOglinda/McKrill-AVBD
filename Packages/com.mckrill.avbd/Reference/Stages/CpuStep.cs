@@ -28,7 +28,7 @@ namespace McKrill.Avbd.Reference
                 contacts.Dual(bodies, constraints, settings, bodyCount);
             }
 
-            CpuVelocity.Run(bodies, settings, bodyCount);
+            CpuVelocity.Run(bodies, settings, bodyCount, contacts.Touching(bodyCount, topology));
             return failures;
         }
 

@@ -5,7 +5,7 @@
 // Plain uniforms: Unity gathers them into one constant buffer per kernel.
 
 float4 _SolverParams0; // x = dt, y = alpha, z = betaLin, w = betaAng
-float4 _SolverParams1; // x = gamma, y = penaltyMin, z = penaltyMax, w unused
+float4 _SolverParams1; // x = gamma, y = penaltyMin, z = penaltyMax, w = sphereContactAngularDamping (1/s, 0 = off)
 float4 _Gravity;       // xyz = gravity acceleration
 
 #define AVBD_DT          (_SolverParams0.x)
@@ -15,6 +15,7 @@ float4 _Gravity;       // xyz = gravity acceleration
 #define AVBD_GAMMA       (_SolverParams1.x)
 #define AVBD_PENALTY_MIN (_SolverParams1.y)
 #define AVBD_PENALTY_MAX (_SolverParams1.z)
+#define AVBD_SPHERE_CONTACT_ANGULAR_DAMPING (_SolverParams1.w)
 #define AVBD_GRAVITY     (_Gravity.xyz)
 
 #endif // MCKRILL_AVBD_SOLVER_PARAMS_INCLUDED
