@@ -494,12 +494,18 @@ void AddTerms(uint slot, inout float p[AVBD_PRIMAL_TERMS])
 }
 #endif
 
-// The summed system of every body of the group, term-major like gsTerms, but with the body as the fast index: term t of body b is at t * AVBD_PRIMAL_BODIES + b.
+// The summed system of every body of the group, term-major like gsTerms, but with the body as the fast index: term t of body b is at t * AVBD_PRIMAL_SUM_STRIDE + b.
 // The lanes write the sums here and lane 0 of each body factorizes it where it is. The LDL^T used to run on a local array of 36 + 6 floats, which stayed in
 // registers for the whole solve; here the lane 0 threads of the group (one per body, so adjacent bodies) touch consecutive words, which is free of bank conflicts.
-// A group solves AVBD_GROUP_SIZE / lanes bodies, up to AVBD_GROUP_SIZE / 2 with the fewest lanes (2), so the array is sized for that and indexed with that stride.
+// A group solves AVBD_GROUP_SIZE / lanes bodies, up to AVBD_GROUP_SIZE / 2 with the fewest lanes (2), so the array is sized for that.
+//
+// The stride of a term is one word more than the number of bodies (33 words, not 32): with the wave reduction the lanes of one body each write other terms of the
+// same body at once (see the reduce-scatter in the kernel), and with a stride of 32 words those words would all be in one bank, a conflict of as many ways as the
+// body has lanes; with 33 they are in different banks (term + body), and the lane 0 threads of the bodies of a group, which read the same term, are still in
+// different banks (body).
 #define AVBD_PRIMAL_BODIES (AVBD_GROUP_SIZE / 2u)
-groupshared float gsSums[AVBD_PRIMAL_TERMS * AVBD_PRIMAL_BODIES];
+#define AVBD_PRIMAL_SUM_STRIDE (AVBD_PRIMAL_BODIES + 1u)
+groupshared float gsSums[AVBD_PRIMAL_TERMS * AVBD_PRIMAL_SUM_STRIDE];
 
 // The term of the lower-triangle element (i, j), i >= j, of the symmetric 6x6 matrix: the linear block (rows and columns 0 to 2), the cross block (rows 3 to 5,
 // columns 0 to 2) or the angular block (rows and columns 3 to 5), in the order PackSystem wrote them.
@@ -513,8 +519,8 @@ uint SolveTerm(uint i, uint j)
 }
 
 // Element (i, j) of the matrix of body `body` of the group and element i of its right-hand side.
-#define AVBD_SOLVE_A(i, j) gsSums[SolveTerm(i, j) * AVBD_PRIMAL_BODIES + body]
-#define AVBD_SOLVE_Y(i)    gsSums[(AVBD_TERM_RHS + (i)) * AVBD_PRIMAL_BODIES + body]
+#define AVBD_SOLVE_A(i, j) gsSums[SolveTerm(i, j) * AVBD_PRIMAL_SUM_STRIDE + body]
+#define AVBD_SOLVE_Y(i)    gsSums[(AVBD_TERM_RHS + (i)) * AVBD_PRIMAL_SUM_STRIDE + body]
 
 // Solves A x = -rhs for the summed system of body `body` of the group with an LDL^T factorization, no pivoting, in groupshared memory: the lower triangle
 // of the matrix is overwritten by the factorization and the right-hand side by x (AVBD_SOLVE_Y). Mirrors Mat6.TrySolveLDLT in the reference. Returns false if
@@ -769,28 +775,89 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     }
 
 #if defined(AVBD_PRIMAL_WAVE_REDUCE)
-    // Add up the partial systems of the body's lanes inside the wave: one butterfly step per power of two below the number of lanes, in which lane l adds the terms of lane l ^ H, then l ^ H/2, down to l ^ 1
-    // (H = lanes / 2, so l ^ 4, l ^ 2, l ^ 1 for 8 lanes), so that every lane of the body ends with the whole sum. The two lanes of a pair hold the same two numbers and addition commutes, so the
-    // lanes of a body hold the same sum bit for bit, and the order of the additions is fixed (it does not depend on timing). No barrier and no groupshared
-    // terms: the lanes are in one wave, which runs them in lockstep, and every thread reaches the shuffles (nothing returns before them). A lane of a body that
-    // has no entry adds zeros. Lane 0 then writes the sums where it solves them; it reads only what it wrote, so there is no barrier after that either.
+    // Add up the partial systems of the body's lanes inside the wave. Only lane 0 of a body uses the sum, so it is not made in every lane (a butterfly: every one of the
+    // 27 terms shuffled once per power of two below the number of lanes, 108 shuffles for 16 lanes) but scattered: a reduce-scatter. The 27 terms are padded to 32 (zeros),
+    // and in each step the lanes l and l ^ k (k = 1, 2, 4, ... below the number of lanes) exchange halves: the lane with the bit k set sends the lower half of its terms
+    // and keeps the upper half, the other sends the upper half and keeps the lower, and each adds what it receives to what it keeps. A step shuffles half the terms
+    // it holds, and the next holds half as many, so the shuffles are 16 + 8 + 4 + 2 (+ 1) = 30 for 16 lanes, 28 for 8, 31 for 32, against 4 x 27 = 108, 81 and 135 for the butterfly
+    // (the MIO queue that the shuffles fill was the largest stall of the kernel in a Nsight profile). Afterwards lane l holds 32 / lanes terms, all added up over the lanes of the body: the terms
+    // reversebits(l) >> 27 + 0, 1, ... (the bit k of the lane chose the half of step k). Each lane writes its own to gsSums, and one barrier of the group makes
+    // them visible to lane 0, which solves (see AVBD_PRIMAL_SUM_STRIDE for the bank of the words). Every thread reaches the shuffles and the barrier (nothing returns before
+    // them), a lane of a body that has no entry adds zeros, and the order of the additions is fixed (it does not depend on timing). It differs from the order of the
+    // butterfly, so the sum agrees with it to rounding. The lanes of a body are in one wave when `lanes` divides the wave: lanes at most the wave size, and
+    // at most 32 (the padding); a body of 64 lanes (a color of fewer than 340 bodies) on a wave of 32 has two waves, which the shuffles cannot reach, and
+    // a wave of 64 is not covered by 32 terms, so those keep the butterfly of before.
     float terms[AVBD_PRIMAL_TERMS];
     PackSystem(sys, terms);
 
     uint laneInWave = WaveGetLaneIndex();
-    for (uint offset = halfLanes; offset > 0u; offset >>= 1u) // a runtime bound: 2, 4 or 8 lanes
+    if (lanes <= min(WaveGetLaneCount(), 32u))
     {
+        float v[32];
         [unroll]
-        for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++)
-            terms[t] += WaveReadLaneAt(terms[t], laneInWave ^ offset);
+        for (uint t0 = 0; t0 < AVBD_PRIMAL_TERMS; t0++)
+            v[t0] = terms[t0];
+        [unroll]
+        for (uint t1 = AVBD_PRIMAL_TERMS; t1 < 32; t1++)
+            v[t1] = 0.0;
+
+        // A step keeps the half HALF of the vector it holds and receives the partner's: v[i] = (kept half)[i] + partner's (this lane's half)[i].
+#define AVBD_SCATTER_STEP(HALF, OFFSET) \
+        { \
+            bool upper = (laneInWave & (OFFSET)) != 0u; \
+            [unroll] \
+            for (uint i = 0; i < (HALF); i++) \
+            { \
+                float send = upper ? v[i] : v[i + (HALF)]; \
+                float keep = upper ? v[i + (HALF)] : v[i]; \
+                v[i] = keep + WaveReadLaneAt(send, laneInWave ^ (OFFSET)); \
+            } \
+        }
+        // The lanes are 2 to 32 (never 1): the first step always runs. A step runs when its offset is below the number of lanes, which is uniform.
+        AVBD_SCATTER_STEP(16, 1u)
+        if (lanes > 2u)
+            AVBD_SCATTER_STEP(8, 2u)
+        if (lanes > 4u)
+            AVBD_SCATTER_STEP(4, 4u)
+        if (lanes > 8u)
+            AVBD_SCATTER_STEP(2, 8u)
+        if (lanes > 16u)
+            AVBD_SCATTER_STEP(1, 16u)
+#undef AVBD_SCATTER_STEP
+
+        if (active)
+        {
+            uint perLane = 32u >> laneShift; // 16, 8, 4, 2 or 1 terms for 2, 4, 8, 16 or 32 lanes
+            uint first = reversebits(lane) >> 27;
+            [unroll]
+            for (uint j = 0; j < 16; j++)
+            {
+                if (j < perLane && first + j < AVBD_PRIMAL_TERMS)
+                    gsSums[(first + j) * AVBD_PRIMAL_SUM_STRIDE + body] = v[j];
+            }
+        }
     }
+    else
+    {
+        for (uint offset = halfLanes; offset > 0u; offset >>= 1u) // a runtime bound
+        {
+            [unroll]
+            for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++)
+                terms[t] += WaveReadLaneAt(terms[t], laneInWave ^ offset);
+        }
+
+        if (active && lane == 0u)
+        {
+            [unroll]
+            for (uint w = 0; w < AVBD_PRIMAL_TERMS; w++)
+                gsSums[w * AVBD_PRIMAL_SUM_STRIDE + body] = terms[w];
+        }
+    }
+
+    GroupMemoryBarrierWithGroupSync();
 
     if (!active || lane != 0u)
         return;
-
-    [unroll]
-    for (uint w = 0; w < AVBD_PRIMAL_TERMS; w++)
-        gsSums[w * AVBD_PRIMAL_BODIES + body] = terms[w];
 #else
     // Add up the partial systems of the body's lanes in two steps (see the comment of gsTerms), then into the body's column of gsSums. The order of the
     // additions is fixed, so the sum does not depend on timing: lane l of the lower half adds lane l + H to its own terms, and the sum is made in lane order.
@@ -821,7 +888,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
             float sum = 0.0;
             for (uint l = 0; l < halfLanes; l++) // a runtime bound (1, 2 or 4)
                 sum += gsTerms[t * AVBD_PRIMAL_SLOTS + firstSlot + l];
-            gsSums[t * AVBD_PRIMAL_BODIES + body] = sum;
+            gsSums[t * AVBD_PRIMAL_SUM_STRIDE + body] = sum;
         }
     }
 
