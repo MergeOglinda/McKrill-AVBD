@@ -82,15 +82,102 @@ uint _DualSweep; // AVBD_FUSED_DUAL: the id of this sweep (above 0) if it runs t
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdJointDual.hlsl"
 #endif
 
-// The 6x6 system of one body, as the blocks the reference uses (all 3x3 blocks are mathematical matrices).
-struct PrimalSystem
+// The 6x6 system of one body, as the terms the lanes add up. The solver reads only the lower triangle of the 6x6 matrix, and the linear and the angular block are
+// symmetric, so of those only their lower triangles are kept: lhsLin (6), lhsAng (6), the full cross block (9, rows 3 to 5, columns 0 to 2), then rhsLin and
+// rhsAng (3 each). That is 27 terms, not 33, and the result is the same bit for bit as with the full matrices (the upper triangles were never read).
+#define AVBD_PRIMAL_TERMS 27
+#define AVBD_TERM_LIN   0u
+#define AVBD_TERM_ANG   6u
+#define AVBD_TERM_CROSS 12u
+#define AVBD_TERM_RHS   21u
+
+// The slots and the bodies of a group, for the groupshared paths of the lane reduction and the solve below (a group solves up to AVBD_GROUP_SIZE / 2 bodies, with the
+// fewest lanes, 2).
+#define AVBD_PRIMAL_SLOTS  (AVBD_GROUP_SIZE / 2u)
+#define AVBD_PRIMAL_BODIES (AVBD_GROUP_SIZE / 2u)
+
+// The partial system of every thread (every lane of every body of the group) lives here while the lane stamps its share of the list, not in registers: 27 floats that
+// stay live through the whole stamp (with the record, the poses and the temporaries of the stamp on top) are 27 of the registers that decide how many warps an SM can
+// hold (the Nsight shader profile put the peak of the kernel at 122 live registers, in a stamp, with the 27 floats alive). Term t of thread `tid` is at
+// t * AVBD_GROUP_SIZE + tid, so the threads of a warp touch consecutive words (no bank conflicts), and a thread only touches its own words while it stamps, so the stamps need no
+// barrier. The cost is 108 B of groupshared memory per thread, 6.9 KB per group of 64, and nothing else: the arrays of the lane reduction and of the solve below use these
+// same words once the stamps are done (see there), so the kernel needs no more groupshared memory than this.
+groupshared float gsSys[AVBD_PRIMAL_TERMS * AVBD_GROUP_SIZE];
+
+// A compiler may keep a location it adds to in every iteration of a loop in a register for the whole loop and store it after the loop (loop-invariant scalar promotion),
+// which, for the point loop of StampManifold, would put the 27 accumulators back in registers exactly where the kernel's register peak is. A fence of groupshared
+// memory (no barrier: GroupMemoryBarrier does not wait for other threads) at the end of the iteration is a call that may touch any groupshared word, which stops that.
+// It costs a wait for the thread's own groupshared stores, once per contact point. Set it to 0 if the register count of the kernel does not change with it (the compiler
+// did not do the promotion) and the trace shows the fence's cost.
+#define AVBD_PRIMAL_LOOP_FENCE 1
+
+// Index of the element (r, c), c <= r, in a packed lower triangle.
+uint TriIndex(uint r, uint c)
 {
-    float3x3 lhsLin;   // linear-linear
-    float3x3 lhsAng;   // angular-angular
-    float3x3 lhsCross; // angular rows, linear columns (only the lower triangle of the full matrix is read)
-    float3 rhsLin;
-    float3 rhsAng;
-};
+    return r * (r + 1u) / 2u + c;
+}
+
+// The stamps add their terms one at a time, as they are computed, so they are not all live at once. The expressions are those that were added to the registers
+// before, in the same order; an element that a helper does not need (the upper triangle of a symmetric block) is not computed, as it was not before.
+void SysAdd(uint tid, uint term, float v)
+{
+    gsSys[term * AVBD_GROUP_SIZE + tid] += v;
+}
+
+void SysAddVector(uint tid, uint first, float3 v)
+{
+    SysAdd(tid, first, v.x);
+    SysAdd(tid, first + 1u, v.y);
+    SysAdd(tid, first + 2u, v.z);
+}
+
+// The diagonal of a symmetric 3x3 block whose lower triangle starts at term `first` (the other elements of such a stamp are zero: nothing is added for them).
+void SysAddDiagonal(uint tid, uint first, float3 d)
+{
+    SysAdd(tid, first, d.x);
+    SysAdd(tid, first + 2u, d.y);
+    SysAdd(tid, first + 5u, d.z);
+}
+
+// The lower triangle of a symmetric 3x3 block, given by its rows (the elements above the diagonal of a row are not used).
+void SysAddLowerRows(uint tid, uint first, float3 r0, float3 r1, float3 r2)
+{
+    SysAdd(tid, first, r0.x);
+    SysAdd(tid, first + 1u, r1.x);
+    SysAdd(tid, first + 2u, r1.y);
+    SysAdd(tid, first + 3u, r2.x);
+    SysAdd(tid, first + 4u, r2.y);
+    SysAdd(tid, first + 5u, r2.z);
+}
+
+void SysAddLower(uint tid, uint first, float3x3 m)
+{
+    SysAddLowerRows(tid, first, m[0], m[1], m[2]);
+}
+
+// The cross block: all nine elements, by rows.
+void SysAddCrossRows(uint tid, float3 r0, float3 r1, float3 r2)
+{
+    SysAddVector(tid, AVBD_TERM_CROSS, r0);
+    SysAddVector(tid, AVBD_TERM_CROSS + 3u, r1);
+    SysAddVector(tid, AVBD_TERM_CROSS + 6u, r2);
+}
+
+void SysAddCross(uint tid, float3x3 m)
+{
+    SysAddCrossRows(tid, m[0], m[1], m[2]);
+}
+
+// The cross block of a joint, which is zero on the diagonal: only the six elements off it.
+void SysAddCrossOffDiagonal(uint tid, float3x3 m)
+{
+    SysAdd(tid, AVBD_TERM_CROSS + 1u, m[0][1]);
+    SysAdd(tid, AVBD_TERM_CROSS + 2u, m[0][2]);
+    SysAdd(tid, AVBD_TERM_CROSS + 3u, m[1][0]);
+    SysAdd(tid, AVBD_TERM_CROSS + 5u, m[1][2]);
+    SysAdd(tid, AVBD_TERM_CROSS + 6u, m[2][0]);
+    SysAdd(tid, AVBD_TERM_CROSS + 7u, m[2][1]);
+}
 
 // Pose of body slot `id`. The body being solved is passed in, the others are read from the compact pose array (a joint or spring needs nothing else of
 // the neighbor, and 32 B records put twice as many bodies in a cache line as the 64 B state records). A manifold also needs the start-of-step pose
@@ -117,7 +204,7 @@ void LoadPose(uint id, uint self, float3 selfPos, float4 selfRot, out float3 pos
 }
 
 // `entry` is the index of the record in _Constraints. With AVBD_FUSED_DUAL the joint is first brought up to date, if this body is the first to see it in the sweep.
-void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
+void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint tid, uint slot, float3 selfPos, float4 selfRot)
 {
     float alpha = AVBD_ALPHA;
     bool hasA = c.ident.x != AVBD_INVALID;
@@ -206,13 +293,13 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
         float xz = -sv.x * sv.z;
         float yz = -sv.y * sv.z;
 
-        sys.lhsLin += AvbdDiagonal(k);
-        sys.lhsAng += float3x3(k.y * sq.z + k.z * sq.y, k.z * xy, k.y * xz,
-                               k.z * xy, k.x * sq.z + k.z * sq.x, k.x * yz,
-                               k.y * xz, k.x * yz, k.x * sq.y + k.y * sq.x);
-        sys.lhsCross += float3x3(0.0, sgn * sv.z * k.y, -sgn * sv.y * k.z,
-                                 -sgn * sv.z * k.x, 0.0, sgn * sv.x * k.z,
-                                 sgn * sv.y * k.x, -sgn * sv.x * k.y, 0.0);
+        SysAddDiagonal(tid, AVBD_TERM_LIN, k);
+        SysAddLower(tid, AVBD_TERM_ANG, float3x3(k.y * sq.z + k.z * sq.y, k.z * xy, k.y * xz,
+                                                 k.z * xy, k.x * sq.z + k.z * sq.x, k.x * yz,
+                                                 k.y * xz, k.x * yz, k.x * sq.y + k.y * sq.x));
+        SysAddCrossOffDiagonal(tid, float3x3(0.0, sgn * sv.z * k.y, -sgn * sv.y * k.z,
+                                             -sgn * sv.z * k.x, 0.0, sgn * sv.x * k.z,
+                                             sgn * sv.y * k.x, -sgn * sv.x * k.y, 0.0));
 
         // Diagonal approximation for higher-order terms: the sum over k of F[k] * G(k, r), with G the geometric stiffness of a
         // ball-socket joint (diag(-r[k]) plus r added to column k), which is -dot(F, r) I + r F^T. Only the lengths of its columns are used.
@@ -221,10 +308,10 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
         float3 col0 = float3(r.x * F.x - d, r.y * F.x, r.z * F.x);
         float3 col1 = float3(r.x * F.y, r.y * F.y - d, r.z * F.y);
         float3 col2 = float3(r.x * F.z, r.y * F.z, r.z * F.z - d);
-        sys.lhsAng += AvbdDiagonal(float3(length(col0), length(col1), length(col2)));
+        SysAddDiagonal(tid, AVBD_TERM_ANG, float3(length(col0), length(col1), length(col2)));
 
-        sys.rhsLin += sgn * F;
-        sys.rhsAng += cross(F, sv);
+        SysAddVector(tid, AVBD_TERM_RHS, sgn * F);
+        SysAddVector(tid, AVBD_TERM_RHS + 3u, cross(F, sv));
     }
 
     // Angular constraint
@@ -243,12 +330,12 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
         float3 F = penaltyAng * C + AvbdLambdaAng(c);
 
         // J_ang = sgn * torqueArm * I
-        sys.lhsAng += AvbdDiagonal(penaltyAng * (torqueArm * torqueArm));
-        sys.rhsAng += (sgn * torqueArm) * F;
+        SysAddDiagonal(tid, AVBD_TERM_ANG, penaltyAng * (torqueArm * torqueArm));
+        SysAddVector(tid, AVBD_TERM_RHS + 3u, (sgn * torqueArm) * F);
     }
 }
 
-void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
+void StampSpring(ConstraintRecord c, uint tid, uint slot, float3 selfPos, float4 selfRot)
 {
     bool isA = c.ident.x == slot;
 
@@ -284,18 +371,18 @@ void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, 
         jAng = -cross(rWorldB, n);
     }
 
-    sys.lhsLin += AvbdOuter(jLin, jLin) * stiffness;
-    sys.lhsAng += AvbdOuter(jAng, jAng) * stiffness;
-    sys.lhsCross += AvbdOuter(jAng, jLin) * stiffness;
-    sys.rhsLin += jLin * f;
-    sys.rhsAng += jAng * f;
+    SysAddLower(tid, AVBD_TERM_LIN, AvbdOuter(jLin, jLin) * stiffness);
+    SysAddLower(tid, AVBD_TERM_ANG, AvbdOuter(jAng, jAng) * stiffness);
+    SysAddCross(tid, AvbdOuter(jAng, jLin) * stiffness);
+    SysAddVector(tid, AVBD_TERM_RHS, jLin * f);
+    SysAddVector(tid, AVBD_TERM_RHS + 3u, jAng * f);
 }
 
 // The contact points of manifold slot `manifold` (the math of Include/AvbdContactSolve.hlsl, written out for the one body that is solved). The bodies, their displacements from the start of the step
 // and the contact basis are the same for every point of the pair, so they are loaded and made once; both bodies' displacements enter the
 // constraint value: the body being solved is passed in, the other is read from the state array.
 // `pair` is the pair record of `manifold`, which the caller has requested a batch before (see the lane loop of the Primal kernel).
-void StampManifold(uint manifold, ContactPairRecord pair, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
+void StampManifold(uint manifold, ContactPairRecord pair, uint tid, uint slot, float3 selfPos, float4 selfRot)
 {
     // The first point is requested before the test that drops a manifold that is gone, and the pair is already here: the point's address
     // (manifold * AVBD_MAX_CONTACTS) does not depend on the pair record, so its load is in flight while the pair's fields are tested and the two body states
@@ -416,17 +503,21 @@ void StampManifold(uint manifold, ContactPairRecord pair, uint slot, float3 self
         float3 pa1 = penalty.y * a1;
         float3 pa2 = penalty.z * a2;
 
-        sys.lhsLin[0] += b0.x * pb0 + b1.x * pb1 + b2.x * pb2;
-        sys.lhsLin[1] += b0.y * pb0 + b1.y * pb1 + b2.y * pb2;
-        sys.lhsLin[2] += b0.z * pb0 + b1.z * pb1 + b2.z * pb2;
-        sys.lhsAng[0] += a0.x * pa0 + a1.x * pa1 + a2.x * pa2;
-        sys.lhsAng[1] += a0.y * pa0 + a1.y * pa1 + a2.y * pa2;
-        sys.lhsAng[2] += a0.z * pa0 + a1.z * pa1 + a2.z * pa2;
-        sys.lhsCross[0] += pa0.x * b0 + pa1.x * b1 + pa2.x * b2;
-        sys.lhsCross[1] += pa0.y * b0 + pa1.y * b1 + pa2.y * b2;
-        sys.lhsCross[2] += pa0.z * b0 + pa1.z * b1 + pa2.z * b2;
-        sys.rhsLin += sgn * (F.x * b0 + F.y * b1 + F.z * b2);
-        sys.rhsAng += sgn * (F.x * a0 + F.y * a1 + F.z * a2);
+        // Each group of terms is added where its inputs are at hand, so that the products of the group are not alive together with those of the next.
+        SysAddLowerRows(tid, AVBD_TERM_LIN, b0.x * pb0 + b1.x * pb1 + b2.x * pb2,
+                                            b0.y * pb0 + b1.y * pb1 + b2.y * pb2,
+                                            b0.z * pb0 + b1.z * pb1 + b2.z * pb2);
+        SysAddVector(tid, AVBD_TERM_RHS, sgn * (F.x * b0 + F.y * b1 + F.z * b2));
+        SysAddLowerRows(tid, AVBD_TERM_ANG, a0.x * pa0 + a1.x * pa1 + a2.x * pa2,
+                                            a0.y * pa0 + a1.y * pa1 + a2.y * pa2,
+                                            a0.z * pa0 + a1.z * pa1 + a2.z * pa2);
+        SysAddCrossRows(tid, pa0.x * b0 + pa1.x * b1 + pa2.x * b2,
+                             pa0.y * b0 + pa1.y * b1 + pa2.y * b2,
+                             pa0.z * b0 + pa1.z * b1 + pa2.z * b2);
+        SysAddVector(tid, AVBD_TERM_RHS + 3u, sgn * (F.x * a0 + F.y * a1 + F.z * a2));
+#if AVBD_PRIMAL_LOOP_FENCE
+        GroupMemoryBarrier(); // the terms stay in groupshared memory between the points (see AVBD_PRIMAL_LOOP_FENCE)
+#endif
 
         if (k + 1u < count)
             p = _ContactPoints[first + k + 1u];
@@ -438,79 +529,60 @@ void StampManifold(uint manifold, ContactPairRecord pair, uint slot, float3 self
 #endif
 }
 
-// The terms of a body's system that the lanes add up. The solver reads only the lower triangle of the 6x6 matrix, and the linear and the angular block are
-// symmetric, so of those only their lower triangles are kept: lhsLin (6), lhsAng (6), the full cross block (9, rows 3 to 5, columns 0 to 2), then rhsLin and
-// rhsAng (3 each). That is 27 terms, not 33, and the result is the same bit for bit (the upper triangles were never read).
-#define AVBD_PRIMAL_TERMS 27
-#define AVBD_TERM_LIN   0u
-#define AVBD_TERM_ANG   6u
-#define AVBD_TERM_CROSS 12u
-#define AVBD_TERM_RHS   21u
+// The partial systems are read out of groupshared memory once, when the lane has stamped its share: its 27 terms go to registers (for the shuffles of the wave reduction
+// or the stores of the groupshared one). A thread that has no body to solve has no terms, and its zeros are what it adds to the sum of its lanes.
+void LoadSystem(uint tid, bool active, out float p[AVBD_PRIMAL_TERMS])
+{
+    [unroll]
+    for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++)
+        p[t] = 0.0;
+    if (active)
+    {
+        [unroll]
+        for (uint t2 = 0; t2 < AVBD_PRIMAL_TERMS; t2++)
+            p[t2] = gsSys[t2 * AVBD_GROUP_SIZE + tid];
+    }
+}
 
-// The lanes of a body add their partial systems in two steps, so shared memory only has to hold half of them: the upper half of the lanes (lane >= H, with
+#if !defined(AVBD_PRIMAL_WAVE_REDUCE)
+// Without the wave reduction the lanes of a body add their partial systems in two steps (below), through two arrays, gsTerms and gsSums, of the same size
+// (27 x AVBD_GROUP_SIZE / 2 floats), which are the two halves of gsSys: the threads read their own words of it (LoadSystem), meet at a barrier, and from then on the
+// memory is theirs. The lanes of a body add their partial systems in two steps, so shared memory only has to hold half of them: the upper half of the lanes (lane >= H, with
 // H = lanes / 2, lanes being 2, 4 or 8 by the size of the color) writes its terms, the lower half adds them to its own, and then the lower half writes the result and every sum over its H lanes is
 // formed by one thread. A slot holds the terms of one lane of the lower half: slot b * H + l is lane l of body b of the group, and the terms of a slot are
 // term-major, term t of slot s at t * AVBD_PRIMAL_SLOTS + s, so the neighboring threads of a warp write neighboring words. A group of AVBD_GROUP_SIZE / lanes
 // bodies has (AVBD_GROUP_SIZE / lanes) * (lanes / 2) = AVBD_GROUP_SIZE / 2 slots whatever the number of lanes.
-#if !defined(AVBD_PRIMAL_WAVE_REDUCE)
-#define AVBD_PRIMAL_SLOTS (AVBD_GROUP_SIZE / 2u)
-groupshared float gsTerms[AVBD_PRIMAL_TERMS * AVBD_PRIMAL_SLOTS];
-#endif
+#define AVBD_GS_TERMS(i) gsSys[(i)]
+#define AVBD_GS_SUMS(i)  gsSys[AVBD_PRIMAL_TERMS * AVBD_PRIMAL_SLOTS + (i)]
 
-// Index of the element (r, c), c <= r, in a packed lower triangle.
-uint TriIndex(uint r, uint c)
-{
-    return r * (r + 1u) / 2u + c;
-}
-
-void PackSystem(PrimalSystem sys, out float p[AVBD_PRIMAL_TERMS])
-{
-    [unroll]
-    for (uint r = 0; r < 3; r++)
-    {
-        [unroll]
-        for (uint c = 0; c <= r; c++)
-        {
-            p[AVBD_TERM_LIN + TriIndex(r, c)] = sys.lhsLin[r][c];
-            p[AVBD_TERM_ANG + TriIndex(r, c)] = sys.lhsAng[r][c];
-        }
-        [unroll]
-        for (uint c2 = 0; c2 < 3; c2++)
-            p[AVBD_TERM_CROSS + r * 3 + c2] = sys.lhsCross[r][c2];
-    }
-    [unroll]
-    for (uint k = 0; k < 3; k++)
-    {
-        p[AVBD_TERM_RHS + k] = sys.rhsLin[k];
-        p[AVBD_TERM_RHS + 3 + k] = sys.rhsAng[k];
-    }
-}
-
-#if !defined(AVBD_PRIMAL_WAVE_REDUCE)
 void StoreTerms(uint slot, float p[AVBD_PRIMAL_TERMS])
 {
     [unroll]
     for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++)
-        gsTerms[t * AVBD_PRIMAL_SLOTS + slot] = p[t];
+        AVBD_GS_TERMS(t * AVBD_PRIMAL_SLOTS + slot) = p[t];
 }
 
 void AddTerms(uint slot, inout float p[AVBD_PRIMAL_TERMS])
 {
     [unroll]
     for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++)
-        p[t] += gsTerms[t * AVBD_PRIMAL_SLOTS + slot];
+        p[t] += AVBD_GS_TERMS(t * AVBD_PRIMAL_SLOTS + slot);
 }
 #endif
 
-// The summed system of every body of the group, term-major like gsTerms, but with the body as the fast index: term t of body b is at t * AVBD_PRIMAL_BODIES + b.
-// The lanes write the sums here and lane 0 of each body factorizes it where it is. The LDL^T used to run on a local array of 36 + 6 floats, which stayed in
-// registers for the whole solve; here the lane 0 threads of the group (one per body, so adjacent bodies) touch consecutive words, which is free of bank conflicts.
-// A group solves AVBD_GROUP_SIZE / lanes bodies, up to AVBD_GROUP_SIZE / 2 with the fewest lanes (2), so the array is sized for that and indexed with that stride.
-#define AVBD_PRIMAL_BODIES (AVBD_GROUP_SIZE / 2u)
-groupshared float gsSums[AVBD_PRIMAL_TERMS * AVBD_PRIMAL_BODIES];
+// The summed system of the body that a thread solves (lane 0 of each body factorizes it where it is; the LDL^T used to run on a local array of 36 + 6 floats, which stayed in
+// registers for the whole solve). With the wave reduction the sum goes into the words of lane 0 itself in gsSys (term t at t * AVBD_GROUP_SIZE + tid, `col` = tid): the
+// lane has read its partial system into registers and is the only thread that touches those words, so there is no hazard and no barrier, and the lane 0 threads of a warp
+// (a multiple of the number of lanes apart, 2 or more) are on different banks. Without it the sums are the second half of gsSys as gsSums, term-major with the body as the fast index: term t of
+// body b at t * AVBD_PRIMAL_BODIES + b (`col` = b), so the lane 0 threads of the group (one per body, so adjacent bodies) touch consecutive words.
+#if defined(AVBD_PRIMAL_WAVE_REDUCE)
+#define AVBD_SOLVE_WORD(term) gsSys[(term) * AVBD_GROUP_SIZE + col]
+#else
+#define AVBD_SOLVE_WORD(term) AVBD_GS_SUMS((term) * AVBD_PRIMAL_BODIES + col)
+#endif
 
 // The term of the lower-triangle element (i, j), i >= j, of the symmetric 6x6 matrix: the linear block (rows and columns 0 to 2), the cross block (rows 3 to 5,
-// columns 0 to 2) or the angular block (rows and columns 3 to 5), in the order PackSystem wrote them.
+// columns 0 to 2) or the angular block (rows and columns 3 to 5), in the order of the terms above.
 uint SolveTerm(uint i, uint j)
 {
     if (i < 3u)
@@ -520,14 +592,14 @@ uint SolveTerm(uint i, uint j)
     return AVBD_TERM_ANG + TriIndex(i - 3u, j - 3u);
 }
 
-// Element (i, j) of the matrix of body `body` of the group and element i of its right-hand side.
-#define AVBD_SOLVE_A(i, j) gsSums[SolveTerm(i, j) * AVBD_PRIMAL_BODIES + body]
-#define AVBD_SOLVE_Y(i)    gsSums[(AVBD_TERM_RHS + (i)) * AVBD_PRIMAL_BODIES + body]
+// Element (i, j) of the matrix of the body being solved (column `col`, see above) and element i of its right-hand side.
+#define AVBD_SOLVE_A(i, j) AVBD_SOLVE_WORD(SolveTerm(i, j))
+#define AVBD_SOLVE_Y(i)    AVBD_SOLVE_WORD(AVBD_TERM_RHS + (i))
 
-// Solves A x = -rhs for the summed system of body `body` of the group with an LDL^T factorization, no pivoting, in groupshared memory: the lower triangle
+// Solves A x = -rhs for the summed system of the body of column `col` with an LDL^T factorization, no pivoting, in groupshared memory: the lower triangle
 // of the matrix is overwritten by the factorization and the right-hand side by x (AVBD_SOLVE_Y). Mirrors Mat6.TrySolveLDLT in the reference. Returns false if
 // a pivot is not above 1e-20 or is NaN (x is then meaningless). Only lane 0 of a body runs it, so no barrier is needed.
-bool SolveLdlt6(uint body)
+bool SolveLdlt6(uint col)
 {
     float v[6];
     bool ok = true; // no early return inside the unrolled loops: a failed pivot is replaced by 1 and reported at the end
@@ -654,23 +726,21 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         rotation = ownPose.rotation;
     }
 
-    PrimalSystem sys;
-    sys.lhsLin = float3x3(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    sys.lhsAng = sys.lhsLin;
-    sys.lhsCross = sys.lhsLin;
-    sys.rhsLin = float3(0.0, 0.0, 0.0);
-    sys.rhsAng = float3(0.0, 0.0, 0.0);
-
+    // The partial system of this lane is in groupshared memory (gsSys, the words of this thread): zero, and lane 0 starts it with the inertia term.
     if (active)
     {
+        [unroll]
+        for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++)
+            gsSys[t * AVBD_GROUP_SIZE + tid] = 0.0;
+
         // Inertia term: once, by lane 0.
         if (lane == 0u)
         {
             float dtSq = AVBD_DT * AVBD_DT;
-            sys.lhsLin = AvbdDiagonal(float3(mass / dtSq, mass / dtSq, mass / dtSq));
-            sys.lhsAng = AvbdDiagonal(float3(momentMass.x / dtSq, momentMass.y / dtSq, momentMass.z / dtSq));
-            sys.rhsLin = (mass / dtSq) * (position - inertial.position.xyz);
-            sys.rhsAng = (momentMass.xyz / dtSq) * AvbdQuatDifference(rotation, inertial.rotation);
+            SysAddDiagonal(tid, AVBD_TERM_LIN, float3(mass / dtSq, mass / dtSq, mass / dtSq));
+            SysAddDiagonal(tid, AVBD_TERM_ANG, float3(momentMass.x / dtSq, momentMass.y / dtSq, momentMass.z / dtSq));
+            SysAddVector(tid, AVBD_TERM_RHS, (mass / dtSq) * (position - inertial.position.xyz));
+            SysAddVector(tid, AVBD_TERM_RHS + 3u, (momentMass.xyz / dtSq) * AvbdQuatDifference(rotation, inertial.rotation));
         }
 
         // This lane's share of the constraints of the body, AVBD_PRIMAL_BATCH entries at a time: the entries, then the records of the joints and springs
@@ -740,7 +810,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                         ContactPairRecord pair = curPair; // the first entry of the batch has it already; the others of a larger batch read it now
                         if (b2 != 0u)
                             pair = _ContactPairs[manifold];
-                        StampManifold(manifold, pair, slot, position, rotation, sys);
+                        StampManifold(manifold, pair, tid, slot, position, rotation);
                     }
                     else
                     {
@@ -748,9 +818,9 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                         uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
                         uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
                         if (kind == AVBD_CONSTRAINT_KIND_JOINT)
-                            StampJoint(c, flags, entry, slot, position, rotation, sys);
+                            StampJoint(c, flags, entry, tid, slot, position, rotation);
                         else if (kind == AVBD_CONSTRAINT_KIND_SPRING)
-                            StampSpring(c, slot, position, rotation, sys);
+                            StampSpring(c, tid, slot, position, rotation);
                     }
                 }
             }
@@ -768,7 +838,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     // terms: the lanes are in one wave, which runs them in lockstep, and every thread reaches the shuffles (nothing returns before them). A lane of a body that
     // has no entry adds zeros. Lane 0 then writes the sums where it solves them; it reads only what it wrote, so there is no barrier after that either.
     float terms[AVBD_PRIMAL_TERMS];
-    PackSystem(sys, terms);
+    LoadSystem(tid, active, terms);
 
     uint laneInWave = WaveGetLaneIndex();
     for (uint offset = halfLanes; offset > 0u; offset >>= 1u) // a runtime bound: 2, 4 or 8 lanes
@@ -781,16 +851,22 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     if (!active || lane != 0u)
         return;
 
+    // The sum goes into lane 0's own words of gsSys, which it has just read, and is solved there (col = tid, see AVBD_SOLVE_WORD).
+    const uint col = tid;
     [unroll]
     for (uint w = 0; w < AVBD_PRIMAL_TERMS; w++)
-        gsSums[w * AVBD_PRIMAL_BODIES + body] = terms[w];
+        AVBD_SOLVE_WORD(w) = terms[w];
 #else
-    // Add up the partial systems of the body's lanes in two steps (see the comment of gsTerms), then into the body's column of gsSums. The order of the
+    // Add up the partial systems of the body's lanes in two steps (see AVBD_GS_TERMS), then into the body's column of gsSums (the second half of gsSys). The order of the
     // additions is fixed, so the sum does not depend on timing: lane l of the lower half adds lane l + H to its own terms, and the sum is made in lane order.
     uint slotOfLane = body * halfLanes + (lane & (halfLanes - 1u));
 
     float terms[AVBD_PRIMAL_TERMS];
-    PackSystem(sys, terms);
+    LoadSystem(tid, active, terms);
+
+    // Every thread has read its own words of gsSys: from here on the memory is the two arrays of the reduction (see AVBD_GS_TERMS), which are written by other threads.
+    GroupMemoryBarrierWithGroupSync();
+
     if (active && lane >= halfLanes)
         StoreTerms(slotOfLane, terms);
 
@@ -813,8 +889,8 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         {
             float sum = 0.0;
             for (uint l = 0; l < halfLanes; l++) // a runtime bound (1, 2 or 4)
-                sum += gsTerms[t * AVBD_PRIMAL_SLOTS + firstSlot + l];
-            gsSums[t * AVBD_PRIMAL_BODIES + body] = sum;
+                sum += AVBD_GS_TERMS(t * AVBD_PRIMAL_SLOTS + firstSlot + l);
+            AVBD_GS_SUMS(t * AVBD_PRIMAL_BODIES + body) = sum;
         }
     }
 
@@ -822,9 +898,11 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
 
     if (!active || lane != 0u)
         return;
+
+    const uint col = body;
 #endif
 
-    if (SolveLdlt6(body))
+    if (SolveLdlt6(col))
     {
         // Only the pose changes: write those two words, not the start-of-step pose that follows them in the 64 B record, and the compact copy of the pose.
         float4 newPosition = float4(position + float3(AVBD_SOLVE_Y(0), AVBD_SOLVE_Y(1), AVBD_SOLVE_Y(2)), 0.0);
