@@ -60,7 +60,8 @@ namespace McKrill.Avbd
         const string PlasticKeyword = "AVBD_PLASTIC_JOINTS";
         // Keyword of the variant of the primal shader that runs the dual update of the joints itself (see FuseDualUpdate).
         const string FusedDualKeyword = "AVBD_FUSED_DUAL";
-        static readonly int PlasticId = Shader.PropertyToID("_Plastic");
+        static readonly int PlasticHotId = Shader.PropertyToID("_PlasticHot");
+        static readonly int PlasticColdId = Shader.PropertyToID("_PlasticCold");
         static readonly int RecordsId = Shader.PropertyToID("_Constraints");
         static readonly int FractureId = Shader.PropertyToID("_Fracture");
         static readonly int ListId = Shader.PropertyToID("_ConstraintList");
@@ -539,7 +540,7 @@ namespace McKrill.Avbd
             bodies.BindTo(shader, primalKernel);
             shader.SetBuffer(primalKernel, RecordsId, constraints.Records);
             if (fusedDual)
-                shader.SetBuffer(primalKernel, FractureId, constraints.Fractures); // only the variant that runs the dual update reads it
+                shader.SetBuffer(primalKernel, FractureId, constraints.Fractures); // only the variant that runs the dual update reads it (with the joint's record)
             BindPlastic(shader, primalKernel);
             shader.SetBuffer(primalKernel, ContactPairsId, constraints.ContactPairsBuffer);
             shader.SetBuffer(primalKernel, ContactPointsId, constraints.ContactPointsBuffer);
@@ -700,7 +701,8 @@ namespace McKrill.Avbd
             if (constraints.HasPlasticJoints)
             {
                 shader.EnableKeyword(PlasticKeyword);
-                shader.SetBuffer(kernel, PlasticId, constraints.PlasticBuffer);
+                shader.SetBuffer(kernel, PlasticHotId, constraints.PlasticHotBuffer);
+                shader.SetBuffer(kernel, PlasticColdId, constraints.PlasticColdBuffer); // only the kernels that run the dual update declare it
             }
             else
             {

@@ -316,25 +316,55 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
-        public void PlasticRecord_HasTheDocumentedSize_AndMatchesTheHlslStruct()
+        public void PlasticRecord_HasTheDocumentedSize_AndItsGpuHalvesMatchTheHlslStructs()
         {
+            // The CPU form is 64 B; the GPU holds it as two 32 B arrays (one sector per record, rule P3): the hot half by joint index, the cold half by plastic slot.
             Assert.AreEqual(PlasticRecordStrides.Plastic, UnsafeUtility.SizeOf<PlasticRecord>());
             Assert.AreEqual(64, PlasticRecordStrides.Plastic);
-            Assert.AreEqual(0, PlasticRecordStrides.Plastic % 32, "plastic records are gathered by slot, so the stride must be a multiple of 32 (rule P3)");
+            Assert.AreEqual(PlasticRecordStrides.Hot, UnsafeUtility.SizeOf<PlasticHotRecord>());
+            Assert.AreEqual(PlasticRecordStrides.Cold, UnsafeUtility.SizeOf<PlasticColdRecord>());
+            Assert.AreEqual(32, PlasticRecordStrides.Hot);
+            Assert.AreEqual(32, PlasticRecordStrides.Cold);
+            Assert.AreEqual(PlasticRecordStrides.Plastic, PlasticRecordStrides.Hot + PlasticRecordStrides.Cold);
 
-            AssertStructMatches(ReadInclude("AvbdPlasticRecords.hlsl"), "PlasticRecord", typeof(PlasticRecord));
+            string hlsl = ReadInclude("AvbdPlasticRecords.hlsl");
+            AssertStructMatches(hlsl, "PlasticHotRecord", typeof(PlasticHotRecord));
+            AssertStructMatches(hlsl, "PlasticColdRecord", typeof(PlasticColdRecord));
         }
 
         [Test]
-        public void PlasticRecord_PutsTheWordsReadEveryIterationInTheFirstSector()
+        public void PlasticRecord_SplitsIntoTheWordsReadEveryIterationAndTheWordsReadWhenAJointYields()
         {
-            // The primal and dual stages read rest and limits of a plastic joint in every iteration, restStart and reserved only when it yields or breaks:
-            // the first two words are the first 32 B, so a read of the hot half touches one sector (a record starts at a multiple of 64 B).
+            // The primal and dual stages read rest and limits of a joint in every iteration (the hot half, requested with the joint's record, at the joint's index),
+            // restStart and reserved only when a joint yields or breaks (the cold half, at the plastic slot). The CPU form keeps them in that order.
             int Offset(string name) => UnsafeUtility.GetFieldOffset(typeof(PlasticRecord).GetField(name));
             Assert.AreEqual(0, Offset("rest"));
             Assert.AreEqual(16, Offset("limits"));
             Assert.AreEqual(32, Offset("restStart"));
             Assert.AreEqual(48, Offset("reserved"));
+            Assert.AreEqual(0, UnsafeUtility.GetFieldOffset(typeof(PlasticHotRecord).GetField("rest")));
+            Assert.AreEqual(16, UnsafeUtility.GetFieldOffset(typeof(PlasticHotRecord).GetField("limits")));
+            Assert.AreEqual(0, UnsafeUtility.GetFieldOffset(typeof(PlasticColdRecord).GetField("restStart")));
+            Assert.AreEqual(16, UnsafeUtility.GetFieldOffset(typeof(PlasticColdRecord).GetField("reserved")));
+        }
+
+        [Test]
+        public void PlasticRecordCodec_SplitsAndJoinsWithoutLosingAWord()
+        {
+            var p = new PlasticRecord
+            {
+                rest = new float4(0.1f, 0.2f, 0.3f, 0.9f),
+                limits = new float4(50f, 0.5f, 7f, 0.25f),
+                restStart = new float4(0.4f, 0.5f, 0.6f, 0.7f),
+                reserved = new float4(1f, 2f, 3f, 0f),
+            };
+            PlasticRecord q = PlasticRecordCodec.Join(PlasticRecordCodec.Hot(p), PlasticRecordCodec.Cold(p));
+            Assert.AreEqual(p.rest, q.rest);
+            Assert.AreEqual(p.limits, q.limits);
+            Assert.AreEqual(p.restStart, q.restStart);
+            Assert.AreEqual(p.reserved, q.reserved);
+            Assert.AreEqual(new float4(0f, 0f, 0f, 1f), PlasticRecordCodec.NotPlastic.rest, "a joint that is not plastic has the identity as rest");
+            Assert.AreEqual(float4.zero, PlasticRecordCodec.NotPlastic.limits);
         }
 
         [Test]

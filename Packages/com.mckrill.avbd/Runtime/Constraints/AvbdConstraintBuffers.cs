@@ -82,8 +82,12 @@ namespace McKrill.Avbd
         GraphicsBuffer poolControlBuffer;  // AVBD_NP_*
         GraphicsBuffer npArgsBuffer;       // indirect dispatch arguments of stage N and of the contacts' dual update, AVBD_NP_ARGS_*
         GraphicsBuffer dirtyBuffer;        // bit per body slot: spawned or removed since the last narrow phase
-        GraphicsBuffer plasticBuffer;      // PlasticRecord per plastic joint; null without a plastic capacity
-        readonly PlasticRecord[] plasticRecords;
+        GraphicsBuffer plasticHotBuffer;   // PlasticHotRecord (rest, limits) of every joint, at the joint's index; null without a plastic capacity
+        GraphicsBuffer plasticColdBuffer;  // PlasticColdRecord (restStart, reserved) per plastic joint, by plastic slot (ident.w); null without a plastic capacity
+        readonly PlasticRecord[] plasticRecords;     // the plastic joints' state in the CPU form, by plastic slot (the oracles' form)
+        readonly PlasticHotRecord[] plasticHot;      // the hot halves as uploaded, by joint index (the non-plastic joints hold NotPlastic); null without a plastic capacity
+        readonly PlasticColdRecord[] plasticCold;    // the cold halves as uploaded, by plastic slot
+        readonly int[] plasticJoints;                // the index of the joint that holds each plastic slot
         readonly int plasticSlots;
         int plasticCount;                  // plastic records in the CPU array
         int plasticUploaded;               // plastic records already on the GPU
@@ -127,6 +131,12 @@ namespace McKrill.Avbd
 
             plasticSlots = plasticCapacity;
             plasticRecords = new PlasticRecord[plasticCapacity];
+            plasticJoints = new int[plasticCapacity];
+            if (plasticCapacity > 0)
+            {
+                plasticHot = new PlasticHotRecord[capacity];
+                plasticCold = new PlasticColdRecord[plasticCapacity];
+            }
             contactSlots = contactCapacity;
             int tableEntries = 64;
             while (tableEntries < contactSlots * 2)
@@ -163,7 +173,10 @@ namespace McKrill.Avbd
                 colorBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodies.Capacity, sizeof(uint));
                 statusBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, StatusWords, sizeof(uint));
                 if (plasticSlots > 0)
-                    plasticBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, plasticSlots, PlasticRecordStrides.Plastic);
+                {
+                    plasticHotBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, PlasticRecordStrides.Hot);
+                    plasticColdBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, plasticSlots, PlasticRecordStrides.Cold);
+                }
             }
             catch
             {
@@ -174,11 +187,17 @@ namespace McKrill.Avbd
             // Rule P9: nothing is assumed to be zeroed. The contact points are the exception: a point is read only if its pair's count says it
             // exists, and the pair records (all free) are initialized here.
             UploadRecords(0, capacity);
-            if (plasticBuffer != null)
+            if (plasticHotBuffer != null)
             {
                 for (int i = 0; i < plasticRecords.Length; i++)
+                {
                     plasticRecords[i].rest = plasticRecords[i].restStart = new float4(0f, 0f, 0f, 1f);
-                plasticBuffer.SetData(plasticRecords);
+                    plasticCold[i] = PlasticRecordCodec.Cold(plasticRecords[i]);
+                }
+                for (int i = 0; i < plasticHot.Length; i++)
+                    plasticHot[i] = PlasticRecordCodec.NotPlastic;
+                plasticHotBuffer.SetData(plasticHot);
+                plasticColdBuffer.SetData(plasticCold);
             }
             listBuffer.SetData(new uint[(capacity + contactSlots) * 2]);
             contactPairBuffer.SetData(freePairs);
@@ -237,18 +256,28 @@ namespace McKrill.Avbd
         /// <summary>Plastic joints added, counting those that are not built yet.</summary>
         public int PlasticCount => plasticReserved;
 
-        /// <summary>The plastic array: a <see cref="PlasticRecord"/> per plastic joint. Null if <see cref="HasPlasticJoints"/> is false.</summary>
-        internal GraphicsBuffer PlasticBuffer => plasticBuffer;
+        /// <summary>
+        /// The hot halves of the plastic records, <see cref="PlasticHotRecord"/>: an element for every joint, at the joint's index (a joint that is not plastic holds the
+        /// identity and zero limits). Null if <see cref="HasPlasticJoints"/> is false.
+        /// </summary>
+        internal GraphicsBuffer PlasticHotBuffer => plasticHotBuffer;
 
-        /// <summary>The plastic records as the GPU holds them, in the order the plastic joints were added. Waits for the GPU.</summary>
+        /// <summary>The cold halves of the plastic records, <see cref="PlasticColdRecord"/>: an element per plastic joint, at its plastic slot (ident.w). Null if <see cref="HasPlasticJoints"/> is false.</summary>
+        internal GraphicsBuffer PlasticColdBuffer => plasticColdBuffer;
+
+        /// <summary>The plastic records as the GPU holds them (the two halves joined), in the order the plastic joints were added. Waits for the GPU.</summary>
         internal PlasticRecord[] ReadPlastic()
         {
             ThrowIfDisposed();
-            var all = new PlasticRecord[plasticSlots];
-            if (plasticBuffer != null)
-                plasticBuffer.GetData(all);
             var used = new PlasticRecord[plasticCount];
-            Array.Copy(all, used, plasticCount);
+            if (plasticHotBuffer == null || plasticCount == 0)
+                return used;
+            var hot = new PlasticHotRecord[plasticHot.Length];
+            var cold = new PlasticColdRecord[plasticSlots];
+            plasticHotBuffer.GetData(hot);
+            plasticColdBuffer.GetData(cold);
+            for (int s = 0; s < plasticCount; s++)
+                used[s] = PlasticRecordCodec.Join(hot[plasticJoints[s]], cold[s]);
             return used;
         }
 
@@ -691,10 +720,20 @@ namespace McKrill.Avbd
             int index = AddRecord(record);
             if (index >= 0)
             {
-                plasticRecords[plasticCount++] = plastic;
+                RegisterPlastic(index, plastic);
                 plasticReserved = plasticCount;
             }
             return index;
+        }
+
+        // Takes the plastic state of the joint at `joint` into the next plastic slot: the CPU form, and its two halves for the upload (the hot one at the joint's index).
+        void RegisterPlastic(int joint, in PlasticRecord plastic)
+        {
+            plasticRecords[plasticCount] = plastic;
+            plasticHot[joint] = PlasticRecordCodec.Hot(plastic);
+            plasticCold[plasticCount] = PlasticRecordCodec.Cold(plastic);
+            plasticJoints[plasticCount] = joint;
+            plasticCount++;
         }
 
         int Enqueue(in Spec spec)
@@ -742,9 +781,8 @@ namespace McKrill.Avbd
                             s.fractureOrRest >= 0f ? s.fractureOrRest : CurrentDistance(state, s));
                     if (s.kind == ConstraintKind.Joint && (!float.IsPositiveInfinity(s.yield) || !float.IsPositiveInfinity(s.yieldLinear)))
                     {
-                        plasticRecords[plasticCount] = ConstraintRecordFactory.MakePlastic(
-                            ref records[recordCount], (uint)plasticCount, s.yield, s.bendLimit, s.yieldLinear, s.stretchLimit);
-                        plasticCount++;
+                        RegisterPlastic(recordCount, ConstraintRecordFactory.MakePlastic(
+                            ref records[recordCount], (uint)plasticCount, s.yield, s.bendLimit, s.yieldLinear, s.stretchLimit));
                     }
                     recordCount++;
                 }
@@ -756,9 +794,14 @@ namespace McKrill.Avbd
                 UploadRecords(uploadedCount, recordCount - uploadedCount);
                 uploadedCount = recordCount;
             }
-            if (plasticBuffer != null && plasticCount > plasticUploaded)
+            if (plasticHotBuffer != null && plasticCount > plasticUploaded)
             {
-                plasticBuffer.SetData(plasticRecords, plasticUploaded, plasticUploaded, plasticCount - plasticUploaded);
+                // The hot halves go to the joints' own indices: the range from the first new plastic joint to the last one. Every joint in it is new (the joints are
+                // appended, and what the GPU may have changed, the rest rotation of a joint it already had, is below it), and those that are not plastic hold NotPlastic.
+                int firstJoint = plasticJoints[plasticUploaded];
+                int lastJoint = plasticJoints[plasticCount - 1];
+                plasticHotBuffer.SetData(plasticHot, firstJoint, firstJoint, lastJoint - firstJoint + 1);
+                plasticColdBuffer.SetData(plasticCold, plasticUploaded, plasticUploaded, plasticCount - plasticUploaded);
                 plasticUploaded = plasticCount;
             }
 
@@ -1010,7 +1053,8 @@ namespace McKrill.Avbd
             Release(ref poolControlBuffer);
             Release(ref npArgsBuffer);
             Release(ref dirtyBuffer);
-            Release(ref plasticBuffer);
+            Release(ref plasticHotBuffer);
+            Release(ref plasticColdBuffer);
             coloring?.Dispose();
             lists?.Dispose();
         }
