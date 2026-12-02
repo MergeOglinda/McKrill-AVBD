@@ -8,18 +8,10 @@
 //
 // The including shader declares, before including this file:
 //   RWStructuredBuffer<ConstraintRecord> _Constraints;
-//   RWStructuredBuffer<PlasticRecord>    _Plastic;     (only with AVBD_PLASTIC_JOINTS)
+//   RWStructuredBuffer<PlasticHotRecord> _PlasticHot;  (only with AVBD_PLASTIC_JOINTS) rest rotation and limits, by the joint's index
+//   StructuredBuffer<PlasticColdRecord>  _PlasticCold; (only with AVBD_PLASTIC_JOINTS) restStart and the anchor origin, by ident.w
 //   StructuredBuffer<FractureRecord>     _Fracture;
 // and includes AvbdConstraintRecords.hlsl, AvbdPlasticRecords.hlsl, AvbdSolverParams.hlsl and AvbdMath.hlsl.
-
-// What the dual update reads of the plastic record: the limits (every plastic joint) and the rest rotation (an angular one). The caller requests them with
-// AvbdJointPlasticRead as soon as it has the record, together with the poses of the two bodies, and hands them to AvbdJointDual: read inside the update, after
-// the poses have been used, they cost one more round trip to memory, because a use of the poses has to wait for them before the next read can be issued.
-struct JointPlasticRead
-{
-    float4 limits; // x = angular yield, y = bend limit, z = linear yield, w = stretch limit
-    float4 rest;   // rest rotation of the angular row (the identity unless the joint is plastic)
-};
 
 // What a dual update did to the record, for AvbdJointDualStore.
 struct JointDualResult
@@ -29,32 +21,32 @@ struct JointDualResult
     bool yieldedLin;   // the linear row yielded: the anchor on A and C0 of the linear row changed
 };
 
-// The fracture thresholds of joint `index`: x = linear, y = angular. Zero for a joint that is not fracturable, which reads nothing. The caller requests
-// them with the poses and hands them to AvbdJointDual, like the plastic data.
-float2 AvbdJointFractureRead(uint index, uint flags)
+// The loads of what a dual update needs besides the record and the poses. Both depend on the joint's index only, never on the record, so a caller issues
+// them in the same breath as the record read, and they arrive while the poses (which do wait for the record, for the body indices) are read. Before, each
+// was found through the record (the flags, and ident.w for the plastic data), which made them reads that started after the record had arrived and that
+// the update then waited for. The price is that they are read for a joint that does not use them (a joint that is neither fracturable nor plastic reads
+// 8 B of the fracture array, and in a solver with a plastic array 32 B of the hot record, which the flags then ignore).
+
+// The fracture thresholds of joint `index`: x = linear, y = angular. Only a joint with a FRACTURABLE flag uses them (the zero or infinity a joint without
+// one holds is never looked at).
+float2 AvbdJointFractureLoad(uint index)
 {
-    float2 threshold = float2(0.0, 0.0);
-    if (flags & (AVBD_CONSTRAINT_FLAG_FRACTURABLE | AVBD_CONSTRAINT_FLAG_FRACTURABLE_LIN))
-    {
-        FractureRecord r = _Fracture[index >> 2u];
-        float4 pair = (index & 2u) ? r.b : r.a;
-        threshold = (index & 1u) ? pair.zw : pair.xy;
-    }
-    return threshold;
+    FractureRecord r = _Fracture[index >> 2u];
+    float4 pair = (index & 2u) ? r.b : r.a;
+    return (index & 1u) ? pair.zw : pair.xy;
 }
 
-JointPlasticRead AvbdJointPlasticRead(ConstraintRecord c, uint flags)
+// The hot plastic record of joint `index` (see AvbdPlasticRecords.hlsl): the limits for the dual update, and the rest rotation for it and for the stamp.
+// Only a joint with a PLASTIC flag uses them. Without AVBD_PLASTIC_JOINTS there is no plastic array and nothing is read.
+JointPlasticRead AvbdJointPlasticLoad(uint index)
 {
     JointPlasticRead r;
     r.limits = float4(0.0, 0.0, 0.0, 0.0);
     r.rest = float4(0.0, 0.0, 0.0, 1.0);
 #if defined(AVBD_PLASTIC_JOINTS)
-    if (flags & (AVBD_CONSTRAINT_FLAG_PLASTIC | AVBD_CONSTRAINT_FLAG_PLASTIC_LIN))
-    {
-        r.limits = _Plastic[c.ident.w].limits;
-        if (flags & AVBD_CONSTRAINT_FLAG_PLASTIC)
-            r.rest = _Plastic[c.ident.w].rest;
-    }
+    PlasticHotRecord h = _PlasticHot[index];
+    r.limits = h.limits;
+    r.rest = h.rest;
 #endif
     return r;
 }
@@ -78,9 +70,8 @@ JointDualResult AvbdJointDual(inout ConstraintRecord c, uint flags, float3 posA,
 
     rest = float4(0.0, 0.0, 0.0, 1.0);
 #if defined(AVBD_PLASTIC_JOINTS)
-    // Of the 64 B plastic record only the limits (every plastic joint) and the rest rotation (an angular one) are read, by the caller (JointPlasticRead):
-    // restStart and the anchor origin (reserved) are read in the branches that need them, which a joint takes only in the step it breaks or yields, so
-    // most calls read half the record.
+    // The limits and the rest rotation are the caller's (AvbdJointPlasticLoad, requested with the record). restStart and the anchor origin (reserved) are
+    // read from the cold record in the branches that need them, which a joint takes only in the step it breaks or yields.
     float4 limits = plasticRead.limits; // x = angular yield, y = bend limit, z = linear yield, w = stretch limit
     bool isPlastic = (flags & AVBD_CONSTRAINT_FLAG_PLASTIC) != 0u;
     if (isPlastic)
@@ -171,7 +162,7 @@ JointDualResult AvbdJointDual(inout ConstraintRecord c, uint flags, float3 posA,
     {
         rest = AvbdJointRestFromPose(rotA, rotB);
         if (flags & AVBD_CONSTRAINT_FLAG_BEND_BREAK)
-            bentOff = AvbdJointBend(_Plastic[c.ident.w].restStart, rest) > limits.y;
+            bentOff = AvbdJointBend(_PlasticCold[c.ident.w].restStart, rest) > limits.y;
     }
     if (yieldedLin)
     {
@@ -180,7 +171,7 @@ JointDualResult AvbdJointDual(inout ConstraintRecord c, uint flags, float3 posA,
         float3 moved = hasA ? AvbdQuatRotate(AvbdQuatConjugate(rotA), anchorB - posA) : anchorB;
         c.anchorA = float4(moved, c.anchorA.w);
         if (flags & AVBD_CONSTRAINT_FLAG_STRETCH_BREAK)
-            stretchedOff = length(moved - _Plastic[c.ident.w].reserved.xyz) > limits.w;
+            stretchedOff = length(moved - _PlasticCold[c.ident.w].reserved.xyz) > limits.w;
         c.c0Lin = float4(0.0, 0.0, 0.0, c.c0Lin.w); // the stabilization reference of this step must not pull the stretch back (the torque arm stays)
     }
 #endif
@@ -235,7 +226,7 @@ void AvbdJointDualStore(uint index, ConstraintRecord c, JointDualResult result, 
     if (result.yielded)
     {
         _Constraints[index].c0Ang = c.c0Ang;
-        _Plastic[c.ident.w].rest = rest;
+        _PlasticHot[index].rest = rest;
     }
     if (result.yieldedLin)
     {

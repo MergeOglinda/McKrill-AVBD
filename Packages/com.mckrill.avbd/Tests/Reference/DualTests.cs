@@ -811,6 +811,19 @@ namespace McKrill.Avbd.Tests
                 Assert.AreEqual(0.5f, plastic[1].limits.y);
                 Assert.AreEqual(new float4(0f, 0f, 0f, 1f), plastic[1].rest);
                 Assert.AreEqual(new float4(0f, 0f, 0f, 1f), plastic[1].restStart);
+
+                // The hot half is at the joint's own index (the kernels request it with the record), the cold half at the plastic slot: the rigid joint at index 0 has
+                // an element too, which holds the identity and no limits.
+                var hot = new PlasticHotRecord[8];
+                constraints.PlasticHotBuffer.GetData(hot);
+                Assert.AreEqual(0f, hot[rigid].limits.x, "a joint that is not plastic has no limits");
+                Assert.AreEqual(new float4(0f, 0f, 0f, 1f), hot[rigid].rest);
+                Assert.AreEqual(10f, hot[first].limits.x);
+                Assert.AreEqual(20f, hot[second].limits.x);
+                Assert.AreEqual(0.5f, hot[second].limits.y);
+                var cold = new PlasticColdRecord[2];
+                constraints.PlasticColdBuffer.GetData(cold);
+                Assert.AreEqual(new float4(0f, 0f, 0f, 1f), cold[1].restStart);
             }
         }
 
