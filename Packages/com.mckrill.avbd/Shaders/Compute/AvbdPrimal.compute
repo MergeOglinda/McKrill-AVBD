@@ -203,8 +203,39 @@ void LoadPose(uint id, uint self, float3 selfPos, float4 selfRot, out float3 pos
     }
 }
 
-// `entry` is the index of the record in _Constraints. With AVBD_FUSED_DUAL the joint is first brought up to date, if this body is the first to see it in the sweep.
-void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint tid, uint slot, float3 selfPos, float4 selfRot)
+#if defined(AVBD_FUSED_DUAL)
+// The dual update of the sweep before, for a joint that this body is the first to see in the sweep (the other body of it only stamps). It is a phase of its own,
+// run for the entries of a batch before any of them is stamped (see the kernel), so that the stamp does not carry the registers of the update (the
+// 122-register peak of the primal kernel was the update inside the stamp, on top of the lookahead and the pose state): the update needs only the record, the
+// two poses and the plastic and fracture words, and the stamp that follows only the updated record. The poses are the ones the stamp reads: neither body of the
+// joint has moved in this sweep (see the keyword above), and a joint that is broken has no update. The record is stored with the mark in the word that no
+// other stage uses, and `c` returns updated (flags, penalties, multipliers, anchor and C0 after a yield, the mark), which the stamp reads. `entry` is the
+// index of the record in _Constraints.
+void DualJoint(inout ConstraintRecord c, uint entry, uint slot, float3 selfPos, float4 selfRot)
+{
+    uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
+    if (_DualSweep == 0u || (flags & AVBD_CONSTRAINT_FLAG_BROKEN) || asuint(c.c0Ang.w) == _DualSweep)
+        return;
+
+    float3 posA, posB;
+    float4 rotA, rotB;
+    LoadPose(c.ident.x, slot, selfPos, selfRot, posA, rotA);
+    LoadPose(c.ident.y, slot, selfPos, selfRot, posB, rotB);
+
+    // The plastic data and the fracture thresholds are requested with the poses, before anything uses them (see AvbdJointPlasticRead).
+    JointPlasticRead plasticRead = AvbdJointPlasticRead(c, flags);
+    float2 fracture = AvbdJointFractureRead(entry, flags);
+
+    float4 rest;
+    JointDualResult result = AvbdJointDual(c, flags, posA, rotA, posB, rotB, plasticRead, fracture, rest);
+    AvbdJointDualStore(entry, c, result, rest); // may store c0Ang (a yield in the angle), whose w is the old mark: the mark is set after it
+    c.c0Ang.w = asfloat(_DualSweep);
+    _Constraints[entry].c0Ang.w = c.c0Ang.w;
+}
+#endif
+
+// `c` is the joint as the dual update left it (with AVBD_FUSED_DUAL, see DualJoint), and `flags` its flags.
+void StampJoint(ConstraintRecord c, uint flags, uint tid, uint slot, float3 selfPos, float4 selfRot)
 {
     float alpha = AVBD_ALPHA;
     bool hasA = c.ident.x != AVBD_INVALID;
@@ -215,46 +246,14 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint tid, uint
     LoadPose(c.ident.x, slot, selfPos, selfRot, posA, rotA);
     LoadPose(c.ident.y, slot, selfPos, selfRot, posB, rotB);
 
-    float4 rest = float4(0.0, 0.0, 0.0, 1.0); // rest rotation of the angular row: loaded below, or returned by the dual update that has just made it
-    bool haveRest = false;
-
-    // The plastic data this stamp needs is requested here, right after the poses and before anything uses them: a use of a pose waits for it, and a read
-    // issued after that use would be one more round trip to memory. The dual update needs the limits and the rest rotation of the plastic record, the
-    // stamp alone only the rest rotation of a joint with an angular row.
-#if defined(AVBD_FUSED_DUAL)
-    bool dualNow = _DualSweep != 0u && !(flags & AVBD_CONSTRAINT_FLAG_BROKEN) && asuint(c.c0Ang.w) != _DualSweep;
-    JointPlasticRead plasticRead;
-    plasticRead.limits = float4(0.0, 0.0, 0.0, 0.0);
-    plasticRead.rest = rest;
-    float2 fracture = float2(0.0, 0.0);
-    if (dualNow)
-    {
-        plasticRead = AvbdJointPlasticRead(c, flags);
-        fracture = AvbdJointFractureRead(entry, flags);
-    }
-#endif
+    float4 rest = float4(0.0, 0.0, 0.0, 1.0); // rest rotation of the angular row: loaded below for a plastic joint (after a yield in the dual update it is the stored one)
 #if defined(AVBD_PLASTIC_JOINTS)
+    // The rest rotation is requested here, right after the poses and before anything uses them: a use of a pose waits for it, and a read issued after
+    // that use would be one more round trip to memory. Only a joint with an angular row reads it.
     float4 restLoaded = rest;
     bool needRest = (flags & AVBD_CONSTRAINT_FLAG_PLASTIC) && dot(AvbdPenaltyAng(c), AvbdPenaltyAng(c)) > 0.0;
-#if defined(AVBD_FUSED_DUAL)
-    needRest = needRest && !dualNow;
-#endif
     if (needRest)
         restLoaded = _Plastic[c.ident.w].rest;
-#endif
-
-#if defined(AVBD_FUSED_DUAL)
-    // The dual update of the sweep before, with the poses read above: neither body of the joint has moved in this sweep (see the keyword above). A joint
-    // that is broken has none. The record is stored with the mark in the word that no other stage uses; the stamp below reads the updated joint.
-    if (dualNow)
-    {
-        JointDualResult result = AvbdJointDual(c, flags, posA, rotA, posB, rotB, plasticRead, fracture, rest);
-        AvbdJointDualStore(entry, c, result, rest); // may store c0Ang (a yield in the angle), whose w is the old mark: the mark is set after it
-        c.c0Ang.w = asfloat(_DualSweep);
-        _Constraints[entry].c0Ang.w = c.c0Ang.w;
-        flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-        haveRest = true;
-    }
 #endif
 
     float3 rA = c.anchorA.xyz;
@@ -318,7 +317,7 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint tid, uint
     if (dot(penaltyAng, penaltyAng) > 0.0)
     {
 #if defined(AVBD_PLASTIC_JOINTS)
-        if (!haveRest && (flags & AVBD_CONSTRAINT_FLAG_PLASTIC))
+        if (flags & AVBD_CONSTRAINT_FLAG_PLASTIC)
             rest = restLoaded;
 #endif
         float3 C = AvbdJointAngularError(rotA, rotB, rest) * torqueArm; // rotA is the identity for a world joint
@@ -768,10 +767,9 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
             uint entries[AVBD_PRIMAL_BATCH];
             ConstraintRecord records[AVBD_PRIMAL_BATCH];
 
-            // The lookahead: the pair record of the next batch's first entry (its word is here), the words of the one after it.
+            // The lookahead: the word of the first entry of the batch after next is read here, the pair record of the next batch's first entry (its word is
+            // already here) after the dual updates below, so that its registers are not alive during them.
             ContactPairRecord nextPair = (ContactPairRecord)0;
-            if (e + batchStride < range.y && (nextEntry & AVBD_LIST_CONTACT_FLAG))
-                nextPair = _ContactPairs[nextEntry & ~AVBD_LIST_CONTACT_FLAG];
             uint afterEntry = 0u;
             if (e + 2u * batchStride < range.y)
                 afterEntry = _ConstraintList[range.x + e + 2u * batchStride];
@@ -798,6 +796,20 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                     records[b1] = _Constraints[entries[b1]];
             }
 
+#if defined(AVBD_FUSED_DUAL)
+            // The dual updates of the joints of the batch, before any stamp: their own phase (see DualJoint). The records come back updated.
+            [unroll]
+            for (uint b3 = 0; b3 < AVBD_PRIMAL_BATCH; b3++)
+            {
+                if (e + b3 * lanes < range.y && !(entries[b3] & AVBD_LIST_CONTACT_FLAG)
+                    && (records[b3].ident.z >> AVBD_CONSTRAINT_KIND_SHIFT) == AVBD_CONSTRAINT_KIND_JOINT)
+                    DualJoint(records[b3], entries[b3], slot, position, rotation);
+            }
+#endif
+
+            if (e + batchStride < range.y && (nextEntry & AVBD_LIST_CONTACT_FLAG))
+                nextPair = _ContactPairs[nextEntry & ~AVBD_LIST_CONTACT_FLAG];
+
             [unroll]
             for (uint b2 = 0; b2 < AVBD_PRIMAL_BATCH; b2++)
             {
@@ -818,7 +830,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                         uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
                         uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
                         if (kind == AVBD_CONSTRAINT_KIND_JOINT)
-                            StampJoint(c, flags, entry, tid, slot, position, rotation);
+                            StampJoint(c, flags, tid, slot, position, rotation);
                         else if (kind == AVBD_CONSTRAINT_KIND_SPRING)
                             StampSpring(c, tid, slot, position, rotation);
                     }
