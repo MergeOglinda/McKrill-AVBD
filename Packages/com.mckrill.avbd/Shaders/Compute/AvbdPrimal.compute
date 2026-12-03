@@ -494,13 +494,6 @@ void AddTerms(uint slot, inout float p[AVBD_PRIMAL_TERMS])
 }
 #endif
 
-// The summed system of every body of the group, term-major like gsTerms, but with the body as the fast index: term t of body b is at t * AVBD_PRIMAL_BODIES + b.
-// The lanes write the sums here and lane 0 of each body factorizes it where it is. The LDL^T used to run on a local array of 36 + 6 floats, which stayed in
-// registers for the whole solve; here the lane 0 threads of the group (one per body, so adjacent bodies) touch consecutive words, which is free of bank conflicts.
-// A group solves AVBD_GROUP_SIZE / lanes bodies, up to AVBD_GROUP_SIZE / 2 with the fewest lanes (2), so the array is sized for that and indexed with that stride.
-#define AVBD_PRIMAL_BODIES (AVBD_GROUP_SIZE / 2u)
-groupshared float gsSums[AVBD_PRIMAL_TERMS * AVBD_PRIMAL_BODIES];
-
 // The term of the lower-triangle element (i, j), i >= j, of the symmetric 6x6 matrix: the linear block (rows and columns 0 to 2), the cross block (rows 3 to 5,
 // columns 0 to 2) or the angular block (rows and columns 3 to 5), in the order PackSystem wrote them.
 uint SolveTerm(uint i, uint j)
@@ -511,6 +504,96 @@ uint SolveTerm(uint i, uint j)
         return AVBD_TERM_CROSS + (i - 3u) * 3u + j;
     return AVBD_TERM_ANG + TriIndex(i - 3u, j - 3u);
 }
+
+#if defined(AVBD_PRIMAL_WAVE_REDUCE)
+// Element (i, j) of the matrix and element i of the right-hand side, in the 27 summed terms that every lane of a body holds after the butterfly (see the kernel).
+// The indices are compile-time constants once the loops are unrolled, so t[] stays in registers.
+#define AVBD_REG_A(i, j) t[SolveTerm(i, j)]
+#define AVBD_REG_Y(i)    t[AVBD_TERM_RHS + (i)]
+
+// Solves A x = -rhs for the summed system t[] with the same LDL^T factorization as SolveLdlt6 (no pivoting, mirrors Mat6.TrySolveLDLT in the reference), in registers:
+// the lower triangle of the matrix is overwritten by the factorization and the right-hand side by x (AVBD_REG_Y). Returns false if a pivot is not above 1e-20 or
+// is NaN (x is then meaningless). Every lane of the body runs it on the same numbers, in lockstep with the others (a warp issues an instruction once whether one lane
+// or all of them run it), and only lane 0 writes the pose, so there is no groupshared memory and no lane-0 branch before it. The reciprocal of a pivot is made once
+// and used for the column below it and for the diagonal step (SolveLdlt6 divides there: the result differs in the last bit).
+bool SolveLdlt6Regs(inout float t[AVBD_PRIMAL_TERMS])
+{
+    float v[6];
+    float invD[6];
+    bool ok = true; // no early return inside the unrolled loops: a failed pivot is replaced by 1 and reported at the end
+
+    [unroll]
+    for (uint n = 0; n < 6; n++)
+        AVBD_REG_Y(n) = -AVBD_REG_Y(n);
+
+    [unroll]
+    for (uint j = 0; j < 6; j++)
+    {
+        [unroll]
+        for (uint k = 0; k < j; k++)
+            v[k] = AVBD_REG_A(j, k) * AVBD_REG_A(k, k);
+
+        float dj = AVBD_REG_A(j, j);
+        [unroll]
+        for (uint k2 = 0; k2 < j; k2++)
+            dj -= AVBD_REG_A(j, k2) * v[k2];
+
+        if (!(dj > 1e-20))
+        {
+            ok = false;
+            dj = 1.0;
+        }
+        AVBD_REG_A(j, j) = dj;
+
+        invD[j] = 1.0 / dj;
+        [unroll]
+        for (uint i = j + 1; i < 6; i++)
+        {
+            float s = AVBD_REG_A(i, j);
+            [unroll]
+            for (uint k3 = 0; k3 < j; k3++)
+                s -= AVBD_REG_A(i, k3) * v[k3];
+            AVBD_REG_A(i, j) = s * invD[j];
+        }
+    }
+
+    // Forward substitution: L y = b
+    [unroll]
+    for (uint i1 = 0; i1 < 6; i1++)
+    {
+        float s = AVBD_REG_Y(i1);
+        [unroll]
+        for (uint k4 = 0; k4 < i1; k4++)
+            s -= AVBD_REG_A(i1, k4) * AVBD_REG_Y(k4);
+        AVBD_REG_Y(i1) = s;
+    }
+
+    // Diagonal: D z = y
+    [unroll]
+    for (uint i2 = 0; i2 < 6; i2++)
+        AVBD_REG_Y(i2) *= invD[i2];
+
+    // Backward substitution: L^T x = z
+    [unroll]
+    for (int i3 = 5; i3 >= 0; i3--)
+    {
+        float s = AVBD_REG_Y(i3);
+        [unroll]
+        for (int k5 = i3 + 1; k5 < 6; k5++)
+            s -= AVBD_REG_A(k5, i3) * AVBD_REG_Y(k5);
+        AVBD_REG_Y(i3) = s;
+    }
+
+    return ok;
+}
+#else
+// (Only without the wave reduction; with it every lane of a body solves in registers, see SolveLdlt6Regs.)
+// The summed system of every body of the group, term-major like gsTerms, but with the body as the fast index: term t of body b is at t * AVBD_PRIMAL_BODIES + b.
+// The lanes write the sums here and lane 0 of each body factorizes it where it is. The LDL^T used to run on a local array of 36 + 6 floats, which stayed in
+// registers for the whole solve; here the lane 0 threads of the group (one per body, so adjacent bodies) touch consecutive words, which is free of bank conflicts.
+// A group solves AVBD_GROUP_SIZE / lanes bodies, up to AVBD_GROUP_SIZE / 2 with the fewest lanes (2), so the array is sized for that and indexed with that stride.
+#define AVBD_PRIMAL_BODIES (AVBD_GROUP_SIZE / 2u)
+groupshared float gsSums[AVBD_PRIMAL_TERMS * AVBD_PRIMAL_BODIES];
 
 // Element (i, j) of the matrix of body `body` of the group and element i of its right-hand side.
 #define AVBD_SOLVE_A(i, j) gsSums[SolveTerm(i, j) * AVBD_PRIMAL_BODIES + body]
@@ -588,6 +671,7 @@ bool SolveLdlt6(uint body)
 
     return ok;
 }
+#endif
 
 // Entries of the body's list that a lane reads before it stamps any of them: the entries and the joint or spring records of the whole batch are requested
 // together, so their latencies overlap instead of following one another (list entry, then record, then the neighbor's pose, per stamp). Each record in
@@ -595,7 +679,8 @@ bool SolveLdlt6(uint body)
 #define AVBD_PRIMAL_BATCH 1u
 
 // `lanes` threads solve one body (the same for every body of a color, so it is uniform in a dispatch). Lane l stamps the entries l, l + lanes, ... of
-// the body's list into its own partial system; the partial systems are added up in groupshared memory, and lane 0 solves the sum once and writes
+// the body's list into its own partial system; the partial systems are added up (in the wave, or in groupshared memory), and the sum is solved (by every lane in registers
+// with the wave reduction, by lane 0 in groupshared memory without it) and lane 0 writes
 // the pose. The lanes of a body are adjacent threads of a group, so a group of AVBD_GROUP_SIZE threads solves AVBD_GROUP_SIZE / lanes bodies.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
@@ -773,7 +858,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     // (H = lanes / 2, so l ^ 4, l ^ 2, l ^ 1 for 8 lanes), so that every lane of the body ends with the whole sum. The two lanes of a pair hold the same two numbers and addition commutes, so the
     // lanes of a body hold the same sum bit for bit, and the order of the additions is fixed (it does not depend on timing). No barrier and no groupshared
     // terms: the lanes are in one wave, which runs them in lockstep, and every thread reaches the shuffles (nothing returns before them). A lane of a body that
-    // has no entry adds zeros. Lane 0 then writes the sums where it solves them; it reads only what it wrote, so there is no barrier after that either.
+    // has no entry adds zeros. Every lane then solves the sums it holds, in registers (see below), so there is no barrier after that either.
     float terms[AVBD_PRIMAL_TERMS];
     PackSystem(sys, terms);
 
@@ -785,12 +870,16 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
             terms[t] += WaveReadLaneAt(terms[t], laneInWave ^ offset);
     }
 
-    if (!active || lane != 0u)
+    if (!active)
         return;
 
-    [unroll]
-    for (uint w = 0; w < AVBD_PRIMAL_TERMS; w++)
-        gsSums[w * AVBD_PRIMAL_BODIES + body] = terms[w];
+    // Every lane of the body holds the same sums, so each factorizes them in registers (the same instructions run whether one lane or all of them are active,
+    // and no step waits for groupshared memory); lane 0 alone writes the pose. The lanes are not synchronized again after this, there is no barrier below.
+    bool solved = SolveLdlt6Regs(terms);
+
+    if (lane != 0u)
+        return;
+#define AVBD_SOLUTION(i) terms[AVBD_TERM_RHS + (i)]
 #else
     // Add up the partial systems of the body's lanes in two steps (see the comment of gsTerms), then into the body's column of gsSums. The order of the
     // additions is fixed, so the sum does not depend on timing: lane l of the lower half adds lane l + H to its own terms, and the sum is made in lane order.
@@ -829,13 +918,16 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
 
     if (!active || lane != 0u)
         return;
+
+    bool solved = SolveLdlt6(body);
+#define AVBD_SOLUTION(i) AVBD_SOLVE_Y(i)
 #endif
 
-    if (SolveLdlt6(body))
+    if (solved)
     {
         // Only the pose changes: write those two words, not the start-of-step pose that follows them in the 64 B record, and the compact copy of the pose.
-        float4 newPosition = float4(position + float3(AVBD_SOLVE_Y(0), AVBD_SOLVE_Y(1), AVBD_SOLVE_Y(2)), 0.0);
-        float4 newRotation = AvbdIntegrateAngular(rotation, float3(AVBD_SOLVE_Y(3), AVBD_SOLVE_Y(4), AVBD_SOLVE_Y(5)));
+        float4 newPosition = float4(position + float3(AVBD_SOLUTION(0), AVBD_SOLUTION(1), AVBD_SOLUTION(2)), 0.0);
+        float4 newRotation = AvbdIntegrateAngular(rotation, float3(AVBD_SOLUTION(3), AVBD_SOLUTION(4), AVBD_SOLUTION(5)));
         _BodyState[slot].position = newPosition;
         _BodyState[slot].rotation = newRotation;
         BodyPoseRecord pose;
