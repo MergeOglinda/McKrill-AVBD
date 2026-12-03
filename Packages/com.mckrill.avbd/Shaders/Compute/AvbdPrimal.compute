@@ -595,6 +595,91 @@ bool SolveLdlt6(uint body)
     return ok;
 }
 
+// An alternative to SolveLdlt6 with a shorter chain of dependent operations: the 6x6 matrix is [[A, C^T], [C, B]] (A = the linear block, B = the angular block,
+// C = the cross block), and A x = -rhs is solved by block elimination with closed-form 3x3 inverses instead of six pivot steps one after the other:
+//   S = B - C A^-1 C^T,   x_ang = S^-1 (b_ang - C A^-1 b_lin),   x_lin = A^-1 (b_lin - C^T x_ang),   b = -rhs.
+// The 27 sums are read from gsSums once, all together, and everything runs in registers. The pivots of the LDL^T are those of A and of S (the leading 3x3 blocks of the
+// factorization and of the Schur complement), so the failure rule is the same: a pivot not above 1e-20 or NaN fails the solve. They are computed from the minors of the two
+// blocks (d1 = m1, d2 = m2 / m1, d3 = m3 / m2).
+//
+// OFF by default (AVBD_PRIMAL_BLOCK_SOLVE 0), because it is less robust in float32 than the LDL^T: the adjugate of a block and S = B - C A^-1 C^T cancel more than the pivot steps
+// do. In a CPU emulation of both in float32 on 20000 random systems with the structure of the primal system (inertia terms of 1e3 to 1e5, joint and contact penalties
+// of 1e2 to 1e9), this solve failed the pivot test on 2.5% of the systems the LDL^T solved (0.08% for the LDL^T alone), and in the systems with a condition number of 1e4 to 1e6 its worst
+// error was 9e1 against 3e-2 for the LDL^T (medians 1.6e-4 against 8.2e-5). The default penalty maximum is 1e10, so such systems are the common case. Turn it on to see what
+// the shorter chain is worth in a profile, and check _Status[0] (the failure counter) and the scene.
+#define AVBD_PRIMAL_BLOCK_SOLVE 0
+
+#if AVBD_PRIMAL_BLOCK_SOLVE
+// Inverse of a symmetric 3x3 matrix (only its lower triangle is read) by cofactors. `ok` is false if the pivots of its LDL^T (d1 = m1, d2 = m2 / m1, d3 = m3 / m2, with m1, m2, m3 the
+// leading minors) are not all above 1e-20; the inverse is then meaningless.
+float3x3 Inverse3Sym(float3x3 m, out bool ok)
+{
+    float l0 = m[0][0], l1 = m[1][0], l2 = m[1][1], l3 = m[2][0], l4 = m[2][1], l5 = m[2][2];
+    float c00 = l2 * l5 - l4 * l4;
+    float c01 = l4 * l3 - l1 * l5;
+    float c02 = l1 * l4 - l2 * l3;
+    float c11 = l0 * l5 - l3 * l3;
+    float c12 = l1 * l3 - l0 * l4;
+    float c22 = l0 * l2 - l1 * l1; // the second leading minor
+    float det = l0 * c00 + l1 * c01 + l3 * c02;
+
+    ok = (l0 > 1e-20) && (c22 / l0 > 1e-20) && (det / c22 > 1e-20);
+
+    float invDet = 1.0 / det;
+    return float3x3(c00, c01, c02,
+                    c01, c11, c12,
+                    c02, c12, c22) * invDet;
+}
+
+// Solves A x = -rhs for the summed system of body `body` of the group (see above). Returns false if a pivot fails (x is then meaningless). Only lane 0 of a body runs it.
+bool SolveBlock6(uint body, out float x[6])
+{
+    float lin[6], ang[6], cross[9], rhs[6];
+    [unroll]
+    for (uint i = 0; i < 6; i++)
+    {
+        lin[i] = gsSums[(AVBD_TERM_LIN + i) * AVBD_PRIMAL_SUM_STRIDE + body];
+        ang[i] = gsSums[(AVBD_TERM_ANG + i) * AVBD_PRIMAL_SUM_STRIDE + body];
+        rhs[i] = gsSums[(AVBD_TERM_RHS + i) * AVBD_PRIMAL_SUM_STRIDE + body];
+    }
+    [unroll]
+    for (uint j = 0; j < 9; j++)
+        cross[j] = gsSums[(AVBD_TERM_CROSS + j) * AVBD_PRIMAL_SUM_STRIDE + body];
+
+    // The lower triangles are packed by TriIndex: (0,0), (1,0), (1,1), (2,0), (2,1), (2,2). Only the lower triangle of a block is filled.
+    float3x3 A = float3x3(lin[0], 0.0, 0.0,
+                          lin[1], lin[2], 0.0,
+                          lin[3], lin[4], lin[5]);
+    float3x3 B = float3x3(ang[0], 0.0, 0.0,
+                          ang[1], ang[2], 0.0,
+                          ang[3], ang[4], ang[5]);
+    float3x3 C = float3x3(cross[0], cross[1], cross[2],
+                          cross[3], cross[4], cross[5],
+                          cross[6], cross[7], cross[8]);
+    float3 bLin = float3(-rhs[0], -rhs[1], -rhs[2]);
+    float3 bAng = float3(-rhs[3], -rhs[4], -rhs[5]);
+
+    bool okA, okS;
+    float3x3 Ai = Inverse3Sym(A, okA);
+    float3x3 T = mul(C, Ai); // C A^-1
+
+    // S = B - T C^T: symmetric, and only its lower triangle is read by Inverse3Sym
+    float3x3 S = B - mul(T, transpose(C));
+    float3x3 Si = Inverse3Sym(S, okS);
+
+    float3 xAng = mul(Si, bAng - mul(T, bLin));
+    float3 xLin = mul(Ai, bLin - mul(transpose(C), xAng));
+
+    x[0] = xLin.x;
+    x[1] = xLin.y;
+    x[2] = xLin.z;
+    x[3] = xAng.x;
+    x[4] = xAng.y;
+    x[5] = xAng.z;
+    return okA && okS;
+}
+#endif
+
 // Entries of the body's list that a lane reads before it stamps any of them: the entries and the joint or spring records of the whole batch are requested
 // together, so their latencies overlap instead of following one another (list entry, then record, then the neighbor's pose, per stamp). Each record in
 // flight is 128 B of registers: 1 gives the plain one-at-a-time loop, and a larger batch buys more loads in flight with more registers.
@@ -898,11 +983,19 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         return;
 #endif
 
-    if (SolveLdlt6(body))
+#if AVBD_PRIMAL_BLOCK_SOLVE
+    float solution[6];
+    bool solved = SolveBlock6(body, solution);
+#define AVBD_SOLUTION(i) solution[i]
+#else
+    bool solved = SolveLdlt6(body);
+#define AVBD_SOLUTION(i) AVBD_SOLVE_Y(i)
+#endif
+    if (solved)
     {
         // Only the pose changes: write those two words, not the start-of-step pose that follows them in the 64 B record, and the compact copy of the pose.
-        float4 newPosition = float4(position + float3(AVBD_SOLVE_Y(0), AVBD_SOLVE_Y(1), AVBD_SOLVE_Y(2)), 0.0);
-        float4 newRotation = AvbdIntegrateAngular(rotation, float3(AVBD_SOLVE_Y(3), AVBD_SOLVE_Y(4), AVBD_SOLVE_Y(5)));
+        float4 newPosition = float4(position + float3(AVBD_SOLUTION(0), AVBD_SOLUTION(1), AVBD_SOLUTION(2)), 0.0);
+        float4 newRotation = AvbdIntegrateAngular(rotation, float3(AVBD_SOLUTION(3), AVBD_SOLUTION(4), AVBD_SOLUTION(5)));
         _BodyState[slot].position = newPosition;
         _BodyState[slot].rotation = newRotation;
         BodyPoseRecord pose;
