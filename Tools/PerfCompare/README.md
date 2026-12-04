@@ -31,6 +31,7 @@ The same comparison, but each side is a **folder** with the result files (`*.xml
 - A test or group that some runs of a folder lack is aggregated over the runs that have it, with a warning on stderr.
 - `baseline_status` / `candidate_status` hold the test's status in the runs; if the runs disagree they list all of them (`Failed/Passed`).
 - A file that is not a performance result (no test cases or no `##performancetestresult2:` lines) stops the script and is named in the message.
+- **Frame time charts.** For every test and every time group with more than one sample (the `Step, ...` groups hold one sample per frame) a PNG is written to `--charts-dir` (default: the CSV's name without `.csv` plus `_charts`; `--no-charts` turns it off). x = frame number (the sample's index in the group), y = frame time in the group's unit. Baseline (blue) and candidate (orange) share the chart; each point is the median over the runs of that frame's sample, and the bar through it runs from the smallest to the largest sample of that frame over the runs. Needs `matplotlib` (imported only for the charts; without it the script says so on stderr and still writes the CSV).
 - It imports `compare_perf.py` from the same folder, so keep the two together.
 
 Tests of both: `python3 -I Tools/PerfCompare/test_multi_compare_perf.py` (synthetic result files).
