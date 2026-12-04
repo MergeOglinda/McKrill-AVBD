@@ -596,6 +596,22 @@ namespace McKrill.Avbd.Tests
                 got.Sort();
                 CollectionAssert.AreEqual(want, got, what + ": bodies of color " + c);
             }
+            AssertBucketRanges(buffers, constraints, bucketed, what);
+        }
+
+        // The range of every bucket entry is the list range of its body: the sweep reads it from the bucket (_ColorRange), not from the solve header.
+        static void AssertBucketRanges(AvbdBodyBuffers buffers, AvbdConstraintBuffers constraints, uint[] bucketed, string what)
+        {
+            uint[] bucketedRanges = constraints.ReadColorRanges();
+            var bodyRanges = new uint[buffers.Capacity * 4]; // BodyRangeRecord: x = offset, y = count
+            buffers.Range.GetData(bodyRanges);
+            Assert.AreEqual(bucketed.Length * 2, bucketedRanges.Length, what + ": one range per bucketed body");
+            for (int i = 0; i < bucketed.Length; i++)
+            {
+                int slot = (int)bucketed[i];
+                Assert.AreEqual(bodyRanges[slot * 4], bucketedRanges[i * 2], what + ": list offset of the body in bucket entry " + i);
+                Assert.AreEqual(bodyRanges[slot * 4 + 1], bucketedRanges[i * 2 + 1], what + ": list count of the body in bucket entry " + i);
+            }
         }
 
         static int[] ReadColors(uint[] gpuColors, int bodyCount, bool[] solved)
@@ -766,6 +782,7 @@ namespace McKrill.Avbd.Tests
                 got.Sort();
                 CollectionAssert.AreEqual(want, got, what + ": bodies of color " + c);
             }
+            AssertBucketRanges(buffers, constraints, bucketed, what);
         }
 
         // No two solved bodies joined by a constraint share a color, and every solved body has one.
