@@ -65,6 +65,7 @@ namespace McKrill.Avbd
         static readonly int RecordsId = Shader.PropertyToID("_Constraints");
         static readonly int FractureId = Shader.PropertyToID("_Fracture");
         static readonly int ListId = Shader.PropertyToID("_ConstraintList");
+        static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ColorBodiesId = Shader.PropertyToID("_ColorBodies");
         static readonly int ColorRangeId = Shader.PropertyToID("_ColorRange");
         static readonly int ColorWorkId = Shader.PropertyToID("_ColorWork");
@@ -546,6 +547,7 @@ namespace McKrill.Avbd
             shader.SetBuffer(primalKernel, ContactPairsId, constraints.ContactPairsBuffer);
             shader.SetBuffer(primalKernel, ContactPointsId, constraints.ContactPointsBuffer);
             shader.SetBuffer(primalKernel, ListId, constraints.List);
+            shader.SetBuffer(primalKernel, OtherId, constraints.ListOther);
             shader.SetBuffer(primalKernel, ColorBodiesId, constraints.ColorBodies);
             shader.SetBuffer(primalKernel, ColorRangeId, constraints.ColorRanges);
             shader.SetBuffer(primalKernel, ColorWorkId, constraints.ColorWork);
