@@ -60,7 +60,6 @@ namespace McKrill.Avbd
 
         readonly AvbdBodyBuffers bodies;
         readonly ConstraintRecord[] records;     // the CPU form of every record (the master of everything but the solver state, which the GPU owns)
-        readonly FractureRecord[] fractureRecords; // the fracture thresholds of the records, in the form of the GPU array
         GpuConstraintRecord[] packStaging;         // packs a chunk of records for an upload, and unpacks one on a read-back
         readonly List<Spec> pending = new List<Spec>();
         readonly AvbdGraphColoring coloring;
@@ -71,7 +70,6 @@ namespace McKrill.Avbd
         GraphColoringOrder coloringOrder = GraphColoringOrder.Hashed;
 
         GraphicsBuffer recordBuffer;
-        GraphicsBuffer fractureBuffer;     // fracture thresholds, four joints per 32 B record (read only by the dual update, for a joint with a fracture flag)
         GraphicsBuffer listBuffer;
         GraphicsBuffer colorBuffer;
         GraphicsBuffer colorRangeBuffer; // parallel to colorBuffer: the offset and count of the list of each bucketed body (uint2)
@@ -149,7 +147,6 @@ namespace McKrill.Avbd
                 freePairs[s].ident = new uint4(AvbdConst.Invalid, AvbdConst.Invalid, 0u, 0u);
             dirtyBits = new uint[Math.Max(1, (bodies.Capacity + 31) / 32)];
             records = new ConstraintRecord[capacity];
-            fractureRecords = new FractureRecord[ConstraintRecordCodec.FractureRecordCount(capacity)];
 
             AvbdShaderSet shaders = shaderSet != null ? shaderSet : AvbdShaderSet.Load();
             if (shaders == null)
@@ -160,7 +157,6 @@ namespace McKrill.Avbd
             try
             {
                 recordBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, ConstraintRecordStrides.Constraint);
-                fractureBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, fractureRecords.Length, ConstraintRecordStrides.Fracture);
                 listBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (capacity + contactSlots) * 2, sizeof(uint));
                 contactPairBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, slotCount, ContactRecordStrides.Pair);
                 contactPointBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, slotCount * ContactLayout.MaxContactsPerPair, ContactRecordStrides.Point);
@@ -430,12 +426,9 @@ namespace McKrill.Avbd
         /// </remarks>
         internal GraphicsBuffer Records => recordBuffer;
 
-        /// <summary>The fracture thresholds of the joints, four per record (<see cref="FractureRecord"/>), bound by the passes that run the dual update.</summary>
-        internal GraphicsBuffer Fractures => fractureBuffer;
-
         /// <summary>
         /// Reads records [first, first + count) back from the GPU in the CPU form, into the same places of <paramref name="destination"/>. Waits for the GPU.
-        /// The fracture thresholds come from the CPU copy (they never change on the GPU).
+        /// The angular fracture threshold of a joint with a soft angular row, which the GPU record does not hold (it cannot break), comes from the CPU copy.
         /// </summary>
         internal void ReadRecords(ConstraintRecord[] destination, int first, int count)
         {
@@ -448,8 +441,11 @@ namespace McKrill.Avbd
                 recordBuffer.GetData(packStaging, 0, first + done, n);
                 for (int i = 0; i < n; i++)
                 {
-                    ConstraintRecordCodec.GetFracture(fractureRecords, first + done + i, out float linear, out float angular);
-                    destination[first + done + i] = ConstraintRecordCodec.Unpack(packStaging[i], linear, angular);
+                    ConstraintRecord r = ConstraintRecordCodec.Unpack(packStaging[i]);
+                    ConstraintFlags flags = ConstraintFlagLayout.FlagsOf(r.ident.z);
+                    if ((flags & ConstraintFlags.Fracturable) != 0 && (flags & ConstraintFlags.HardAngular) == 0)
+                        r.c0Ang.w = records[first + done + i].c0Ang.w;
+                    destination[first + done + i] = r;
                 }
             }
         }
@@ -477,8 +473,8 @@ namespace McKrill.Avbd
                 packStaging = new GpuConstraintRecord[count];
         }
 
-        // Packs records [first, first + count) of the CPU array into the GPU form and uploads them, in chunks (the staging array stays small), with the
-        // fracture records that hold their thresholds (a record also holds the thresholds of its neighbors, which are already in the CPU copy).
+        // Packs records [first, first + count) of the CPU array into the GPU form (the fracture thresholds go into the record, see ConstraintRecordCodec.Pack)
+        // and uploads them, in chunks (the staging array stays small).
         void UploadRecords(int first, int count)
         {
             if (count <= 0)
@@ -492,13 +488,9 @@ namespace McKrill.Avbd
                 {
                     int index = first + done + i;
                     packStaging[i] = ConstraintRecordCodec.Pack(records[index]);
-                    ConstraintRecordCodec.SetFracture(fractureRecords, index, records[index].reserved.x, records[index].c0Ang.w);
                 }
                 recordBuffer.SetData(packStaging, 0, first + done, n);
             }
-            int firstFracture = first >> 2;
-            int lastFracture = (first + count - 1) >> 2;
-            fractureBuffer.SetData(fractureRecords, firstFracture, firstFracture, lastFracture - firstFracture + 1);
         }
         internal GraphicsBuffer List => listBuffer;
         internal GraphicsBuffer ColorBodies => colorBuffer;
@@ -1059,7 +1051,6 @@ namespace McKrill.Avbd
             disposed = true;
 
             Release(ref recordBuffer);
-            Release(ref fractureBuffer);
             Release(ref listBuffer);
             Release(ref colorBuffer);
             Release(ref colorRangeBuffer);

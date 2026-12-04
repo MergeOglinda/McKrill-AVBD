@@ -53,7 +53,6 @@ StructuredBuffer<BodyInertialRecord>   _BodyInertial;
 StructuredBuffer<BodySolveRecord>      _BodySolve;      // moments and mass, flags and list range of every body in one 32 B record (built once per step, see AvbdPredict.compute)
 #if defined(AVBD_FUSED_DUAL)
 RWStructuredBuffer<ConstraintRecord>   _Constraints;    // joints and springs (written by the dual update of the first body of a joint in a sweep)
-StructuredBuffer<FractureRecord>       _Fracture;       // fracture thresholds, four joints per record (read by the dual update; requested with the joint's record)
 #if defined(AVBD_PLASTIC_JOINTS)
 RWStructuredBuffer<PlasticHotRecord>   _PlasticHot;     // rest rotation and limits of every joint, by the joint's index (requested with its record; the dual update writes the rest rotation)
 StructuredBuffer<PlasticColdRecord>    _PlasticCold;    // restStart and the stretch origin of the joints with a PLASTIC flag, by ident.w (read when a joint yields)
@@ -116,10 +115,10 @@ void PoseOrWorld(uint other, BodyPoseRecord pose, out float3 pos, out float4 rot
 
 // `entry` is the index of the record in _Constraints. With AVBD_FUSED_DUAL the joint is first brought up to date, if this body is the first to see it in the sweep.
 // `other` and `otherPose` are the body on the other side of the joint and its pose, requested with the record too (see PoseOrWorld).
-// `plasticRead` and `fracture` are what the caller requested together with the record, from the joint's index (AvbdJointPlasticLoad, AvbdJointFractureLoad; without
-// AVBD_FUSED_DUAL only the rest rotation of plasticRead and no fracture thresholds, which the stamp alone does not need): the stamp does not issue a read for
-// them after the record has arrived.
-void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, float3 selfPos, float4 selfRot, uint other, BodyPoseRecord otherPose, JointPlasticRead plasticRead, float2 fracture, inout PrimalSystem sys)
+// `plasticRead` is what the caller requested together with the record, from the joint's index (AvbdJointPlasticLoad; without AVBD_FUSED_DUAL only the rest
+// rotation, which the stamp alone needs): the stamp does not issue a read for it after the record has arrived. The fracture thresholds, which the dual update
+// needs too, are in the record (the w of the anchors of a hard row), so they cost no read.
+void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, float3 selfPos, float4 selfRot, uint other, BodyPoseRecord otherPose, JointPlasticRead plasticRead, inout PrimalSystem sys)
 {
     float alpha = AVBD_ALPHA;
     bool hasA = c.ident.x != AVBD_INVALID;
@@ -161,7 +160,7 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     // that is broken has none. The record is stored with the mark in the word that no other stage uses; the stamp below reads the updated joint.
     if (dualNow)
     {
-        JointDualResult result = AvbdJointDual(c, flags, posA, rotA, posB, rotB, plasticRead, fracture, rest);
+        JointDualResult result = AvbdJointDual(c, flags, posA, rotA, posB, rotB, plasticRead, rest);
         AvbdJointDualStore(entry, c, result, rest); // may store c0Ang (a yield in the angle), whose w is the old mark: the mark is set after it
         c.c0Ang.w = asfloat(_DualSweep);
         _Constraints[entry].c0Ang.w = c.c0Ang.w;
@@ -826,8 +825,8 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         }
 
         // Joints and springs. The record and what the stamp needs besides it are requested together (they depend on the entry, the joint's index, and not on the record):
-        // the hot plastic record is the rest rotation (and, for the dual update, the limits) and the fracture thresholds are the dual update's. A spring, a joint
-        // without the flags and a joint that is not updated here ignore them. So is the pose of the body on the other side, from the word of _ConstraintOther that has
+        // the hot plastic record is the rest rotation (and, for the dual update, the limits). A spring, a joint without the flags and a joint that is not updated
+        // here ignore it (the fracture thresholds are in the record). So is the pose of the body on the other side, from the word of _ConstraintOther that has
         // been read with the list word (before, it was read after the record, from the body that the record names: the record, then the pose, then the stamp). A world
         // joint has no body there (AVBD_INVALID) and reads nothing.
         for (; e < range.y; e += lanes)
@@ -846,10 +845,8 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
             if (curOther != AVBD_INVALID)
                 otherPose = _BodyPose[curOther];
             JointPlasticRead plasticRead = (JointPlasticRead)0;
-            float2 fractureRead = float2(0.0, 0.0);
 #if defined(AVBD_FUSED_DUAL)
             plasticRead = AvbdJointPlasticLoad(entry);
-            fractureRead = AvbdJointFractureLoad(entry);
 #elif defined(AVBD_PLASTIC_JOINTS)
             plasticRead.rest = _PlasticHot[entry].rest; // the stamp alone needs only the rest rotation (the limits are the dual update's)
 #endif
@@ -857,7 +854,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
             uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
             uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
             if (kind == AVBD_CONSTRAINT_KIND_JOINT)
-                StampJoint(c, flags, entry, slot, position, rotation, curOther, otherPose, plasticRead, fractureRead, sys);
+                StampJoint(c, flags, entry, slot, position, rotation, curOther, otherPose, plasticRead, sys);
             else if (kind == AVBD_CONSTRAINT_KIND_SPRING)
                 StampSpring(c, slot, position, rotation, curOther, otherPose, sys);
 

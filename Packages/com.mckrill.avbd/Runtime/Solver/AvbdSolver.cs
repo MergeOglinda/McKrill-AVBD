@@ -63,7 +63,6 @@ namespace McKrill.Avbd
         static readonly int PlasticHotId = Shader.PropertyToID("_PlasticHot");
         static readonly int PlasticColdId = Shader.PropertyToID("_PlasticCold");
         static readonly int RecordsId = Shader.PropertyToID("_Constraints");
-        static readonly int FractureId = Shader.PropertyToID("_Fracture");
         static readonly int ListId = Shader.PropertyToID("_ConstraintList");
         static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ColorBodiesId = Shader.PropertyToID("_ColorBodies");
@@ -541,8 +540,6 @@ namespace McKrill.Avbd
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, primalKernel);
             shader.SetBuffer(primalKernel, RecordsId, constraints.Records);
-            if (fusedDual)
-                shader.SetBuffer(primalKernel, FractureId, constraints.Fractures); // only the variant that runs the dual update reads it (with the joint's record)
             BindPlastic(shader, primalKernel);
             shader.SetBuffer(primalKernel, ContactPairsId, constraints.ContactPairsBuffer);
             shader.SetBuffer(primalKernel, ContactPointsId, constraints.ContactPointsBuffer);
@@ -692,8 +689,6 @@ namespace McKrill.Avbd
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, kernel);
             shader.SetBuffer(kernel, RecordsId, constraints.Records);
-            if (kernel == dualKernel)
-                shader.SetBuffer(kernel, FractureId, constraints.Fractures); // the fracture thresholds: only the dual update reads them
             BindPlastic(shader, kernel);
             AvbdDispatch.Linear(shader, kernel, constraints.RecordCount);
         }
