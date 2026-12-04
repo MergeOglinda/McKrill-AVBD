@@ -179,7 +179,7 @@ namespace McKrill.Avbd
         /// <summary>xyz = principal moments of inertia, w = mass.</summary>
         public float4 momentMass;
 
-        /// <summary>x = flags word, y = list offset, z = list count, w unused.</summary>
+        /// <summary>x = flags word, y = list offset, z = list count, w = contact entries (the first w of the count).</summary>
         public uint4 info;
     }
 
@@ -187,7 +187,7 @@ namespace McKrill.Avbd
     [StructLayout(LayoutKind.Sequential)]
     internal struct BodyRangeRecord
     {
-        /// <summary>x = offset, y = count, zw unused.</summary>
+        /// <summary>x = offset, y = count, z = contact entries (the first z of the count), w unused.</summary>
         public uint4 range;
     }
 }
