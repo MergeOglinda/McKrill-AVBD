@@ -12,6 +12,8 @@
 //   StructuredBuffer<PlasticColdRecord>  _PlasticCold; (only with AVBD_PLASTIC_JOINTS) restStart and the anchor origin, by ident.w
 // and includes AvbdConstraintRecords.hlsl, AvbdPlasticRecords.hlsl, AvbdSolverParams.hlsl and AvbdMath.hlsl.
 
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdJointValues.hlsl"
+
 // What a dual update did to the record, for AvbdJointDualStore.
 struct JointDualResult
 {
@@ -41,15 +43,14 @@ JointPlasticRead AvbdJointPlasticLoad(uint index)
     return r;
 }
 
-// Updates `c`, a joint that is not broken, for the poses of its two bodies (a world body A is the origin with the identity rotation). `rest` returns the
-// rest rotation of the angular row (the identity unless the joint is plastic): what the primal stage needs next. Writes nothing.
-JointDualResult AvbdJointDual(inout ConstraintRecord c, uint flags, float3 posA, float4 rotA, float3 posB, float4 rotB, JointPlasticRead plasticRead, out float4 rest)
+// Updates `c`, a joint that is not broken, from the constraint values `cLin` and `cAng` of the poses of its two bodies (AvbdJointValues; a world body A is the
+// origin with the identity rotation). A yield also needs `anchorB`, the world point of the anchor on body B, the pose of body A (`posA`, `rotA`) and the rotation
+// of body B. `rest` returns the rest rotation of the angular row (the identity unless the joint is plastic): what the primal stage needs next. Writes nothing.
+// A yield changes the anchor on A, the rest rotation and C0 of the rows: the values of the joint are then not the ones passed in, and the caller that
+// stamps next computes them again (the result says whether the joint yielded).
+JointDualResult AvbdJointDualFromValues(inout ConstraintRecord c, uint flags, float3 cLin, float3 cAng, float3 anchorB, float3 posA, float4 rotA, float4 rotB, JointPlasticRead plasticRead, out float4 rest)
 {
-    float alpha = AVBD_ALPHA;
     bool hasA = c.ident.x != AVBD_INVALID;
-
-    float3 anchorA = hasA ? AvbdQuatRotate(rotA, c.anchorA.xyz) + posA : c.anchorA.xyz;
-    float3 anchorB = AvbdQuatRotate(rotB, c.anchorB.xyz) + posB;
 
     float3 penaltyLin = AvbdPenaltyLin(c);
     float3 penaltyAng = AvbdPenaltyAng(c);
@@ -60,14 +61,12 @@ JointDualResult AvbdJointDual(inout ConstraintRecord c, uint flags, float3 posA,
     float fractureLin = c.anchorA.w;
     float fractureAng = c.anchorB.w;
 
-    rest = float4(0.0, 0.0, 0.0, 1.0);
+    rest = AvbdJointRestBefore(flags, plasticRead);
 #if defined(AVBD_PLASTIC_JOINTS)
     // The limits and the rest rotation are the caller's (AvbdJointPlasticLoad, requested with the record). restStart and the anchor origin (reserved) are
     // read from the cold record in the branches that need them, which a joint takes only in the step it breaks or yields.
     float4 limits = plasticRead.limits; // x = angular yield, y = bend limit, z = linear yield, w = stretch limit
     bool isPlastic = (flags & AVBD_CONSTRAINT_FLAG_PLASTIC) != 0u;
-    if (isPlastic)
-        rest = plasticRead.rest;
     bool yielded = false;
     bool yieldedLin = false;
 #endif
@@ -75,14 +74,11 @@ JointDualResult AvbdJointDual(inout ConstraintRecord c, uint flags, float3 posA,
     // Linear constraint
     if (dot(penaltyLin, penaltyLin) > 0.0)
     {
-        float3 C = anchorA - anchorB;
+        float3 C = cLin; // with the stabilization of a hard row
         float cap = AVBD_PENALTY_MAX; // a hard constraint is limited by the maximum penalty only
 
         if (flags & AVBD_CONSTRAINT_FLAG_HARD_LIN)
         {
-            // Stabilization
-            C -= c.c0Lin.xyz * alpha;
-
             // Store the updated force as the multiplier.
             lambdaLin = penaltyLin * C + lambdaLin;
         }
@@ -115,12 +111,11 @@ JointDualResult AvbdJointDual(inout ConstraintRecord c, uint flags, float3 posA,
     // Angular constraint
     if (dot(penaltyAng, penaltyAng) > 0.0)
     {
-        float3 C = AvbdJointAngularError(rotA, rotB, rest) * c.c0Lin.w; // times the torque arm; rotA is the identity for a world joint
+        float3 C = cAng; // with the stabilization of a hard row
         float cap = AVBD_PENALTY_MAX;
 
         if (flags & AVBD_CONSTRAINT_FLAG_HARD_ANG)
         {
-            C -= c.c0Ang.xyz * alpha;
             lambdaAng = penaltyAng * C + lambdaAng;
         }
         else
@@ -201,6 +196,19 @@ JointDualResult AvbdJointDual(inout ConstraintRecord c, uint flags, float3 posA,
     result.yieldedLin = false;
 #endif
     return result;
+}
+
+// Updates `c`, a joint that is not broken, for the poses of its two bodies (a world body A is the origin with the identity rotation): the values of the rows
+// from the poses (AvbdJointValues), then the update (AvbdJointDualFromValues). For the callers that do not stamp right after (AvbdDual.compute).
+JointDualResult AvbdJointDual(inout ConstraintRecord c, uint flags, float3 posA, float4 rotA, float3 posB, float4 rotB, JointPlasticRead plasticRead, out float4 rest)
+{
+    bool hasA = c.ident.x != AVBD_INVALID;
+    float3 anchorA = hasA ? AvbdQuatRotate(rotA, c.anchorA.xyz) + posA : c.anchorA.xyz;
+    float3 anchorB = AvbdQuatRotate(rotB, c.anchorB.xyz) + posB;
+
+    float3 cLin, cAng;
+    AvbdJointValues(c, flags, anchorA, anchorB, rotA, rotB, AvbdJointRestBefore(flags, plasticRead), cLin, cAng);
+    return AvbdJointDualFromValues(c, flags, cLin, cAng, anchorB, posA, rotA, rotB, plasticRead, rest);
 }
 
 // Write back only what the update can have changed. The three state words (the penalties and multipliers, the last 48 B of the record) change in every
