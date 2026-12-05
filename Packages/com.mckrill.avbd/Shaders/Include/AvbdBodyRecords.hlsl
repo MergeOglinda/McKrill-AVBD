@@ -91,7 +91,7 @@ struct BodyRangeRecord
 struct BodySolveRecord
 {
     float4 momentMass; // xyz = principal moments of inertia, w = mass (as in BodyMassRecord)
-    uint4 info;        // x = flags word (as in _BodyFlags), y = offset and z = count of the body's entries in the constraint list, w = the contacts among them, the first w (as in BodyRangeRecord x, y and z)
+    uint4 info;        // x = flags word (as in _BodyFlags), y = offset and z = count of the body's entries in the constraint list (as in BodyRangeRecord), w unused
 };
 
 // Flags word of a free slot of the given kind.

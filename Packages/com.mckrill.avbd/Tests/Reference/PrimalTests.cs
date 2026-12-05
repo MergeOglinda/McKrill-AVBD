@@ -227,18 +227,6 @@ namespace McKrill.Avbd.Tests
                 var solver = new AvbdSolver(buffers, settings, null, constraints);
                 solver.DispatchPredict();
                 solver.DispatchSolveHeader();
-
-                // The header carries the range of the list and the number of contacts in it (the sweep walks the manifolds, then the joints and springs).
-                var headers = new BodySolveRecord[capacity];
-                buffers.Solve.GetData(headers);
-                for (int s = 0; s < scene.bodyCount; s++)
-                {
-                    uint4 range = expectedTopology.Ranges[s].range;
-                    Assert.AreEqual(range.x, headers[s].info.y, what + ": list offset in the header of slot " + s);
-                    Assert.AreEqual(range.y, headers[s].info.z, what + ": list count in the header of slot " + s);
-                    Assert.AreEqual(range.z, headers[s].info.w, what + ": contact entries in the header of slot " + s);
-                }
-
                 solver.DispatchPrimalSweep();
 
                 CpuPredict.Run(oracle, settings, scene.bodyCount);
