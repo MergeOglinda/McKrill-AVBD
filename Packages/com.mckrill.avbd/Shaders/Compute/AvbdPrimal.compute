@@ -46,7 +46,6 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSolverParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdColoringParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdMath.hlsl"
-#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdJointValues.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContactSolve.hlsl"
 
 RWStructuredBuffer<BodyStateRecord>    _BodyState;
@@ -124,6 +123,7 @@ void LoadPose(uint id, uint self, float3 selfPos, float4 selfRot, out float3 pos
 // needs too, are in the record (the w of the anchors of a hard row), so they cost no read.
 void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, float3 selfPos, float4 selfRot, JointPlasticRead plasticRead, inout PrimalSystem sys)
 {
+    float alpha = AVBD_ALPHA;
     bool hasA = c.ident.x != AVBD_INVALID;
     bool isA = c.ident.x == slot;
 
@@ -132,43 +132,44 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     LoadPose(c.ident.x, slot, selfPos, selfRot, posA, rotA);
     LoadPose(c.ident.y, slot, selfPos, selfRot, posB, rotB);
 
-    // The rest rotation of the angular row: the one in the hot plastic record for a plastic joint (requested with the record), the identity for the others. The
-    // dual update below returns the new one when the joint yields.
-    float4 rest = AvbdJointRestBefore(flags, plasticRead);
+    float4 rest = float4(0.0, 0.0, 0.0, 1.0); // rest rotation of the angular row: loaded below, or returned by the dual update that has just made it
+    bool haveRest = false;
 
-    // The world points of the anchors, the lever arms and the constraint values of the two rows (with the stabilization of a hard row), computed here once: the
-    // dual update below needs the same ones, and so does the stamp after it. Before, the update computed its own (two rotations, the angular error and the
-    // differences) and the stamp computed them again from the same poses and the same record. A row with no penalty has neither update nor stamp.
-    float3 rWorldA = AvbdQuatRotate(rotA, c.anchorA.xyz);
-    float3 rWorldB = AvbdQuatRotate(rotB, c.anchorB.xyz);
-    float3 anchorA = hasA ? rWorldA + posA : c.anchorA.xyz; // world joint: the anchor is the fixed world point
-    float3 anchorB = rWorldB + posB;
-    float3 cLin, cAng;
-    AvbdJointValues(c, flags, anchorA, anchorB, rotA, rotB, rest, cLin, cAng);
+#if defined(AVBD_FUSED_DUAL)
+    bool dualNow = _DualSweep != 0u && !(flags & AVBD_CONSTRAINT_FLAG_BROKEN) && asuint(c.c0Ang.w) != _DualSweep;
+#endif
+#if defined(AVBD_PLASTIC_JOINTS)
+    float4 restLoaded = rest;
+    bool needRest = (flags & AVBD_CONSTRAINT_FLAG_PLASTIC) && dot(AvbdPenaltyAng(c), AvbdPenaltyAng(c)) > 0.0;
+#if defined(AVBD_FUSED_DUAL)
+    needRest = needRest && !dualNow;
+#endif
+    if (needRest)
+        restLoaded = plasticRead.rest;
+#endif
 
 #if defined(AVBD_FUSED_DUAL)
     // The dual update of the sweep before, with the poses read above: neither body of the joint has moved in this sweep (see the keyword above). A joint
     // that is broken has none. The record is stored with the mark in the word that no other stage uses; the stamp below reads the updated joint.
-    if (_DualSweep != 0u && !(flags & AVBD_CONSTRAINT_FLAG_BROKEN) && asuint(c.c0Ang.w) != _DualSweep)
+    if (dualNow)
     {
-        JointDualResult result = AvbdJointDualFromValues(c, flags, cLin, cAng, anchorB, posA, rotA, rotB, plasticRead, rest);
+        JointDualResult result = AvbdJointDual(c, flags, posA, rotA, posB, rotB, plasticRead, rest);
         AvbdJointDualStore(entry, c, result, rest); // may store c0Ang (a yield in the angle), whose w is the old mark: the mark is set after it
         c.c0Ang.w = asfloat(_DualSweep);
         _Constraints[entry].c0Ang.w = c.c0Ang.w;
         flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-
-        // The update leaves the values as they were unless the joint yielded: a yield moves the anchor on A (the stretch), the rest rotation (the bend) and C0
-        // of the row, and the stamp below must see the joint as it is now. Rare: the joint is in the step in which it gives way.
-        if (result.yielded || result.yieldedLin)
-        {
-            rWorldA = AvbdQuatRotate(rotA, c.anchorA.xyz);
-            anchorA = hasA ? rWorldA + posA : c.anchorA.xyz;
-            AvbdJointValues(c, flags, anchorA, anchorB, rotA, rotB, rest, cLin, cAng);
-        }
+        haveRest = true;
     }
 #endif
 
+    float3 rA = c.anchorA.xyz;
+    float3 rB = c.anchorB.xyz;
     float torqueArm = c.c0Lin.w;
+
+    float3 rWorldA = AvbdQuatRotate(rotA, rA);
+    float3 rWorldB = AvbdQuatRotate(rotB, rB);
+    float3 anchorA = hasA ? rWorldA + posA : rA; // world joint: rA is the fixed world point
+    float3 anchorB = rWorldB + posB;
 
     float3 penaltyLin = AvbdPenaltyLin(c);
     float3 penaltyAng = AvbdPenaltyAng(c);
@@ -183,7 +184,13 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     if (dot(penaltyLin, penaltyLin) > 0.0)
     {
         float3 k = penaltyLin;
-        float3 F = penaltyLin * cLin + AvbdLambdaLin(c);
+        float3 C = anchorA - anchorB;
+
+        // Stabilization
+        if (flags & AVBD_CONSTRAINT_FLAG_HARD_LIN)
+            C -= c.c0Lin.xyz * alpha;
+
+        float3 F = penaltyLin * C + AvbdLambdaLin(c);
 
         float3 sv = isA ? -rWorldA : rWorldB;
         float3 sq = sv * sv;
@@ -215,7 +222,17 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     // Angular constraint
     if (dot(penaltyAng, penaltyAng) > 0.0)
     {
-        float3 F = penaltyAng * cAng + AvbdLambdaAng(c);
+#if defined(AVBD_PLASTIC_JOINTS)
+        if (!haveRest && (flags & AVBD_CONSTRAINT_FLAG_PLASTIC))
+            rest = restLoaded;
+#endif
+        float3 C = AvbdJointAngularError(rotA, rotB, rest) * torqueArm; // rotA is the identity for a world joint
+
+        // Stabilization
+        if (flags & AVBD_CONSTRAINT_FLAG_HARD_ANG)
+            C -= c.c0Ang.xyz * alpha;
+
+        float3 F = penaltyAng * C + AvbdLambdaAng(c);
 
         // J_ang = sgn * torqueArm * I
         sys.lhsAng += AvbdDiagonal(penaltyAng * (torqueArm * torqueArm));
