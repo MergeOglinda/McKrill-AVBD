@@ -74,7 +74,6 @@ StructuredBuffer<ContactPointRecord>   _ContactPoints;
 #endif
 StructuredBuffer<uint>                 _ConstraintList; // entries, grouped per body (see _BodyRange): a joint or spring id, or AVBD_LIST_CONTACT_FLAG | manifold slot
 StructuredBuffer<uint>                 _ColorBodies;    // solved body slots, grouped per color
-StructuredBuffer<uint2>                _ColorRange;     // parallel to _ColorBodies: the offset and the count of the body's entries in the constraint list (the coloring writes it with the slot)
 StructuredBuffer<uint>                 _ColorWork;      // stage C's work buffer: the size and the start of every color
 RWStructuredBuffer<uint>               _Status;         // x = number of failed solves
 
@@ -762,33 +761,20 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     float4 rotation = float4(0.0, 0.0, 0.0, 1.0);
     uint2 range = uint2(0u, 0u);
     BodyInertialRecord inertial = (BodyInertialRecord)0;
-
-    // The first list words of this lane (see the lookahead below), read with the body: the lane's first entry and the first entry of the batch after.
-    const uint batchStride = lanes * AVBD_PRIMAL_BATCH; // the distance between the first entries of two batches
-    uint curEntry = 0u;   // list word of the first entry of the batch that runs now (arrived), and its pair record if a manifold
-    uint nextEntry = 0u;  // the same word for the first entry of the next batch (arrived by the top of this batch), whose pair record is read at the top
     if (active)
     {
-        // The slot and the range of its list come from two arrays that the coloring wrote side by side (ColorBucket), so they are read together, and not the range
-        // after the slot from the solve header (slot, then header, then the first list word were three reads one after the other).
-        uint colorEntry = _ColorWork[AVBD_COLOR_STARTS_OFFSET + _Color] + index;
-        slot = _ColorBodies[colorEntry];
-        range = _ColorRange[colorEntry];
+        slot = _ColorBodies[_ColorWork[AVBD_COLOR_STARTS_OFFSET + _Color] + index];
 
-        // Everything the body needs is requested at once, before any of it is tested: the reads depend on the slot or the range only, so they are in flight
-        // together instead of one after the other: the solve header, the pose, the inertial pose and the first list words. A body that is skipped below has wasted a few
-        // reads (its range is the one the coloring saw, so the words are inside the list). The header (flags, mass) is one 32 B sector; the three arrays it mirrors were three.
+        // Everything the body needs is requested at once, before any of it is tested: the reads depend on the slot only, so they are in flight together
+        // instead of one after the other (solve header, then pose). A body that is skipped below has wasted a few reads. The header (flags, mass, range of
+        // the list) is one 32 B sector; the three arrays it mirrors were three.
         BodySolveRecord solve = _BodySolve[slot];
-        BodyPoseRecord ownPose = _BodyPose[slot];
-        if (lane == 0u)
-            inertial = _BodyInertial[slot];
-        if (lane < range.y)
-            curEntry = _ConstraintList[range.x + lane];
-        if (lane + batchStride < range.y)
-            nextEntry = _ConstraintList[range.x + lane + batchStride];
-
         uint bodyFlags = solve.info.x;
         momentMass = solve.momentMass;
+        BodyPoseRecord ownPose = _BodyPose[slot];
+        range = solve.info.yz;
+        if (lane == 0u)
+            inertial = _BodyInertial[slot];
 
         // The lists and the colors were built before the last edits; a body removed or changed since is skipped.
         if (bodyFlags & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_KINEMATIC))
@@ -830,8 +816,14 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         // one batch before. They arrive during the stamps of this batch, so a manifold finds its pair record in registers when its turn comes, and its other loads
         // (the first point and the two body states it names, in StampManifold) are then the only wait of its prologue: before, the list word, the pair
         // record and those loads followed one another. The carried registers are 8 for the pair record and 2 for the words, alive across the stamps, for a joint as well.
-        // (batchStride, curEntry and nextEntry are declared and read with the body, above: the words of the first two batches.)
+        const uint batchStride = lanes * AVBD_PRIMAL_BATCH; // the distance between the first entries of two batches
+        uint curEntry = 0u;   // list word of the first entry of the batch that runs now (arrived), and its pair record if a manifold
         ContactPairRecord curPair = (ContactPairRecord)0;
+        uint nextEntry = 0u;  // the same words for the first entry of the next batch (arrived by the top of this batch), whose pair record is read at the top
+        if (lane < range.y)
+            curEntry = _ConstraintList[range.x + lane];
+        if (lane + batchStride < range.y)
+            nextEntry = _ConstraintList[range.x + lane + batchStride];
         if (lane < range.y && (curEntry & AVBD_LIST_CONTACT_FLAG))
             curPair = _ContactPairs[curEntry & ~AVBD_LIST_CONTACT_FLAG];
 

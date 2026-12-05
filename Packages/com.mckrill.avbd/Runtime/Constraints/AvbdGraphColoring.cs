@@ -135,7 +135,6 @@ namespace McKrill.Avbd
         static readonly int ListId = Shader.PropertyToID("_ConstraintList");
         static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ColorBodiesId = Shader.PropertyToID("_ColorBodies");
-        static readonly int ColorRangeId = Shader.PropertyToID("_ColorRange");
         static readonly int WorkId = Shader.PropertyToID("_ColorWork");
         static readonly int ArgsId = Shader.PropertyToID("_ColorArgs");
         static readonly int OrderId = Shader.PropertyToID("_Order");
@@ -234,7 +233,7 @@ namespace McKrill.Avbd
         /// <param name="list">Per-body constraint lists; the offsets and counts are in the body Range array.</param>
         /// <param name="other">For each list entry, the body on the other side of the constraint (<see cref="AvbdConstraintLists.Other"/>).</param>
         public int Run(AvbdBodyBuffers bodies, int bodyCount, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other,
-            GraphicsBuffer colorBodies, GraphicsBuffer colorRanges, GraphColoringOrder order)
+            GraphicsBuffer colorBodies, GraphColoringOrder order)
         {
             if (disposed) throw new ObjectDisposedException(nameof(AvbdGraphColoring));
 
@@ -246,7 +245,7 @@ namespace McKrill.Avbd
                 return 0;
             }
 
-            BindAll(bodies, records, list, other, colorBodies, colorRanges);
+            BindAll(bodies, records, list, other, colorBodies);
             shader.SetInt(OrderId, (int)order);
             shader.SetInt(CapId, MaxColors);
 
@@ -310,7 +309,7 @@ namespace McKrill.Avbd
         /// without a free color below the cap shares the last color for a few steps. Only meaningful after <see cref="Run"/>.
         /// </summary>
         public int RunPersistent(AvbdBodyBuffers bodies, int bodyCount, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other,
-            GraphicsBuffer colorBodies, GraphicsBuffer colorRanges, GraphColoringOrder order)
+            GraphicsBuffer colorBodies, GraphColoringOrder order)
         {
             if (disposed) throw new ObjectDisposedException(nameof(AvbdGraphColoring));
             if (!baseline)
@@ -322,7 +321,7 @@ namespace McKrill.Avbd
                 return 0;
 
             EnsureScratch(bodies.Capacity);
-            BindAll(bodies, records, list, other, colorBodies, colorRanges);
+            BindAll(bodies, records, list, other, colorBodies);
 
             bool fresh = FreshInterval <= 0 || stepsSincePerfect >= FreshInterval;
             int cap = tuner.Cap;
@@ -496,14 +495,14 @@ namespace McKrill.Avbd
             return schedule;
         }
 
-        void BindAll(AvbdBodyBuffers bodies, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other, GraphicsBuffer colorBodies, GraphicsBuffer colorRanges)
+        void BindAll(AvbdBodyBuffers bodies, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other, GraphicsBuffer colorBodies)
         {
             EnsureScratch(bodies.Capacity);
             foreach (int kernel in new[] { resetKernel, beginKernel, initKernel, keepKernel, markKernel, releaseKernel, roundKernel, roundPlanKernel, forceKernel, countKernel, planKernel, bucketKernel, reduceBeginKernel, reduceRoundKernel, reduceApplyKernel })
-                Bind(kernel, bodies, records, list, other, colorBodies, colorRanges);
+                Bind(kernel, bodies, records, list, other, colorBodies);
         }
 
-        void Bind(int kernel, AvbdBodyBuffers bodies, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other, GraphicsBuffer colorBodies, GraphicsBuffer colorRanges)
+        void Bind(int kernel, AvbdBodyBuffers bodies, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other, GraphicsBuffer colorBodies)
         {
             shader.SetBuffer(kernel, BodyColorId, bodies.Color);
             shader.SetBuffer(kernel, BodyFlagsId, bodies.Flags);
@@ -513,7 +512,6 @@ namespace McKrill.Avbd
             shader.SetBuffer(kernel, ListId, list);
             shader.SetBuffer(kernel, OtherId, other);
             shader.SetBuffer(kernel, ColorBodiesId, colorBodies);
-            shader.SetBuffer(kernel, ColorRangeId, colorRanges);
             shader.SetBuffer(kernel, WorkId, work);
             shader.SetBuffer(kernel, ArgsId, args);
             shader.SetBuffer(kernel, ScratchId, scratch);
