@@ -132,11 +132,13 @@ namespace McKrill.Avbd.Tests
             }
         }
 
-        // A chain of bodies, created in a random order so that the coloring takes few rounds, has three colors of thousands of bodies, and the longest list
-        // of a body has 2 entries: the 2 lanes of a body (the fewest) however big the colors are. Big colors also reach the high thread ids of the dispatch.
-        [TestCase(12000, 2)]
-        [TestCase(100000, 2)]
-        public void Gpu_MatchesTheOracle_OnAChainOfBigColors(int links, int lanes)
+        // A chain of bodies, created in a random order so that the coloring takes few rounds, has three colors, of which the biggest holds more than a
+        // third of the bodies: with 12 000 links a color has the 16 lanes of a color of 900 to 8191 bodies, with 100 000 the 8 lanes of 8192 and up (a small
+        // scene gets 64 lanes, the others of the rule, 32, are in between). The lanes of a body share the work differently in each case (entries l, l + lanes,
+        // ... of the body's list, and the sums over the lanes: the 64 lanes add their two halves first, then every body reduces and gathers as 32 lanes do).
+        [TestCase(12000, 16)]
+        [TestCase(100000, 8)]
+        public void Gpu_MatchesTheOracle_OnAChainWithColorsThatGetFewerLanes(int links, int lanes)
         {
             RequireCompute();
             var rng = new System.Random(links);
@@ -167,40 +169,8 @@ namespace McKrill.Avbd.Tests
             CheckGpuAgainstOracle(solver, links + " links", links + 16, links + 16, lanes);
         }
 
-        // A hub with `spokes` joints, each to a body of its own. The hub is alone in its color and its list has `spokes` entries, so the primal sweep gives the
-        // color of the hub AvbdPrimalLanes(spokes) lanes: 3 spokes 4 lanes, 5 spokes 8, 9 spokes 16, 17 spokes 32, and a longer list (40) is walked in strides of 32.
-        // The spokes have one entry each (2 lanes). Each count exercises another reduce-scatter (2 to 32 lanes: 1 to 5 steps, and a gather that reads 16 to 1 values
-        // per lane) against the oracle, which adds the 27 terms in another order, so the two agree to rounding.
-        [TestCase(1, 2)]
-        [TestCase(3, 4)]
-        [TestCase(5, 8)]
-        [TestCase(9, 16)]
-        [TestCase(14, 16)]
-        [TestCase(17, 32)]
-        [TestCase(40, 32)]
-        public void Gpu_MatchesTheOracle_OnAHubWhoseListGetsEveryLaneCount(int spokes, int lanes)
-        {
-            RequireCompute();
-            var rng = new System.Random(spokes);
-            var solver = new ReferenceSolver();
-            solver.Clear();
-
-            AvbdBody hub = solver.AddBody(new float3(1f), 1f, 0.5f, new float3(0f, 0f, 0f), float3.zero);
-            for (int i = 0; i < spokes; i++)
-            {
-                float angle = i * 2f * math.PI / spokes;
-                float3 direction = new float3(math.cos(angle), math.sin(angle), 0f);
-                float3 jitter = new float3((float)rng.NextDouble() - 0.5f, (float)rng.NextDouble() - 0.5f, (float)rng.NextDouble() - 0.5f) * 0.3f;
-                AvbdBody spoke = solver.AddBody(new float3(1f), 1f, 0.5f, direction * 3f + jitter, float3.zero);
-                solver.AddJoint(hub, spoke, direction * 1.5f, -direction * 1.5f);
-            }
-            ConstraintTestScenes.RandomizeJointState(solver, rng);
-
-            CheckGpuAgainstOracle(solver, spokes + " spokes", spokes + 16, spokes + 16, lanes);
-        }
-
-        // With expectedLanes above zero, also checks that the most lanes any color gets (from the longest list of the color, which ColorBucket records) is that
-        // many. A scene of more than Capacity bodies needs its own capacities, and the reference solver's coloring order (the default order colors differently).
+        // With expectedLanes above zero, also checks that the biggest color is of a size the primal sweep gives that many lanes per body. A scene of more than
+        // Capacity bodies needs its own capacities, and the reference solver's coloring order (the default order colors differently).
         static void CheckGpuAgainstOracle(ReferenceSolver reference, string what, int capacity = Capacity, int constraintCapacity = 128, int expectedLanes = 0)
         {
             AvbdSolverSettings settings = ZUpSettings();
@@ -248,34 +218,15 @@ namespace McKrill.Avbd.Tests
 
                 if (expectedLanes > 0)
                 {
-                    ColorSchedule schedule = constraints.ReadColorSchedule();
-                    int mostLanes = 0;
-                    for (int c = 0; c < expectedTopology.ColorCount; c++)
-                    {
-                        int longest = 0;
-                        for (int k = 0; k < expectedTopology.ColorSize(c); k++)
-                            longest = Math.Max(longest, (int)expectedTopology.Ranges[expectedTopology.ColorBodies[expectedTopology.ColorOffsets[c] + k]].range.y);
-                        Assert.AreEqual(longest, schedule.ListMax[c], what + ": the longest list of color " + c);
-                        mostLanes = Math.Max(mostLanes, AvbdGraphColoring.PrimalLanesFor(schedule.ListMax[c]));
-                    }
-                    Assert.AreEqual(expectedLanes, mostLanes, what + ": the most lanes of a color");
+                    int largest = 0;
+                    for (int c = 0; c < constraints.ColorCount; c++)
+                        largest = Math.Max(largest, constraints.ColorSize(c));
+                    Assert.AreEqual(expectedLanes, AvbdGraphColoring.PrimalLanesFor(largest), what + ": the biggest color has " + largest + " bodies");
                 }
 
                 var solver = new AvbdSolver(buffers, settings, null, constraints);
                 solver.DispatchPredict();
                 solver.DispatchSolveHeader();
-
-                // The header carries the range of the list and the number of contacts in it (the sweep walks the manifolds, then the joints and springs).
-                var headers = new BodySolveRecord[capacity];
-                buffers.Solve.GetData(headers);
-                for (int s = 0; s < scene.bodyCount; s++)
-                {
-                    uint4 range = expectedTopology.Ranges[s].range;
-                    Assert.AreEqual(range.x, headers[s].info.y, what + ": list offset in the header of slot " + s);
-                    Assert.AreEqual(range.y, headers[s].info.z, what + ": list count in the header of slot " + s);
-                    Assert.AreEqual(range.z, headers[s].info.w, what + ": contact entries in the header of slot " + s);
-                }
-
                 solver.DispatchPrimalSweep();
 
                 CpuPredict.Run(oracle, settings, scene.bodyCount);

@@ -72,7 +72,6 @@ namespace McKrill.Avbd
         GraphicsBuffer recordBuffer;
         GraphicsBuffer listBuffer;
         GraphicsBuffer colorBuffer;
-        GraphicsBuffer colorRangeBuffer; // parallel to colorBuffer: the offset and count of the list of each bucketed body (uint2)
         GraphicsBuffer statusBuffer;
         GraphicsBuffer contactPairBuffer;  // per manifold slot: the pair of bodies (AVBD_INVALID for a free slot), the contact count, the stick bits, the normal and the friction
         GraphicsBuffer contactPointBuffer; // ContactLayout.MaxContactsPerPair contact points per manifold slot
@@ -168,7 +167,6 @@ namespace McKrill.Avbd
                     ContactLayout.PoolArgsCount * AvbdIndirect.ArgsStride / sizeof(uint), sizeof(uint));
                 dirtyBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, dirtyBits.Length, sizeof(uint));
                 colorBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodies.Capacity, sizeof(uint));
-                colorRangeBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodies.Capacity, 2 * sizeof(uint));
                 statusBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, StatusWords, sizeof(uint));
                 if (plasticSlots > 0)
                 {
@@ -214,7 +212,6 @@ namespace McKrill.Avbd
             npArgsBuffer.SetData(emptyArgs);
             dirtyBuffer.SetData(dirtyBits);
             colorBuffer.SetData(new uint[bodies.Capacity]);
-            colorRangeBuffer.SetData(new uint[bodies.Capacity * 2]);
             ClearStatus();
         }
 
@@ -495,9 +492,6 @@ namespace McKrill.Avbd
         internal GraphicsBuffer List => listBuffer;
         internal GraphicsBuffer ColorBodies => colorBuffer;
 
-        /// <summary>Parallel to <see cref="ColorBodies"/>: the offset and the count (two uints) of the constraint list of the body in each bucket entry, written by the coloring with the slot so that the sweep reads both at once.</summary>
-        internal GraphicsBuffer ColorRanges => colorRangeBuffer;
-
         /// <summary>The coloring's work buffer, which holds the start and size of every color on the GPU (AVBD_COLOR_COUNTS_OFFSET and _STARTS_OFFSET).</summary>
         /// <summary>For each entry of <see cref="List"/>, the body on the other side of the constraint (AVBD_INVALID for a world pin).</summary>
         internal GraphicsBuffer ListOther => lists.Other;
@@ -549,17 +543,6 @@ namespace McKrill.Avbd
             var all = new uint[colorBuffer.count];
             colorBuffer.GetData(all);
             var used = new uint[ReadColorSchedule().Starts[colorCount]];
-            Array.Copy(all, used, used.Length);
-            return used;
-        }
-
-        /// <summary>The ranges bucketed with the bodies, read back: two uints (offset, count) per entry of <see cref="ReadColorBodies"/>, the same entries.</summary>
-        internal uint[] ReadColorRanges()
-        {
-            ThrowIfDisposed();
-            var all = new uint[colorRangeBuffer.count * 2];
-            colorRangeBuffer.GetData(all);
-            var used = new uint[ReadColorSchedule().Starts[colorCount] * 2];
             Array.Copy(all, used, used.Length);
             return used;
         }
@@ -867,7 +850,7 @@ namespace McKrill.Avbd
         {
             if (PersistentColoring && coloringOrder == GraphColoringOrder.Hashed && coloring.HasBaseline && bodyCount <= AvbdGraphColoring.MaxPersistentBodies)
             {
-                colorCount = coloring.RunPersistent(bodies, bodyCount, recordBuffer, listBuffer, lists.Other, colorBuffer, colorRangeBuffer, coloringOrder);
+                colorCount = coloring.RunPersistent(bodies, bodyCount, recordBuffer, listBuffer, lists.Other, colorBuffer, coloringOrder);
                 scheduleValid = false;
             }
             else
@@ -891,7 +874,7 @@ namespace McKrill.Avbd
         // Stage C: colors the graph from scratch and buckets the bodies. The number of colors comes back (this waits for the GPU); the size of each color stays on the GPU.
         void Recolor(int bodyCount)
         {
-            colorCount = coloring.Run(bodies, bodyCount, recordBuffer, listBuffer, lists.Other, colorBuffer, colorRangeBuffer, coloringOrder);
+            colorCount = coloring.Run(bodies, bodyCount, recordBuffer, listBuffer, lists.Other, colorBuffer, coloringOrder);
             scheduleValid = false;
         }
 
@@ -1065,7 +1048,6 @@ namespace McKrill.Avbd
             Release(ref recordBuffer);
             Release(ref listBuffer);
             Release(ref colorBuffer);
-            Release(ref colorRangeBuffer);
             Release(ref statusBuffer);
             Release(ref contactPairBuffer);
             Release(ref contactPointBuffer);

@@ -25,9 +25,8 @@ namespace McKrill.Avbd
     ///
     /// The host runs the rounds and reads back one small thing: after every batch of rounds whether bodies are still waiting. The same
     /// words hold the number of colors, which is how many times the primal sweep is dispatched. How big each of those dispatches is
-    /// stays on the GPU: <c>ColorPlan</c> turns the body count of every color into its start in the bucket array, and <c>ColorArgs</c>, after the bucket
-    /// fill has found the longest constraint list of every color, into the arguments of an indirect dispatch (<see cref="Args"/>), which the primal sweep
-    /// reads through <see cref="Work"/>.
+    /// stays on the GPU: <c>ColorPlan</c> turns the body count of every color into its start in the bucket array and into the arguments
+    /// of an indirect dispatch (<see cref="Args"/>), which the primal sweep reads through <see cref="Work"/>.
     /// <see cref="Run"/> colors from scratch and waits for the GPU. <see cref="RunPersistent"/> keeps the colors of the step before, recolors only
     /// the bodies that now clash with a neighbor, and reads nothing back: it is what the solver runs every step with contacts, where the graph
     /// changes every step. A coloring from scratch is exact (the oracle's); a persistent one is a proper coloring that depends on the history.
@@ -40,7 +39,7 @@ namespace McKrill.Avbd
         /// <summary>Mirrors AVBD_COLOR_PENDING.</summary>
         public const uint Pending = 0xFFFFFFFEu;
 
-        // Mirror AVBD_COLOR_CONTROL_WORDS, _COUNT_WORD, _COUNTS_OFFSET, _CURSORS_OFFSET, _STARTS_OFFSET, _LISTMAX_OFFSET and _WORK_WORDS.
+        // Mirror AVBD_COLOR_CONTROL_WORDS, _COUNT_WORD, _COUNTS_OFFSET, _CURSORS_OFFSET, _STARTS_OFFSET and _WORK_WORDS.
         public const int ControlWords = 4;
         public const int ColorCountWord = 2;
         public const int CountsOffset = 4;
@@ -52,18 +51,15 @@ namespace McKrill.Avbd
         public const int StatLastRound = 197;
         public const int StatFinished = 198;
 
-        /// <summary>Mirrors AVBD_COLOR_LISTMAX_OFFSET: one word per color, the most list entries of one body of the color (ColorBucket's atomic max).</summary>
-        public const int ListMaxOffset = 200;
-
         /// <summary>
         /// Mirrors AVBD_COLOR_GROUPS_OFFSET: <see cref="MaxColors"/> + 1 words, the thread groups of the colors before color c (word c: the first group of color c, in the
-        /// persistent sweep's numbering of groups, which runs color after color) and the number of groups of the whole sweep (word <see cref="MaxColors"/>). Written by ColorArgs.
+        /// persistent sweep's numbering of groups, which runs color after color) and the number of groups of the whole sweep (word <see cref="MaxColors"/>). Written by ColorPlan.
         /// </summary>
-        public const int GroupsOffset = 264;
-        public const int WorkWords = 329;
+        public const int GroupsOffset = 200;
+        public const int WorkWords = 265;
 
         /// <summary>
-        /// Mirrors AVBD_PRIMAL_PERSISTENT_MAX_GROUPS: the most thread groups the persistent sweep launches (the cap on the dispatch of ColorArgs's last entry). The sweep is right
+        /// Mirrors AVBD_PRIMAL_PERSISTENT_MAX_GROUPS: the most thread groups the persistent sweep launches (the cap on the dispatch of ColorPlan's last entry). The sweep is right
         /// with any number of groups (a group takes tickets until they are spent); more only adds groups that find none.
         /// </summary>
         public const int PersistentMaxGroups = 4096;
@@ -92,26 +88,25 @@ namespace McKrill.Avbd
         /// <summary>Mirrors AVBD_COLOR_ROW_GROUPS: thread groups per row of a big color (the limit of one dimension of a dispatch).</summary>
         public const int RowGroups = AvbdIndirect.RowGroups;
 
-        /// <summary>Mirrors AVBD_PRIMAL_LANES_MIN: the fewest threads that solve one body in the primal sweep (never one).</summary>
-        public const int MinPrimalLanes = 2;
+        /// <summary>Mirrors AVBD_PRIMAL_LANES_MAX: the most threads that solve one body in the primal sweep (colors of fewer than <see cref="PrimalLanesFrom8"/> bodies).</summary>
+        public const int MaxPrimalLanes = 64;
 
-        /// <summary>Mirrors AVBD_PRIMAL_LANES_MAX: the most threads that solve one body (a power of two that divides both wave sizes, 32 and 64).</summary>
-        public const int MaxPrimalLanes = 32;
+        /// <summary>Mirrors AVBD_PRIMAL_LANES_FROM_8: the size of a color from which 32 threads (not <see cref="MaxPrimalLanes"/>) solve a body.</summary>
+        public const int PrimalLanesFrom8 = 340;
+
+        /// <summary>Mirrors AVBD_PRIMAL_LANES_FROM_4: the size of a color from which 16 threads solve a body.</summary>
+        public const int PrimalLanesFrom4 = 900;
+
+        /// <summary>Mirrors AVBD_PRIMAL_LANES_FROM_2: the size of a color from which 8 threads solve a body.</summary>
+        public const int PrimalLanesFrom2 = 8192;
 
         /// <summary>
-        /// Threads that solve one body in the primal sweep over a color whose longest constraint list has <paramref name="longestList"/> entries
-        /// (AvbdPrimalLanes in the HLSL): the smallest power of two that covers it, from <see cref="MinPrimalLanes"/> to <see cref="MaxPrimalLanes"/>; a longer list
-        /// is walked in strides. A lane stamps the entries lane, lane + lanes, ... of the list, so more lanes than entries only add to the reduction, and fewer
-        /// make the color wait for its busiest body.
+        /// Threads that solve one body in the primal sweep over a color of <paramref name="bodies"/> bodies (AvbdPrimalLanes in the HLSL): 64 below
+        /// <see cref="PrimalLanesFrom8"/> bodies, then 32, 16 from <see cref="PrimalLanesFrom4"/> and 8 from <see cref="PrimalLanesFrom2"/>. A small color is bound
+        /// by the longest serial chain of loads of its busiest body, which more lanes shorten; a big color fills the GPU with fewer lanes and then pays less for
+        /// the reduction. After three-avbd's rule.
         /// </summary>
-        public static int PrimalLanesFor(long longestList)
-        {
-            long n = Math.Min(longestList, MaxPrimalLanes);
-            int lanes = MinPrimalLanes;
-            while (lanes < n)
-                lanes <<= 1;
-            return lanes;
-        }
+        public static int PrimalLanesFor(long bodies) => bodies >= PrimalLanesFrom2 ? 8 : bodies >= PrimalLanesFrom4 ? 16 : bodies >= PrimalLanesFrom8 ? 32 : MaxPrimalLanes;
 
         /// <summary>Mirrors AVBD_COLOR_LANES: threads that look at the neighbors of one body in a coloring round.</summary>
         public const int RoundLanes = 8;
@@ -132,7 +127,7 @@ namespace McKrill.Avbd
         const int MaxStatsRequests = 3;
 
         readonly ComputeShader shader;
-        readonly int resetKernel, beginKernel, initKernel, keepKernel, markKernel, releaseKernel, roundKernel, roundPlanKernel, forceKernel, countKernel, planKernel, argsKernel, bucketKernel;
+        readonly int resetKernel, beginKernel, initKernel, keepKernel, markKernel, releaseKernel, roundKernel, roundPlanKernel, forceKernel, countKernel, planKernel, bucketKernel;
         readonly int reduceBeginKernel, reduceRoundKernel, reduceApplyKernel;
         readonly ColoringTuner tuner = new ColoringTuner();
         readonly Queue<StatsRequest> statsRequests = new Queue<StatsRequest>();
@@ -161,7 +156,6 @@ namespace McKrill.Avbd
         static readonly int ListId = Shader.PropertyToID("_ConstraintList");
         static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ColorBodiesId = Shader.PropertyToID("_ColorBodies");
-        static readonly int ColorRangeId = Shader.PropertyToID("_ColorRange");
         static readonly int WorkId = Shader.PropertyToID("_ColorWork");
         static readonly int ArgsId = Shader.PropertyToID("_ColorArgs");
         static readonly int OrderId = Shader.PropertyToID("_Order");
@@ -210,17 +204,17 @@ namespace McKrill.Avbd
         public GraphicsBuffer Args => args;
 
         /// <summary>
-        /// Thread groups of the primal sweep over a color of <paramref name="count"/> bodies, as <c>ColorArgs</c> computes them:
-        /// <see cref="PrimalLanesFor"/> (<paramref name="longestList"/>) threads per body, x at most <see cref="RowGroups"/> and y the number of rows of that width.
-        /// The mirror of the HLSL (<c>ColorArgs</c>), which a test compares with the GPU's.
+        /// Thread groups of the primal sweep over a color of <paramref name="count"/> bodies, as <c>ColorPlan</c> computes them:
+        /// <see cref="PrimalLanesFor"/> threads per body, x at most <see cref="RowGroups"/> and y the number of rows of that width.
+        /// The mirror of the HLSL, which a test compares with the GPU's.
         /// </summary>
-        public static (uint x, uint y) GroupsFor(long count, long longestList) => AvbdIndirect.GroupsFor(count * PrimalLanesFor(longestList));
+        public static (uint x, uint y) GroupsFor(long count) => AvbdIndirect.GroupsFor(count * PrimalLanesFor(count));
 
         /// <summary>
         /// Thread groups of the primal sweep over a color of <paramref name="count"/> bodies, as a number (AvbdPrimalGroups in the HLSL): what the persistent sweep numbers the
         /// groups of a color with, where <see cref="GroupsFor"/> splits the same number into rows for a per-color dispatch.
         /// </summary>
-        public static long TotalGroupsFor(long count, long longestList) => (count * PrimalLanesFor(longestList) + AvbdConst.GroupSize - 1) / AvbdConst.GroupSize;
+        public static long TotalGroupsFor(long count) => (count * PrimalLanesFor(count) + AvbdConst.GroupSize - 1) / AvbdConst.GroupSize;
 
         public AvbdGraphColoring(ComputeShader shader)
         {
@@ -236,7 +230,6 @@ namespace McKrill.Avbd
             forceKernel = shader.FindKernel("ColorForce");
             countKernel = shader.FindKernel("ColorCount");
             planKernel = shader.FindKernel("ColorPlan");
-            argsKernel = shader.FindKernel("ColorArgs");
             bucketKernel = shader.FindKernel("ColorBucket");
             reduceBeginKernel = shader.FindKernel("ColorReduceBegin");
             reduceRoundKernel = shader.FindKernel("ColorReduceRound");
@@ -268,7 +261,7 @@ namespace McKrill.Avbd
         /// <param name="list">Per-body constraint lists; the offsets and counts are in the body Range array.</param>
         /// <param name="other">For each list entry, the body on the other side of the constraint (<see cref="AvbdConstraintLists.Other"/>).</param>
         public int Run(AvbdBodyBuffers bodies, int bodyCount, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other,
-            GraphicsBuffer colorBodies, GraphicsBuffer colorRanges, GraphColoringOrder order)
+            GraphicsBuffer colorBodies, GraphColoringOrder order)
         {
             if (disposed) throw new ObjectDisposedException(nameof(AvbdGraphColoring));
 
@@ -280,7 +273,7 @@ namespace McKrill.Avbd
                 return 0;
             }
 
-            BindAll(bodies, records, list, other, colorBodies, colorRanges);
+            BindAll(bodies, records, list, other, colorBodies);
             shader.SetInt(OrderId, (int)order);
             shader.SetInt(CapId, MaxColors);
 
@@ -344,7 +337,7 @@ namespace McKrill.Avbd
         /// without a free color below the cap shares the last color for a few steps. Only meaningful after <see cref="Run"/>.
         /// </summary>
         public int RunPersistent(AvbdBodyBuffers bodies, int bodyCount, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other,
-            GraphicsBuffer colorBodies, GraphicsBuffer colorRanges, GraphColoringOrder order)
+            GraphicsBuffer colorBodies, GraphColoringOrder order)
         {
             if (disposed) throw new ObjectDisposedException(nameof(AvbdGraphColoring));
             if (!baseline)
@@ -356,7 +349,7 @@ namespace McKrill.Avbd
                 return 0;
 
             EnsureScratch(bodies.Capacity);
-            BindAll(bodies, records, list, other, colorBodies, colorRanges);
+            BindAll(bodies, records, list, other, colorBodies);
 
             bool fresh = FreshInterval <= 0 || stepsSincePerfect >= FreshInterval;
             int cap = tuner.Cap;
@@ -425,14 +418,13 @@ namespace McKrill.Avbd
             }
         }
 
-        // The size of every color, then (on the GPU) the start of every color and the number of colors, the bucket fill (which also finds the longest list of every color) and the dispatch arguments.
+        // The size of every color, then (on the GPU) the start of every color, the number of colors and the dispatch arguments, then the bucket fill.
         void FinishColoring(int bodyCount)
         {
             AvbdDispatch.Linear(shader, countKernel, bodyCount);
             shader.Dispatch(planKernel, 1, 1, 1);
             shader.SetInt(BucketEndId, bodyCount);
             AvbdDispatch.Linear(shader, bucketKernel, (bodyCount + BucketSpan - 1) / BucketSpan);
-            shader.Dispatch(argsKernel, 1, 1, 1); // after the bucket fill: the lanes of a color come from its longest list, which the fill finds
         }
 
         void EnsureScratch(int capacity)
@@ -515,7 +507,6 @@ namespace McKrill.Avbd
             {
                 Starts = new int[colors + 1],
                 Counts = new int[colors],
-                ListMax = new int[colors],
                 GroupsX = new uint[colors],
                 GroupsY = new uint[colors],
                 GroupsZ = new uint[colors],
@@ -526,7 +517,6 @@ namespace McKrill.Avbd
             {
                 schedule.Starts[c] = (int)words[StartsOffset + c];
                 schedule.Counts[c] = (int)words[CountsOffset + c];
-                schedule.ListMax[c] = (int)words[ListMaxOffset + c];
                 schedule.GroupsX[c] = rawArgs[c * 3];
                 schedule.GroupsY[c] = rawArgs[c * 3 + 1];
                 schedule.GroupsZ[c] = rawArgs[c * 3 + 2];
@@ -537,14 +527,14 @@ namespace McKrill.Avbd
             return schedule;
         }
 
-        void BindAll(AvbdBodyBuffers bodies, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other, GraphicsBuffer colorBodies, GraphicsBuffer colorRanges)
+        void BindAll(AvbdBodyBuffers bodies, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other, GraphicsBuffer colorBodies)
         {
             EnsureScratch(bodies.Capacity);
-            foreach (int kernel in new[] { resetKernel, beginKernel, initKernel, keepKernel, markKernel, releaseKernel, roundKernel, roundPlanKernel, forceKernel, countKernel, planKernel, argsKernel, bucketKernel, reduceBeginKernel, reduceRoundKernel, reduceApplyKernel })
-                Bind(kernel, bodies, records, list, other, colorBodies, colorRanges);
+            foreach (int kernel in new[] { resetKernel, beginKernel, initKernel, keepKernel, markKernel, releaseKernel, roundKernel, roundPlanKernel, forceKernel, countKernel, planKernel, bucketKernel, reduceBeginKernel, reduceRoundKernel, reduceApplyKernel })
+                Bind(kernel, bodies, records, list, other, colorBodies);
         }
 
-        void Bind(int kernel, AvbdBodyBuffers bodies, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other, GraphicsBuffer colorBodies, GraphicsBuffer colorRanges)
+        void Bind(int kernel, AvbdBodyBuffers bodies, GraphicsBuffer records, GraphicsBuffer list, GraphicsBuffer other, GraphicsBuffer colorBodies)
         {
             shader.SetBuffer(kernel, BodyColorId, bodies.Color);
             shader.SetBuffer(kernel, BodyFlagsId, bodies.Flags);
@@ -554,7 +544,6 @@ namespace McKrill.Avbd
             shader.SetBuffer(kernel, ListId, list);
             shader.SetBuffer(kernel, OtherId, other);
             shader.SetBuffer(kernel, ColorBodiesId, colorBodies);
-            shader.SetBuffer(kernel, ColorRangeId, colorRanges);
             shader.SetBuffer(kernel, WorkId, work);
             shader.SetBuffer(kernel, ArgsId, args);
             shader.SetBuffer(kernel, ScratchId, scratch);
@@ -586,9 +575,6 @@ namespace McKrill.Avbd
         /// <summary>Start of each color in the bucket array; one extra entry at the end holds the total.</summary>
         public int[] Starts;
         public int[] Counts;
-
-        /// <summary>The most list entries of one body of each color (what the primal sweep takes its lanes per body from).</summary>
-        public int[] ListMax;
         public uint[] GroupsX;
         public uint[] GroupsY;
         public uint[] GroupsZ;

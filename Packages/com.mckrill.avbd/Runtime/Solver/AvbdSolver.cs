@@ -87,9 +87,7 @@ namespace McKrill.Avbd
         static readonly int PlasticColdId = Shader.PropertyToID("_PlasticCold");
         static readonly int RecordsId = Shader.PropertyToID("_Constraints");
         static readonly int ListId = Shader.PropertyToID("_ConstraintList");
-        static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ColorBodiesId = Shader.PropertyToID("_ColorBodies");
-        static readonly int ColorRangeId = Shader.PropertyToID("_ColorRange");
         static readonly int ColorWorkId = Shader.PropertyToID("_ColorWork");
         static readonly int ColorId = Shader.PropertyToID("_Color");
         static readonly int DualSweepId = Shader.PropertyToID("_DualSweep");
@@ -570,7 +568,7 @@ namespace McKrill.Avbd
             if (PersistentSweep && PersistentSweepSupported && constraints.ColorCount > 0)
             {
                 // One dispatch for all the colors. Its synchronization words are zeroed first (the dispatch before it, so its groups find them zero), and its size is
-                // the last entry of the arguments ColorArgs wrote (the number of thread groups of the whole sweep).
+                // the last entry of the arguments ColorPlan wrote (the number of thread groups of the whole sweep).
                 primalSyncBuffer ??= new GraphicsBuffer(GraphicsBuffer.Target.Structured, AvbdGraphColoring.PrimalSyncWords, sizeof(uint));
                 shader.SetBuffer(primalResetKernel, PrimalSyncId, primalSyncBuffer);
                 AvbdDispatch.Linear(shader, primalResetKernel, AvbdGraphColoring.PrimalSyncWords);
@@ -599,7 +597,6 @@ namespace McKrill.Avbd
             shader.SetBuffer(kernel, ListId, constraints.List);
             shader.SetBuffer(kernel, OtherId, constraints.ListOther);
             shader.SetBuffer(kernel, ColorBodiesId, constraints.ColorBodies);
-            shader.SetBuffer(kernel, ColorRangeId, constraints.ColorRanges);
             shader.SetBuffer(kernel, ColorWorkId, constraints.ColorWork);
             shader.SetBuffer(kernel, StatusId, constraints.Status);
         }

@@ -1,4 +1,4 @@
-// Stage V: primal update. 2 to 32 threads (AvbdPrimalLanes of the longest constraint list in the color) cooperate on one body: each assembles the 6x6 system of its share of the constraints in
+// Stage V: primal update. 2 to 64 threads (AvbdPrimalLanes of the size of the color) cooperate on one body: each assembles the 6x6 system of its share of the constraints in
 // the body's list (lane 0 also adds the inertia term), the shares are added up (with wave shuffles where the device has waves of 32 or 64 lanes, else in
 // groupshared memory), and lane 0 solves the sum with an LDL^T
 // factorization and applies the Newton step (Eqs. 4-6). A body with many constraints (a contact-heavy body has dozens of entries) is then
@@ -38,7 +38,7 @@
 
 #if defined(UNITY_DEVICE_SUPPORTS_WAVE_32) || defined(UNITY_DEVICE_SUPPORTS_WAVE_64)
 // The shuffles of the sum pair the lane l of a body with lane l ^ k (k < lanes), and the gather reads the lanes of the body's own block, which are lanes of the same
-// body when the lanes of a body are aligned in the wave: lanes (2 to 32, AvbdPrimalLanes) a power of two that divides the wave size (32 or 64), and thread t of the group
+// body when the lanes of a body are aligned in the wave: lanes (8 to 64, AvbdPrimalLanes) a power of two that divides the wave size (32 or 64), and thread t of the group
 // on lane t % wave size.
 #define AVBD_PRIMAL_WAVE_REDUCE 1
 #endif
@@ -51,7 +51,6 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSolverParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdColoringParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdMath.hlsl"
-#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdJointValues.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContactSolve.hlsl"
 
 // A buffer that a thread group of one color writes and a group of a later color reads, in the same dispatch, is globallycoherent in the persistent sweep: its loads
@@ -87,14 +86,12 @@ StructuredBuffer<ContactPairRecord>    _ContactPairs;   // manifolds of the pool
 StructuredBuffer<ContactPointRecord>   _ContactPoints;
 #endif
 StructuredBuffer<uint>                 _ConstraintList; // entries, grouped per body (see _BodyRange): a joint or spring id, or AVBD_LIST_CONTACT_FLAG | manifold slot
-StructuredBuffer<uint>                 _ConstraintOther; // parallel to _ConstraintList: the body on the other side of the entry (AVBD_INVALID for the world), written by stage G
 StructuredBuffer<uint>                 _ColorBodies;    // solved body slots, grouped per color
-StructuredBuffer<uint2>                _ColorRange;     // parallel to _ColorBodies: the offset and the count of the body's entries in the constraint list (the coloring writes it with the slot)
 StructuredBuffer<uint>                 _ColorWork;      // stage C's work buffer: the size and the start of every color
 RWStructuredBuffer<uint>               _Status;         // x = number of failed solves, y = number of times a thread group of the persistent sweep gave up waiting for the color before it
 AVBD_COHERENT RWStructuredBuffer<uint> _PrimalSync;     // the persistent sweep: the ticket counter and the number of finished thread groups of every color (AVBD_PRIMAL_SYNC_*)
 
-uint _Color; // the graph color this dispatch solves. The dispatch is indirect: its size comes from the arguments ColorArgs wrote
+uint _Color; // the graph color this dispatch solves. The dispatch is indirect: its size comes from the arguments ColorPlan wrote
 uint _DualSweep; // AVBD_FUSED_DUAL: the id of this sweep (above 0) if it runs the dual update of the sweep before, 0 if it does not
 
 #if defined(AVBD_FUSED_DUAL)
@@ -111,87 +108,83 @@ struct PrimalSystem
     float3 rhsAng;
 };
 
-// The pose of the body on the other side of a joint or spring: `other` is the body (from _ConstraintOther, which the sweep reads with the list word) and
-// `pose` is its record, which the sweep requests with the constraint's record, so it is in flight with it and not read after the record has arrived (record,
-// then the neighbor's pose, per stamp). The body being solved is the other side's partner and its pose is in registers (the compact 32 B pose records put twice
-// as many bodies in a cache line as the 64 B state records; a manifold also needs the start-of-step pose of both bodies, which only the state record has, so
-// StampManifold reads the state record of both bodies once, and one line serves both). A body of AVBD_INVALID is the world: origin and identity rotation.
-void PoseOrWorld(uint other, BodyPoseRecord pose, out float3 pos, out float4 rot)
+// Pose of body slot `id`. The body being solved is passed in, the others are read from the compact pose array (a joint or spring needs nothing else of
+// the neighbor, and 32 B records put twice as many bodies in a cache line as the 64 B state records). A manifold also needs the start-of-step pose
+// of both bodies, which only the state record has, so StampManifold reads the state record of both bodies once, and one line serves both.
+// A body A of AVBD_INVALID is the world: origin and identity rotation.
+void LoadPose(uint id, uint self, float3 selfPos, float4 selfRot, out float3 pos, out float4 rot)
 {
-    if (other == AVBD_INVALID)
+    if (id == self)
+    {
+        pos = selfPos;
+        rot = selfRot;
+    }
+    else if (id == AVBD_INVALID)
     {
         pos = float3(0.0, 0.0, 0.0);
         rot = float4(0.0, 0.0, 0.0, 1.0);
     }
     else
     {
-        pos = pose.position.xyz;
-        rot = pose.rotation;
+        BodyPoseRecord p = _BodyPose[id];
+        pos = p.position.xyz;
+        rot = p.rotation;
     }
 }
 
 // `entry` is the index of the record in _Constraints. With AVBD_FUSED_DUAL the joint is first brought up to date, if this body is the first to see it in the sweep.
-// `other` and `otherPose` are the body on the other side of the joint and its pose, requested with the record too (see PoseOrWorld).
 // `plasticRead` is what the caller requested together with the record, from the joint's index (AvbdJointPlasticLoad; without AVBD_FUSED_DUAL only the rest
 // rotation, which the stamp alone needs): the stamp does not issue a read for it after the record has arrived. The fracture thresholds, which the dual update
 // needs too, are in the record (the w of the anchors of a hard row), so they cost no read.
-void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, float3 selfPos, float4 selfRot, uint other, BodyPoseRecord otherPose, JointPlasticRead plasticRead, inout PrimalSystem sys)
+void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, float3 selfPos, float4 selfRot, JointPlasticRead plasticRead, inout PrimalSystem sys)
 {
+    float alpha = AVBD_ALPHA;
     bool hasA = c.ident.x != AVBD_INVALID;
     bool isA = c.ident.x == slot;
 
     float3 posA, posB;
     float4 rotA, rotB;
-    if (isA)
-    {
-        posA = selfPos;
-        rotA = selfRot;
-        PoseOrWorld(other, otherPose, posB, rotB);
-    }
-    else
-    {
-        posB = selfPos;
-        rotB = selfRot;
-        PoseOrWorld(other, otherPose, posA, rotA); // the world (a joint with a fixed point) if the list entry says so
-    }
+    LoadPose(c.ident.x, slot, selfPos, selfRot, posA, rotA);
+    LoadPose(c.ident.y, slot, selfPos, selfRot, posB, rotB);
 
-    // The rest rotation of the angular row: the one in the hot plastic record for a plastic joint (requested with the record), the identity for the others. The
-    // dual update below returns the new one when the joint yields.
-    float4 rest = AvbdJointRestBefore(flags, plasticRead);
+    float4 rest = float4(0.0, 0.0, 0.0, 1.0); // rest rotation of the angular row: loaded below, or returned by the dual update that has just made it
+    bool haveRest = false;
 
-    // The world points of the anchors, the lever arms and the constraint values of the two rows (with the stabilization of a hard row), computed here once: the
-    // dual update below needs the same ones, and so does the stamp after it. Before, the update computed its own (two rotations, the angular error and the
-    // differences) and the stamp computed them again from the same poses and the same record. A row with no penalty has neither update nor stamp.
-    float3 rWorldA = AvbdQuatRotate(rotA, c.anchorA.xyz);
-    float3 rWorldB = AvbdQuatRotate(rotB, c.anchorB.xyz);
-    float3 anchorA = hasA ? rWorldA + posA : c.anchorA.xyz; // world joint: the anchor is the fixed world point
-    float3 anchorB = rWorldB + posB;
-    float3 cLin, cAng;
-    AvbdJointValues(c, flags, anchorA, anchorB, rotA, rotB, rest, cLin, cAng);
+#if defined(AVBD_FUSED_DUAL)
+    bool dualNow = _DualSweep != 0u && !(flags & AVBD_CONSTRAINT_FLAG_BROKEN) && asuint(c.c0Ang.w) != _DualSweep;
+#endif
+#if defined(AVBD_PLASTIC_JOINTS)
+    float4 restLoaded = rest;
+    bool needRest = (flags & AVBD_CONSTRAINT_FLAG_PLASTIC) && dot(AvbdPenaltyAng(c), AvbdPenaltyAng(c)) > 0.0;
+#if defined(AVBD_FUSED_DUAL)
+    needRest = needRest && !dualNow;
+#endif
+    if (needRest)
+        restLoaded = plasticRead.rest;
+#endif
 
 #if defined(AVBD_FUSED_DUAL)
     // The dual update of the sweep before, with the poses read above: neither body of the joint has moved in this sweep (see the keyword above). A joint
     // that is broken has none. The record is stored with the mark in the word that no other stage uses; the stamp below reads the updated joint.
-    if (_DualSweep != 0u && !(flags & AVBD_CONSTRAINT_FLAG_BROKEN) && asuint(c.c0Ang.w) != _DualSweep)
+    if (dualNow)
     {
-        JointDualResult result = AvbdJointDualFromValues(c, flags, cLin, cAng, anchorB, posA, rotA, rotB, plasticRead, rest);
+        JointDualResult result = AvbdJointDual(c, flags, posA, rotA, posB, rotB, plasticRead, rest);
         AvbdJointDualStore(entry, c, result, rest); // may store c0Ang (a yield in the angle), whose w is the old mark: the mark is set after it
         c.c0Ang.w = asfloat(_DualSweep);
         _Constraints[entry].c0Ang.w = c.c0Ang.w;
         flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-
-        // The update leaves the values as they were unless the joint yielded: a yield moves the anchor on A (the stretch), the rest rotation (the bend) and C0
-        // of the row, and the stamp below must see the joint as it is now. Rare: the joint is in the step in which it gives way.
-        if (result.yielded || result.yieldedLin)
-        {
-            rWorldA = AvbdQuatRotate(rotA, c.anchorA.xyz);
-            anchorA = hasA ? rWorldA + posA : c.anchorA.xyz;
-            AvbdJointValues(c, flags, anchorA, anchorB, rotA, rotB, rest, cLin, cAng);
-        }
+        haveRest = true;
     }
 #endif
 
+    float3 rA = c.anchorA.xyz;
+    float3 rB = c.anchorB.xyz;
     float torqueArm = c.c0Lin.w;
+
+    float3 rWorldA = AvbdQuatRotate(rotA, rA);
+    float3 rWorldB = AvbdQuatRotate(rotB, rB);
+    float3 anchorA = hasA ? rWorldA + posA : rA; // world joint: rA is the fixed world point
+    float3 anchorB = rWorldB + posB;
 
     float3 penaltyLin = AvbdPenaltyLin(c);
     float3 penaltyAng = AvbdPenaltyAng(c);
@@ -206,7 +199,13 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     if (dot(penaltyLin, penaltyLin) > 0.0)
     {
         float3 k = penaltyLin;
-        float3 F = penaltyLin * cLin + AvbdLambdaLin(c);
+        float3 C = anchorA - anchorB;
+
+        // Stabilization
+        if (flags & AVBD_CONSTRAINT_FLAG_HARD_LIN)
+            C -= c.c0Lin.xyz * alpha;
+
+        float3 F = penaltyLin * C + AvbdLambdaLin(c);
 
         float3 sv = isA ? -rWorldA : rWorldB;
         float3 sq = sv * sv;
@@ -238,7 +237,17 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     // Angular constraint
     if (dot(penaltyAng, penaltyAng) > 0.0)
     {
-        float3 F = penaltyAng * cAng + AvbdLambdaAng(c);
+#if defined(AVBD_PLASTIC_JOINTS)
+        if (!haveRest && (flags & AVBD_CONSTRAINT_FLAG_PLASTIC))
+            rest = restLoaded;
+#endif
+        float3 C = AvbdJointAngularError(rotA, rotB, rest) * torqueArm; // rotA is the identity for a world joint
+
+        // Stabilization
+        if (flags & AVBD_CONSTRAINT_FLAG_HARD_ANG)
+            C -= c.c0Ang.xyz * alpha;
+
+        float3 F = penaltyAng * C + AvbdLambdaAng(c);
 
         // J_ang = sgn * torqueArm * I
         sys.lhsAng += AvbdDiagonal(penaltyAng * (torqueArm * torqueArm));
@@ -246,24 +255,14 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     }
 }
 
-void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, uint other, BodyPoseRecord otherPose, inout PrimalSystem sys)
+void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
 {
     bool isA = c.ident.x == slot;
 
     float3 posA, posB;
     float4 rotA, rotB;
-    if (isA)
-    {
-        posA = selfPos;
-        rotA = selfRot;
-        PoseOrWorld(other, otherPose, posB, rotB);
-    }
-    else
-    {
-        posB = selfPos;
-        rotB = selfRot;
-        PoseOrWorld(other, otherPose, posA, rotA);
-    }
+    LoadPose(c.ident.x, slot, selfPos, selfRot, posA, rotA);
+    LoadPose(c.ident.y, slot, selfPos, selfRot, posB, rotB);
 
     float stiffness = c.anchorA.w;
     float rest = c.anchorB.w;
@@ -302,7 +301,7 @@ void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, 
 // The contact points of manifold slot `manifold` (the math of Include/AvbdContactSolve.hlsl, written out for the one body that is solved). The bodies, their displacements from the start of the step
 // and the contact basis are the same for every point of the pair, so they are loaded and made once; both bodies' displacements enter the
 // constraint value: the body being solved is passed in, the other is read from the state array.
-// `pair` is the pair record of `manifold`, which the caller has requested an entry before (see the lane loop of the Primal kernel).
+// `pair` is the pair record of `manifold`, which the caller has requested a batch before (see the lane loop of the Primal kernel).
 void StampManifold(uint manifold, ContactPairRecord pair, uint slot, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
 {
     // The first point is requested before the test that drops a manifold that is gone, and the pair is already here: the point's address
@@ -456,7 +455,7 @@ void StampManifold(uint manifold, ContactPairRecord pair, uint slot, float3 self
 #define AVBD_TERM_RHS   21u
 
 // The lanes of a body add their partial systems in two steps, so shared memory only has to hold half of them: the upper half of the lanes (lane >= H, with
-// H = lanes / 2, lanes being 2 to 32 by the longest list of the color) writes its terms, the lower half adds them to its own, and then the lower half writes the result and every sum over its H lanes is
+// H = lanes / 2, lanes being 8 to 64 by the size of the color) writes its terms, the lower half adds them to its own, and then the lower half writes the result and every sum over its H lanes is
 // formed by one thread. A slot holds the terms of one lane of the lower half: slot b * H + l is lane l of body b of the group, and the terms of a slot are
 // term-major, term t of slot s at t * AVBD_PRIMAL_SLOTS + s, so the neighboring threads of a warp write neighboring words. A group of AVBD_GROUP_SIZE / lanes
 // bodies has (AVBD_GROUP_SIZE / lanes) * (lanes / 2) = AVBD_GROUP_SIZE / 2 slots whatever the number of lanes.
@@ -607,7 +606,7 @@ bool SolveLdlt6Regs(inout float t[AVBD_PRIMAL_TERMS])
 // The summed system of every body of the group, term-major like gsTerms, but with the body as the fast index: term t of body b is at t * AVBD_PRIMAL_BODIES + b.
 // The lanes write the sums here and lane 0 of each body factorizes it where it is. The LDL^T used to run on a local array of 36 + 6 floats, which stayed in
 // registers for the whole solve; here the lane 0 threads of the group (one per body, so adjacent bodies) touch consecutive words, which is free of bank conflicts.
-// A group solves AVBD_GROUP_SIZE / lanes bodies, up to AVBD_GROUP_SIZE / 2 with the fewest lanes (2), so the array is sized for that and indexed with that stride.
+// A group solves AVBD_GROUP_SIZE / lanes bodies, up to AVBD_GROUP_SIZE / 8 with the fewest lanes (8), so the array is sized for that and indexed with that stride.
 #define AVBD_PRIMAL_BODIES (AVBD_GROUP_SIZE / 2u)
 groupshared float gsSums[AVBD_PRIMAL_TERMS * AVBD_PRIMAL_BODIES];
 
@@ -699,6 +698,8 @@ bool SolveLdlt6(uint body)
 // The summation tree is fixed, so the sum does not depend on timing; it is not the butterfly's order of additions, so the last bits differ from it (the reference adds in yet
 // another order, and the tests compare with it to rounding). The two lanes of a pair add the same two numbers (addition commutes), and every lane reads the sums from their owners, so
 // the lanes of a body hold the same sums bit for bit. `lanes` is uniform, so the branches below are, and every thread of the wave reaches every shuffle (a lane that has no entry adds zeros).
+// A body of 64 lanes (a small color, see AvbdPrimalLanes; a wave of 64) first adds the two halves of its lanes with one butterfly step on the 27 terms (offset 32, 27 shuffles): both halves then hold
+// the same 27 sums bit for bit (a + b and b + a are the same number), and each half reduces and gathers as a body of 32 lanes does. 32 of the 64 lanes are all that 32 values can be split between.
 #define AVBD_SCATTER_STEP(N, S) \
     if ((lanes >> ((S) + 1u)) != 0u) \
     { \
@@ -723,6 +724,15 @@ bool SolveLdlt6(uint body)
 
 void WaveReduceTerms(inout float terms[AVBD_PRIMAL_TERMS], uint lanes, uint laneShift, uint laneInWave)
 {
+    if (lanes > 32u)
+    {
+        [unroll]
+        for (uint h = 0; h < AVBD_PRIMAL_TERMS; h++)
+            terms[h] += WaveReadLaneAt(terms[h], laneInWave ^ 32u);
+        lanes = 32u;
+        laneShift = 5u;
+    }
+
     float v[32];
     [unroll]
     for (uint k = 0; k < AVBD_PRIMAL_TERMS; k++)
@@ -752,6 +762,11 @@ void WaveReduceTerms(inout float terms[AVBD_PRIMAL_TERMS], uint lanes, uint lane
 }
 #endif
 
+// Entries of the body's list that a lane reads before it stamps any of them: the entries and the joint or spring records of the whole batch are requested
+// together, so their latencies overlap instead of following one another (list entry, then record, then the neighbor's pose, per stamp). Each record in
+// flight is 128 B of registers: 1 gives the plain one-at-a-time loop, and a larger batch buys more loads in flight with more registers.
+#define AVBD_PRIMAL_BATCH 1u
+
 // `lanes` threads solve one body (the same for every body of a color, so it is uniform in a dispatch). Lane l stamps the entries l, l + lanes, ... of
 // the body's list into its own partial system; the partial systems are added up (in the wave, or in groupshared memory), and the sum is solved (by every lane in registers
 // with the wave reduction, by lane 0 in groupshared memory without it) and lane 0 writes
@@ -766,12 +781,12 @@ void PrimalGroup(uint color, uint groupInColor, uint tid)
     // groups (see AvbdColoringParams.hlsl): the caller numbers the groups of a color row after row, so this is the same item as before.
     uint item = groupInColor * AVBD_GROUP_SIZE + tid;
     uint bodies = _ColorWork[AVBD_COLOR_COUNTS_OFFSET + color];
-    uint lanes = AvbdPrimalLanes(_ColorWork[AVBD_COLOR_LISTMAX_OFFSET + color]); // the number ColorArgs sized the dispatch with: 2 to 32, from the longest list of the color
+    uint lanes = AvbdPrimalLanes(bodies); // the number ColorPlan sized the dispatch with: 8 to 64, from the size of the color
     uint laneShift = firstbitlow(lanes);
     uint index = item >> laneShift;
     uint lane = item & (lanes - 1u);
     uint body = tid >> laneShift; // the body's number in the group
-    uint halfLanes = lanes >> 1u; // H: the lanes of the lower half (1 to 16)
+    uint halfLanes = lanes >> 1u; // H: the lanes of the lower half (4 to 32)
 
     bool active = index < bodies;
     uint slot = 0u;
@@ -781,43 +796,20 @@ void PrimalGroup(uint color, uint groupInColor, uint tid)
     float4 rotation = float4(0.0, 0.0, 0.0, 1.0);
     uint2 range = uint2(0u, 0u);
     BodyInertialRecord inertial = (BodyInertialRecord)0;
-
-    // The first list words of this lane (see the lookahead below), read with the body: the lane's first entry and the one after it, and the body on the other side
-    // of each (the same index in _ConstraintOther: a joint's pose request needs it, and it does not depend on the record).
-    uint curEntry = 0u;   // list word of the entry that runs now (arrived)
-    uint nextEntry = 0u;  // the word of the entry after it (arrived by the top of this iteration); if that is a manifold, its pair record is read at the top
-    uint curOther = 0u;   // the bodies on the other side of those two entries
-    uint nextOther = 0u;
-    uint contacts = 0u;   // the first `contacts` entries of the list are manifolds, the rest joints and springs (stage G puts the contacts first)
     if (active)
     {
-        // The slot and the range of its list come from two arrays that the coloring wrote side by side (ColorBucket), so they are read together, and not the range
-        // after the slot from the solve header (slot, then header, then the first list word were three reads one after the other).
-        uint colorEntry = _ColorWork[AVBD_COLOR_STARTS_OFFSET + color] + index;
-        slot = _ColorBodies[colorEntry];
-        range = _ColorRange[colorEntry];
+        slot = _ColorBodies[_ColorWork[AVBD_COLOR_STARTS_OFFSET + color] + index];
 
-        // Everything the body needs is requested at once, before any of it is tested: the reads depend on the slot or the range only, so they are in flight
-        // together instead of one after the other: the solve header, the pose, the inertial pose and the first list words. A body that is skipped below has wasted a few
-        // reads (its range is the one the coloring saw, so the words are inside the list). The header (flags, mass) is one 32 B sector; the three arrays it mirrors were three.
+        // Everything the body needs is requested at once, before any of it is tested: the reads depend on the slot only, so they are in flight together
+        // instead of one after the other (solve header, then pose). A body that is skipped below has wasted a few reads. The header (flags, mass, range of
+        // the list) is one 32 B sector; the three arrays it mirrors were three.
         BodySolveRecord solve = _BodySolve[slot];
-        BodyPoseRecord ownPose = _BodyPose[slot];
-        if (lane == 0u)
-            inertial = _BodyInertial[slot];
-        if (lane < range.y)
-        {
-            curEntry = _ConstraintList[range.x + lane];
-            curOther = _ConstraintOther[range.x + lane];
-        }
-        if (lane + lanes < range.y)
-        {
-            nextEntry = _ConstraintList[range.x + lane + lanes];
-            nextOther = _ConstraintOther[range.x + lane + lanes];
-        }
-
         uint bodyFlags = solve.info.x;
         momentMass = solve.momentMass;
-        contacts = min(solve.info.w, range.y); // from the header, with the flags: it arrives with the pose, and the loops need it only after the first list words
+        BodyPoseRecord ownPose = _BodyPose[slot];
+        range = solve.info.yz;
+        if (lane == 0u)
+            inertial = _BodyInertial[slot];
 
         // The lists and the colors were built before the last edits; a body removed or changed since is skipped.
         if (bodyFlags & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_KINEMATIC))
@@ -850,83 +842,103 @@ void PrimalGroup(uint color, uint groupInColor, uint tid)
             sys.rhsAng = (momentMass.xyz / dtSq) * AvbdQuatDifference(rotation, inertial.rotation);
         }
 
-        // This lane's share of the constraints of the body: the entries e = lane, lane + lanes, ... of its list, in two loops. The contacts are the first `contacts`
-        // entries of the list and the joints and springs come after them, so the first loop stamps the manifolds and the second the rest, and each keeps in
-        // registers only what its own entries use: the manifold loop carries the pair records of the lookahead below (16 registers) and the joint loop the joint
-        // record (32) with what is read with it, and neither holds the other's. The entries a lane stamps and their order are the ones of one loop over the whole list.
+        // This lane's share of the constraints of the body, AVBD_PRIMAL_BATCH entries at a time: the entries, then the records of the joints and springs
+        // among them (both requested before any stamp starts), then the stamps.
         //
-        // The list words are read ahead in both loops, one entry ahead: the word of the entry that runs (curEntry) and of the one after it (nextEntry) have arrived
-        // when an iteration starts, and the word of the entry after those is read at its top, so it arrives during the stamp. In the manifold loop the pair record of the
-        // next entry is read at the top too, from the word read one iteration before; it arrives during the stamp of this manifold, which finds its own pair record in
-        // registers (its other loads, the first point and the two body states it names in StampManifold, are then the only wait of its prologue; before, the list word,
-        // the pair record and those loads followed one another). The words are read up to the end of the list, not of the contacts: the first entry of this lane after
-        // its last manifold is its first joint, so the joint loop starts with its word (and the one after) in registers, and `e` goes from the one loop to the other.
-        // (curEntry and nextEntry are declared and read with the body, above: the words of the first two entries.)
-        uint e = lane;
+        // The first entry of a batch is also requested a batch ahead (a lookahead of one batch, and it is the only overlap between the stamps of two
+        // manifolds: with AVBD_PRIMAL_BATCH 1 the stamps are one at a time). The list word of the first entry of the batch after next is
+        // read at the top of a batch; the pair record of the first entry of the next batch, if it is a manifold, is read there too, from the word read
+        // one batch before. They arrive during the stamps of this batch, so a manifold finds its pair record in registers when its turn comes, and its other loads
+        // (the first point and the two body states it names, in StampManifold) are then the only wait of its prologue: before, the list word, the pair
+        // record and those loads followed one another. The carried registers are 8 for the pair record and 2 for the words, alive across the stamps, for a joint as well.
+        const uint batchStride = lanes * AVBD_PRIMAL_BATCH; // the distance between the first entries of two batches
+        uint curEntry = 0u;   // list word of the first entry of the batch that runs now (arrived), and its pair record if a manifold
         ContactPairRecord curPair = (ContactPairRecord)0;
-        if (lane < contacts)
+        uint nextEntry = 0u;  // the same words for the first entry of the next batch (arrived by the top of this batch), whose pair record is read at the top
+        if (lane < range.y)
+            curEntry = _ConstraintList[range.x + lane];
+        if (lane + batchStride < range.y)
+            nextEntry = _ConstraintList[range.x + lane + batchStride];
+        if (lane < range.y && (curEntry & AVBD_LIST_CONTACT_FLAG))
             curPair = _ContactPairs[curEntry & ~AVBD_LIST_CONTACT_FLAG];
 
-        for (; e < contacts; e += lanes)
+        for (uint e = lane; e < range.y; e += batchStride)
         {
+            uint entries[AVBD_PRIMAL_BATCH];
+            ConstraintRecord records[AVBD_PRIMAL_BATCH];
+            // What a joint's stamp needs besides its record, read with the record: it depends on the entry (the joint's index) and not on the record, so these
+            // are not reads that start when the record has arrived. The hot plastic record is the rest rotation (and, for the dual update, the limits). A spring, a
+            // joint without the flags and a joint that is not updated here ignore it (the fracture thresholds are in the record).
+            JointPlasticRead plasticReads[AVBD_PRIMAL_BATCH];
+
+            // The lookahead: the pair record of the next batch's first entry (its word is here), the words of the one after it.
             ContactPairRecord nextPair = (ContactPairRecord)0;
-            if (e + lanes < contacts)
+            if (e + batchStride < range.y && (nextEntry & AVBD_LIST_CONTACT_FLAG))
                 nextPair = _ContactPairs[nextEntry & ~AVBD_LIST_CONTACT_FLAG];
             uint afterEntry = 0u;
-            uint afterOther = 0u; // not used by a manifold: carried to the joint loop, which starts with the words of its first entries
-            if (e + 2u * lanes < range.y)
+            if (e + 2u * batchStride < range.y)
+                afterEntry = _ConstraintList[range.x + e + 2u * batchStride];
+
+            [unroll]
+            for (uint b0 = 0; b0 < AVBD_PRIMAL_BATCH; b0++)
             {
-                afterEntry = _ConstraintList[range.x + e + 2u * lanes];
-                afterOther = _ConstraintOther[range.x + e + 2u * lanes];
+                entries[b0] = 0u;
+                if (b0 == 0u)
+                {
+                    entries[0] = curEntry; // read a batch ago
+                }
+                else if (e + b0 * lanes < range.y)
+                {
+                    entries[b0] = _ConstraintList[range.x + e + b0 * lanes];
+                }
             }
 
-            StampManifold(curEntry & ~AVBD_LIST_CONTACT_FLAG, curPair, slot, position, rotation, sys);
+            [unroll]
+            for (uint b1 = 0; b1 < AVBD_PRIMAL_BATCH; b1++)
+            {
+                records[b1] = (ConstraintRecord)0;
+                plasticReads[b1] = (JointPlasticRead)0;
+                if (e + b1 * lanes < range.y && !(entries[b1] & AVBD_LIST_CONTACT_FLAG))
+                {
+                    records[b1] = _Constraints[entries[b1]];
+#if defined(AVBD_FUSED_DUAL)
+                    plasticReads[b1] = AvbdJointPlasticLoad(entries[b1]);
+#elif defined(AVBD_PLASTIC_JOINTS)
+                    plasticReads[b1].rest = _PlasticHot[entries[b1]].rest; // the stamp alone needs only the rest rotation (the limits are the dual update's)
+#endif
+                }
+            }
+
+            [unroll]
+            for (uint b2 = 0; b2 < AVBD_PRIMAL_BATCH; b2++)
+            {
+                if (e + b2 * lanes < range.y)
+                {
+                    uint entry = entries[b2];
+                    if (entry & AVBD_LIST_CONTACT_FLAG)
+                    {
+                        uint manifold = entry & ~AVBD_LIST_CONTACT_FLAG;
+                        ContactPairRecord pair = curPair; // the first entry of the batch has it already; the others of a larger batch read it now
+                        if (b2 != 0u)
+                            pair = _ContactPairs[manifold];
+                        StampManifold(manifold, pair, slot, position, rotation, sys);
+                    }
+                    else
+                    {
+                        ConstraintRecord c = records[b2];
+                        uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
+                        uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
+                        if (kind == AVBD_CONSTRAINT_KIND_JOINT)
+                            StampJoint(c, flags, entry, slot, position, rotation, plasticReads[b2], sys);
+                        else if (kind == AVBD_CONSTRAINT_KIND_SPRING)
+                            StampSpring(c, slot, position, rotation, sys);
+                    }
+                }
+            }
 
             curEntry = nextEntry;
-            curOther = nextOther;
             curPair = nextPair;
             nextEntry = afterEntry;
-            nextOther = afterOther;
-        }
-
-        // Joints and springs. The record and what the stamp needs besides it are requested together (they depend on the entry, the joint's index, and not on the record):
-        // the hot plastic record is the rest rotation (and, for the dual update, the limits). A spring, a joint without the flags and a joint that is not updated
-        // here ignore it (the fracture thresholds are in the record). So is the pose of the body on the other side, from the word of _ConstraintOther that has
-        // been read with the list word (before, it was read after the record, from the body that the record names: the record, then the pose, then the stamp). A world
-        // joint has no body there (AVBD_INVALID) and reads nothing.
-        for (; e < range.y; e += lanes)
-        {
-            uint afterEntry = 0u;
-            uint afterOther = 0u;
-            if (e + 2u * lanes < range.y)
-            {
-                afterEntry = _ConstraintList[range.x + e + 2u * lanes];
-                afterOther = _ConstraintOther[range.x + e + 2u * lanes];
-            }
-
-            uint entry = curEntry;
-            ConstraintRecord c = _Constraints[entry];
-            BodyPoseRecord otherPose = (BodyPoseRecord)0;
-            if (curOther != AVBD_INVALID)
-                otherPose = _BodyPose[curOther];
-            JointPlasticRead plasticRead = (JointPlasticRead)0;
-#if defined(AVBD_FUSED_DUAL)
-            plasticRead = AvbdJointPlasticLoad(entry);
-#elif defined(AVBD_PLASTIC_JOINTS)
-            plasticRead.rest = _PlasticHot[entry].rest; // the stamp alone needs only the rest rotation (the limits are the dual update's)
-#endif
-
-            uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-            uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
-            if (kind == AVBD_CONSTRAINT_KIND_JOINT)
-                StampJoint(c, flags, entry, slot, position, rotation, curOther, otherPose, plasticRead, sys);
-            else if (kind == AVBD_CONSTRAINT_KIND_SPRING)
-                StampSpring(c, slot, position, rotation, curOther, otherPose, sys);
-
-            curEntry = nextEntry;
-            curOther = nextOther;
-            nextEntry = afterEntry;
-            nextOther = afterOther;
         }
     }
 
@@ -976,7 +988,7 @@ void PrimalGroup(uint color, uint groupInColor, uint tid)
         for (uint t = lane; t < AVBD_PRIMAL_TERMS; t += lanes)
         {
             float sum = 0.0;
-            for (uint l = 0; l < halfLanes; l++) // a runtime bound (1 to 16)
+            for (uint l = 0; l < halfLanes; l++) // a runtime bound (4 to 32)
                 sum += gsTerms[t * AVBD_PRIMAL_SLOTS + firstSlot + l];
             gsSums[t * AVBD_PRIMAL_BODIES + body] = sum;
         }
@@ -1017,7 +1029,7 @@ void Primal(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
     PrimalGroup(_Color, group.y * AVBD_COLOR_ROW_GROUPS + group.x, tid);
 }
 
-// One dispatch per sweep. The thread groups of the whole sweep are numbered color after color (ColorArgs: the first group of every color is in _ColorWork), a group
+// One dispatch per sweep. The thread groups of the whole sweep are numbered color after color (ColorPlan: the first group of every color is in _ColorWork), a group
 // that is free takes the next number from a counter (a ticket) and solves that group of that color, then takes the next, until the numbers are spent. A group of
 // color c starts only when the groups of the color before it (the last one with bodies) are all done, which is what the order of the dispatches gave. Done means that
 // the group's writes are visible on the whole device (the barrier before the counter goes up) and the group that waits reads after the counter has said so (the barrier
