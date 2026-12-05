@@ -108,7 +108,7 @@ namespace McKrill.Avbd.Tests.Performance
             int jointCapacity = BlockCount * 3 + 8;
             Constraints = new AvbdConstraintBuffers(Bodies, jointCapacity, null, manifoldSlots, c.plasticJoints ? jointCapacity : 0);
             Constraints.ColoringReductionPasses = 4;
-            Solver = new AvbdSolver(Bodies, settings, null, Constraints);
+            Solver = new AvbdSolver(Bodies, settings, null, Constraints) { PersistentSweep = true };
 
             // Ground: a static slab whose top face is the plane y = 0.
             Bodies.Spawn(BodyDescriptor.Box(new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f), 0f, new float3(0f, -0.5f, 0f)));

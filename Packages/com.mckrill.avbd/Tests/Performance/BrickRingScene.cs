@@ -48,7 +48,7 @@ namespace McKrill.Avbd.Tests.Performance
             settings.iterations = iterations;
             ManifoldSlots = AvbdConstraintBuffers.MaxContactManifolds;
             Constraints = new AvbdConstraintBuffers(Bodies, 1, null, ManifoldSlots); // no joints
-            Solver = new AvbdSolver(Bodies, settings, null, Constraints);
+            Solver = new AvbdSolver(Bodies, settings, null, Constraints) { PersistentSweep = true };
 
             float extent = Radius + Rows;
             float ground = Mathf.Max(200f, 4f * extent); // as in the original: room for the debris to scatter

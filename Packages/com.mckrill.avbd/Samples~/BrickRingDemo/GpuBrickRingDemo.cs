@@ -311,7 +311,7 @@ namespace McKrill.Avbd.Samples
             // pairs than it can hold, and a pair that finds no slot gets no contacts. Smaller rings get less.
             int manifoldSlots = Mathf.Min(bricks * 8 + maxShots * 16 + 256, AvbdConstraintBuffers.MaxContactManifolds);
             constraints = new AvbdConstraintBuffers(bodies, 1, null, manifoldSlots); // no joints
-            solver = new AvbdSolver(bodies, settings, null, constraints);
+            solver = new AvbdSolver(bodies, settings, null, constraints) { PersistentSweep = true };
 
             // All the bodies in one batch: the ground, the bricks course by course and ring by ring, the ball. The colors go with them.
             var descriptors = new List<BodyDescriptor>(capacity);

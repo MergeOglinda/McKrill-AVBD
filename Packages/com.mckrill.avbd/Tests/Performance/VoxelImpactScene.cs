@@ -137,7 +137,7 @@ namespace McKrill.Avbd.Tests.Performance
             bool plastic = c.plasticJoints || (c.linearYield && c.rigidJoints);
             Constraints = new AvbdConstraintBuffers(Bodies, jointCapacity, null, manifoldSlots, plastic ? jointCapacity : 0);
             Constraints.ColoringReductionPasses = 4;
-            Solver = new AvbdSolver(Bodies, settings, null, Constraints);
+            Solver = new AvbdSolver(Bodies, settings, null, Constraints) { PersistentSweep = true };
 
             // The ground and every voxel go in one batch (the ground first, then the objects one after the other, their voxels in the order of the shape),
             // placed in Z-curve order like the JSON demo does.

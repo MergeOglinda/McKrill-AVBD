@@ -342,7 +342,7 @@ namespace McKrill.Avbd.Samples
             int jointCapacity = jointTotal + 8;
             constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, (plasticJoints || linearYield) ? jointCapacity : 0);
             constraints.ColoringReductionPasses = 4;
-            solver = new AvbdSolver(bodies, settings, null, constraints);
+            solver = new AvbdSolver(bodies, settings, null, constraints) { PersistentSweep = true };
             solver.FuseDualUpdate = fuseDualUpdate;
 
             // The ground and every voxel go in one batch (the ground first, then the objects one after the other, their voxels in the order of the shape),

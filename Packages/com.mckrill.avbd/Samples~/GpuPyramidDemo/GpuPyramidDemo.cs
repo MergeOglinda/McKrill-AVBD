@@ -249,7 +249,7 @@ namespace McKrill.Avbd.Samples
             // a shot can lie on or inside a dozen, so this has room to spare; a pair that finds no slot just gets no contacts until one is free.
             int manifoldSlots = Mathf.Min(blocks * 8 + maxShots * 16 + 256, AvbdConstraintBuffers.MaxContactManifolds);
             constraints = new AvbdConstraintBuffers(bodies, 1, null, manifoldSlots);
-            solver = new AvbdSolver(bodies, settings, null, constraints);
+            solver = new AvbdSolver(bodies, settings, null, constraints) { PersistentSweep = true };
 
             // Ground: a static slab whose top face is the plane y = 0.
             var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);

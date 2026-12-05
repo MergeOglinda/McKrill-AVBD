@@ -379,7 +379,7 @@ namespace McKrill.Avbd.Samples
             // The plastic array only exists if the joints can be plastic: without it the solver runs the joint kernels with no plastic code at all.
             int jointCapacity = blocks * 3 + 8;
             constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, plasticJoints ? jointCapacity : 0);
-            solver = new AvbdSolver(bodies, settings, null, constraints);
+            solver = new AvbdSolver(bodies, settings, null, constraints) { PersistentSweep = true };
             raycaster = new AvbdRaycaster(bodies);
             simulationVersion++;
 
