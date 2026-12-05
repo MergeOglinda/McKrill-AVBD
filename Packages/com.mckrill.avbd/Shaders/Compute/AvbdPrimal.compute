@@ -3,13 +3,18 @@
 // groupshared memory), and lane 0 solves the sum with an LDL^T
 // factorization and applies the Newton step (Eqs. 4-6). A body with many constraints (a contact-heavy body has dozens of entries) is then
 // walked by several threads instead of one, which is what bounds the time of a color when the colors are small.
-// Dispatched (indirectly) once per graph color and iteration: the bodies of one color share no constraint, so a body writes only its own
-// pose and reads the others' poses from other colors, with no atomics (except the failure counter).
+// Dispatched (indirectly) once per graph color and iteration (Primal), or once per iteration for all the colors (PrimalPersistent, see below): the bodies of one
+// color share no constraint, so a body writes only its own pose and reads the others' poses from other colors, with no atomics (except the failure counter).
 // A list entry is a joint or spring, or a whole manifold: the lane that takes a manifold stamps all its points, so a pair with several points is one
 // unit of work (about as much as several joints). Mirrored by Reference/Stages/CpuPrimal.cs, which the tests compare against. The sum of the lanes adds the terms in another order than the
 // reference does, so the two agree to rounding, not bit for bit.
 
 #pragma kernel Primal
+// The same sweep as one dispatch for all the colors: the thread groups take tickets in the order of the colors and a group of one color waits for the groups of the
+// color before it (see PrimalPersistent). The buffers that a sweep writes and a later color reads are globallycoherent in this kernel (AVBD_COHERENT).
+#pragma kernel PrimalPersistent AVBD_PRIMAL_PERSISTENT
+// Zeroes the synchronization words of the persistent sweep, before every sweep.
+#pragma kernel PrimalReset
 
 // Compiled in only when the constraint buffers have a plastic array (AvbdSolver switches the keyword): the angular row of a plastic joint then holds
 // body B at the joint's rest rotation relative to body A. See AvbdDual.compute.
@@ -49,14 +54,23 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdJointValues.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContactSolve.hlsl"
 
-RWStructuredBuffer<BodyStateRecord>    _BodyState;
-RWStructuredBuffer<BodyPoseRecord>     _BodyPose;       // the current pose of every body, 32 B per body: what the neighbors of a joint or spring are read from
+// A buffer that a thread group of one color writes and a group of a later color reads, in the same dispatch, is globallycoherent in the persistent sweep: its loads
+// and stores go to the L2 cache (a load that hit the L1 cache of the SM could return a value from before the group of the earlier color wrote). In the sweep
+// that is one dispatch per color the dispatches end in a barrier, which does that, and nothing is declared coherent.
+#if defined(AVBD_PRIMAL_PERSISTENT)
+#define AVBD_COHERENT globallycoherent
+#else
+#define AVBD_COHERENT
+#endif
+
+AVBD_COHERENT RWStructuredBuffer<BodyStateRecord> _BodyState;
+AVBD_COHERENT RWStructuredBuffer<BodyPoseRecord>  _BodyPose; // the current pose of every body, 32 B per body: what the neighbors of a joint or spring are read from
 StructuredBuffer<BodyInertialRecord>   _BodyInertial;
 StructuredBuffer<BodySolveRecord>      _BodySolve;      // moments and mass, flags and list range of every body in one 32 B record (built once per step, see AvbdPredict.compute)
 #if defined(AVBD_FUSED_DUAL)
-RWStructuredBuffer<ConstraintRecord>   _Constraints;    // joints and springs (written by the dual update of the first body of a joint in a sweep)
+AVBD_COHERENT RWStructuredBuffer<ConstraintRecord> _Constraints; // joints and springs (written by the dual update of the first body of a joint in a sweep)
 #if defined(AVBD_PLASTIC_JOINTS)
-RWStructuredBuffer<PlasticHotRecord>   _PlasticHot;     // rest rotation and limits of every joint, by the joint's index (requested with its record; the dual update writes the rest rotation)
+AVBD_COHERENT RWStructuredBuffer<PlasticHotRecord> _PlasticHot; // rest rotation and limits of every joint, by the joint's index (requested with its record; the dual update writes the rest rotation)
 StructuredBuffer<PlasticColdRecord>    _PlasticCold;    // restStart and the stretch origin of the joints with a PLASTIC flag, by ident.w (read when a joint yields)
 #endif
 #else
@@ -66,8 +80,8 @@ StructuredBuffer<PlasticHotRecord>     _PlasticHot;     // rest rotation of ever
 #endif
 #endif
 #if defined(AVBD_FUSED_DUAL)
-RWStructuredBuffer<ContactPairRecord>  _ContactPairs;   // manifolds of the pool (a list entry with AVBD_LIST_CONTACT_FLAG names one); the dual update of the first body of a pair writes its stick bits and its mark
-RWStructuredBuffer<ContactPointRecord> _ContactPoints;  // and the penalty and multiplier of its points
+AVBD_COHERENT RWStructuredBuffer<ContactPairRecord> _ContactPairs; // manifolds of the pool (a list entry with AVBD_LIST_CONTACT_FLAG names one); the dual update of the first body of a pair writes its stick bits and its mark
+AVBD_COHERENT RWStructuredBuffer<ContactPointRecord> _ContactPoints; // and the penalty and multiplier of its points
 #else
 StructuredBuffer<ContactPairRecord>    _ContactPairs;   // manifolds of the pool (a list entry with AVBD_LIST_CONTACT_FLAG names one)
 StructuredBuffer<ContactPointRecord>   _ContactPoints;
@@ -77,7 +91,8 @@ StructuredBuffer<uint>                 _ConstraintOther; // parallel to _Constra
 StructuredBuffer<uint>                 _ColorBodies;    // solved body slots, grouped per color
 StructuredBuffer<uint2>                _ColorRange;     // parallel to _ColorBodies: the offset and the count of the body's entries in the constraint list (the coloring writes it with the slot)
 StructuredBuffer<uint>                 _ColorWork;      // stage C's work buffer: the size and the start of every color
-RWStructuredBuffer<uint>               _Status;         // x = number of failed solves
+RWStructuredBuffer<uint>               _Status;         // x = number of failed solves, y = number of times a thread group of the persistent sweep gave up waiting for the color before it
+AVBD_COHERENT RWStructuredBuffer<uint> _PrimalSync;     // the persistent sweep: the ticket counter and the number of finished thread groups of every color (AVBD_PRIMAL_SYNC_*)
 
 uint _Color; // the graph color this dispatch solves. The dispatch is indirect: its size comes from the arguments ColorArgs wrote
 uint _DualSweep; // AVBD_FUSED_DUAL: the id of this sweep (above 0) if it runs the dual update of the sweep before, 0 if it does not
@@ -741,14 +756,17 @@ void WaveReduceTerms(inout float terms[AVBD_PRIMAL_TERMS], uint lanes, uint lane
 // the body's list into its own partial system; the partial systems are added up (in the wave, or in groupshared memory), and the sum is solved (by every lane in registers
 // with the wave reduction, by lane 0 in groupshared memory without it) and lane 0 writes
 // the pose. The lanes of a body are adjacent threads of a group, so a group of AVBD_GROUP_SIZE threads solves AVBD_GROUP_SIZE / lanes bodies.
-[numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
+//
+// PrimalGroup is the work of one thread group on the bodies of one color: group number `groupInColor` of the color `color`, thread `tid` of the group. Primal runs it
+// for the group of a per-color dispatch and PrimalPersistent for the groups it takes the tickets of. Every thread of the group calls it (the barriers of the
+// groupshared reduction need them all), and it may return early for a thread that has nothing more to do: the caller goes on from there for all the threads.
+void PrimalGroup(uint color, uint groupInColor, uint tid)
 {
-    // Item of the dispatch: body (entry of the color) times lanes, plus the lane. A big color is laid out in rows of AVBD_COLOR_ROW_GROUPS
-    // groups (see AvbdColoringParams.hlsl). Every thread reaches the barriers below, so nothing returns early.
-    uint item = id.y * (AVBD_COLOR_ROW_GROUPS * AVBD_GROUP_SIZE) + id.x;
-    uint bodies = _ColorWork[AVBD_COLOR_COUNTS_OFFSET + _Color];
-    uint lanes = AvbdPrimalLanes(_ColorWork[AVBD_COLOR_LISTMAX_OFFSET + _Color]); // the number ColorArgs sized this dispatch with: 2 to 32, from the longest list of the color
+    // Item of the group: body (entry of the color) times lanes, plus the lane. A big color of a per-color dispatch is laid out in rows of AVBD_COLOR_ROW_GROUPS
+    // groups (see AvbdColoringParams.hlsl): the caller numbers the groups of a color row after row, so this is the same item as before.
+    uint item = groupInColor * AVBD_GROUP_SIZE + tid;
+    uint bodies = _ColorWork[AVBD_COLOR_COUNTS_OFFSET + color];
+    uint lanes = AvbdPrimalLanes(_ColorWork[AVBD_COLOR_LISTMAX_OFFSET + color]); // the number ColorArgs sized the dispatch with: 2 to 32, from the longest list of the color
     uint laneShift = firstbitlow(lanes);
     uint index = item >> laneShift;
     uint lane = item & (lanes - 1u);
@@ -775,7 +793,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     {
         // The slot and the range of its list come from two arrays that the coloring wrote side by side (ColorBucket), so they are read together, and not the range
         // after the slot from the solve header (slot, then header, then the first list word were three reads one after the other).
-        uint colorEntry = _ColorWork[AVBD_COLOR_STARTS_OFFSET + _Color] + index;
+        uint colorEntry = _ColorWork[AVBD_COLOR_STARTS_OFFSET + color] + index;
         slot = _ColorBodies[colorEntry];
         range = _ColorRange[colorEntry];
 
@@ -990,4 +1008,112 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         uint previous;
         InterlockedAdd(_Status[0], 1u, previous);
     }
+}
+
+// One dispatch per color and sweep: the dispatches run in order, which is the order of the colors.
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void Primal(uint3 group : SV_GroupID, uint tid : SV_GroupIndex)
+{
+    PrimalGroup(_Color, group.y * AVBD_COLOR_ROW_GROUPS + group.x, tid);
+}
+
+// One dispatch per sweep. The thread groups of the whole sweep are numbered color after color (ColorArgs: the first group of every color is in _ColorWork), a group
+// that is free takes the next number from a counter (a ticket) and solves that group of that color, then takes the next, until the numbers are spent. A group of
+// color c starts only when the groups of the color before it (the last one with bodies) are all done, which is what the order of the dispatches gave. Done means that
+// the group's writes are visible on the whole device (the barrier before the counter goes up) and the group that waits reads after the counter has said so (the barrier
+// after the wait), from buffers that are globallycoherent in this kernel.
+//
+// Why it cannot deadlock however many groups the device keeps resident: the tickets are taken in order, so a group that waits for the groups of an earlier color waits
+// for groups that hold lower tickets, and a group holds a ticket only when it runs (it has taken it); the group with the lowest ticket that is not done waits for
+// nothing that is not done, and goes on. (A launch that gives every group a fixed share of the work does not have this: a share that no resident group runs could be waited
+// for for ever.) A group that waits for longer than AVBD_PRIMAL_SPIN_LIMIT polls gives up and goes on, and counts it in _Status[1]: a sweep with wrong poses, and not a hung
+// GPU, if this reasoning is ever wrong.
+//
+// The cost is the ticket (one atomic and two barriers per group of work) and the loads and stores of the coherent buffers (L2 only). What it removes: the dispatch of
+// each color, with its launch, its ramp-up and its drain, for the 10 to 20 colors of a sweep.
+groupshared uint gsTicket;
+groupshared uint gsGroupStart[AVBD_COLOR_MAX + 1u];
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void PrimalPersistent(uint tid : SV_GroupIndex)
+{
+    // The first group of every color: the same for the whole dispatch, so each group reads it once.
+    for (uint i = tid; i <= AVBD_COLOR_MAX; i += AVBD_GROUP_SIZE)
+        gsGroupStart[i] = _ColorWork[AVBD_COLOR_GROUPS_OFFSET + i];
+    GroupMemoryBarrierWithGroupSync();
+    const uint totalGroups = gsGroupStart[AVBD_COLOR_MAX];
+
+    for (;;)
+    {
+        if (tid == 0u)
+        {
+            uint taken;
+            InterlockedAdd(_PrimalSync[AVBD_PRIMAL_SYNC_TICKET], 1u, taken);
+            gsTicket = taken;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        const uint ticket = gsTicket;
+        GroupMemoryBarrierWithGroupSync(); // every thread has the ticket before thread 0 can overwrite it with the next one
+        if (ticket >= totalGroups)
+            break;
+
+        // The color of the ticket: the last color whose first group is not above it (a color without groups has the same first group as the one after it, so
+        // the one after it wins). Start[0] is 0 and start[AVBD_COLOR_MAX] is the total, which is above the ticket: lo ends on the color that holds it.
+        uint lo = 0u;
+        uint hi = AVBD_COLOR_MAX;
+        while (hi - lo > 1u)
+        {
+            uint mid = (lo + hi) >> 1u;
+            if (gsGroupStart[mid] <= ticket)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        const uint color = lo;
+        const uint groupInColor = ticket - gsGroupStart[color];
+
+        // Wait for the color before this one that has groups: all of its groups done means all the colors before it are done too (each of its groups waited for them).
+        if (tid == 0u && color > 0u)
+        {
+            uint previous = color - 1u;
+            while (previous > 0u && gsGroupStart[previous] == gsGroupStart[previous + 1u])
+                previous--;
+            const uint needed = gsGroupStart[previous + 1u] - gsGroupStart[previous];
+            if (needed > 0u)
+            {
+                uint done = 0u;
+                uint polls = 0u;
+                [loop]
+                while (true)
+                {
+                    InterlockedAdd(_PrimalSync[AVBD_PRIMAL_SYNC_DONE(previous)], 0u, done); // an atomic read: it cannot be served from a cache or hoisted out of the loop
+                    if (done >= needed)
+                        break;
+                    if (++polls >= AVBD_PRIMAL_SPIN_LIMIT)
+                    {
+                        uint ignored;
+                        InterlockedAdd(_Status[1], 1u, ignored);
+                        break;
+                    }
+                }
+            }
+        }
+        DeviceMemoryBarrierWithGroupSync(); // thread 0 has seen the color before it done; every thread reads after that
+
+        PrimalGroup(color, groupInColor, tid);
+
+        DeviceMemoryBarrierWithGroupSync(); // every thread's writes are visible on the device before the group is counted as done
+        if (tid == 0u)
+        {
+            uint ignored;
+            InterlockedAdd(_PrimalSync[AVBD_PRIMAL_SYNC_DONE(color)], 1u, ignored);
+        }
+    }
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void PrimalReset(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < AVBD_PRIMAL_SYNC_WORDS)
+        _PrimalSync[id.x] = 0u;
 }

@@ -609,7 +609,11 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)AvbdGraphColoring.CursorsOffset, d["AVBD_COLOR_CURSORS_OFFSET"]);
             Assert.AreEqual((uint)AvbdGraphColoring.StartsOffset, d["AVBD_COLOR_STARTS_OFFSET"]);
             Assert.AreEqual((uint)AvbdGraphColoring.ListMaxOffset, d["AVBD_COLOR_LISTMAX_OFFSET"]);
+            Assert.AreEqual((uint)AvbdGraphColoring.GroupsOffset, d["AVBD_COLOR_GROUPS_OFFSET"]);
             Assert.AreEqual((uint)AvbdGraphColoring.WorkWords, d["AVBD_COLOR_WORK_WORDS"]);
+            Assert.AreEqual((uint)AvbdGraphColoring.PersistentMaxGroups, d["AVBD_PRIMAL_PERSISTENT_MAX_GROUPS"]);
+            Assert.AreEqual((uint)AvbdGraphColoring.PrimalSyncStride, d["AVBD_PRIMAL_SYNC_STRIDE"]);
+            Assert.AreEqual(0u, d["AVBD_PRIMAL_SYNC_TICKET"], "the ticket counter is the first word, and the done counters follow it, one per color");
             Assert.AreEqual((uint)AvbdGraphColoring.StatReleased, d["AVBD_COLOR_STAT_RELEASED"]);
             Assert.AreEqual((uint)AvbdGraphColoring.StatLastRound, d["AVBD_COLOR_STAT_LAST_ROUND"]);
             Assert.AreEqual((uint)AvbdGraphColoring.StatFinished, d["AVBD_COLOR_STAT_FINISHED"]);
@@ -639,7 +643,12 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(AvbdGraphColoring.StatReleased + 1, AvbdGraphColoring.StatLastRound);
             Assert.AreEqual(AvbdGraphColoring.StatLastRound + 1, AvbdGraphColoring.StatFinished);
             Assert.LessOrEqual(AvbdGraphColoring.StatFinished + 1, AvbdGraphColoring.ListMaxOffset);
-            Assert.AreEqual(AvbdGraphColoring.ListMaxOffset + AvbdGraphColoring.MaxColors, AvbdGraphColoring.WorkWords, "the longest list of every color ends the buffer");
+            Assert.AreEqual(AvbdGraphColoring.ListMaxOffset + AvbdGraphColoring.MaxColors, AvbdGraphColoring.GroupsOffset, "the first group of every color follows the longest lists");
+            Assert.AreEqual(AvbdGraphColoring.GroupsOffset + AvbdGraphColoring.MaxColors + 1, AvbdGraphColoring.WorkWords, "the first group of every color and the total end the buffer");
+            Assert.AreEqual((AvbdGraphColoring.MaxColors + 1) * AvbdGraphColoring.PrimalSyncStride, AvbdGraphColoring.PrimalSyncWords, "a ticket counter and a done counter per color, a cache line each");
+            Assert.AreEqual(0, AvbdGraphColoring.PrimalSyncStride * sizeof(uint) % 128, "a counter has a cache line of its own");
+            Assert.AreEqual(AvbdGraphColoring.MaxColors, AvbdGraphColoring.PersistentArgsEntry, "the arguments of the persistent sweep follow the ones of the colors");
+            Assert.LessOrEqual(AvbdGraphColoring.PersistentMaxGroups, AvbdGraphColoring.RowGroups, "one dimension of a dispatch");
             Assert.Less(AvbdGraphColoring.ColorCountWord, AvbdGraphColoring.ControlWords);
             Assert.AreEqual(3 * sizeof(uint), AvbdGraphColoring.ArgsStride, "groups x, y and z");
             Assert.AreEqual(65535, AvbdGraphColoring.RowGroups, "the limit of one dimension of a dispatch");

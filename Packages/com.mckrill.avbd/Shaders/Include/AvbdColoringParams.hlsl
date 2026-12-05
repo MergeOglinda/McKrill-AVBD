@@ -11,7 +11,8 @@
 
 // Layout of the work buffer, in 32-bit words: control words, then the body count of every color, then the next free entry of every color
 // (the bucket cursors), then the start of every color in the bucket array, the statistics, and last the length of the longest constraint list
-// of every color (written by ColorBucket with an atomic max, read by ColorArgs and by the primal sweep to get the lanes of a body).
+// of every color (written by ColorBucket with an atomic max, read by ColorArgs and by the primal sweep to get the lanes of a body), and the first thread
+// group of every color in the persistent sweep's numbering of groups (written by ColorArgs, read by the persistent sweep).
 #define AVBD_COLOR_CONTROL_WORDS 4   // 0 = bodies still without a color after the last round, 1 = bodies that needed more than AVBD_COLOR_MAX colors,
                                      // 2 = number of colors (the highest color + 1), 3 unused
 #define AVBD_COLOR_COUNT_WORD 2
@@ -23,7 +24,9 @@
 #define AVBD_COLOR_STAT_LAST_ROUND 197 // the last round (counted from 1) in which a body took a color
 #define AVBD_COLOR_STAT_FINISHED   198 // bodies still waiting after the rounds the host dispatched (before the extra rounds)
 #define AVBD_COLOR_LISTMAX_OFFSET 200 // AVBD_COLOR_MAX words: the most list entries of one body of the color
-#define AVBD_COLOR_WORK_WORDS 264
+#define AVBD_COLOR_GROUPS_OFFSET 264 // AVBD_COLOR_MAX + 1 words: the thread groups of the colors before color c (the sum of AvbdPrimalGroups over them), so word c is the
+                                     // first group of color c and word AVBD_COLOR_MAX is the number of groups of the whole sweep
+#define AVBD_COLOR_WORK_WORDS 329
 
 // ColorBucket: slots per thread, and slots per thread group (a chunk; the bodies of a color keep slot order inside a chunk).
 #define AVBD_BUCKET_SPAN 4u
@@ -59,6 +62,30 @@ uint AvbdPrimalLanes(uint longestList)
 // of its color; the last row may overshoot.
 #define AVBD_COLOR_ARGS_STRIDE 12    // bytes per color
 #define AVBD_COLOR_ROW_GROUPS 65535u
+
+// The persistent sweep (PrimalPersistent in AvbdPrimal.compute): one dispatch for all the colors of a sweep. The thread groups of the whole sweep are numbered
+// color after color (the groups of color 0 first, in the order that the per-color dispatch would give them), and a group takes the next number from a counter
+// (a ticket) when it is free, so the numbers are handed out in the order of the colors, and a group of color c waits for the groups of the color before it to be
+// done. A group holds a ticket only while it runs, and a group waits only for lower numbers, which are held by groups that run: the lowest number that is not done
+// can always go on, however few groups the device keeps resident. The number of thread groups of a color of n bodies:
+uint AvbdPrimalGroups(uint count, uint longestList)
+{
+    return (count * AvbdPrimalLanes(longestList) + AVBD_GROUP_SIZE - 1u) / AVBD_GROUP_SIZE;
+}
+// ColorArgs writes the arguments of the persistent dispatch after the ones of the colors (entry AVBD_COLOR_MAX): the number of groups of the sweep, at most
+// AVBD_PRIMAL_PERSISTENT_MAX_GROUPS. Fewer groups than tickets is right (a group that is done takes the next ticket); more only adds groups that find the
+// counter past the end and leave. The cap keeps the launch cost small and the dispatch inside one dimension.
+#define AVBD_PRIMAL_PERSISTENT_MAX_GROUPS 4096u
+
+// The synchronization words of the persistent sweep (_PrimalSync, reset by PrimalReset before every sweep): the ticket counter, then one counter per color of
+// the thread groups of that color that are done. Each is a cache line (32 words) of its own, so the groups that wait on one do not slow the others down.
+#define AVBD_PRIMAL_SYNC_STRIDE 32u
+#define AVBD_PRIMAL_SYNC_TICKET 0u
+#define AVBD_PRIMAL_SYNC_DONE(c) ((1u + (c)) * AVBD_PRIMAL_SYNC_STRIDE)
+#define AVBD_PRIMAL_SYNC_WORDS ((AVBD_COLOR_MAX + 1u) * AVBD_PRIMAL_SYNC_STRIDE)
+// A thread group that waits for the color before it gives up after this many polls and goes on (a wrong sweep, counted in _Status[1]) and not hang the GPU,
+// which would end in a device reset. A wait is a few hundred polls at most (the tail of one color); this is far above that and below the driver's timeout.
+#define AVBD_PRIMAL_SPIN_LIMIT 262144u
 
 // Priority order of the coloring.
 #define AVBD_COLOR_ORDER_SLOT   0 // a higher slot colors first: the same coloring as the reference solver's sequential greedy

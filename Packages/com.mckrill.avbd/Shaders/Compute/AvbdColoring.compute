@@ -41,7 +41,8 @@
 //   ColorPlan        one thread; the start of each color (also the bucket cursors) and the number of colors
 //   ColorBucket      writes the body slots into the color buckets, at the cursors ColorPlan set; slot order inside a chunk of AVBD_BUCKET_CHUNK slots;
 //                    records the longest constraint list of each color (an atomic max per chunk and color)
-//   ColorArgs        one thread; the indirect dispatch arguments of the primal sweep, whose lanes per body come from the longest list of the color
+//   ColorArgs        one thread; the indirect dispatch arguments of the primal sweep, whose lanes per body come from the longest list of the color, and the numbering
+//                    of the thread groups of the persistent sweep (the first group of each color, the arguments of its one dispatch)
 // Color reduction (optional, the host's ReductionPasses). Every color is one dispatch of the primal sweep and a sweep over a few thousand bodies is one
 // partial wave, so its time is the latency of one body and not its work: fewer colors are fewer such latencies. A first-fit coloring of a lattice
 // uses more colors than the lattice needs (12 to 17 against 8 to 10 for a Z-ordered voxel ball of 15k bodies with the hashed order). One pass of iterated
@@ -86,7 +87,7 @@ StructuredBuffer<uint>              _ConstraintOther; // per list entry: the bod
 RWStructuredBuffer<uint>            _ColorBodies;
 RWStructuredBuffer<uint2>           _ColorRange;      // parallel to _ColorBodies: the offset and count of the body's list (_BodyRange), for the primal sweep, which then reads the slot and the range together
 RWStructuredBuffer<uint>            _ColorWork;
-RWByteAddressBuffer                 _ColorArgs;  // AVBD_COLOR_MAX x (groups x, groups y, 1): an indirect arguments buffer
+RWByteAddressBuffer                 _ColorArgs;  // AVBD_COLOR_MAX x (groups x, groups y, 1), then the arguments of the persistent sweep: an indirect arguments buffer
 RWStructuredBuffer<uint>            _ColorScratch; // persistent coloring: one flag word per body (ColorMark, ColorRelease)
 RWByteAddressBuffer                 _ColorFinishArgs; // groups x, y, z of an extra round (ColorRoundPlan)
 
@@ -543,16 +544,22 @@ void ColorBucket(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
 }
 
 // Runs after ColorBucket: the dispatch of the primal sweep over each color, with AvbdPrimalLanes(the longest list of the color) threads per body.
-// AVBD_COLOR_MAX entries are always written: a color without bodies gets an empty dispatch (0 x 1 x 1).
+// AVBD_COLOR_MAX entries are always written: a color without bodies gets an empty dispatch (0 x 1 x 1). For the persistent sweep, which is one dispatch for
+// all the colors, it also writes the first thread group of every color (AVBD_COLOR_GROUPS_OFFSET: the groups of the colors before it, so the groups of the sweep
+// are numbered color after color) and, as entry AVBD_COLOR_MAX of the arguments, the dispatch over the whole sweep.
 [numthreads(1, 1, 1)]
 void ColorArgs(uint3 id : SV_DispatchThreadID)
 {
+    uint total = 0u;
     for (uint c = 0u; c < AVBD_COLOR_MAX; c++)
     {
         uint count = _ColorWork[AVBD_COLOR_COUNTS_OFFSET + c];
-        uint lanes = AvbdPrimalLanes(_ColorWork[AVBD_COLOR_LISTMAX_OFFSET + c]);
-        uint groups = (count * lanes + AVBD_GROUP_SIZE - 1u) / AVBD_GROUP_SIZE;
+        uint groups = AvbdPrimalGroups(count, _ColorWork[AVBD_COLOR_LISTMAX_OFFSET + c]);
         uint rows = max(1u, (groups + AVBD_COLOR_ROW_GROUPS - 1u) / AVBD_COLOR_ROW_GROUPS);
         _ColorArgs.Store3(c * AVBD_COLOR_ARGS_STRIDE, uint3(min(groups, AVBD_COLOR_ROW_GROUPS), rows, 1u));
+        _ColorWork[AVBD_COLOR_GROUPS_OFFSET + c] = total;
+        total += groups;
     }
+    _ColorWork[AVBD_COLOR_GROUPS_OFFSET + AVBD_COLOR_MAX] = total;
+    _ColorArgs.Store3(AVBD_COLOR_MAX * AVBD_COLOR_ARGS_STRIDE, uint3(min(total, AVBD_PRIMAL_PERSISTENT_MAX_GROUPS), 1u, 1u));
 }

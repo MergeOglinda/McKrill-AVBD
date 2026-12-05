@@ -1018,6 +1018,18 @@ namespace McKrill.Avbd
             return (int)data[0];
         }
 
+        /// <summary>
+        /// Times a thread group of the persistent primal sweep (<see cref="AvbdSolver.PersistentSweep"/>) gave up waiting for the color before it, since the last
+        /// <see cref="ClearStatus"/>. Zero unless the sweep's ordering failed: the sweeps it counted ran with poses of colors that were not done.
+        /// </summary>
+        public int ReadPersistentSweepTimeouts()
+        {
+            ThrowIfDisposed();
+            var data = new uint[StatusWords];
+            statusBuffer.GetData(data);
+            return (int)data[1];
+        }
+
         public void ClearStatus()
         {
             ThrowIfDisposed();

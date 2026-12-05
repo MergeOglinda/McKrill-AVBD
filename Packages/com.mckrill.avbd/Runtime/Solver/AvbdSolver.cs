@@ -27,6 +27,9 @@ namespace McKrill.Avbd
         readonly int forceFieldAccumulateKernel;
         readonly int solveHeaderKernel;
         readonly int primalKernel;
+        readonly int primalPersistentKernel; // the same sweep as one dispatch for all the colors (see PersistentSweep)
+        readonly int primalResetKernel;      // zeroes its synchronization words
+        GraphicsBuffer primalSyncBuffer;     // the ticket counter and the done counter of every color of the persistent sweep, created with the first sweep that uses them
         readonly int initKernel;
         readonly int dualKernel;
         readonly int velocityKernel;
@@ -56,6 +59,26 @@ namespace McKrill.Avbd
         /// </summary>
         public bool FuseDualUpdate { get; set; } = true;
 
+        /// <summary>
+        /// Runs a primal sweep as one dispatch for all the colors and not one per color (default off). The thread groups take tickets in the order of the colors and a
+        /// group of a color waits until the groups of the color before it are done, so the order of the sweep, and the result, are the same as with a dispatch per color (a
+        /// color's bodies are independent of each other); what goes is the launch, the ramp-up and the drain of each of the 10 to 20 dispatches of a sweep. Deadlock-free for
+        /// any number of resident thread groups (a group waits only for lower tickets, which running groups hold; see <c>PrimalPersistent</c> in AvbdPrimal.compute), but it
+        /// reads and writes the poses and the constraint state with coherent (L2-only) accesses, which the sweep with a dispatch per color does not, so it is a switch:
+        /// compare both in a GPU trace. Only on Direct3D 12 and Vulkan (<see cref="PersistentSweepSupported"/>); elsewhere this has no effect and the sweep runs a dispatch
+        /// per color. Takes effect at the next sweep. A group that waited longer than the shader's spin limit counted it (<see cref="AvbdConstraintBuffers.ReadPersistentSweepTimeouts"/>).
+        /// </summary>
+        public bool PersistentSweep { get; set; }
+
+        /// <summary>
+        /// Whether the graphics device can run <see cref="PersistentSweep"/>: Direct3D 12 or Vulkan, where the buffers can be declared globallycoherent and thread groups keep
+        /// running while others wait (Direct3D 11 has no guarantee for either, and the other APIs are not covered).
+        /// </summary>
+        public static bool PersistentSweepSupported =>
+            SystemInfo.supportsComputeShaders
+            && (SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Direct3D12
+                || SystemInfo.graphicsDeviceType == UnityEngine.Rendering.GraphicsDeviceType.Vulkan);
+
         // Keyword of the variants of the primal and dual shaders that read the plastic array (AvbdPlasticRecords.hlsl).
         const string PlasticKeyword = "AVBD_PLASTIC_JOINTS";
         // Keyword of the variant of the primal shader that runs the dual update of the joints itself (see FuseDualUpdate).
@@ -74,6 +97,7 @@ namespace McKrill.Avbd
         static readonly int LastSweepId = Shader.PropertyToID("_LastSweep");
         static readonly int FinalUpdatesId = Shader.PropertyToID("_FinalUpdates");
         static readonly int StatusId = Shader.PropertyToID("_Status");
+        static readonly int PrimalSyncId = Shader.PropertyToID("_PrimalSync");
         static readonly int ContactPairsId = Shader.PropertyToID("_ContactPairs");
         static readonly int ContactPointsId = Shader.PropertyToID("_ContactPoints");
         static readonly int PairTableId = Shader.PropertyToID("_PairTable");
@@ -144,6 +168,8 @@ namespace McKrill.Avbd
             if (shaders.Primal == null)
                 throw new System.InvalidOperationException("The AvbdShaderSet has no primal shader.");
             primalKernel = shaders.Primal.FindKernel("Primal");
+            primalPersistentKernel = shaders.Primal.FindKernel("PrimalPersistent");
+            primalResetKernel = shaders.Primal.FindKernel("PrimalReset");
 
             if (shaders.Dual == null)
                 throw new System.InvalidOperationException("The AvbdShaderSet has no dual shader.");
@@ -418,6 +444,8 @@ namespace McKrill.Avbd
             forceFieldBuffer = null;
             forceFieldAccumBuffer?.Release();
             forceFieldAccumBuffer = null;
+            primalSyncBuffer?.Release();
+            primalSyncBuffer = null;
             if (ownsConstraints)
                 constraints.Dispose();
             constraints = null;
@@ -510,7 +538,7 @@ namespace McKrill.Avbd
         }
 
         // Stage V: one primal sweep. One dispatch per color; the dispatches of one sweep run in order, because a body reads the
-        // poses that the earlier colors just wrote. Each dispatch is indirect: the size of a color is only known on the GPU, where stage C
+        // poses that the earlier colors just wrote. With PersistentSweep one dispatch for all of them, which keeps that order itself. Each dispatch is indirect: the size of a color is only known on the GPU, where stage C
         // wrote the arguments, and the host only knows how many colors there are. Does nothing without constraints.
         //
         // `fusedDual` picks the variant of the shader that can run the dual update of the joints itself (AVBD_FUSED_DUAL), and `dualOfPreviousSweep` makes this
@@ -538,23 +566,42 @@ namespace McKrill.Avbd
             }
             shader.SetInt(DualSweepId, (int)sweepId);
             SolverUniforms.Bind(shader, settings);
-            bodies.BindTo(shader, primalKernel);
-            shader.SetBuffer(primalKernel, RecordsId, constraints.Records);
-            BindPlastic(shader, primalKernel);
-            shader.SetBuffer(primalKernel, ContactPairsId, constraints.ContactPairsBuffer);
-            shader.SetBuffer(primalKernel, ContactPointsId, constraints.ContactPointsBuffer);
-            shader.SetBuffer(primalKernel, ListId, constraints.List);
-            shader.SetBuffer(primalKernel, OtherId, constraints.ListOther);
-            shader.SetBuffer(primalKernel, ColorBodiesId, constraints.ColorBodies);
-            shader.SetBuffer(primalKernel, ColorRangeId, constraints.ColorRanges);
-            shader.SetBuffer(primalKernel, ColorWorkId, constraints.ColorWork);
-            shader.SetBuffer(primalKernel, StatusId, constraints.Status);
 
+            if (PersistentSweep && PersistentSweepSupported && constraints.ColorCount > 0)
+            {
+                // One dispatch for all the colors. Its synchronization words are zeroed first (the dispatch before it, so its groups find them zero), and its size is
+                // the last entry of the arguments ColorArgs wrote (the number of thread groups of the whole sweep).
+                primalSyncBuffer ??= new GraphicsBuffer(GraphicsBuffer.Target.Structured, AvbdGraphColoring.PrimalSyncWords, sizeof(uint));
+                shader.SetBuffer(primalResetKernel, PrimalSyncId, primalSyncBuffer);
+                AvbdDispatch.Linear(shader, primalResetKernel, AvbdGraphColoring.PrimalSyncWords);
+                BindPrimal(shader, primalPersistentKernel);
+                shader.SetBuffer(primalPersistentKernel, PrimalSyncId, primalSyncBuffer);
+                shader.DispatchIndirect(primalPersistentKernel, constraints.ColorArgs, (uint)(AvbdGraphColoring.PersistentArgsEntry * AvbdGraphColoring.ArgsStride));
+                return;
+            }
+
+            BindPrimal(shader, primalKernel);
             for (int color = 0; color < constraints.ColorCount; color++)
             {
                 shader.SetInt(ColorId, color);
                 shader.DispatchIndirect(primalKernel, constraints.ColorArgs, (uint)(color * AvbdGraphColoring.ArgsStride));
             }
+        }
+
+        // The buffers of a primal sweep, bound to one of its kernels.
+        void BindPrimal(ComputeShader shader, int kernel)
+        {
+            bodies.BindTo(shader, kernel);
+            shader.SetBuffer(kernel, RecordsId, constraints.Records);
+            BindPlastic(shader, kernel);
+            shader.SetBuffer(kernel, ContactPairsId, constraints.ContactPairsBuffer);
+            shader.SetBuffer(kernel, ContactPointsId, constraints.ContactPointsBuffer);
+            shader.SetBuffer(kernel, ListId, constraints.List);
+            shader.SetBuffer(kernel, OtherId, constraints.ListOther);
+            shader.SetBuffer(kernel, ColorBodiesId, constraints.ColorBodies);
+            shader.SetBuffer(kernel, ColorRangeId, constraints.ColorRanges);
+            shader.SetBuffer(kernel, ColorWorkId, constraints.ColorWork);
+            shader.SetBuffer(kernel, StatusId, constraints.Status);
         }
 
         // Stage V, once per step before the first sweep: gathers the flags, the moments and mass and the range in the constraint list of every body into

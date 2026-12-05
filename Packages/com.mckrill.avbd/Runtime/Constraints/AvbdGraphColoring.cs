@@ -54,7 +54,28 @@ namespace McKrill.Avbd
 
         /// <summary>Mirrors AVBD_COLOR_LISTMAX_OFFSET: one word per color, the most list entries of one body of the color (ColorBucket's atomic max).</summary>
         public const int ListMaxOffset = 200;
-        public const int WorkWords = 264;
+
+        /// <summary>
+        /// Mirrors AVBD_COLOR_GROUPS_OFFSET: <see cref="MaxColors"/> + 1 words, the thread groups of the colors before color c (word c: the first group of color c, in the
+        /// persistent sweep's numbering of groups, which runs color after color) and the number of groups of the whole sweep (word <see cref="MaxColors"/>). Written by ColorArgs.
+        /// </summary>
+        public const int GroupsOffset = 264;
+        public const int WorkWords = 329;
+
+        /// <summary>
+        /// Mirrors AVBD_PRIMAL_PERSISTENT_MAX_GROUPS: the most thread groups the persistent sweep launches (the cap on the dispatch of ColorArgs's last entry). The sweep is right
+        /// with any number of groups (a group takes tickets until they are spent); more only adds groups that find none.
+        /// </summary>
+        public const int PersistentMaxGroups = 4096;
+
+        /// <summary>Mirrors AVBD_PRIMAL_SYNC_STRIDE: words between two synchronization counters of the persistent sweep (a cache line each).</summary>
+        public const int PrimalSyncStride = 32;
+
+        /// <summary>Mirrors AVBD_PRIMAL_SYNC_WORDS: the ticket counter and the done counter of every color of the persistent sweep.</summary>
+        public const int PrimalSyncWords = (MaxColors + 1) * PrimalSyncStride;
+
+        /// <summary>The entry of <see cref="Args"/> after the colors: the dispatch of the persistent sweep (one for all the colors).</summary>
+        public const int PersistentArgsEntry = MaxColors;
 
         /// <summary>
         /// Rounds after the ones the tuner chose, each dispatched indirectly with groups only if bodies are still waiting (ColorRoundPlan), so a step that
@@ -195,6 +216,12 @@ namespace McKrill.Avbd
         /// </summary>
         public static (uint x, uint y) GroupsFor(long count, long longestList) => AvbdIndirect.GroupsFor(count * PrimalLanesFor(longestList));
 
+        /// <summary>
+        /// Thread groups of the primal sweep over a color of <paramref name="count"/> bodies, as a number (AvbdPrimalGroups in the HLSL): what the persistent sweep numbers the
+        /// groups of a color with, where <see cref="GroupsFor"/> splits the same number into rows for a per-color dispatch.
+        /// </summary>
+        public static long TotalGroupsFor(long count, long longestList) => (count * PrimalLanesFor(longestList) + AvbdConst.GroupSize - 1) / AvbdConst.GroupSize;
+
         public AvbdGraphColoring(ComputeShader shader)
         {
             this.shader = shader != null ? shader : throw new InvalidOperationException("The AvbdShaderSet has no coloring shader.");
@@ -218,8 +245,9 @@ namespace McKrill.Avbd
             work.SetData(new uint[WorkWords]);
 
             // The arguments are written by a compute shader (a raw byte-address buffer) and read by DispatchIndirect.
-            var initialArgs = new uint[MaxColors * ArgsStride / sizeof(uint)];
-            for (int c = 0; c < MaxColors; c++)
+            // One entry per color and one after them for the persistent sweep.
+            var initialArgs = new uint[(MaxColors + 1) * ArgsStride / sizeof(uint)];
+            for (int c = 0; c <= MaxColors; c++)
             {
                 initialArgs[c * 3 + 1] = 1u; // an empty dispatch: 0 x 1 x 1 groups
                 initialArgs[c * 3 + 2] = 1u;
@@ -480,7 +508,7 @@ namespace McKrill.Avbd
             colors = Math.Max(0, Math.Min(colors, MaxColors));
             var words = new uint[WorkWords];
             work.GetData(words);
-            var rawArgs = new uint[MaxColors * ArgsStride / sizeof(uint)];
+            var rawArgs = new uint[(MaxColors + 1) * ArgsStride / sizeof(uint)];
             args.GetData(rawArgs);
 
             var schedule = new ColorSchedule
@@ -491,6 +519,8 @@ namespace McKrill.Avbd
                 GroupsX = new uint[colors],
                 GroupsY = new uint[colors],
                 GroupsZ = new uint[colors],
+                GroupStarts = new long[colors + 1],
+                PersistentGroups = rawArgs[PersistentArgsEntry * 3],
             };
             for (int c = 0; c < colors; c++)
             {
@@ -501,6 +531,8 @@ namespace McKrill.Avbd
                 schedule.GroupsY[c] = rawArgs[c * 3 + 1];
                 schedule.GroupsZ[c] = rawArgs[c * 3 + 2];
             }
+            for (int c = 0; c <= colors; c++)
+                schedule.GroupStarts[c] = words[GroupsOffset + c];
             schedule.Starts[colors] = colors > 0 ? schedule.Starts[colors - 1] + schedule.Counts[colors - 1] : 0;
             return schedule;
         }
@@ -560,5 +592,14 @@ namespace McKrill.Avbd
         public uint[] GroupsX;
         public uint[] GroupsY;
         public uint[] GroupsZ;
+
+        /// <summary>
+        /// The first thread group of each color in the persistent sweep's numbering of groups (the groups of the colors before it); one extra entry at the end holds the number of
+        /// groups of the colors listed (the sweep's total if all the colors are).
+        /// </summary>
+        public long[] GroupStarts;
+
+        /// <summary>The groups of the persistent dispatch: the number of groups of the sweep, at most <see cref="AvbdGraphColoring.PersistentMaxGroups"/>.</summary>
+        public uint PersistentGroups;
     }
 }
