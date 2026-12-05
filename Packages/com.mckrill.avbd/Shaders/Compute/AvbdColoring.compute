@@ -12,7 +12,7 @@
 // The color is stored in the array _BodyColor (one uint per body). A solved body without a color holds AVBD_COLOR_PENDING, a body that is not solved holds
 // AVBD_INVALID.
 //
-// Two ways to run it. Both end in the same kernels (ColorCount, ColorPlan, ColorBucket, ColorArgs) and give a proper coloring.
+// Two ways to run it. Both end in the same kernels (ColorCount, ColorPlan, ColorBucket) and give a proper coloring.
 //   From scratch (the host's Run): every solved body starts PENDING (ColorInit), and the host reads back after batches of rounds whether bodies are
 //     still waiting. Used when the constraints change (Rebuild) and for the reference order. A stall: the host waits for the GPU.
 //   Persistent (the host's RunPersistent, every step with contacts, because the graph changes every step): the colors of the step before stay.
@@ -38,10 +38,8 @@
 //   ColorForce       persistent: colors the bodies that are still without a color after all rounds, without waiting
 //   ColorReduceBegin, ColorReduceRound, ColorReduceApply   optional, after the coloring: fewer colors (see below)
 //   ColorCount       counts the bodies of each color
-//   ColorPlan        one thread; the start of each color (also the bucket cursors) and the number of colors
-//   ColorBucket      writes the body slots into the color buckets, at the cursors ColorPlan set; slot order inside a chunk of AVBD_BUCKET_CHUNK slots;
-//                    records the longest constraint list of each color (an atomic max per chunk and color)
-//   ColorArgs        one thread; the indirect dispatch arguments of the primal sweep, whose lanes per body come from the longest list of the color
+//   ColorPlan        one thread; the start of each color (also the bucket cursors), the number of colors and the indirect dispatch arguments
+//   ColorBucket      writes the body slots into the color buckets, at the cursors ColorPlan set; slot order inside a chunk of AVBD_BUCKET_CHUNK slots
 // Color reduction (optional, the host's ReductionPasses). Every color is one dispatch of the primal sweep and a sweep over a few thousand bodies is one
 // partial wave, so its time is the latency of one body and not its work: fewer colors are fewer such latencies. A first-fit coloring of a lattice
 // uses more colors than the lattice needs (12 to 17 against 8 to 10 for a Z-ordered voxel ball of 15k bodies with the hashed order). One pass of iterated
@@ -70,7 +68,6 @@
 #pragma kernel ColorCount
 #pragma kernel ColorPlan
 #pragma kernel ColorBucket
-#pragma kernel ColorArgs
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
@@ -467,10 +464,8 @@ void ColorCount(uint3 id : SV_DispatchThreadID)
     }
 }
 
-// Runs after ColorCount. Colors are numbered from 0 and AVBD_COLOR_MAX entries are always written.
+// Runs after ColorCount. Colors are numbered from 0 and AVBD_COLOR_MAX entries are always written: a color without bodies gets an empty dispatch.
 // Also writes the number of colors (the highest color with a body, plus 1): the persistent coloring keeps colors, so the rounds alone do not know it.
-// The dispatch arguments are not written here: they depend on the longest list of each color, which ColorBucket finds, and ColorBucket needs the cursors
-// that this kernel sets. ColorArgs follows it.
 [numthreads(1, 1, 1)]
 void ColorPlan(uint3 id : SV_DispatchThreadID)
 {
@@ -484,6 +479,10 @@ void ColorPlan(uint3 id : SV_DispatchThreadID)
         _ColorWork[AVBD_COLOR_CURSORS_OFFSET + c] = start;
         _ColorWork[AVBD_COLOR_STARTS_OFFSET + c] = start;
         start += count;
+
+        uint groups = (count * AvbdPrimalLanes(count) + AVBD_GROUP_SIZE - 1u) / AVBD_GROUP_SIZE; // AvbdPrimalLanes threads per body
+        uint rows = max(1u, (groups + AVBD_COLOR_ROW_GROUPS - 1u) / AVBD_COLOR_ROW_GROUPS);
+        _ColorArgs.Store3(c * AVBD_COLOR_ARGS_STRIDE, uint3(min(groups, AVBD_COLOR_ROW_GROUPS), rows, 1u));
     }
     _ColorWork[AVBD_COLOR_COUNT_WORD] = colors;
 }
@@ -496,8 +495,6 @@ void ColorPlan(uint3 id : SV_DispatchThreadID)
 // ...) owns the colors c: it counts its color in the chunk, reserves that many entries and writes the slots in order. The colors are read from
 // shared memory (one broadcast read per thread and slot).
 // The host dispatches ceil(solved range / AVBD_BUCKET_SPAN) threads and sets _BucketEnd to the end of the slot range.
-// The thread that writes the bodies of a color in a chunk also takes the longest list among them and raises the color's word
-// (AVBD_COLOR_LISTMAX_OFFSET) with an atomic max: one atomic per chunk and color, however many bodies the chunk holds. The word is zero after ColorReset.
 groupshared uint gsBucketColor[AVBD_BUCKET_CHUNK];
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -525,34 +522,15 @@ void ColorBucket(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
 
         uint entry;
         InterlockedAdd(_ColorWork[AVBD_COLOR_CURSORS_OFFSET + color], count, entry);
-        uint longest = 0u;
         [loop]
         for (uint j = 0u; j < AVBD_BUCKET_CHUNK; j++)
         {
             if (gsBucketColor[j] == color)
             {
                 _ColorBodies[entry] = chunkStart + j;
-                uint2 range = _BodyRange[chunkStart + j].range.xy; // the lists are final before the coloring runs (BuildLists, then the coloring), and BuildSolveHeader copies the same range
-                _ColorRange[entry] = range;
-                longest = max(longest, range.y);
+                _ColorRange[entry] = _BodyRange[chunkStart + j].range.xy; // the lists are final before the coloring runs (BuildLists, then the coloring), and BuildSolveHeader copies the same range
                 entry++;
             }
         }
-        InterlockedMax(_ColorWork[AVBD_COLOR_LISTMAX_OFFSET + color], longest);
-    }
-}
-
-// Runs after ColorBucket: the dispatch of the primal sweep over each color, with AvbdPrimalLanes(the longest list of the color) threads per body.
-// AVBD_COLOR_MAX entries are always written: a color without bodies gets an empty dispatch (0 x 1 x 1).
-[numthreads(1, 1, 1)]
-void ColorArgs(uint3 id : SV_DispatchThreadID)
-{
-    for (uint c = 0u; c < AVBD_COLOR_MAX; c++)
-    {
-        uint count = _ColorWork[AVBD_COLOR_COUNTS_OFFSET + c];
-        uint lanes = AvbdPrimalLanes(_ColorWork[AVBD_COLOR_LISTMAX_OFFSET + c]);
-        uint groups = (count * lanes + AVBD_GROUP_SIZE - 1u) / AVBD_GROUP_SIZE;
-        uint rows = max(1u, (groups + AVBD_COLOR_ROW_GROUPS - 1u) / AVBD_COLOR_ROW_GROUPS);
-        _ColorArgs.Store3(c * AVBD_COLOR_ARGS_STRIDE, uint3(min(groups, AVBD_COLOR_ROW_GROUPS), rows, 1u));
     }
 }
