@@ -99,6 +99,43 @@ class MultiCompareTests(unittest.TestCase):
         with open(single, encoding="utf-8") as a, open(self.csv, encoding="utf-8") as b:
             self.assertEqual(a.read(), b.read())
 
+    def test_frame_stats_are_the_median_min_and_max_of_each_frame_over_the_runs(self):
+        T = "Ns.Tests.Scenario1"
+        for i, samples in enumerate(([1, 10], [2, 20], [9, 30])):
+            write_run(self.base, "r%d.xml" % i, {T: ("Passed", [group("Step, window", samples)])})
+        runs = mcp.read_folder(self.base)[2]
+        self.assertEqual(mcp.frame_stats(runs, T, "Step, window", 1e-3), [(2, 1, 9), (20, 10, 30)])
+        for got, want in zip(mcp.frame_stats(runs, T, "Step, window", 1.0), [(0.002, 0.001, 0.009), (0.02, 0.01, 0.03)]):   # in seconds
+            for x, y in zip(got, want):
+                self.assertAlmostEqual(x, y, places=9)
+        self.assertEqual(mcp.frame_stats(runs, T, "nope", 1e-3), [])
+
+    def test_a_chart_is_written_for_every_time_group_with_several_samples(self):
+        try:
+            import matplotlib  # noqa: F401
+        except ImportError:
+            self.skipTest("matplotlib is not installed")
+        T1, T2 = "Ns.Tests.Scenario1", "Ns.Tests.Scenario2"
+        for side, k in ((self.base, 1), (self.cand, 2)):
+            for i in range(3):
+                write_run(side, "r%d.xml" % i, {T1: ("Passed", [group("Build scene", [900]), group("Step, window", [5 * k + i, 6 * k, 7 * k]), group("Bodies", [100, 100], COUNT)]),
+                                                T2: ("Passed", [group("Step, window", [1, 2, 3 + i])])})
+        charts = os.path.join(self.tmp.name, "charts")
+        code, out, err = run_cli(self.base, self.cand, "-o", self.csv, "--charts-dir", charts)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(os.listdir(charts)), ["Ns.Tests.Scenario1_Step_window.png", "Ns.Tests.Scenario2_Step_window.png"])   # not Build scene, not the count
+        self.assertIn("2 frame time charts", out)
+        with open(os.path.join(charts, "Ns.Tests.Scenario1_Step_window.png"), "rb") as f:
+            self.assertEqual(f.read(8), b"\x89PNG\r\n\x1a\n")
+
+    def test_no_charts_writes_none(self):
+        T = "Ns.Tests.Scenario1"
+        write_run(self.base, "a.xml", {T: ("Passed", [group("Step, window", [1, 2, 3])])})
+        write_run(self.cand, "a.xml", {T: ("Passed", [group("Step, window", [1, 2, 3])])})
+        code, out, err = run_cli(self.base, self.cand, "-o", self.csv, "--no-charts")
+        self.assertEqual(code, 0, err)
+        self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "out_charts")))
+
     def test_the_sample_count_is_the_median_count_and_stays_whole(self):
         T = "Ns.Tests.Scenario1"
         for i, n in enumerate((10, 11)):       # two runs: the lower count
