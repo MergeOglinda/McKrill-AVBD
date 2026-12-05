@@ -83,7 +83,7 @@ struct BodyMetaRecord
 // 16 B, hot. Range in the constraint list.
 struct BodyRangeRecord
 {
-    uint4 range; // x = offset, y = count, z = contact entries (the first z of the count, written by stage G), w unused
+    uint4 range; // x = offset, y = count, z = contact entries (the first z of the count), w = first directed joint record of the body (JointGeometryRecord; all written by stage G)
 };
 
 // 32 B, hot. The primal sweep's view of a body, derived once per step (AvbdSolver.DispatchSolveHeader, after ConstraintInit) from _BodyFlags, _BodyMass and
@@ -91,7 +91,7 @@ struct BodyRangeRecord
 struct BodySolveRecord
 {
     float4 momentMass; // xyz = principal moments of inertia, w = mass (as in BodyMassRecord)
-    uint4 info;        // x = flags word (as in _BodyFlags), y = offset and z = count of the body's entries in the constraint list (as in BodyRangeRecord), w unused
+    uint4 info;        // x = flags word (as in _BodyFlags), y = offset and z = count of the body's entries in the constraint list (as in BodyRangeRecord), w = jointBias: the directed record of the list entry e of a joint or spring is _JointGeometry[jointBias + e] (BodyRangeRecord.range.w - range.z, modulo 2^32)
 };
 
 // Flags word of a free slot of the given kind.

@@ -179,7 +179,7 @@ namespace McKrill.Avbd
         /// <summary>xyz = principal moments of inertia, w = mass.</summary>
         public float4 momentMass;
 
-        /// <summary>x = flags word, y = list offset, z = list count, w unused.</summary>
+        /// <summary>x = flags word, y = list offset, z = list count, w = <c>range.w - range.z</c> of <see cref="BodyRangeRecord"/> (modulo 2^32): the directed joint record of list entry e is at w + e.</summary>
         public uint4 info;
     }
 
@@ -187,7 +187,7 @@ namespace McKrill.Avbd
     [StructLayout(LayoutKind.Sequential)]
     internal struct BodyRangeRecord
     {
-        /// <summary>x = offset, y = count, zw unused.</summary>
+        /// <summary>x = offset, y = count, z = contact entries (the first z of the count), w = index of the body's first directed joint record (<see cref="JointGeometryRecord"/>). Written by stage G.</summary>
         public uint4 range;
     }
 }

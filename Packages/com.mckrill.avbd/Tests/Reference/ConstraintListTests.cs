@@ -204,19 +204,49 @@ namespace McKrill.Avbd.Tests
             constraints.List.GetData(list);
             constraints.ListOther.GetData(others);
 
+            var geometry = new JointGeometryRecord[constraints.JointGeometry.count];
+            var dir = new uint2[constraints.JointDir.count];
+            constraints.JointGeometry.GetData(geometry);
+            constraints.JointDir.GetData(dir);
+            var expectedDir = new uint2[dir.Length];
+            for (int i = 0; i < expectedDir.Length; i++)
+                expectedDir[i] = new uint2(AvbdConst.Invalid, AvbdConst.Invalid);
+
             Assert.AreEqual(oracle.ListCount, constraints.ReadListControl().Total, what + ": number of entries");
+            Assert.AreEqual(oracle.JointEntryCount, constraints.ReadListControl().JointEntries, what + ": number of joint and spring entries");
             for (int s = 0; s < bodyCount; s++)
             {
                 Assert.AreEqual(oracle.Ranges[s].range.x, ranges[s].range.x, what + ": offset of body " + s);
                 Assert.AreEqual(oracle.Ranges[s].range.y, ranges[s].range.y, what + ": count of body " + s);
                 Assert.AreEqual(oracle.Ranges[s].range.z, ranges[s].range.z, what + ": contact entries of body " + s);
+                Assert.AreEqual(oracle.Ranges[s].range.w, ranges[s].range.w, what + ": first directed record of body " + s);
                 for (int e = 0; e < (int)oracle.Ranges[s].range.y; e++)
                 {
                     int at = (int)oracle.Ranges[s].range.x + e;
                     Assert.AreEqual(oracle.List[at], list[at], what + ": entry " + e + " of body " + s);
                     Assert.AreEqual(oracle.ListOther[at], others[at], what + ": body on the other side of entry " + e + " of body " + s);
+
+                    // The joints and springs are the last entries of a list; each has its directed record, in the order of the list, from range.w.
+                    if (e < (int)oracle.Ranges[s].range.z)
+                        continue;
+                    uint joint = oracle.List[at];
+                    int place = (int)oracle.Ranges[s].range.w + e - (int)oracle.Ranges[s].range.z;
+                    JointGeometryRecord want = ConstraintRecordCodec.ToGeometry(ConstraintRecordCodec.Pack(records[joint]), joint, (uint)s);
+                    JointGeometryRecord got = geometry[place];
+                    string where = what + ": directed record of joint " + joint + " for body " + s;
+                    Assert.AreEqual(want.ident, got.ident, where + " (identity)");
+                    Assert.AreEqual(want.anchorA, got.anchorA, where + " (anchor on A)");
+                    Assert.AreEqual(want.anchorB, got.anchorB, where + " (anchor on B)");
+                    Assert.AreEqual(want.c0Lin, got.c0Lin, where + " (C0, linear)");
+                    Assert.AreEqual(want.c0Ang, got.c0Ang, where + " (C0, angular)");
+                    if (records[joint].ident.x == (uint)s)
+                        expectedDir[joint].x = (uint)place;
+                    else
+                        expectedDir[joint].y = (uint)place;
                 }
             }
+            for (int j = 0; j < constraints.RecordCount; j++)
+                Assert.AreEqual(expectedDir[j], dir[j], what + ": where the directed records of joint " + j + " are");
         }
 
         static void RequireCompute()

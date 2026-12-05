@@ -311,6 +311,60 @@ namespace McKrill.Avbd.Tests
 
             // The HLSL record is the GPU form (128 B), not the CPU form the oracles use.
             AssertStructMatches(ReadInclude("AvbdConstraintRecords.hlsl"), "ConstraintRecord", typeof(GpuConstraintRecord));
+
+            // The directed geometry record (80 B), and its flag, above every flag that a constraint uses and below the kind.
+            AssertStructMatches(ReadInclude("AvbdConstraintRecords.hlsl"), "JointGeometryRecord", typeof(JointGeometryRecord));
+            Assert.AreEqual(JointGeometryFlags.SelfA, d["AVBD_DIRECTED_FLAG_SELF_A"]);
+        }
+
+        [Test]
+        public void JointGeometryRecord_HasTheDocumentedSize_AndItsFlagIsFree()
+        {
+            // Five 16 B words: the records of a body are contiguous and streamed, so there is no gather and no sector alignment to keep (rule P3 is for records read by id).
+            Assert.AreEqual(ConstraintRecordStrides.JointGeometry, UnsafeUtility.SizeOf<JointGeometryRecord>());
+            Assert.AreEqual(80, ConstraintRecordStrides.JointGeometry);
+            Assert.AreEqual(0, ConstraintRecordStrides.JointGeometry % 16);
+
+            uint allFlags = 0u;
+            foreach (ConstraintFlags flag in Enum.GetValues(typeof(ConstraintFlags)))
+                allFlags |= (uint)flag;
+            Assert.AreEqual(0u, allFlags & JointGeometryFlags.SelfA, "no constraint flag uses the bit that says which side a directed record is for");
+            Assert.AreEqual(0u, JointGeometryFlags.SelfA & ~ConstraintFlagLayout.FlagsMask, "it is inside the flags, below the kind");
+        }
+
+        [Test]
+        public void ConstraintRecordCodec_MakesTheDirectedRecordOfEachSide()
+        {
+            var record = new ConstraintRecord
+            {
+                ident = new uint4(4u, 9u, ConstraintFlagLayout.Pack(ConstraintFlags.HardLinear | ConstraintFlags.HardAngular | ConstraintFlags.Plastic, ConstraintKind.Joint), 7u),
+                anchorA = new float4(1f, 2f, 3f, 0f),
+                anchorB = new float4(5f, 6f, 7f, 0f),
+                c0Lin = new float4(9f, 10f, 11f, 12f),
+                c0Ang = new float4(13f, 14f, 15f, 16f),
+                penaltyLin = new float4(17f, 18f, 19f, 0f),
+                reserved = new float4(0f, 0f, 0f, 30f), // a mark of the fused dual update
+            };
+            GpuConstraintRecord g = ConstraintRecordCodec.Pack(record);
+
+            JointGeometryRecord a = ConstraintRecordCodec.ToGeometry(g, 21u, 4u);
+            Assert.AreEqual(new uint4(9u, 21u, g.ident.z | JointGeometryFlags.SelfA, 7u), a.ident, "side A: the other body is B, and the record says it is A");
+            JointGeometryRecord b = ConstraintRecordCodec.ToGeometry(g, 21u, 9u);
+            Assert.AreEqual(new uint4(4u, 21u, g.ident.z, 7u), b.ident, "side B: the other body is A");
+
+            foreach (JointGeometryRecord r in new[] { a, b })
+            {
+                Assert.AreEqual(g.anchorA, r.anchorA, "the anchors stay in the order of the master whichever body the record is for");
+                Assert.AreEqual(g.anchorB, r.anchorB);
+                Assert.AreEqual(g.c0Lin, r.c0Lin);
+                Assert.AreEqual(new float4(13f, 14f, 15f, 0f), r.c0Ang, "the constraint value of the angular row without the mark, which stays in the master");
+            }
+
+            // A joint pinned to the world: body A is AVBD_INVALID, so only body B has a record, and its other body is the world.
+            record.ident.x = AvbdConst.Invalid;
+            JointGeometryRecord pin = ConstraintRecordCodec.ToGeometry(ConstraintRecordCodec.Pack(record), 21u, 9u);
+            Assert.AreEqual(AvbdConst.Invalid, pin.ident.x);
+            Assert.AreEqual(0u, pin.ident.z & JointGeometryFlags.SelfA);
         }
 
         [Test]
@@ -654,6 +708,10 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)AvbdConstraintLists.ControlTotal, d["AVBD_LIST_CONTROL_TOTAL"]);
             Assert.AreEqual((uint)AvbdConstraintLists.ControlBroken, d["AVBD_LIST_CONTROL_BROKEN"]);
             Assert.AreEqual((uint)AvbdConstraintLists.ControlInvalid, d["AVBD_LIST_CONTROL_INVALID"]);
+            Assert.AreEqual((uint)AvbdConstraintLists.ControlJointEntries, d["AVBD_LIST_CONTROL_JOINT_ENTRIES"]);
+            Assert.Less(AvbdConstraintLists.ControlJointEntries, AvbdConstraintLists.ControlWords);
+            Assert.AreEqual((uint)AvbdConstraintLists.WorkJointSums, d["AVBD_LIST_WORK_JOINT_SUMS"]);
+            Assert.Greater(AvbdConstraintLists.WorkJointSums, 3, "the sums of the joint entries' blocks follow the sums of all the entries' blocks at 3 S, a body capacity apart");
             Assert.AreEqual((uint)AvbdConstraintLists.ControlWords, d["AVBD_LIST_CONTROL_WORDS"]);
             Assert.AreEqual((uint)AvbdConstraintLists.ScanGroup, d["AVBD_LIST_SCAN_GROUP"]);
             Assert.AreEqual((uint)AvbdConstraintLists.SortLanes, d["AVBD_LIST_SORT_LANES"]);

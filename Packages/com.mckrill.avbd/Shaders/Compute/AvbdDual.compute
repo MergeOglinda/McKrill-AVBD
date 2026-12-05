@@ -12,7 +12,7 @@
 //                 the anchor on body B is, so the stretch stays; a joint whose anchor has moved past its stretch limit breaks. Both need hard rows,
 //                 because only a hard row stores a multiplier.
 //
-// One thread per constraint. A thread writes only its own record and reads body poses, which no stage writes meanwhile, so no
+// One thread per constraint. A thread writes only its own record (and its two directed copies of the geometry, AvbdConstraintRecords.hlsl) and reads body poses, which no stage writes meanwhile, so no
 // ordering, coloring or atomics are needed. Springs have no state and are skipped. Dual stores only the words of the record that it changed.
 // DualContact is the dual update of the contacts (after every primal sweep, or with AVBD_FUSED_DUAL once, after the last one), one thread per slot of the manifold pool that has ever been used (below the pool's high-water
 // mark; see ContactLayout), which updates the points of its pair: a free slot skips. It is dispatched indirectly with arguments the narrow phase
@@ -40,6 +40,8 @@
 StructuredBuffer<BodyStateRecord>      _BodyState;
 StructuredBuffer<BodyPoseRecord>       _BodyPose;      // the current pose of every body, 32 B per body (a copy of the pose in _BodyState)
 RWStructuredBuffer<ConstraintRecord>   _Constraints;
+RWStructuredBuffer<JointGeometryRecord> _JointGeometry; // the directed copies of the geometry (ConstraintInit writes C0 to them, the dual update the changes of a break or a yield)
+StructuredBuffer<uint2>                _JointDir;      // where the two copies of a joint are, by the joint's index
 #if defined(AVBD_PLASTIC_JOINTS)
 RWStructuredBuffer<PlasticHotRecord>   _PlasticHot;    // rest rotation and limits of every joint, by the joint's index (read with its record; the rest rotation is written by the dual update)
 StructuredBuffer<PlasticColdRecord>    _PlasticCold;   // restStart and the stretch origin of the joints with a PLASTIC flag, by ident.w (read only when a joint yields)
@@ -142,6 +144,19 @@ void ConstraintInit(uint3 id : SV_DispatchThreadID)
     _Constraints[index].state0 = c.state0;
     _Constraints[index].state1 = c.state1;
     _Constraints[index].state2 = c.state2;
+
+    // The directed copies of the geometry follow: C0 is the part of it that changes every step.
+    uint2 dir = _JointDir[index];
+    if (dir.x != AVBD_INVALID)
+    {
+        _JointGeometry[dir.x].c0Lin = c.c0Lin;
+        _JointGeometry[dir.x].c0Ang = float4(c.c0Ang.xyz, 0.0);
+    }
+    if (dir.y != AVBD_INVALID)
+    {
+        _JointGeometry[dir.y].c0Lin = c.c0Lin;
+        _JointGeometry[dir.y].c0Ang = float4(c.c0Ang.xyz, 0.0);
+    }
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]

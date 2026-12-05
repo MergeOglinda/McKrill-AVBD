@@ -8,6 +8,7 @@
 //
 // The including shader declares, before including this file:
 //   RWStructuredBuffer<ConstraintRecord> _Constraints;
+//   RWStructuredBuffer<JointGeometryRecord> _JointGeometry; and StructuredBuffer<uint2> _JointDir; the directed copies of the geometry, see AvbdConstraintRecords.hlsl
 //   RWStructuredBuffer<PlasticHotRecord> _PlasticHot;  (only with AVBD_PLASTIC_JOINTS) rest rotation and limits, by the joint's index
 //   StructuredBuffer<PlasticColdRecord>  _PlasticCold; (only with AVBD_PLASTIC_JOINTS) restStart and the anchor origin, by ident.w
 // and includes AvbdConstraintRecords.hlsl, AvbdPlasticRecords.hlsl, AvbdSolverParams.hlsl and AvbdMath.hlsl.
@@ -203,6 +204,30 @@ JointDualResult AvbdJointDual(inout ConstraintRecord c, uint flags, float3 posA,
     return result;
 }
 
+// The directed copies of a joint's geometry (AvbdConstraintRecords.hlsl) must stay equal to the master record, so what the update changes in the geometry is written to
+// both of them, through _JointDir: the flags when the joint breaks, C0 of the angular row when it yields in its angle, the anchor on A and C0 of the linear row when it yields in
+// its stretch. All three are rare. A side without a copy (a world pin, a body that is not solved) is skipped. The penalties, multipliers and the mark are not in the copies.
+void AvbdJointGeometryPatch(uint index, ConstraintRecord c, JointDualResult result)
+{
+    uint2 dir = _JointDir[index];
+    [unroll]
+    for (uint side = 0u; side < 2u; side++)
+    {
+        uint at = side == 0u ? dir.x : dir.y;
+        if (at == AVBD_INVALID)
+            continue;
+        if (result.breaks)
+            _JointGeometry[at].ident.z = c.ident.z | (side == 0u ? AVBD_DIRECTED_FLAG_SELF_A : 0u);
+        if (result.yielded)
+            _JointGeometry[at].c0Ang = float4(c.c0Ang.xyz, 0.0);
+        if (result.yieldedLin)
+        {
+            _JointGeometry[at].anchorA = c.anchorA;
+            _JointGeometry[at].c0Lin = c.c0Lin;
+        }
+    }
+}
+
 // Write back only what the update can have changed. The three state words (the penalties and multipliers, the last 48 B of the record) change in every
 // call; the others only in the call in which a joint breaks (the flags), yields in its angle (C0 of the angular row) or yields in its stretch (the anchor
 // on A and C0 of the linear row). Storing the whole 128 B record would write the five unchanged words again on every call of every joint, which is more
@@ -226,6 +251,8 @@ void AvbdJointDualStore(uint index, ConstraintRecord c, JointDualResult result, 
         _Constraints[index].c0Lin = c.c0Lin;
     }
 #endif
+    if (result.breaks || result.yielded || result.yieldedLin)
+        AvbdJointGeometryPatch(index, c, result);
 }
 
 #endif // MCKRILL_AVBD_JOINT_DUAL_INCLUDED

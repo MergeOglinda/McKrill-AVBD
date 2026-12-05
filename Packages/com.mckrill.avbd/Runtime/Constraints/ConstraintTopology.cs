@@ -23,6 +23,9 @@ namespace McKrill.Avbd
         /// <summary>Per body, offset and count in <see cref="List"/> (rule: x = offset, y = count). Length = body count.</summary>
         public BodyRangeRecord[] Ranges = new BodyRangeRecord[0];
 
+        /// <summary>Entries of the lists that are joints and springs: the number of directed geometry records stage G writes.</summary>
+        public int JointEntryCount;
+
         /// <summary>Constraint indices, grouped by body, newest first inside a group. Valid up to <see cref="ListCount"/>.</summary>
         public uint[] List = new uint[0];
 
@@ -122,13 +125,16 @@ namespace McKrill.Avbd
             if (Ranges.Length != bodyCount)
                 Ranges = new BodyRangeRecord[bodyCount];
             int total = 0;
+            int jointEntries = 0; // the joint and spring entries of the bodies before this one: where its directed geometry records start (range.w)
             var cursor = new int[bodyCount];
             for (int s = 0; s < bodyCount; s++)
             {
-                Ranges[s] = new BodyRangeRecord { range = new uint4((uint)total, (uint)counts[s], (uint)contacts[s], 0u) };
+                Ranges[s] = new BodyRangeRecord { range = new uint4((uint)total, (uint)counts[s], (uint)contacts[s], (uint)jointEntries) };
                 cursor[s] = total;
                 total += counts[s];
+                jointEntries += counts[s] - contacts[s];
             }
+            JointEntryCount = jointEntries;
 
             // 2. Fill the lists, newest constraint first: the contacts, then the joints and springs from the last one added.
             List = new uint[total];

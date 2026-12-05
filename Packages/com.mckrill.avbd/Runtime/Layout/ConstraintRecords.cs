@@ -102,6 +102,12 @@ namespace McKrill.Avbd
         /// </summary>
         public const int Constraint = 128;
 
+        /// <summary>
+        /// A directed geometry record, <see cref="JointGeometryRecord"/>: five 16 B words. The records of a body are contiguous (a lane of the primal sweep reads neighbors in
+        /// memory), so no alignment to a sector is needed.
+        /// </summary>
+        public const int JointGeometry = 80;
+
         /// <summary>The CPU form of a record, <see cref="ConstraintRecord"/> (ten 16 B words): what the oracles compute with. Packed into <see cref="Constraint"/> bytes for the GPU.</summary>
         public const int Logical = 160;
     }
@@ -138,6 +144,36 @@ namespace McKrill.Avbd
         public float4 state2;
     }
 
+    /// <summary>Mirrors AVBD_DIRECTED_FLAG_SELF_A: the flag of a <see cref="JointGeometryRecord"/> that says the body it is for is body A of the joint. Above the constraint flags in use.</summary>
+    internal static class JointGeometryFlags
+    {
+        public const uint SelfA = 1u << 16;
+    }
+
+    /// <summary>
+    /// The geometry of a joint or spring as seen from one of its bodies, in the order of that body's constraint list (stage G, <c>ListGeometry</c>). One for every solved body of every
+    /// joint and spring; the primal sweep streams them. A copy of the words of <see cref="GpuConstraintRecord"/> that do not change in a sweep, kept equal to it: the master record
+    /// keeps the penalties and multipliers and the mark of the fused dual update, which both bodies must see change. Field-by-field mirror of JointGeometryRecord in AvbdConstraintRecords.hlsl.
+    /// </summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct JointGeometryRecord
+    {
+        /// <summary>x = the other body (AVBD_INVALID = the world), y = the id of the joint or spring, z = flags | kind &lt;&lt; 24 | <see cref="JointGeometryFlags.SelfA"/>, w = plastic slot.</summary>
+        public uint4 ident;
+
+        /// <summary>As <see cref="GpuConstraintRecord.anchorA"/>.</summary>
+        public float4 anchorA;
+
+        /// <summary>As <see cref="GpuConstraintRecord.anchorB"/>.</summary>
+        public float4 anchorB;
+
+        /// <summary>As <see cref="GpuConstraintRecord.c0Lin"/>.</summary>
+        public float4 c0Lin;
+
+        /// <summary>xyz as <see cref="GpuConstraintRecord.c0Ang"/>, w zero (the mark of the fused dual update is per joint, in the master).</summary>
+        public float4 c0Ang;
+    }
+
     /// <summary>Converts a constraint record between the CPU form (<see cref="ConstraintRecord"/>) and the GPU form (<see cref="GpuConstraintRecord"/>).</summary>
     internal static class ConstraintRecordCodec
     {
@@ -171,6 +207,23 @@ namespace McKrill.Avbd
                 state0 = new float4(r.penaltyLin.x, r.penaltyLin.y, r.penaltyLin.z, r.penaltyAng.x),
                 state1 = new float4(r.penaltyAng.y, r.penaltyAng.z, r.lambdaLin.x, r.lambdaLin.y),
                 state2 = new float4(r.lambdaLin.z, r.lambdaAng.x, r.lambdaAng.y, r.lambdaAng.z),
+            };
+        }
+
+        /// <summary>
+        /// The directed record of joint or spring <paramref name="id"/> (the master record <paramref name="g"/>) for body <paramref name="body"/>, one of its two bodies:
+        /// the mirror of <c>AvbdDirectedFromRecord</c>, which stage G runs.
+        /// </summary>
+        public static JointGeometryRecord ToGeometry(in GpuConstraintRecord g, uint id, uint body)
+        {
+            bool selfA = g.ident.x == body;
+            return new JointGeometryRecord
+            {
+                ident = new uint4(selfA ? g.ident.y : g.ident.x, id, (g.ident.z & ~JointGeometryFlags.SelfA) | (selfA ? JointGeometryFlags.SelfA : 0u), g.ident.w),
+                anchorA = g.anchorA,
+                anchorB = g.anchorB,
+                c0Lin = g.c0Lin,
+                c0Ang = new float4(g.c0Ang.x, g.c0Ang.y, g.c0Ang.z, 0f),
             };
         }
 

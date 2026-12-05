@@ -374,8 +374,8 @@ void BuildSolveHeader(uint3 id : SV_DispatchThreadID)
 
     BodySolveRecord r;
     r.momentMass = _BodyMass[slot].momentMass;
-    uint2 range = _BodyRange[slot].range.xy;
-    r.info = uint4(_BodyFlags[slot], range.x, range.y, 0u);
+    uint4 range = _BodyRange[slot].range;
+    r.info = uint4(_BodyFlags[slot], range.x, range.y, range.w - range.z); // w: the bias of the directed joint records, see BodySolveRecord
     _BodySolve[slot] = r;
 }
 

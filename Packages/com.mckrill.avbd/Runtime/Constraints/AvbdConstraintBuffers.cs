@@ -151,7 +151,7 @@ namespace McKrill.Avbd
             if (shaders == null)
                 throw new InvalidOperationException("The AvbdShaderSet asset was not found.");
             coloring = new AvbdGraphColoring(shaders.Coloring);
-            lists = new AvbdConstraintLists(shaders.Lists, bodies.Capacity, (capacity + contactSlots) * 2); // a joint or a manifold is listed for at most two bodies
+            lists = new AvbdConstraintLists(shaders.Lists, bodies.Capacity, (capacity + contactSlots) * 2, capacity); // a joint or a manifold is listed for at most two bodies
 
             try
             {
@@ -459,6 +459,7 @@ namespace McKrill.Avbd
             ThrowIfDisposed();
             Array.Copy(source, first, records, first, count);
             UploadRecords(first, count);
+            lists.RefreshGeometry(bodies, recordBuffer, listBuffer); // the directed copies of the geometry follow the master
         }
 
         /// <summary>Writes the first <paramref name="source"/>.Length records (<see cref="WriteRecords(ConstraintRecord[], int, int)"/>).</summary>
@@ -495,6 +496,12 @@ namespace McKrill.Avbd
         /// <summary>The coloring's work buffer, which holds the start and size of every color on the GPU (AVBD_COLOR_COUNTS_OFFSET and _STARTS_OFFSET).</summary>
         /// <summary>For each entry of <see cref="List"/>, the body on the other side of the constraint (AVBD_INVALID for a world pin).</summary>
         internal GraphicsBuffer ListOther => lists.Other;
+
+        /// <summary>The directed geometry records of the joints and springs, per body and in the order of its list (<see cref="JointGeometryRecord"/>); what the primal sweep streams.</summary>
+        internal GraphicsBuffer JointGeometry => lists.Geometry;
+
+        /// <summary>For each joint or spring, where its directed records for body A (x) and body B (y) are in <see cref="JointGeometry"/> (AVBD_INVALID for a side without one).</summary>
+        internal GraphicsBuffer JointDir => lists.Dir;
 
         internal GraphicsBuffer ColorWork => coloring.Work;
 

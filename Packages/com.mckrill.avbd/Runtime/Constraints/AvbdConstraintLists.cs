@@ -15,11 +15,15 @@ namespace McKrill.Avbd
         /// <summary>Records or manifolds left out because they name a body slot that is not in use, or report too many contacts. 0 in a healthy scene.</summary>
         public readonly int Invalid;
 
-        public ConstraintListControl(int total, int broken, int invalid)
+        /// <summary>Entries of the lists that are joints and springs, which is the number of directed geometry records written.</summary>
+        public readonly int JointEntries;
+
+        public ConstraintListControl(int total, int broken, int invalid, int jointEntries = 0)
         {
             Total = total;
             Broken = broken;
             Invalid = invalid;
+            JointEntries = jointEntries;
         }
     }
 
@@ -37,17 +41,21 @@ namespace McKrill.Avbd
         public const int ControlTotal = 0;
         public const int ControlBroken = 1;
         public const int ControlInvalid = 2;
+        public const int ControlJointEntries = 3;
         public const int ControlWords = 4;
         public const int ScanGroup = 1024;
 
         /// <summary>Mirrors AVBD_LIST_CONTACT_FLAG: a list entry with this bit is a manifold slot, not a constraint id.</summary>
         public const uint ContactFlag = 0x80000000u;
 
-        /// <summary>Mirrors AVBD_LIST_SORT_LANES: threads that sort the list of one body.</summary>
+        /// <summary>Mirrors AVBD_LIST_SORT_LANES: threads that sort the list of one body (and write its directed records).</summary>
         public const int SortLanes = 8;
 
+        /// <summary>Mirrors AVBD_LIST_WORK_JOINT_SUMS: the sums of the scan blocks of the joint and spring entries start at this multiple of the body capacity in the work buffer.</summary>
+        public const int WorkJointSums = 4;
+
         readonly ComputeShader shader;
-        readonly int clearKernel, countRecordsKernel, countContactsKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, fillRecordsKernel, fillContactsKernel, sortKernel;
+        readonly int clearKernel, countRecordsKernel, countContactsKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, fillRecordsKernel, fillContactsKernel, sortKernel, geometryKernel;
         readonly int[] allKernels;
         readonly int bodyCapacity;
         GraphicsBuffer work;
@@ -55,6 +63,9 @@ namespace McKrill.Avbd
         GraphicsBuffer keys;   // one per list entry, unsorted: the sort key
         GraphicsBuffer items;  // one per list entry, unsorted: the constraint id and the body on the other side
         GraphicsBuffer other;  // one per list entry, sorted: the body on the other side of the constraint
+        GraphicsBuffer geometry; // the directed records (JointGeometryRecord): one per joint or spring entry of the lists, contiguous per body, in list order
+        GraphicsBuffer dir;      // one uint2 per joint or spring: the place of its directed record for body A (x) and for body B (y), AVBD_INVALID for a side without one
+        int builtBodyCount;      // bodies of the last Run, which RefreshGeometry runs over again
         bool disposed;
 
         static readonly int BodyFlagsId = Shader.PropertyToID("_BodyFlags");
@@ -67,6 +78,8 @@ namespace McKrill.Avbd
         static readonly int NpControlId = Shader.PropertyToID("_NpControl");
         static readonly int SlotCapacityId = Shader.PropertyToID("_SlotCapacity");
         static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
+        static readonly int GeometryId = Shader.PropertyToID("_JointGeometry");
+        static readonly int DirId = Shader.PropertyToID("_JointDir");
         static readonly int WorkId = Shader.PropertyToID("_ListWork");
         static readonly int ControlId = Shader.PropertyToID("_ListControl");
         static readonly int ContactPairsId = Shader.PropertyToID("_ContactPairs");
@@ -79,8 +92,18 @@ namespace McKrill.Avbd
         /// <summary>For each list entry, the body on the other side of the constraint (AVBD_INVALID for a world pin); the same layout as the list.</summary>
         public GraphicsBuffer Other => other;
 
+        /// <summary>
+        /// The directed geometry records (<see cref="JointGeometryRecord"/>) of the joints and springs, as seen from each of their solved bodies: the records of a body are contiguous
+        /// and in the order of its list, from <c>BodyRangeRecord.range.w</c>. What the primal sweep streams; see <c>AvbdConstraintRecords.hlsl</c>.
+        /// </summary>
+        public GraphicsBuffer Geometry => geometry;
+
+        /// <summary>For each joint or spring, the index in <see cref="Geometry"/> of its record for body A (x) and body B (y), or AVBD_INVALID for a side without one.</summary>
+        public GraphicsBuffer Dir => dir;
+
         /// <param name="listCapacity">Entries of the list buffer that <see cref="Run"/> will fill.</param>
-        public AvbdConstraintLists(ComputeShader shader, int bodyCapacity, int listCapacity)
+        /// <param name="recordCapacity">Joints and springs the constraint buffers can hold: <see cref="Geometry"/> holds two directed records for each.</param>
+        public AvbdConstraintLists(ComputeShader shader, int bodyCapacity, int listCapacity, int recordCapacity = 1)
         {
             this.shader = shader != null ? shader : throw new InvalidOperationException("The AvbdShaderSet has no lists shader.");
             if (bodyCapacity > ScanGroup * ScanGroup)
@@ -95,19 +118,25 @@ namespace McKrill.Avbd
             fillRecordsKernel = shader.FindKernel("ListFillRecords");
             fillContactsKernel = shader.FindKernel("ListFillContacts");
             sortKernel = shader.FindKernel("ListSort");
+            geometryKernel = shader.FindKernel("ListGeometry");
             allKernels = new[]
             {
                 clearKernel, countRecordsKernel, countContactsKernel, scanBlockKernel, scanTopKernel, scanApplyKernel,
-                fillRecordsKernel, fillContactsKernel, sortKernel,
+                fillRecordsKernel, fillContactsKernel, sortKernel, geometryKernel,
             };
 
-            // Counts, cursors, contacts per body and the sums of the scan blocks (see AvbdLists.compute).
+            // Counts, cursors, contacts per body and the sums of the scan blocks, and further on the sums of the blocks of the joint entries (see AvbdLists.compute).
             int blocks = (bodyCapacity + ScanGroup - 1) / ScanGroup;
-            work = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, bodyCapacity * 3 + blocks), sizeof(uint));
+            work = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, bodyCapacity * WorkJointSums + blocks), sizeof(uint));
             control = new GraphicsBuffer(GraphicsBuffer.Target.Structured, ControlWords, sizeof(uint));
             keys = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, listCapacity), 2 * sizeof(uint));
             items = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, listCapacity), 2 * sizeof(uint));
             other = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, listCapacity), sizeof(uint));
+            geometry = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, 2 * recordCapacity), ConstraintRecordStrides.JointGeometry);
+            dir = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, recordCapacity), 2 * sizeof(uint));
+            var noDir = new uint[Math.Max(1, recordCapacity) * 2];
+            Array.Fill(noDir, AvbdConst.Invalid);
+            dir.SetData(noDir);
             work.SetData(new uint[work.count]);
             control.SetData(new uint[ControlWords]);
         }
@@ -127,6 +156,7 @@ namespace McKrill.Avbd
             if (disposed) throw new ObjectDisposedException(nameof(AvbdConstraintLists));
             if (bodyCount > bodyCapacity) throw new ArgumentOutOfRangeException(nameof(bodyCount));
             Version++;
+            builtBodyCount = bodyCount;
             if (bodyCount <= 0)
                 return;
 
@@ -141,6 +171,8 @@ namespace McKrill.Avbd
                 shader.SetBuffer(kernel, KeysId, keys);
                 shader.SetBuffer(kernel, ItemsId, items);
                 shader.SetBuffer(kernel, OtherId, other);
+                shader.SetBuffer(kernel, GeometryId, geometry);
+                shader.SetBuffer(kernel, DirId, dir);
                 shader.SetBuffer(kernel, WorkId, work);
                 shader.SetBuffer(kernel, ControlId, control);
                 if (contacts)
@@ -169,6 +201,25 @@ namespace McKrill.Avbd
             if (contacts)
                 shader.DispatchIndirect(fillContactsKernel, poolArgs, retireArgs);
             AvbdDispatch.Linear(shader, sortKernel, bodyCount * SortLanes);
+            AvbdDispatch.Linear(shader, geometryKernel, bodyCount * SortLanes);
+        }
+
+        /// <summary>
+        /// Writes the directed records again from the master records (and the lists, which stay as they are): after something other than the solver wrote the master
+        /// records (<see cref="AvbdConstraintBuffers.WriteRecords(ConstraintRecord[], int, int)"/>). Does nothing before the first <see cref="Run"/>.
+        /// </summary>
+        public void RefreshGeometry(AvbdBodyBuffers bodies, GraphicsBuffer records, GraphicsBuffer list)
+        {
+            if (disposed) throw new ObjectDisposedException(nameof(AvbdConstraintLists));
+            if (builtBodyCount <= 0)
+                return;
+            shader.SetBuffer(geometryKernel, RecordsId, records);
+            shader.SetBuffer(geometryKernel, ListId, list);
+            shader.SetBuffer(geometryKernel, GeometryId, geometry);
+            shader.SetBuffer(geometryKernel, DirId, dir);
+            shader.SetBuffer(geometryKernel, BodyRangeId, bodies.Range);
+            shader.SetInt(BodyCountId, builtBodyCount);
+            AvbdDispatch.Linear(shader, geometryKernel, builtBodyCount * SortLanes);
         }
 
         /// <summary>Reads the counters of the last build back (this waits for the GPU).</summary>
@@ -177,7 +228,7 @@ namespace McKrill.Avbd
             if (disposed) throw new ObjectDisposedException(nameof(AvbdConstraintLists));
             var words = new uint[ControlWords];
             control.GetData(words);
-            return new ConstraintListControl((int)words[ControlTotal], (int)words[ControlBroken], (int)words[ControlInvalid]);
+            return new ConstraintListControl((int)words[ControlTotal], (int)words[ControlBroken], (int)words[ControlInvalid], (int)words[ControlJointEntries]);
         }
 
         public void Dispose()
@@ -195,6 +246,10 @@ namespace McKrill.Avbd
             items = null;
             other?.Release();
             other = null;
+            geometry?.Release();
+            geometry = null;
+            dir?.Release();
+            dir = null;
         }
     }
 }

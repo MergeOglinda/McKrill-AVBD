@@ -63,6 +63,8 @@ namespace McKrill.Avbd
         static readonly int PlasticHotId = Shader.PropertyToID("_PlasticHot");
         static readonly int PlasticColdId = Shader.PropertyToID("_PlasticCold");
         static readonly int RecordsId = Shader.PropertyToID("_Constraints");
+        static readonly int JointGeometryId = Shader.PropertyToID("_JointGeometry");
+        static readonly int JointDirId = Shader.PropertyToID("_JointDir");
         static readonly int ListId = Shader.PropertyToID("_ConstraintList");
         static readonly int ColorBodiesId = Shader.PropertyToID("_ColorBodies");
         static readonly int ColorWorkId = Shader.PropertyToID("_ColorWork");
@@ -538,6 +540,8 @@ namespace McKrill.Avbd
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, primalKernel);
             shader.SetBuffer(primalKernel, RecordsId, constraints.Records);
+            shader.SetBuffer(primalKernel, JointGeometryId, constraints.JointGeometry);
+            shader.SetBuffer(primalKernel, JointDirId, constraints.JointDir); // only the fused variant declares it
             BindPlastic(shader, primalKernel);
             shader.SetBuffer(primalKernel, ContactPairsId, constraints.ContactPairsBuffer);
             shader.SetBuffer(primalKernel, ContactPointsId, constraints.ContactPointsBuffer);
@@ -685,6 +689,8 @@ namespace McKrill.Avbd
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, kernel);
             shader.SetBuffer(kernel, RecordsId, constraints.Records);
+            shader.SetBuffer(kernel, JointGeometryId, constraints.JointGeometry);
+            shader.SetBuffer(kernel, JointDirId, constraints.JointDir);
             BindPlastic(shader, kernel);
             AvbdDispatch.Linear(shader, kernel, constraints.RecordCount);
         }

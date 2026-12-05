@@ -57,4 +57,51 @@ void AvbdSetConstraintState(inout ConstraintRecord c, float3 penaltyLin, float3 
     c.state2 = float4(lambdaLin.z, lambdaAng);
 }
 
+// 80 B: the geometry of one joint or spring as seen from one of its bodies, a "directed" record. Stage G (ListGeometry in AvbdLists.compute) writes one for every
+// solved body of every joint and spring, in the order of the body's list and contiguous per body, from offset (BodyRangeRecord.range.w - range.z) + the entry's
+// index in the list: the joints and springs are the last entries of a list, so the entry at list index e is at (range.w - range.z) + e. The primal sweep streams them: a
+// lane reads the records e, e + lanes, ... of its body, which are neighbors in memory, where it used to read the 128 B record of the joint by its id (a gather) after the list
+// word that named it. What a joint or spring has of its own stays in ConstraintRecord (the master, which the codec, the oracles and the tests read): the penalties and
+// multipliers (state0 to state2) and the mark of the fused dual update (c0Ang.w), which change in every sweep and which both bodies must see. Everything else is a copy,
+// kept equal to the master: written here, by ConstraintInit (c0Lin and c0Ang change every step) and by the dual update when a joint breaks or yields (AvbdJointGeometryPatch),
+// through _JointDir (the record of each side of a joint, by the joint's id).
+// The anchors and the constraint values are in the order of the master (A, then B), whichever body the record is for, so the stamp is the same for both sides; the
+// record says which side it is (AVBD_DIRECTED_FLAG_SELF_A) and names the other body.
+#define AVBD_DIRECTED_FLAG_SELF_A (1u << 16) // the body this record is for is body A of the joint (bits above the constraint flags in use; the master never sets it)
+
+struct JointGeometryRecord
+{
+    uint4  ident;   // x = the other body (AVBD_INVALID = the world), y = id of the joint or spring (its _Constraints index), z = flags | kind << 24 | AVBD_DIRECTED_FLAG_SELF_A, w = plastic slot (as ident.w of the master)
+    float4 anchorA; // as ConstraintRecord.anchorA (with the fracture threshold or the stiffness in w, see there)
+    float4 anchorB; // as ConstraintRecord.anchorB
+    float4 c0Lin;   // as ConstraintRecord.c0Lin
+    float4 c0Ang;   // xyz as ConstraintRecord.c0Ang, w unused (zero): the mark is per joint and is read from the master
+};
+
+// The directed record of joint or spring `id` (the master record `c`) for body `body`, which is one of its two bodies.
+JointGeometryRecord AvbdDirectedFromRecord(ConstraintRecord c, uint id, uint body)
+{
+    bool selfA = c.ident.x == body;
+    JointGeometryRecord g;
+    g.ident = uint4(selfA ? c.ident.y : c.ident.x, id, (c.ident.z & ~AVBD_DIRECTED_FLAG_SELF_A) | (selfA ? AVBD_DIRECTED_FLAG_SELF_A : 0u), c.ident.w);
+    g.anchorA = c.anchorA;
+    g.anchorB = c.anchorB;
+    g.c0Lin = c.c0Lin;
+    g.c0Ang = float4(c.c0Ang.xyz, 0.0);
+    return g;
+}
+
+// The master form of the joint or spring that `g` (a record for body `self`) describes, without the state and the mark: the caller sets state0 to state2 and c0Ang.w from the master.
+ConstraintRecord AvbdConstraintOfDirected(JointGeometryRecord g, uint self)
+{
+    bool selfA = (g.ident.z & AVBD_DIRECTED_FLAG_SELF_A) != 0u;
+    ConstraintRecord c = (ConstraintRecord)0;
+    c.ident = uint4(selfA ? self : g.ident.x, selfA ? g.ident.x : self, g.ident.z & ~AVBD_DIRECTED_FLAG_SELF_A, g.ident.w);
+    c.anchorA = g.anchorA;
+    c.anchorB = g.anchorB;
+    c.c0Lin = g.c0Lin;
+    c.c0Ang = g.c0Ang;
+    return c;
+}
+
 #endif // MCKRILL_AVBD_CONSTRAINT_RECORDS_INCLUDED

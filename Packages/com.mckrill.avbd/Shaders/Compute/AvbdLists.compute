@@ -15,12 +15,20 @@
 // (0xFFFFFFFF, 0xFFFFFFFF - id), so after every contact and newest first) and _ListItem (the entry (see above) and the body on the other side,
 // AVBD_INVALID for a world pin). The sort reads those and writes the sorted _ConstraintList and _ConstraintOther (stage C reads the latter
 // instead of dereferencing the record of every entry in every coloring round), so it never reads a constraint record and needs no barriers.
-// Output: _ConstraintList (ids grouped per body) and _BodyRange (x = offset, y = count, z = how many of the entries are contacts, w = 0).
+// Output: _ConstraintList (ids grouped per body) and _BodyRange (x = offset, y = count, z = how many of the entries are contacts, w = the first directed
+// joint record of the body, see ListGeometry).
 // The contacts come first in a list (see below), so the joints and springs are the entries [x + z, x + y): a reader that wants only those
 // (the broadphase) skips the contacts without visiting them.
 //
+// The directed geometry (AvbdConstraintRecords.hlsl, JointGeometryRecord): after the sort, ListGeometry writes for every joint or spring entry of every list a
+// copy of the geometry of the joint as seen from that body, to _JointGeometry[w + (index in the list - z)] (so the records of a body are contiguous and in the order of
+// its list, and the bodies are in the order of the slots: w is the exclusive scan over the bodies of count - z, which the scan kernels make beside the scan of the counts),
+// and records the place of the two copies of every joint in _JointDir (by joint id, x for the copy of body A and y for body B, AVBD_INVALID for a side that has none: a
+// world pin, a body that is not solved, a joint that is left out), for the stages that change the master record and have to change the copies (AvbdJointGeometryPatch).
+//
 // _ListWork holds, in words (S = _WorkStride = the body capacity): [0, S) the count of every body, [S, 2S) the offset of every body and then
-// the next free entry (the fill cursor), [2S, 3S) the number of contacts of every body, [3S, 3S + blocks) the sums of the scan blocks.
+// the next free entry (the fill cursor), [2S, 3S) the number of contacts of every body, [3S, 3S + blocks) the sums of the scan blocks, and
+// [AVBD_LIST_WORK_JOINT_SUMS S, AVBD_LIST_WORK_JOINT_SUMS S + blocks) the sums of the scan blocks of the joint and spring entries.
 //
 // Kernels, in the order the host runs them:
 //   ListClear          zeroes the counts of every body (and, from body 0, the control words)
@@ -32,6 +40,8 @@
 //   ListFillRecords    writes the entries of the joints and springs
 //   ListFillContacts   writes the entries of the contacts (indirect, like the count)
 //   ListSort           AVBD_LIST_SORT_LANES threads per body rank the entries of its list and write the sorted list
+//   ListGeometry       the same threads write the directed record of every joint and spring entry of the sorted lists, and _JointDir (also run alone after the master
+//                      records were rewritten, AvbdConstraintLists.RefreshGeometry)
 // Mirrored by Reference/Stages (the CPU oracle is Runtime/Constraints/ConstraintTopology.cs), which the tests compare against.
 
 #pragma kernel ListClear
@@ -43,6 +53,7 @@
 #pragma kernel ListFillRecords
 #pragma kernel ListFillContacts
 #pragma kernel ListSort
+#pragma kernel ListGeometry
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
@@ -59,6 +70,8 @@ RWStructuredBuffer<uint>            _ConstraintList;
 RWStructuredBuffer<uint2>           _ListKey;         // one per list entry, unsorted, see above
 RWStructuredBuffer<uint2>           _ListItem;        // one per list entry, unsorted, see above
 RWStructuredBuffer<uint>            _ConstraintOther; // one per list entry, sorted, see above
+RWStructuredBuffer<JointGeometryRecord> _JointGeometry; // directed records, see above
+RWStructuredBuffer<uint2>           _JointDir;        // one per joint or spring: the place of its copy for body A (x) and body B (y)
 RWStructuredBuffer<uint>            _ListWork;        // see above
 RWStructuredBuffer<uint>            _ListControl;
 StructuredBuffer<ContactPairRecord> _ContactPairs;
@@ -139,6 +152,8 @@ void ListCountRecords(uint3 id : SV_DispatchThreadID)
     if (i >= _Count)
         return;
 
+    _JointDir[i] = uint2(AVBD_INVALID, AVBD_INVALID); // set by ListGeometry for the sides that get a copy
+
     ConstraintRecord r = _Constraints[i];
     if (IsBroken(r))
     {
@@ -187,6 +202,7 @@ void ListCountContacts(uint3 id : SV_DispatchThreadID)
 }
 
 groupshared uint g_scan[AVBD_LIST_SCAN_GROUP];
+groupshared uint g_scanJoints[AVBD_LIST_SCAN_GROUP];
 
 // Inclusive scan of one value per thread of the group (Hillis-Steele). Every thread of the group must call it.
 uint GroupScanInclusive(uint t, uint value)
@@ -203,19 +219,43 @@ uint GroupScanInclusive(uint t, uint value)
     return g_scan[t];
 }
 
+// The same for the second scan of the kernels below (the counts of the joint and spring entries), so that both run in one pass.
+uint GroupScanInclusiveJoints(uint t, uint value)
+{
+    g_scanJoints[t] = value;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 1u; stride < AVBD_LIST_SCAN_GROUP; stride <<= 1)
+    {
+        uint add = t >= stride ? g_scanJoints[t - stride] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        g_scanJoints[t] += add;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    return g_scanJoints[t];
+}
+
 // One group per AVBD_LIST_SCAN_GROUP bodies: the offset of every body inside its block goes to the cursor word, the sum of the block to the block-sum word.
+// The same for the joint and spring entries (count - contacts): the offset inside the block goes to the w of the body's range for now (ListScanApply finishes it).
 [numthreads(AVBD_LIST_SCAN_GROUP, 1, 1)]
 void ListScanBlock(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex, uint3 gid : SV_GroupID)
 {
     uint body = id.x;
     bool inRange = body < _BodyCount;
     uint count = inRange ? _ListWork[body] : 0u;
+    uint joints = inRange ? count - _ListWork[2u * _WorkStride + body] : 0u;
     uint inclusive = GroupScanInclusive(t, count);
+    uint inclusiveJoints = GroupScanInclusiveJoints(t, joints);
 
     if (inRange)
+    {
         _ListWork[_WorkStride + body] = inclusive - count;
+        _BodyRange[body].range.w = inclusiveJoints - joints;
+    }
     if (t == AVBD_LIST_SCAN_GROUP - 1u)
+    {
         _ListWork[3u * _WorkStride + gid.x] = inclusive;
+        _ListWork[AVBD_LIST_WORK_JOINT_SUMS * _WorkStride + gid.x] = inclusiveJoints;
+    }
 }
 
 // One group: the exclusive scan of the block sums (at most AVBD_LIST_SCAN_GROUP blocks, which the host checks), and the total.
@@ -225,12 +265,20 @@ void ListScanTop(uint t : SV_GroupIndex)
     uint blocks = (_BodyCount + AVBD_LIST_SCAN_GROUP - 1u) / AVBD_LIST_SCAN_GROUP;
     bool inRange = t < blocks;
     uint sum = inRange ? _ListWork[3u * _WorkStride + t] : 0u;
+    uint sumJoints = inRange ? _ListWork[AVBD_LIST_WORK_JOINT_SUMS * _WorkStride + t] : 0u;
     uint inclusive = GroupScanInclusive(t, sum);
+    uint inclusiveJoints = GroupScanInclusiveJoints(t, sumJoints);
 
     if (inRange)
+    {
         _ListWork[3u * _WorkStride + t] = inclusive - sum;
+        _ListWork[AVBD_LIST_WORK_JOINT_SUMS * _WorkStride + t] = inclusiveJoints - sumJoints;
+    }
     if (t == AVBD_LIST_SCAN_GROUP - 1u)
+    {
         _ListControl[AVBD_LIST_CONTROL_TOTAL] = inclusive;
+        _ListControl[AVBD_LIST_CONTROL_JOINT_ENTRIES] = inclusiveJoints;
+    }
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -243,8 +291,10 @@ void ListScanApply(uint3 id : SV_DispatchThreadID)
     uint offset = _ListWork[3u * _WorkStride + body / AVBD_LIST_SCAN_GROUP] + _ListWork[_WorkStride + body];
     _ListWork[_WorkStride + body] = offset; // from here on the cursor of the fill
 
+    uint jointOffset = _ListWork[AVBD_LIST_WORK_JOINT_SUMS * _WorkStride + body / AVBD_LIST_SCAN_GROUP] + _BodyRange[body].range.w; // the block's offset + the one inside it
+
     BodyRangeRecord r;
-    r.range = uint4(offset, _ListWork[body], _ListWork[2u * _WorkStride + body], 0u);
+    r.range = uint4(offset, _ListWork[body], _ListWork[2u * _WorkStride + body], jointOffset);
     _BodyRange[body] = r;
 }
 
@@ -330,5 +380,31 @@ void ListSort(uint3 id : SV_DispatchThreadID)
         uint2 entry = _ListItem[range.x + i];
         _ConstraintList[range.x + rank] = entry.x;
         _ConstraintOther[range.x + rank] = entry.y;
+    }
+}
+
+// The directed records (see the top of the file), written from the sorted lists and the master records. Lane l of a body takes the joint and spring entries
+// z + l, z + l + lanes, ... of its list; entry e goes to _JointGeometry[w + e - z]. Each entry is written by one thread, and so is each side of a joint in _JointDir
+// (one body is on side A of a joint, one on side B, and the two never are the same body). Run after ListSort, which wrote the lists it reads.
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void ListGeometry(uint3 id : SV_DispatchThreadID)
+{
+    uint item = _Base + id.x;
+    uint body = item / AVBD_LIST_SORT_LANES;
+    uint lane = item % AVBD_LIST_SORT_LANES;
+    if (body >= _BodyCount)
+        return;
+
+    uint4 range = _BodyRange[body].range;
+    for (uint e = range.z + lane; e < range.y; e += AVBD_LIST_SORT_LANES)
+    {
+        uint joint = _ConstraintList[range.x + e];
+        ConstraintRecord r = _Constraints[joint];
+        uint at = range.w + (e - range.z);
+        _JointGeometry[at] = AvbdDirectedFromRecord(r, joint, body);
+        if (r.ident.x == body)
+            _JointDir[joint].x = at;
+        else
+            _JointDir[joint].y = at;
     }
 }
