@@ -133,10 +133,11 @@ namespace McKrill.Avbd.Tests
         }
 
         // A chain of bodies, created in a random order so that the coloring takes few rounds, has three colors, of which the biggest holds more than a
-        // third of the bodies: with 12 000 links a color has the 4 lanes of a color of 4096 to 32767 bodies, with 100 000 the 2 lanes of 32768 and up.
-        // The lanes of a body share the work differently in each case (entries l, l + lanes, ... of the body's list, and the sums over the lanes).
-        [TestCase(12000, 4)]
-        [TestCase(100000, 2)]
+        // third of the bodies: with 12 000 links a color has the 16 lanes of a color of 900 to 8191 bodies, with 100 000 the 8 lanes of 8192 and up (a small
+        // scene gets 64 lanes, the others of the rule, 32, are in between). The lanes of a body share the work differently in each case (entries l, l + lanes,
+        // ... of the body's list, and the sums over the lanes: the 64 lanes add their two halves first, then every body reduces and gathers as 32 lanes do).
+        [TestCase(12000, 16)]
+        [TestCase(100000, 8)]
         public void Gpu_MatchesTheOracle_OnAChainWithColorsThatGetFewerLanes(int links, int lanes)
         {
             RequireCompute();

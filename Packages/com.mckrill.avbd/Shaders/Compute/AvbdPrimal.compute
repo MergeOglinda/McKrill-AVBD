@@ -1,4 +1,4 @@
-// Stage V: primal update. 2, 4 or 8 threads (AvbdPrimalLanes of the size of the color) cooperate on one body: each assembles the 6x6 system of its share of the constraints in
+// Stage V: primal update. 2 to 64 threads (AvbdPrimalLanes of the size of the color) cooperate on one body: each assembles the 6x6 system of its share of the constraints in
 // the body's list (lane 0 also adds the inertia term), the shares are added up (with wave shuffles where the device has waves of 32 or 64 lanes, else in
 // groupshared memory), and lane 0 solves the sum with an LDL^T
 // factorization and applies the Newton step (Eqs. 4-6). A body with many constraints (a contact-heavy body has dozens of entries) is then
@@ -32,8 +32,9 @@
 #pragma multi_compile _ UNITY_DEVICE_SUPPORTS_WAVE_32 UNITY_DEVICE_SUPPORTS_WAVE_64
 
 #if defined(UNITY_DEVICE_SUPPORTS_WAVE_32) || defined(UNITY_DEVICE_SUPPORTS_WAVE_64)
-// The shuffles of the sum pair the lane l of a body with lane l ^ k (k < lanes), which is a lane of the same body when the lanes of a body are
-// aligned in the wave: lanes (2, 4 or 8) a power of two that divides the wave size (32 or 64), and thread t of the group on lane t % wave size.
+// The shuffles of the sum pair the lane l of a body with lane l ^ k (k < lanes), and the gather reads the lanes of the body's own block, which are lanes of the same
+// body when the lanes of a body are aligned in the wave: lanes (8 to 64, AvbdPrimalLanes) a power of two that divides the wave size (32 or 64), and thread t of the group
+// on lane t % wave size.
 #define AVBD_PRIMAL_WAVE_REDUCE 1
 #endif
 
@@ -45,6 +46,7 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSolverParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdColoringParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdMath.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdJointValues.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContactSolve.hlsl"
 
 RWStructuredBuffer<BodyStateRecord>    _BodyState;
@@ -53,7 +55,6 @@ StructuredBuffer<BodyInertialRecord>   _BodyInertial;
 StructuredBuffer<BodySolveRecord>      _BodySolve;      // moments and mass, flags and list range of every body in one 32 B record (built once per step, see AvbdPredict.compute)
 #if defined(AVBD_FUSED_DUAL)
 RWStructuredBuffer<ConstraintRecord>   _Constraints;    // joints and springs (written by the dual update of the first body of a joint in a sweep)
-StructuredBuffer<FractureRecord>       _Fracture;       // fracture thresholds, four joints per record (read by the dual update; requested with the joint's record)
 #if defined(AVBD_PLASTIC_JOINTS)
 RWStructuredBuffer<PlasticHotRecord>   _PlasticHot;     // rest rotation and limits of every joint, by the joint's index (requested with its record; the dual update writes the rest rotation)
 StructuredBuffer<PlasticColdRecord>    _PlasticCold;    // restStart and the stretch origin of the joints with a PLASTIC flag, by ident.w (read when a joint yields)
@@ -118,12 +119,11 @@ void LoadPose(uint id, uint self, float3 selfPos, float4 selfRot, out float3 pos
 }
 
 // `entry` is the index of the record in _Constraints. With AVBD_FUSED_DUAL the joint is first brought up to date, if this body is the first to see it in the sweep.
-// `plasticRead` and `fracture` are what the caller requested together with the record, from the joint's index (AvbdJointPlasticLoad, AvbdJointFractureLoad; without
-// AVBD_FUSED_DUAL only the rest rotation of plasticRead and no fracture thresholds, which the stamp alone does not need): the stamp does not issue a read for
-// them after the record has arrived.
-void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, float3 selfPos, float4 selfRot, JointPlasticRead plasticRead, float2 fracture, inout PrimalSystem sys)
+// `plasticRead` is what the caller requested together with the record, from the joint's index (AvbdJointPlasticLoad; without AVBD_FUSED_DUAL only the rest
+// rotation, which the stamp alone needs): the stamp does not issue a read for it after the record has arrived. The fracture thresholds, which the dual update
+// needs too, are in the record (the w of the anchors of a hard row), so they cost no read.
+void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, float3 selfPos, float4 selfRot, JointPlasticRead plasticRead, inout PrimalSystem sys)
 {
-    float alpha = AVBD_ALPHA;
     bool hasA = c.ident.x != AVBD_INVALID;
     bool isA = c.ident.x == slot;
 
@@ -132,44 +132,43 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     LoadPose(c.ident.x, slot, selfPos, selfRot, posA, rotA);
     LoadPose(c.ident.y, slot, selfPos, selfRot, posB, rotB);
 
-    float4 rest = float4(0.0, 0.0, 0.0, 1.0); // rest rotation of the angular row: loaded below, or returned by the dual update that has just made it
-    bool haveRest = false;
+    // The rest rotation of the angular row: the one in the hot plastic record for a plastic joint (requested with the record), the identity for the others. The
+    // dual update below returns the new one when the joint yields.
+    float4 rest = AvbdJointRestBefore(flags, plasticRead);
 
-#if defined(AVBD_FUSED_DUAL)
-    bool dualNow = _DualSweep != 0u && !(flags & AVBD_CONSTRAINT_FLAG_BROKEN) && asuint(c.c0Ang.w) != _DualSweep;
-#endif
-#if defined(AVBD_PLASTIC_JOINTS)
-    float4 restLoaded = rest;
-    bool needRest = (flags & AVBD_CONSTRAINT_FLAG_PLASTIC) && dot(AvbdPenaltyAng(c), AvbdPenaltyAng(c)) > 0.0;
-#if defined(AVBD_FUSED_DUAL)
-    needRest = needRest && !dualNow;
-#endif
-    if (needRest)
-        restLoaded = plasticRead.rest;
-#endif
+    // The world points of the anchors, the lever arms and the constraint values of the two rows (with the stabilization of a hard row), computed here once: the
+    // dual update below needs the same ones, and so does the stamp after it. Before, the update computed its own (two rotations, the angular error and the
+    // differences) and the stamp computed them again from the same poses and the same record. A row with no penalty has neither update nor stamp.
+    float3 rWorldA = AvbdQuatRotate(rotA, c.anchorA.xyz);
+    float3 rWorldB = AvbdQuatRotate(rotB, c.anchorB.xyz);
+    float3 anchorA = hasA ? rWorldA + posA : c.anchorA.xyz; // world joint: the anchor is the fixed world point
+    float3 anchorB = rWorldB + posB;
+    float3 cLin, cAng;
+    AvbdJointValues(c, flags, anchorA, anchorB, rotA, rotB, rest, cLin, cAng);
 
 #if defined(AVBD_FUSED_DUAL)
     // The dual update of the sweep before, with the poses read above: neither body of the joint has moved in this sweep (see the keyword above). A joint
     // that is broken has none. The record is stored with the mark in the word that no other stage uses; the stamp below reads the updated joint.
-    if (dualNow)
+    if (_DualSweep != 0u && !(flags & AVBD_CONSTRAINT_FLAG_BROKEN) && asuint(c.c0Ang.w) != _DualSweep)
     {
-        JointDualResult result = AvbdJointDual(c, flags, posA, rotA, posB, rotB, plasticRead, fracture, rest);
+        JointDualResult result = AvbdJointDualFromValues(c, flags, cLin, cAng, anchorB, posA, rotA, rotB, plasticRead, rest);
         AvbdJointDualStore(entry, c, result, rest); // may store c0Ang (a yield in the angle), whose w is the old mark: the mark is set after it
         c.c0Ang.w = asfloat(_DualSweep);
         _Constraints[entry].c0Ang.w = c.c0Ang.w;
         flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-        haveRest = true;
+
+        // The update leaves the values as they were unless the joint yielded: a yield moves the anchor on A (the stretch), the rest rotation (the bend) and C0
+        // of the row, and the stamp below must see the joint as it is now. Rare: the joint is in the step in which it gives way.
+        if (result.yielded || result.yieldedLin)
+        {
+            rWorldA = AvbdQuatRotate(rotA, c.anchorA.xyz);
+            anchorA = hasA ? rWorldA + posA : c.anchorA.xyz;
+            AvbdJointValues(c, flags, anchorA, anchorB, rotA, rotB, rest, cLin, cAng);
+        }
     }
 #endif
 
-    float3 rA = c.anchorA.xyz;
-    float3 rB = c.anchorB.xyz;
     float torqueArm = c.c0Lin.w;
-
-    float3 rWorldA = AvbdQuatRotate(rotA, rA);
-    float3 rWorldB = AvbdQuatRotate(rotB, rB);
-    float3 anchorA = hasA ? rWorldA + posA : rA; // world joint: rA is the fixed world point
-    float3 anchorB = rWorldB + posB;
 
     float3 penaltyLin = AvbdPenaltyLin(c);
     float3 penaltyAng = AvbdPenaltyAng(c);
@@ -184,13 +183,7 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     if (dot(penaltyLin, penaltyLin) > 0.0)
     {
         float3 k = penaltyLin;
-        float3 C = anchorA - anchorB;
-
-        // Stabilization
-        if (flags & AVBD_CONSTRAINT_FLAG_HARD_LIN)
-            C -= c.c0Lin.xyz * alpha;
-
-        float3 F = penaltyLin * C + AvbdLambdaLin(c);
+        float3 F = penaltyLin * cLin + AvbdLambdaLin(c);
 
         float3 sv = isA ? -rWorldA : rWorldB;
         float3 sq = sv * sv;
@@ -222,17 +215,7 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     // Angular constraint
     if (dot(penaltyAng, penaltyAng) > 0.0)
     {
-#if defined(AVBD_PLASTIC_JOINTS)
-        if (!haveRest && (flags & AVBD_CONSTRAINT_FLAG_PLASTIC))
-            rest = restLoaded;
-#endif
-        float3 C = AvbdJointAngularError(rotA, rotB, rest) * torqueArm; // rotA is the identity for a world joint
-
-        // Stabilization
-        if (flags & AVBD_CONSTRAINT_FLAG_HARD_ANG)
-            C -= c.c0Ang.xyz * alpha;
-
-        float3 F = penaltyAng * C + AvbdLambdaAng(c);
+        float3 F = penaltyAng * cAng + AvbdLambdaAng(c);
 
         // J_ang = sgn * torqueArm * I
         sys.lhsAng += AvbdDiagonal(penaltyAng * (torqueArm * torqueArm));
@@ -440,7 +423,7 @@ void StampManifold(uint manifold, ContactPairRecord pair, uint slot, float3 self
 #define AVBD_TERM_RHS   21u
 
 // The lanes of a body add their partial systems in two steps, so shared memory only has to hold half of them: the upper half of the lanes (lane >= H, with
-// H = lanes / 2, lanes being 2, 4 or 8 by the size of the color) writes its terms, the lower half adds them to its own, and then the lower half writes the result and every sum over its H lanes is
+// H = lanes / 2, lanes being 8 to 64 by the size of the color) writes its terms, the lower half adds them to its own, and then the lower half writes the result and every sum over its H lanes is
 // formed by one thread. A slot holds the terms of one lane of the lower half: slot b * H + l is lane l of body b of the group, and the terms of a slot are
 // term-major, term t of slot s at t * AVBD_PRIMAL_SLOTS + s, so the neighboring threads of a warp write neighboring words. A group of AVBD_GROUP_SIZE / lanes
 // bodies has (AVBD_GROUP_SIZE / lanes) * (lanes / 2) = AVBD_GROUP_SIZE / 2 slots whatever the number of lanes.
@@ -494,13 +477,6 @@ void AddTerms(uint slot, inout float p[AVBD_PRIMAL_TERMS])
 }
 #endif
 
-// The summed system of every body of the group, term-major like gsTerms, but with the body as the fast index: term t of body b is at t * AVBD_PRIMAL_BODIES + b.
-// The lanes write the sums here and lane 0 of each body factorizes it where it is. The LDL^T used to run on a local array of 36 + 6 floats, which stayed in
-// registers for the whole solve; here the lane 0 threads of the group (one per body, so adjacent bodies) touch consecutive words, which is free of bank conflicts.
-// A group solves AVBD_GROUP_SIZE / lanes bodies, up to AVBD_GROUP_SIZE / 2 with the fewest lanes (2), so the array is sized for that and indexed with that stride.
-#define AVBD_PRIMAL_BODIES (AVBD_GROUP_SIZE / 2u)
-groupshared float gsSums[AVBD_PRIMAL_TERMS * AVBD_PRIMAL_BODIES];
-
 // The term of the lower-triangle element (i, j), i >= j, of the symmetric 6x6 matrix: the linear block (rows and columns 0 to 2), the cross block (rows 3 to 5,
 // columns 0 to 2) or the angular block (rows and columns 3 to 5), in the order PackSystem wrote them.
 uint SolveTerm(uint i, uint j)
@@ -511,6 +487,96 @@ uint SolveTerm(uint i, uint j)
         return AVBD_TERM_CROSS + (i - 3u) * 3u + j;
     return AVBD_TERM_ANG + TriIndex(i - 3u, j - 3u);
 }
+
+#if defined(AVBD_PRIMAL_WAVE_REDUCE)
+// Element (i, j) of the matrix and element i of the right-hand side, in the 27 summed terms that every lane of a body holds after the reduce-scatter and the gather (WaveReduceTerms).
+// The indices are compile-time constants once the loops are unrolled, so t[] stays in registers.
+#define AVBD_REG_A(i, j) t[SolveTerm(i, j)]
+#define AVBD_REG_Y(i)    t[AVBD_TERM_RHS + (i)]
+
+// Solves A x = -rhs for the summed system t[] with the same LDL^T factorization as SolveLdlt6 (no pivoting, mirrors Mat6.TrySolveLDLT in the reference), in registers:
+// the lower triangle of the matrix is overwritten by the factorization and the right-hand side by x (AVBD_REG_Y). Returns false if a pivot is not above 1e-20 or
+// is NaN (x is then meaningless). Every lane of the body runs it on the same numbers, in lockstep with the others (a warp issues an instruction once whether one lane
+// or all of them run it), and only lane 0 writes the pose, so there is no groupshared memory and no lane-0 branch before it. The reciprocal of a pivot is made once
+// and used for the column below it and for the diagonal step (SolveLdlt6 divides there: the result differs in the last bit).
+bool SolveLdlt6Regs(inout float t[AVBD_PRIMAL_TERMS])
+{
+    float v[6];
+    float invD[6];
+    bool ok = true; // no early return inside the unrolled loops: a failed pivot is replaced by 1 and reported at the end
+
+    [unroll]
+    for (uint n = 0; n < 6; n++)
+        AVBD_REG_Y(n) = -AVBD_REG_Y(n);
+
+    [unroll]
+    for (uint j = 0; j < 6; j++)
+    {
+        [unroll]
+        for (uint k = 0; k < j; k++)
+            v[k] = AVBD_REG_A(j, k) * AVBD_REG_A(k, k);
+
+        float dj = AVBD_REG_A(j, j);
+        [unroll]
+        for (uint k2 = 0; k2 < j; k2++)
+            dj -= AVBD_REG_A(j, k2) * v[k2];
+
+        if (!(dj > 1e-20))
+        {
+            ok = false;
+            dj = 1.0;
+        }
+        AVBD_REG_A(j, j) = dj;
+
+        invD[j] = 1.0 / dj;
+        [unroll]
+        for (uint i = j + 1; i < 6; i++)
+        {
+            float s = AVBD_REG_A(i, j);
+            [unroll]
+            for (uint k3 = 0; k3 < j; k3++)
+                s -= AVBD_REG_A(i, k3) * v[k3];
+            AVBD_REG_A(i, j) = s * invD[j];
+        }
+    }
+
+    // Forward substitution: L y = b
+    [unroll]
+    for (uint i1 = 0; i1 < 6; i1++)
+    {
+        float s = AVBD_REG_Y(i1);
+        [unroll]
+        for (uint k4 = 0; k4 < i1; k4++)
+            s -= AVBD_REG_A(i1, k4) * AVBD_REG_Y(k4);
+        AVBD_REG_Y(i1) = s;
+    }
+
+    // Diagonal: D z = y
+    [unroll]
+    for (uint i2 = 0; i2 < 6; i2++)
+        AVBD_REG_Y(i2) *= invD[i2];
+
+    // Backward substitution: L^T x = z
+    [unroll]
+    for (int i3 = 5; i3 >= 0; i3--)
+    {
+        float s = AVBD_REG_Y(i3);
+        [unroll]
+        for (int k5 = i3 + 1; k5 < 6; k5++)
+            s -= AVBD_REG_A(k5, i3) * AVBD_REG_Y(k5);
+        AVBD_REG_Y(i3) = s;
+    }
+
+    return ok;
+}
+#else
+// (Only without the wave reduction; with it every lane of a body solves in registers, see SolveLdlt6Regs.)
+// The summed system of every body of the group, term-major like gsTerms, but with the body as the fast index: term t of body b is at t * AVBD_PRIMAL_BODIES + b.
+// The lanes write the sums here and lane 0 of each body factorizes it where it is. The LDL^T used to run on a local array of 36 + 6 floats, which stayed in
+// registers for the whole solve; here the lane 0 threads of the group (one per body, so adjacent bodies) touch consecutive words, which is free of bank conflicts.
+// A group solves AVBD_GROUP_SIZE / lanes bodies, up to AVBD_GROUP_SIZE / 8 with the fewest lanes (8), so the array is sized for that and indexed with that stride.
+#define AVBD_PRIMAL_BODIES (AVBD_GROUP_SIZE / 2u)
+groupshared float gsSums[AVBD_PRIMAL_TERMS * AVBD_PRIMAL_BODIES];
 
 // Element (i, j) of the matrix of body `body` of the group and element i of its right-hand side.
 #define AVBD_SOLVE_A(i, j) gsSums[SolveTerm(i, j) * AVBD_PRIMAL_BODIES + body]
@@ -588,6 +654,81 @@ bool SolveLdlt6(uint body)
 
     return ok;
 }
+#endif
+
+#if defined(AVBD_PRIMAL_WAVE_REDUCE)
+// Adds up the partial systems of the lanes of a body inside the wave with a reduce-scatter and one gather, so that every lane ends with the whole sum.
+// The 27 terms are padded with zeros to 32 values. Each lane keeps half of its remaining values at every step and sends the other half to its partner:
+// step 1 pairs lane l with lane l ^ (lanes / 2) (16 values), step 2 with l ^ (lanes / 4) (8 values), then 4, 2 and 1 values, one step per power of two below the number of lanes (log2(lanes)
+// steps, so a body of 2 lanes does only the first one). The lane with the bit set keeps the upper half of the values and sends the lower half, the other lane the reverse, so after the
+// last step lane l of the body owns the 32 / lanes consecutive sums l * (32 / lanes) ...: 2 sums, 2l and 2l + 1, with 16 lanes. A step costs one shuffle per value that is sent, 16 + 8 + 4 + 2 (+ 1) =
+// 30 (31 with 32 lanes), where the butterfly it replaces costs 27 per step: 27 * log2(lanes). The gather then reads every term from its owner, one shuffle each (27).
+// The summation tree is fixed, so the sum does not depend on timing; it is not the butterfly's order of additions, so the last bits differ from it (the reference adds in yet
+// another order, and the tests compare with it to rounding). The two lanes of a pair add the same two numbers (addition commutes), and every lane reads the sums from their owners, so
+// the lanes of a body hold the same sums bit for bit. `lanes` is uniform, so the branches below are, and every thread of the wave reaches every shuffle (a lane that has no entry adds zeros).
+// A body of 64 lanes (a small color, see AvbdPrimalLanes; a wave of 64) first adds the two halves of its lanes with one butterfly step on the 27 terms (offset 32, 27 shuffles): both halves then hold
+// the same 27 sums bit for bit (a + b and b + a are the same number), and each half reduces and gathers as a body of 32 lanes does. 32 of the 64 lanes are all that 32 values can be split between.
+#define AVBD_SCATTER_STEP(N, S) \
+    if ((lanes >> ((S) + 1u)) != 0u) \
+    { \
+        uint partnerOffset = lanes >> ((S) + 1u); \
+        bool upper = (laneInWave & partnerOffset) != 0u; \
+        [unroll] \
+        for (uint i = 0; i < (N); i++) \
+        { \
+            float keep = upper ? v[(N) + i] : v[i]; \
+            float send = upper ? v[i] : v[(N) + i]; \
+            v[i] = keep + WaveReadLaneAt(send, laneInWave ^ partnerOffset); \
+        } \
+    }
+
+// Term t is owned by lane t >> OWNED_SHIFT of the body, in its value t & (2^OWNED_SHIFT - 1): 32 >> log2(lanes) = 2^OWNED_SHIFT values each.
+#define AVBD_GATHER(OWNED_SHIFT) \
+    { \
+        [unroll] \
+        for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++) \
+            terms[t] = WaveReadLaneAt(v[t & ((1u << (OWNED_SHIFT)) - 1u)], firstLane + (t >> (OWNED_SHIFT))); \
+    }
+
+void WaveReduceTerms(inout float terms[AVBD_PRIMAL_TERMS], uint lanes, uint laneShift, uint laneInWave)
+{
+    if (lanes > 32u)
+    {
+        [unroll]
+        for (uint h = 0; h < AVBD_PRIMAL_TERMS; h++)
+            terms[h] += WaveReadLaneAt(terms[h], laneInWave ^ 32u);
+        lanes = 32u;
+        laneShift = 5u;
+    }
+
+    float v[32];
+    [unroll]
+    for (uint k = 0; k < AVBD_PRIMAL_TERMS; k++)
+        v[k] = terms[k];
+    [unroll]
+    for (uint z = AVBD_PRIMAL_TERMS; z < 32; z++)
+        v[z] = 0.0;
+
+    AVBD_SCATTER_STEP(16, 0u)
+    AVBD_SCATTER_STEP(8, 1u)
+    AVBD_SCATTER_STEP(4, 2u)
+    AVBD_SCATTER_STEP(2, 3u)
+    AVBD_SCATTER_STEP(1, 4u)
+
+    uint firstLane = laneInWave & ~(lanes - 1u); // the body's first lane in the wave
+    uint ownedShift = 5u - laneShift;            // 2^ownedShift values per lane: 4 for 2 lanes, ..., 0 for 32 lanes
+    if (ownedShift == 1u)
+        AVBD_GATHER(1u)
+    else if (ownedShift == 0u)
+        AVBD_GATHER(0u)
+    else if (ownedShift == 2u)
+        AVBD_GATHER(2u)
+    else if (ownedShift == 3u)
+        AVBD_GATHER(3u)
+    else
+        AVBD_GATHER(4u)
+}
+#endif
 
 // Entries of the body's list that a lane reads before it stamps any of them: the entries and the joint or spring records of the whole batch are requested
 // together, so their latencies overlap instead of following one another (list entry, then record, then the neighbor's pose, per stamp). Each record in
@@ -595,7 +736,8 @@ bool SolveLdlt6(uint body)
 #define AVBD_PRIMAL_BATCH 1u
 
 // `lanes` threads solve one body (the same for every body of a color, so it is uniform in a dispatch). Lane l stamps the entries l, l + lanes, ... of
-// the body's list into its own partial system; the partial systems are added up in groupshared memory, and lane 0 solves the sum once and writes
+// the body's list into its own partial system; the partial systems are added up (in the wave, or in groupshared memory), and the sum is solved (by every lane in registers
+// with the wave reduction, by lane 0 in groupshared memory without it) and lane 0 writes
 // the pose. The lanes of a body are adjacent threads of a group, so a group of AVBD_GROUP_SIZE threads solves AVBD_GROUP_SIZE / lanes bodies.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
@@ -604,12 +746,12 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     // groups (see AvbdColoringParams.hlsl). Every thread reaches the barriers below, so nothing returns early.
     uint item = id.y * (AVBD_COLOR_ROW_GROUPS * AVBD_GROUP_SIZE) + id.x;
     uint bodies = _ColorWork[AVBD_COLOR_COUNTS_OFFSET + _Color];
-    uint lanes = AvbdPrimalLanes(bodies); // the number ColorPlan sized this dispatch with: 2, 4 or 8
+    uint lanes = AvbdPrimalLanes(bodies); // the number ColorPlan sized this dispatch with: 8 to 64, from the size of the color
     uint laneShift = firstbitlow(lanes);
     uint index = item >> laneShift;
     uint lane = item & (lanes - 1u);
     uint body = tid >> laneShift; // the body's number in the group
-    uint halfLanes = lanes >> 1u; // H: the lanes of the lower half (1, 2 or 4)
+    uint halfLanes = lanes >> 1u; // H: the lanes of the lower half (4 to 32)
 
     bool active = index < bodies;
     uint slot = 0u;
@@ -690,10 +832,9 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
             uint entries[AVBD_PRIMAL_BATCH];
             ConstraintRecord records[AVBD_PRIMAL_BATCH];
             // What a joint's stamp needs besides its record, read with the record: it depends on the entry (the joint's index) and not on the record, so these
-            // are not reads that start when the record has arrived. The hot plastic record is the rest rotation (and, for the dual update, the limits) and the
-            // fracture thresholds are the dual update's. A spring, a joint without the flags and a joint that is not updated here ignore them.
+            // are not reads that start when the record has arrived. The hot plastic record is the rest rotation (and, for the dual update, the limits). A spring, a
+            // joint without the flags and a joint that is not updated here ignore it (the fracture thresholds are in the record).
             JointPlasticRead plasticReads[AVBD_PRIMAL_BATCH];
-            float2 fractureReads[AVBD_PRIMAL_BATCH];
 
             // The lookahead: the pair record of the next batch's first entry (its word is here), the words of the one after it.
             ContactPairRecord nextPair = (ContactPairRecord)0;
@@ -722,13 +863,11 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
             {
                 records[b1] = (ConstraintRecord)0;
                 plasticReads[b1] = (JointPlasticRead)0;
-                fractureReads[b1] = float2(0.0, 0.0);
                 if (e + b1 * lanes < range.y && !(entries[b1] & AVBD_LIST_CONTACT_FLAG))
                 {
                     records[b1] = _Constraints[entries[b1]];
 #if defined(AVBD_FUSED_DUAL)
                     plasticReads[b1] = AvbdJointPlasticLoad(entries[b1]);
-                    fractureReads[b1] = AvbdJointFractureLoad(entries[b1]);
 #elif defined(AVBD_PLASTIC_JOINTS)
                     plasticReads[b1].rest = _PlasticHot[entries[b1]].rest; // the stamp alone needs only the rest rotation (the limits are the dual update's)
 #endif
@@ -755,7 +894,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                         uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
                         uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
                         if (kind == AVBD_CONSTRAINT_KIND_JOINT)
-                            StampJoint(c, flags, entry, slot, position, rotation, plasticReads[b2], fractureReads[b2], sys);
+                            StampJoint(c, flags, entry, slot, position, rotation, plasticReads[b2], sys);
                         else if (kind == AVBD_CONSTRAINT_KIND_SPRING)
                             StampSpring(c, slot, position, rotation, sys);
                     }
@@ -769,28 +908,23 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     }
 
 #if defined(AVBD_PRIMAL_WAVE_REDUCE)
-    // Add up the partial systems of the body's lanes inside the wave: one butterfly step per power of two below the number of lanes, in which lane l adds the terms of lane l ^ H, then l ^ H/2, down to l ^ 1
-    // (H = lanes / 2, so l ^ 4, l ^ 2, l ^ 1 for 8 lanes), so that every lane of the body ends with the whole sum. The two lanes of a pair hold the same two numbers and addition commutes, so the
-    // lanes of a body hold the same sum bit for bit, and the order of the additions is fixed (it does not depend on timing). No barrier and no groupshared
-    // terms: the lanes are in one wave, which runs them in lockstep, and every thread reaches the shuffles (nothing returns before them). A lane of a body that
-    // has no entry adds zeros. Lane 0 then writes the sums where it solves them; it reads only what it wrote, so there is no barrier after that either.
+    // Add up the partial systems of the body's lanes inside the wave: a reduce-scatter and one gather (WaveReduceTerms), after which every lane of the body holds the whole sum.
+    // No barrier and no groupshared terms: the lanes are in one wave, which runs them in lockstep, and every thread reaches the shuffles (nothing returns before them). Every lane then
+    // solves the sums it holds, in registers (see below), so there is no barrier after that either.
     float terms[AVBD_PRIMAL_TERMS];
     PackSystem(sys, terms);
+    WaveReduceTerms(terms, lanes, laneShift, WaveGetLaneIndex());
 
-    uint laneInWave = WaveGetLaneIndex();
-    for (uint offset = halfLanes; offset > 0u; offset >>= 1u) // a runtime bound: 2, 4 or 8 lanes
-    {
-        [unroll]
-        for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++)
-            terms[t] += WaveReadLaneAt(terms[t], laneInWave ^ offset);
-    }
-
-    if (!active || lane != 0u)
+    if (!active)
         return;
 
-    [unroll]
-    for (uint w = 0; w < AVBD_PRIMAL_TERMS; w++)
-        gsSums[w * AVBD_PRIMAL_BODIES + body] = terms[w];
+    // Every lane of the body holds the same sums, so each factorizes them in registers (the same instructions run whether one lane or all of them are active,
+    // and no step waits for groupshared memory); lane 0 alone writes the pose. The lanes are not synchronized again after this, there is no barrier below.
+    bool solved = SolveLdlt6Regs(terms);
+
+    if (lane != 0u)
+        return;
+#define AVBD_SOLUTION(i) terms[AVBD_TERM_RHS + (i)]
 #else
     // Add up the partial systems of the body's lanes in two steps (see the comment of gsTerms), then into the body's column of gsSums. The order of the
     // additions is fixed, so the sum does not depend on timing: lane l of the lower half adds lane l + H to its own terms, and the sum is made in lane order.
@@ -819,7 +953,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         for (uint t = lane; t < AVBD_PRIMAL_TERMS; t += lanes)
         {
             float sum = 0.0;
-            for (uint l = 0; l < halfLanes; l++) // a runtime bound (1, 2 or 4)
+            for (uint l = 0; l < halfLanes; l++) // a runtime bound (4 to 32)
                 sum += gsTerms[t * AVBD_PRIMAL_SLOTS + firstSlot + l];
             gsSums[t * AVBD_PRIMAL_BODIES + body] = sum;
         }
@@ -829,13 +963,16 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
 
     if (!active || lane != 0u)
         return;
+
+    bool solved = SolveLdlt6(body);
+#define AVBD_SOLUTION(i) AVBD_SOLVE_Y(i)
 #endif
 
-    if (SolveLdlt6(body))
+    if (solved)
     {
         // Only the pose changes: write those two words, not the start-of-step pose that follows them in the 64 B record, and the compact copy of the pose.
-        float4 newPosition = float4(position + float3(AVBD_SOLVE_Y(0), AVBD_SOLVE_Y(1), AVBD_SOLVE_Y(2)), 0.0);
-        float4 newRotation = AvbdIntegrateAngular(rotation, float3(AVBD_SOLVE_Y(3), AVBD_SOLVE_Y(4), AVBD_SOLVE_Y(5)));
+        float4 newPosition = float4(position + float3(AVBD_SOLUTION(0), AVBD_SOLUTION(1), AVBD_SOLUTION(2)), 0.0);
+        float4 newRotation = AvbdIntegrateAngular(rotation, float3(AVBD_SOLUTION(3), AVBD_SOLUTION(4), AVBD_SOLUTION(5)));
         _BodyState[slot].position = newPosition;
         _BodyState[slot].rotation = newRotation;
         BodyPoseRecord pose;

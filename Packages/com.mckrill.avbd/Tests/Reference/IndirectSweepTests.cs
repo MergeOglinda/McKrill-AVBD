@@ -23,6 +23,7 @@ namespace McKrill.Avbd.Tests
             var counts = new long[]
             {
                 0, 1, ThreadsPerGroup - 1, ThreadsPerGroup, ThreadsPerGroup + 1, 300,
+                AvbdGraphColoring.PrimalLanesFrom8 - 1, AvbdGraphColoring.PrimalLanesFrom8,
                 AvbdGraphColoring.PrimalLanesFrom4 - 1, AvbdGraphColoring.PrimalLanesFrom4,
                 AvbdGraphColoring.PrimalLanesFrom2 - 1, AvbdGraphColoring.PrimalLanesFrom2,
                 (long)AvbdGraphColoring.RowGroups * ThreadsPerGroup - 1,
@@ -50,23 +51,27 @@ namespace McKrill.Avbd.Tests
             }
 
             Assert.AreEqual(((uint)0, (uint)1), AvbdGraphColoring.GroupsFor(0), "an empty color is a 0 x 1 dispatch");
-            Assert.AreEqual(((uint)38, (uint)1), AvbdGraphColoring.GroupsFor(300), "300 bodies x 8 lanes = 2400 threads = 37.5 groups");
-            Assert.AreEqual(((uint)256, (uint)1), AvbdGraphColoring.GroupsFor(AvbdGraphColoring.PrimalLanesFrom4), "4096 bodies x 4 lanes = 16384 threads = 256 groups");
-            Assert.AreEqual(((uint)2048, (uint)1), AvbdGraphColoring.GroupsFor(AvbdGraphColoring.PrimalLanesFrom2 - 1), "32767 bodies x 4 lanes = 131068 threads = 2047.9 groups");
-            Assert.AreEqual(((uint)1024, (uint)1), AvbdGraphColoring.GroupsFor(AvbdGraphColoring.PrimalLanesFrom2), "32768 bodies x 2 lanes = 65536 threads = 1024 groups");
+            Assert.AreEqual(((uint)300, (uint)1), AvbdGraphColoring.GroupsFor(300), "300 bodies x 64 lanes = 19200 threads = 300 groups");
+            Assert.AreEqual(((uint)170, (uint)1), AvbdGraphColoring.GroupsFor(AvbdGraphColoring.PrimalLanesFrom8), "340 bodies x 32 lanes = 10880 threads = 170 groups");
+            Assert.AreEqual(((uint)450, (uint)1), AvbdGraphColoring.GroupsFor(AvbdGraphColoring.PrimalLanesFrom4 - 1), "899 bodies x 32 lanes = 28768 threads = 449.5 groups");
+            Assert.AreEqual(((uint)225, (uint)1), AvbdGraphColoring.GroupsFor(AvbdGraphColoring.PrimalLanesFrom4), "900 bodies x 16 lanes = 14400 threads = 225 groups");
+            Assert.AreEqual(((uint)2048, (uint)1), AvbdGraphColoring.GroupsFor(AvbdGraphColoring.PrimalLanesFrom2 - 1), "8191 bodies x 16 lanes = 131056 threads = 2047.75 groups");
+            Assert.AreEqual(((uint)1024, (uint)1), AvbdGraphColoring.GroupsFor(AvbdGraphColoring.PrimalLanesFrom2), "8192 bodies x 8 lanes = 65536 threads = 1024 groups");
         }
 
         [Test]
         public void PrimalLanesFor_FallsWithTheSizeOfTheColor_AndDividesAThreadGroup()
         {
-            Assert.AreEqual(8, AvbdGraphColoring.PrimalLanesFor(0));
-            Assert.AreEqual(8, AvbdGraphColoring.PrimalLanesFor(1));
-            Assert.AreEqual(8, AvbdGraphColoring.PrimalLanesFor(AvbdGraphColoring.PrimalLanesFrom4 - 1));
-            Assert.AreEqual(4, AvbdGraphColoring.PrimalLanesFor(AvbdGraphColoring.PrimalLanesFrom4));
-            Assert.AreEqual(4, AvbdGraphColoring.PrimalLanesFor(AvbdGraphColoring.PrimalLanesFrom2 - 1));
-            Assert.AreEqual(2, AvbdGraphColoring.PrimalLanesFor(AvbdGraphColoring.PrimalLanesFrom2));
-            Assert.AreEqual(2, AvbdGraphColoring.PrimalLanesFor(4_000_000), "never one lane");
-            foreach (int lanes in new[] { 2, 4, 8 })
+            Assert.AreEqual(64, AvbdGraphColoring.PrimalLanesFor(0));
+            Assert.AreEqual(64, AvbdGraphColoring.PrimalLanesFor(1));
+            Assert.AreEqual(64, AvbdGraphColoring.PrimalLanesFor(AvbdGraphColoring.PrimalLanesFrom8 - 1));
+            Assert.AreEqual(32, AvbdGraphColoring.PrimalLanesFor(AvbdGraphColoring.PrimalLanesFrom8));
+            Assert.AreEqual(32, AvbdGraphColoring.PrimalLanesFor(AvbdGraphColoring.PrimalLanesFrom4 - 1));
+            Assert.AreEqual(16, AvbdGraphColoring.PrimalLanesFor(AvbdGraphColoring.PrimalLanesFrom4));
+            Assert.AreEqual(16, AvbdGraphColoring.PrimalLanesFor(AvbdGraphColoring.PrimalLanesFrom2 - 1));
+            Assert.AreEqual(8, AvbdGraphColoring.PrimalLanesFor(AvbdGraphColoring.PrimalLanesFrom2));
+            Assert.AreEqual(8, AvbdGraphColoring.PrimalLanesFor(4_000_000), "never one lane");
+            foreach (int lanes in new[] { 8, 16, 32, 64 })
                 Assert.AreEqual(0, ThreadsPerGroup % lanes, lanes + " lanes of a body share a thread group");
         }
 
@@ -76,7 +81,7 @@ namespace McKrill.Avbd.Tests
         public void Gpu_ColorSchedule_HoldsTheStartSizeAndArgumentsOfEveryColor()
         {
             RequireCompute();
-            const int links = 200; // a chain colors with two colors of 100 bodies: 13 thread groups each (8 lanes per body)
+            const int links = 200; // a chain colors with two colors of 100 bodies: 100 thread groups each (64 lanes per body)
 
             using (var buffers = new AvbdBodyBuffers(256))
             using (var constraints = new AvbdConstraintBuffers(buffers, 256))
@@ -98,7 +103,7 @@ namespace McKrill.Avbd.Tests
                 Assert.AreEqual(links, schedule.Starts[2], "the starts end at the number of colored bodies");
                 for (int c = 0; c < 2; c++)
                 {
-                    Assert.AreEqual(13u, schedule.GroupsX[c], "groups of color " + c + ": 100 bodies x 8 lanes = 12.5 groups");
+                    Assert.AreEqual(100u, schedule.GroupsX[c], "groups of color " + c + ": 100 bodies x 64 lanes = 100 groups");
                     Assert.AreEqual(1u, schedule.GroupsY[c]);
                     Assert.AreEqual(1u, schedule.GroupsZ[c]);
                 }
