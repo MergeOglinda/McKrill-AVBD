@@ -4,7 +4,7 @@
 //                 and penalties (Eq. 19). The reference solver's Joint.Initialize.
 // Dual            After every primal sweep (with AVBD_FUSED_DUAL in the primal kernel: once, after the last one; the sweeps do the others). Updates the multiplier of hard constraints, ramps the penalty (Eqs. 11 and 16) and breaks
 //                 joints whose angular multiplier exceeds the fracture threshold. The reference solver's Joint.UpdateDual.
-//                 A joint with FRACTURABLE_LIN breaks in the same way when its linear multiplier exceeds the linear threshold (reserved.x of the record).
+//                 A joint with FRACTURABLE_LIN breaks in the same way when its linear multiplier exceeds the linear threshold (anchorA.w of the record).
 //                 With AVBD_PLASTIC_JOINTS, a plastic joint (PLASTIC flag) whose angular multiplier exceeds its yield value yields instead: the
 //                 multiplier is clamped to the yield value and the rest rotation of the joint moves to the current relative rotation, so the bend
 //                 stays; a joint that has yielded past its bend limit breaks. The linear row does the same (PLASTIC_LIN flag): the multiplier is clamped
@@ -40,7 +40,6 @@
 StructuredBuffer<BodyStateRecord>      _BodyState;
 StructuredBuffer<BodyPoseRecord>       _BodyPose;      // the current pose of every body, 32 B per body (a copy of the pose in _BodyState)
 RWStructuredBuffer<ConstraintRecord>   _Constraints;
-StructuredBuffer<FractureRecord>       _Fracture;      // fracture thresholds, four joints per record (read by the Dual kernel, requested with the joint's record)
 #if defined(AVBD_PLASTIC_JOINTS)
 RWStructuredBuffer<PlasticHotRecord>   _PlasticHot;    // rest rotation and limits of every joint, by the joint's index (read with its record; the rest rotation is written by the dual update)
 StructuredBuffer<PlasticColdRecord>    _PlasticCold;   // restStart and the stretch origin of the joints with a PLASTIC flag, by ident.w (read only when a joint yields)
@@ -57,7 +56,7 @@ uint _ClearMarks;  // Dual: nonzero after a step whose sweeps ran the dual updat
 uint _LastSweep;   // Dual, with _ClearMarks: the id of the last sweep that ran a dual update (0 if none did)
 uint _FinalUpdates; // Dual, with _ClearMarks: the number of iterations of the step: the updates that a joint no sweep touched has missed
 
-// The dual update of one joint, shared with the primal kernel. Needs _Constraints, _Fracture, _PlasticHot and _PlasticCold, declared above.
+// The dual update of one joint, shared with the primal kernel. Needs _Constraints, _PlasticHot and _PlasticCold, declared above.
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdJointDual.hlsl"
 
 // Pose of body slot `id`: the start-of-step pose or the current pose. A body of AVBD_INVALID is the world. The current pose comes from the compact pose array
@@ -153,10 +152,9 @@ void Dual(uint3 id : SV_DispatchThreadID)
         return;
 
     ConstraintRecord c = _Constraints[index];
-    // What the update needs besides the record and the poses is requested with the record, not after it: both depend on the joint's index only (see
-    // AvbdJointPlasticLoad). A spring, a broken joint and a joint without the flags read them for nothing, in parallel with the record.
+    // What the update needs besides the record and the poses is requested with the record, not after it: it depends on the joint's index only (see
+    // AvbdJointPlasticLoad). A spring, a broken joint and a joint without the flags read it for nothing, in parallel with the record.
     JointPlasticRead plasticRead = AvbdJointPlasticLoad(index);
-    float2 fracture = AvbdJointFractureLoad(index); // the thresholds never change
 
     // The last update of a step whose sweeps ran the dual update themselves (AVBD_FUSED_DUAL in AvbdPrimal.compute). The sweeps marked every joint they
     // updated with the id of the sweep in c0Ang.w, and the records leave the step without a mark: cleared before the test below, because a joint that
@@ -195,7 +193,7 @@ void Dual(uint3 id : SV_DispatchThreadID)
         if (k > 0u)
             plasticRead = AvbdJointPlasticLoad(index); // an earlier update may have moved the rest rotation (the record is written back each time)
         float4 rest;
-        JointDualResult result = AvbdJointDual(c, flags, posA, rotA, posB, rotB, plasticRead, fracture, rest);
+        JointDualResult result = AvbdJointDual(c, flags, posA, rotA, posB, rotB, plasticRead, rest);
         AvbdJointDualStore(index, c, result, rest);
     }
 }

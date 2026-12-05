@@ -33,8 +33,9 @@
 // Threads that solve one body in the primal sweep (they stamp its constraints in parallel and add up the partial systems in groupshared
 // memory). The number depends on the size of the color (after three-avbd's lanesFor): a small color is as slow as the longest serial chain of
 // loads of its busiest body, so it gets the most lanes, and a big color fills the GPU anyway and would only pay for the reduction and for
-// groups of few bodies. AVBD_PRIMAL_LANES_MAX lanes up to AVBD_PRIMAL_LANES_FROM_4 - 1 bodies, 4 lanes from there, 2 lanes from
-// AVBD_PRIMAL_LANES_FROM_2 bodies. Never 1. Always a power of two that divides AVBD_GROUP_SIZE, so the lanes of a body are in one group.
+// groups of few bodies. AVBD_PRIMAL_LANES_MAX (64) lanes up to AVBD_PRIMAL_LANES_FROM_8 - 1 bodies, 32 lanes from there, 16 lanes from
+// AVBD_PRIMAL_LANES_FROM_4 bodies, 8 lanes from AVBD_PRIMAL_LANES_FROM_2 bodies (the names are those of an earlier rule). Never 1. Always a power of two that
+// divides AVBD_GROUP_SIZE, so the lanes of a body are in one group. (With waves, the lanes of a body must also fit in the wave: see AVBD_PRIMAL_WAVE_REDUCE.)
 // ColorPlan sizes the dispatch with this function and the Primal kernel reads the same number from the size of its color.
 #define AVBD_PRIMAL_LANES_MAX    64u
 #define AVBD_PRIMAL_LANES_FROM_8 340u

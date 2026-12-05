@@ -40,7 +40,7 @@ namespace McKrill.Avbd
         /// <summary>The angular part is a hard constraint. The stored stiffness is then 0 and ignored. Owner: constraint creation.</summary>
         HardAngular = 1u << 1,
 
-        /// <summary>The joint breaks when its angular multiplier exceeds the stored fracture value (c0Ang.w). Owner: constraint creation.</summary>
+        /// <summary>The joint breaks when its angular multiplier exceeds the stored fracture value (c0Ang.w in the CPU form, anchorB.w of the GPU record when the angular row is hard: see <see cref="ConstraintRecordCodec.Pack"/>). A soft angular row has no multiplier and never breaks. Owner: constraint creation.</summary>
         Fracturable = 1u << 2,
 
         /// <summary>The joint has fractured and exerts no force. Owner: stage D (not written by stage V).</summary>
@@ -62,7 +62,7 @@ namespace McKrill.Avbd
         /// <summary>A plastic joint breaks when it has bent further than <see cref="PlasticRecord.limits"/>.y radians off its original rest rotation. Owner: constraint creation.</summary>
         BendBreak = 1u << 6,
 
-        /// <summary>The joint breaks when its linear multiplier exceeds the stored linear fracture value (<see cref="ConstraintRecord.reserved"/>.x). Needs <see cref="HardLinear"/>. Owner: constraint creation.</summary>
+        /// <summary>The joint breaks when its linear multiplier exceeds the stored linear fracture value (<see cref="ConstraintRecord.reserved"/>.x in the CPU form, anchorA.w of the GPU record). Needs <see cref="HardLinear"/>. Owner: constraint creation.</summary>
         FracturableLinear = 1u << 7,
 
         /// <summary>
@@ -104,9 +104,6 @@ namespace McKrill.Avbd
 
         /// <summary>The CPU form of a record, <see cref="ConstraintRecord"/> (ten 16 B words): what the oracles compute with. Packed into <see cref="Constraint"/> bytes for the GPU.</summary>
         public const int Logical = 160;
-
-        /// <summary>The fracture thresholds of four joints, <see cref="FractureRecord"/>.</summary>
-        public const int Fracture = 32;
     }
 
     /// <summary>
@@ -119,10 +116,10 @@ namespace McKrill.Avbd
         /// <summary>As <see cref="ConstraintRecord.ident"/>.</summary>
         public uint4 ident;
 
-        /// <summary>As <see cref="ConstraintRecord.anchorA"/>.</summary>
+        /// <summary>As <see cref="ConstraintRecord.anchorA"/>, except the w of a joint with <see cref="ConstraintFlags.FracturableLinear"/>: its linear row is hard, so the stiffness is not needed, and w is the linear fracture threshold (the CPU form keeps it in reserved.x).</summary>
         public float4 anchorA;
 
-        /// <summary>As <see cref="ConstraintRecord.anchorB"/>.</summary>
+        /// <summary>As <see cref="ConstraintRecord.anchorB"/>, except the w of a joint with <see cref="ConstraintFlags.Fracturable"/> and a hard angular row: w is the angular fracture threshold (the CPU form keeps it in c0Ang.w). A fracturable joint with a soft angular row keeps its stiffness there: its multiplier is always zero, so it cannot break and needs no threshold.</summary>
         public float4 anchorB;
 
         /// <summary>As <see cref="ConstraintRecord.c0Lin"/>.</summary>
@@ -141,32 +138,34 @@ namespace McKrill.Avbd
         public float4 state2;
     }
 
-    /// <summary>
-    /// The fracture thresholds of four joints, in an array of its own that only the dual update reads, and only for a joint with a fracture flag: joint j is
-    /// lane j &amp; 3 of record j &gt;&gt; 2. <c>a</c> holds the joints 0 and 1 of the record as (linear, angular, linear, angular), <c>b</c> the joints 2 and 3.
-    /// Written once, at creation. Mirror of FractureRecord in AvbdConstraintRecords.hlsl.
-    /// </summary>
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct FractureRecord
-    {
-        public float4 a;
-        public float4 b;
-    }
-
-    /// <summary>Converts a constraint record between the CPU form (<see cref="ConstraintRecord"/>) and the GPU form (<see cref="GpuConstraintRecord"/> and the <see cref="FractureRecord"/> of its joint).</summary>
+    /// <summary>Converts a constraint record between the CPU form (<see cref="ConstraintRecord"/>) and the GPU form (<see cref="GpuConstraintRecord"/>).</summary>
     internal static class ConstraintRecordCodec
     {
-        /// <summary>Records of the fracture array that hold <paramref name="records"/> joints.</summary>
-        public static int FractureRecordCount(int records) => (records + 3) / 4;
-
-        /// <summary>The GPU form of a record. The fracture thresholds (c0Ang.w and reserved.x of the CPU form) are not in it: see <see cref="SetFracture"/>.</summary>
+        /// <summary>
+        /// The GPU form of a record. The fracture thresholds travel in the words that a hard row does not use (it ignores its stored stiffness): the linear one
+        /// (reserved.x) in the w of anchorA, with <see cref="ConstraintFlags.FracturableLinear"/>, and the angular one (c0Ang.w) in the w of anchorB, with
+        /// <see cref="ConstraintFlags.Fracturable"/> and <see cref="ConstraintFlags.HardAngular"/>. The dual update then finds them in the record it has read anyway,
+        /// and not in a read of an array of their own.
+        /// </summary>
         public static GpuConstraintRecord Pack(in ConstraintRecord r)
         {
+            ConstraintFlags flags = ConstraintFlagLayout.FlagsOf(r.ident.z);
+            float4 anchorA = r.anchorA;
+            float4 anchorB = r.anchorB;
+            if ((flags & ConstraintFlags.FracturableLinear) != 0)
+            {
+                if ((flags & ConstraintFlags.HardLinear) == 0)
+                    throw new InvalidOperationException("A joint with a linear fracture value needs a hard linear row: its threshold is stored where the stiffness of a soft row would be.");
+                anchorA.w = r.reserved.x;
+            }
+            if ((flags & ConstraintFlags.Fracturable) != 0 && (flags & ConstraintFlags.HardAngular) != 0)
+                anchorB.w = r.c0Ang.w;
+
             return new GpuConstraintRecord
             {
                 ident = r.ident,
-                anchorA = r.anchorA,
-                anchorB = r.anchorB,
+                anchorA = anchorA,
+                anchorB = anchorB,
                 c0Lin = r.c0Lin,
                 c0Ang = new float4(r.c0Ang.x, r.c0Ang.y, r.c0Ang.z, r.reserved.w),
                 state0 = new float4(r.penaltyLin.x, r.penaltyLin.y, r.penaltyLin.z, r.penaltyAng.x),
@@ -175,14 +174,34 @@ namespace McKrill.Avbd
             };
         }
 
-        /// <summary>The CPU form of a GPU record, with the fracture thresholds of its joint (<see cref="GetFracture"/>). The unused words are zero.</summary>
-        public static ConstraintRecord Unpack(in GpuConstraintRecord g, float fractureLinear, float fractureAngular)
+        /// <summary>
+        /// The CPU form of a GPU record, with the fracture thresholds back in c0Ang.w and reserved.x and the stiffness words of hard rows zero (see <see cref="Pack"/>).
+        /// The unused words are zero. A joint with <see cref="ConstraintFlags.Fracturable"/> and a soft angular row has no angular threshold in the GPU form (it cannot
+        /// break): c0Ang.w is zero here, and the caller that has the CPU copy puts the value back.
+        /// </summary>
+        public static ConstraintRecord Unpack(in GpuConstraintRecord g)
         {
+            ConstraintFlags flags = ConstraintFlagLayout.FlagsOf(g.ident.z);
+            float4 anchorA = g.anchorA;
+            float4 anchorB = g.anchorB;
+            float fractureLinear = 0f;
+            float fractureAngular = 0f;
+            if ((flags & ConstraintFlags.FracturableLinear) != 0)
+            {
+                fractureLinear = anchorA.w;
+                anchorA.w = 0f;
+            }
+            if ((flags & ConstraintFlags.Fracturable) != 0 && (flags & ConstraintFlags.HardAngular) != 0)
+            {
+                fractureAngular = anchorB.w;
+                anchorB.w = 0f;
+            }
+
             return new ConstraintRecord
             {
                 ident = g.ident,
-                anchorA = g.anchorA,
-                anchorB = g.anchorB,
+                anchorA = anchorA,
+                anchorB = anchorB,
                 c0Lin = g.c0Lin,
                 c0Ang = new float4(g.c0Ang.x, g.c0Ang.y, g.c0Ang.z, fractureAngular),
                 penaltyLin = new float4(g.state0.x, g.state0.y, g.state0.z, 0f),
@@ -191,36 +210,6 @@ namespace McKrill.Avbd
                 lambdaAng = new float4(g.state2.y, g.state2.z, g.state2.w, 0f),
                 reserved = new float4(fractureLinear, 0f, 0f, g.c0Ang.w),
             };
-        }
-
-        /// <summary>Stores the thresholds of joint <paramref name="index"/>.</summary>
-        public static void SetFracture(FractureRecord[] records, int index, float linear, float angular)
-        {
-            ref FractureRecord r = ref records[index >> 2];
-            float4 pair = (index & 2) == 0 ? r.a : r.b;
-            if ((index & 1) == 0)
-            {
-                pair.x = linear;
-                pair.y = angular;
-            }
-            else
-            {
-                pair.z = linear;
-                pair.w = angular;
-            }
-            if ((index & 2) == 0)
-                r.a = pair;
-            else
-                r.b = pair;
-        }
-
-        /// <summary>The thresholds of joint <paramref name="index"/>.</summary>
-        public static void GetFracture(FractureRecord[] records, int index, out float linear, out float angular)
-        {
-            FractureRecord r = records[index >> 2];
-            float4 pair = (index & 2) == 0 ? r.a : r.b;
-            linear = (index & 1) == 0 ? pair.x : pair.z;
-            angular = (index & 1) == 0 ? pair.y : pair.w;
         }
     }
 
@@ -242,7 +231,7 @@ namespace McKrill.Avbd
         /// <summary>xyz = linear constraint value at the start of the step (C0). w = torque arm (joint).</summary>
         public float4 c0Lin;
 
-        /// <summary>xyz = angular constraint value at the start of the step. w = angular fracture threshold (joint): in the <see cref="FractureRecord"/> on the GPU.</summary>
+        /// <summary>xyz = angular constraint value at the start of the step. w = angular fracture threshold (joint): in the w of anchorB on the GPU (hard angular row only, see <see cref="ConstraintRecordCodec.Pack"/>).</summary>
         public float4 c0Ang;
 
         /// <summary>Per-axis penalty of the linear rows. w unused.</summary>
@@ -257,7 +246,7 @@ namespace McKrill.Avbd
         /// <summary>Multiplier of the angular rows. w unused.</summary>
         public float4 lambdaAng;
 
-        /// <summary>x = linear fracture threshold of a joint (norm of the linear multiplier; read only with <see cref="ConstraintFlags.FracturableLinear"/>), else zero: in the <see cref="FractureRecord"/> on the GPU. yz zero. w = the mark of the fused dual update (GPU only; 0 on the CPU): in c0Ang.w on the GPU.</summary>
+        /// <summary>x = linear fracture threshold of a joint (norm of the linear multiplier; read only with <see cref="ConstraintFlags.FracturableLinear"/>), else zero: in the w of anchorA on the GPU. yz zero. w = the mark of the fused dual update (GPU only; 0 on the CPU): in c0Ang.w on the GPU.</summary>
         public float4 reserved;
     }
 }
