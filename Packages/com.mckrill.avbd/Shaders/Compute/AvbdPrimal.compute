@@ -1,4 +1,4 @@
-// Stage V: primal update. 2, 4 or 8 threads (AvbdPrimalLanes of the size of the color) cooperate on one body: each assembles the 6x6 system of its share of the constraints in
+// Stage V: primal update. 2 to 32 threads (AvbdPrimalLanes of the longest constraint list in the color) cooperate on one body: each assembles the 6x6 system of its share of the constraints in
 // the body's list (lane 0 also adds the inertia term), the shares are added up (with wave shuffles where the device has waves of 32 or 64 lanes, else in
 // groupshared memory), and lane 0 solves the sum with an LDL^T
 // factorization and applies the Newton step (Eqs. 4-6). A body with many constraints (a contact-heavy body has dozens of entries) is then
@@ -32,8 +32,9 @@
 #pragma multi_compile _ UNITY_DEVICE_SUPPORTS_WAVE_32 UNITY_DEVICE_SUPPORTS_WAVE_64
 
 #if defined(UNITY_DEVICE_SUPPORTS_WAVE_32) || defined(UNITY_DEVICE_SUPPORTS_WAVE_64)
-// The shuffles of the sum pair the lane l of a body with lane l ^ k (k < lanes), which is a lane of the same body when the lanes of a body are
-// aligned in the wave: lanes (2, 4 or 8) a power of two that divides the wave size (32 or 64), and thread t of the group on lane t % wave size.
+// The shuffles of the sum pair the lane l of a body with lane l ^ k (k < lanes), and the gather reads the lanes of the body's own block, which are lanes of the same
+// body when the lanes of a body are aligned in the wave: lanes (2 to 32, AvbdPrimalLanes) a power of two that divides the wave size (32 or 64), and thread t of the group
+// on lane t % wave size.
 #define AVBD_PRIMAL_WAVE_REDUCE 1
 #endif
 
@@ -78,7 +79,7 @@ StructuredBuffer<uint2>                _ColorRange;     // parallel to _ColorBod
 StructuredBuffer<uint>                 _ColorWork;      // stage C's work buffer: the size and the start of every color
 RWStructuredBuffer<uint>               _Status;         // x = number of failed solves
 
-uint _Color; // the graph color this dispatch solves. The dispatch is indirect: its size comes from the arguments ColorPlan wrote
+uint _Color; // the graph color this dispatch solves. The dispatch is indirect: its size comes from the arguments ColorArgs wrote
 uint _DualSweep; // AVBD_FUSED_DUAL: the id of this sweep (above 0) if it runs the dual update of the sweep before, 0 if it does not
 
 #if defined(AVBD_FUSED_DUAL)
@@ -440,7 +441,7 @@ void StampManifold(uint manifold, ContactPairRecord pair, uint slot, float3 self
 #define AVBD_TERM_RHS   21u
 
 // The lanes of a body add their partial systems in two steps, so shared memory only has to hold half of them: the upper half of the lanes (lane >= H, with
-// H = lanes / 2, lanes being 2, 4 or 8 by the size of the color) writes its terms, the lower half adds them to its own, and then the lower half writes the result and every sum over its H lanes is
+// H = lanes / 2, lanes being 2 to 32 by the longest list of the color) writes its terms, the lower half adds them to its own, and then the lower half writes the result and every sum over its H lanes is
 // formed by one thread. A slot holds the terms of one lane of the lower half: slot b * H + l is lane l of body b of the group, and the terms of a slot are
 // term-major, term t of slot s at t * AVBD_PRIMAL_SLOTS + s, so the neighboring threads of a warp write neighboring words. A group of AVBD_GROUP_SIZE / lanes
 // bodies has (AVBD_GROUP_SIZE / lanes) * (lanes / 2) = AVBD_GROUP_SIZE / 2 slots whatever the number of lanes.
@@ -506,7 +507,7 @@ uint SolveTerm(uint i, uint j)
 }
 
 #if defined(AVBD_PRIMAL_WAVE_REDUCE)
-// Element (i, j) of the matrix and element i of the right-hand side, in the 27 summed terms that every lane of a body holds after the butterfly (see the kernel).
+// Element (i, j) of the matrix and element i of the right-hand side, in the 27 summed terms that every lane of a body holds after the reduce-scatter and the gather (WaveReduceTerms).
 // The indices are compile-time constants once the loops are unrolled, so t[] stays in registers.
 #define AVBD_REG_A(i, j) t[SolveTerm(i, j)]
 #define AVBD_REG_Y(i)    t[AVBD_TERM_RHS + (i)]
@@ -673,6 +674,69 @@ bool SolveLdlt6(uint body)
 }
 #endif
 
+#if defined(AVBD_PRIMAL_WAVE_REDUCE)
+// Adds up the partial systems of the lanes of a body inside the wave with a reduce-scatter and one gather, so that every lane ends with the whole sum.
+// The 27 terms are padded with zeros to 32 values. Each lane keeps half of its remaining values at every step and sends the other half to its partner:
+// step 1 pairs lane l with lane l ^ (lanes / 2) (16 values), step 2 with l ^ (lanes / 4) (8 values), then 4, 2 and 1 values, one step per power of two below the number of lanes (log2(lanes)
+// steps, so a body of 2 lanes does only the first one). The lane with the bit set keeps the upper half of the values and sends the lower half, the other lane the reverse, so after the
+// last step lane l of the body owns the 32 / lanes consecutive sums l * (32 / lanes) ...: 2 sums, 2l and 2l + 1, with 16 lanes. A step costs one shuffle per value that is sent, 16 + 8 + 4 + 2 (+ 1) =
+// 30 (31 with 32 lanes), where the butterfly it replaces costs 27 per step: 27 * log2(lanes). The gather then reads every term from its owner, one shuffle each (27).
+// The summation tree is fixed, so the sum does not depend on timing; it is not the butterfly's order of additions, so the last bits differ from it (the reference adds in yet
+// another order, and the tests compare with it to rounding). The two lanes of a pair add the same two numbers (addition commutes), and every lane reads the sums from their owners, so
+// the lanes of a body hold the same sums bit for bit. `lanes` is uniform, so the branches below are, and every thread of the wave reaches every shuffle (a lane that has no entry adds zeros).
+#define AVBD_SCATTER_STEP(N, S) \
+    if ((lanes >> ((S) + 1u)) != 0u) \
+    { \
+        uint partnerOffset = lanes >> ((S) + 1u); \
+        bool upper = (laneInWave & partnerOffset) != 0u; \
+        [unroll] \
+        for (uint i = 0; i < (N); i++) \
+        { \
+            float keep = upper ? v[(N) + i] : v[i]; \
+            float send = upper ? v[i] : v[(N) + i]; \
+            v[i] = keep + WaveReadLaneAt(send, laneInWave ^ partnerOffset); \
+        } \
+    }
+
+// Term t is owned by lane t >> OWNED_SHIFT of the body, in its value t & (2^OWNED_SHIFT - 1): 32 >> log2(lanes) = 2^OWNED_SHIFT values each.
+#define AVBD_GATHER(OWNED_SHIFT) \
+    { \
+        [unroll] \
+        for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++) \
+            terms[t] = WaveReadLaneAt(v[t & ((1u << (OWNED_SHIFT)) - 1u)], firstLane + (t >> (OWNED_SHIFT))); \
+    }
+
+void WaveReduceTerms(inout float terms[AVBD_PRIMAL_TERMS], uint lanes, uint laneShift, uint laneInWave)
+{
+    float v[32];
+    [unroll]
+    for (uint k = 0; k < AVBD_PRIMAL_TERMS; k++)
+        v[k] = terms[k];
+    [unroll]
+    for (uint z = AVBD_PRIMAL_TERMS; z < 32; z++)
+        v[z] = 0.0;
+
+    AVBD_SCATTER_STEP(16, 0u)
+    AVBD_SCATTER_STEP(8, 1u)
+    AVBD_SCATTER_STEP(4, 2u)
+    AVBD_SCATTER_STEP(2, 3u)
+    AVBD_SCATTER_STEP(1, 4u)
+
+    uint firstLane = laneInWave & ~(lanes - 1u); // the body's first lane in the wave
+    uint ownedShift = 5u - laneShift;            // 2^ownedShift values per lane: 4 for 2 lanes, ..., 0 for 32 lanes
+    if (ownedShift == 1u)
+        AVBD_GATHER(1u)
+    else if (ownedShift == 0u)
+        AVBD_GATHER(0u)
+    else if (ownedShift == 2u)
+        AVBD_GATHER(2u)
+    else if (ownedShift == 3u)
+        AVBD_GATHER(3u)
+    else
+        AVBD_GATHER(4u)
+}
+#endif
+
 // `lanes` threads solve one body (the same for every body of a color, so it is uniform in a dispatch). Lane l stamps the entries l, l + lanes, ... of
 // the body's list into its own partial system; the partial systems are added up (in the wave, or in groupshared memory), and the sum is solved (by every lane in registers
 // with the wave reduction, by lane 0 in groupshared memory without it) and lane 0 writes
@@ -684,12 +748,12 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     // groups (see AvbdColoringParams.hlsl). Every thread reaches the barriers below, so nothing returns early.
     uint item = id.y * (AVBD_COLOR_ROW_GROUPS * AVBD_GROUP_SIZE) + id.x;
     uint bodies = _ColorWork[AVBD_COLOR_COUNTS_OFFSET + _Color];
-    uint lanes = AvbdPrimalLanes(bodies); // the number ColorPlan sized this dispatch with: 2, 4 or 8
+    uint lanes = AvbdPrimalLanes(_ColorWork[AVBD_COLOR_LISTMAX_OFFSET + _Color]); // the number ColorArgs sized this dispatch with: 2 to 32, from the longest list of the color
     uint laneShift = firstbitlow(lanes);
     uint index = item >> laneShift;
     uint lane = item & (lanes - 1u);
     uint body = tid >> laneShift; // the body's number in the group
-    uint halfLanes = lanes >> 1u; // H: the lanes of the lower half (1, 2 or 4)
+    uint halfLanes = lanes >> 1u; // H: the lanes of the lower half (1 to 16)
 
     bool active = index < bodies;
     uint slot = 0u;
@@ -849,21 +913,12 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     }
 
 #if defined(AVBD_PRIMAL_WAVE_REDUCE)
-    // Add up the partial systems of the body's lanes inside the wave: one butterfly step per power of two below the number of lanes, in which lane l adds the terms of lane l ^ H, then l ^ H/2, down to l ^ 1
-    // (H = lanes / 2, so l ^ 4, l ^ 2, l ^ 1 for 8 lanes), so that every lane of the body ends with the whole sum. The two lanes of a pair hold the same two numbers and addition commutes, so the
-    // lanes of a body hold the same sum bit for bit, and the order of the additions is fixed (it does not depend on timing). No barrier and no groupshared
-    // terms: the lanes are in one wave, which runs them in lockstep, and every thread reaches the shuffles (nothing returns before them). A lane of a body that
-    // has no entry adds zeros. Every lane then solves the sums it holds, in registers (see below), so there is no barrier after that either.
+    // Add up the partial systems of the body's lanes inside the wave: a reduce-scatter and one gather (WaveReduceTerms), after which every lane of the body holds the whole sum.
+    // No barrier and no groupshared terms: the lanes are in one wave, which runs them in lockstep, and every thread reaches the shuffles (nothing returns before them). Every lane then
+    // solves the sums it holds, in registers (see below), so there is no barrier after that either.
     float terms[AVBD_PRIMAL_TERMS];
     PackSystem(sys, terms);
-
-    uint laneInWave = WaveGetLaneIndex();
-    for (uint offset = halfLanes; offset > 0u; offset >>= 1u) // a runtime bound: 2, 4 or 8 lanes
-    {
-        [unroll]
-        for (uint t = 0; t < AVBD_PRIMAL_TERMS; t++)
-            terms[t] += WaveReadLaneAt(terms[t], laneInWave ^ offset);
-    }
+    WaveReduceTerms(terms, lanes, laneShift, WaveGetLaneIndex());
 
     if (!active)
         return;
@@ -903,7 +958,7 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         for (uint t = lane; t < AVBD_PRIMAL_TERMS; t += lanes)
         {
             float sum = 0.0;
-            for (uint l = 0; l < halfLanes; l++) // a runtime bound (1, 2 or 4)
+            for (uint l = 0; l < halfLanes; l++) // a runtime bound (1 to 16)
                 sum += gsTerms[t * AVBD_PRIMAL_SLOTS + firstSlot + l];
             gsSums[t * AVBD_PRIMAL_BODIES + body] = sum;
         }

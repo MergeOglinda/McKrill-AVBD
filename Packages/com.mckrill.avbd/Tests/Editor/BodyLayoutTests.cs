@@ -608,24 +608,26 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)AvbdGraphColoring.ColorCountWord, d["AVBD_COLOR_COUNT_WORD"]);
             Assert.AreEqual((uint)AvbdGraphColoring.CursorsOffset, d["AVBD_COLOR_CURSORS_OFFSET"]);
             Assert.AreEqual((uint)AvbdGraphColoring.StartsOffset, d["AVBD_COLOR_STARTS_OFFSET"]);
+            Assert.AreEqual((uint)AvbdGraphColoring.ListMaxOffset, d["AVBD_COLOR_LISTMAX_OFFSET"]);
             Assert.AreEqual((uint)AvbdGraphColoring.WorkWords, d["AVBD_COLOR_WORK_WORDS"]);
             Assert.AreEqual((uint)AvbdGraphColoring.StatReleased, d["AVBD_COLOR_STAT_RELEASED"]);
             Assert.AreEqual((uint)AvbdGraphColoring.StatLastRound, d["AVBD_COLOR_STAT_LAST_ROUND"]);
             Assert.AreEqual((uint)AvbdGraphColoring.StatFinished, d["AVBD_COLOR_STAT_FINISHED"]);
             Assert.AreEqual((uint)AvbdGraphColoring.ArgsStride, d["AVBD_COLOR_ARGS_STRIDE"]);
             Assert.AreEqual((uint)AvbdGraphColoring.RowGroups, d["AVBD_COLOR_ROW_GROUPS"]);
+            Assert.AreEqual((uint)AvbdGraphColoring.MinPrimalLanes, d["AVBD_PRIMAL_LANES_MIN"]);
             Assert.AreEqual((uint)AvbdGraphColoring.MaxPrimalLanes, d["AVBD_PRIMAL_LANES_MAX"]);
-            Assert.AreEqual((uint)AvbdGraphColoring.PrimalLanesFrom4, d["AVBD_PRIMAL_LANES_FROM_4"]);
-            Assert.AreEqual((uint)AvbdGraphColoring.PrimalLanesFrom2, d["AVBD_PRIMAL_LANES_FROM_2"]);
             Assert.AreEqual((uint)AvbdGraphColoring.RoundLanes, d["AVBD_COLOR_LANES"]);
             Assert.AreEqual((uint)AvbdGraphColoring.BucketSpan, d["AVBD_BUCKET_SPAN"]);
             Assert.AreEqual(0, AvbdConst.GroupSize % AvbdGraphColoring.RoundLanes, "the lanes of a body are in one thread group");
-            foreach (int lanes in new[] { 2, 4, AvbdGraphColoring.MaxPrimalLanes })
+            Assert.AreEqual(2, AvbdGraphColoring.MinPrimalLanes, "never one lane");
+            Assert.LessOrEqual(AvbdGraphColoring.MaxPrimalLanes, 32, "the lanes of a body are in one wave, and a wave has at least 32 lanes");
+            for (int lanes = AvbdGraphColoring.MinPrimalLanes; lanes <= AvbdGraphColoring.MaxPrimalLanes; lanes *= 2)
             {
                 Assert.AreEqual(0, AvbdConst.GroupSize % lanes, lanes + " lanes of a body are in one thread group");
-                Assert.AreEqual(0, lanes & (lanes - 1), lanes + " is a power of two");
+                Assert.AreEqual(0, 32 % lanes, lanes + " lanes of a body are in one wave of 32 (and of 64)");
             }
-            Assert.Less(AvbdGraphColoring.PrimalLanesFrom4, AvbdGraphColoring.PrimalLanesFrom2, "the thresholds go up as the lanes go down");
+            Assert.AreEqual(0, AvbdGraphColoring.MaxPrimalLanes & (AvbdGraphColoring.MaxPrimalLanes - 1), "a power of two");
             Assert.AreEqual((uint)GraphColoringOrder.SlotOrder, d["AVBD_COLOR_ORDER_SLOT"]);
             Assert.AreEqual((uint)GraphColoringOrder.Hashed, d["AVBD_COLOR_ORDER_HASHED"]);
 
@@ -636,7 +638,8 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(AvbdGraphColoring.StartsOffset + AvbdGraphColoring.MaxColors, AvbdGraphColoring.StatReleased);
             Assert.AreEqual(AvbdGraphColoring.StatReleased + 1, AvbdGraphColoring.StatLastRound);
             Assert.AreEqual(AvbdGraphColoring.StatLastRound + 1, AvbdGraphColoring.StatFinished);
-            Assert.LessOrEqual(AvbdGraphColoring.StatFinished + 1, AvbdGraphColoring.WorkWords);
+            Assert.LessOrEqual(AvbdGraphColoring.StatFinished + 1, AvbdGraphColoring.ListMaxOffset);
+            Assert.AreEqual(AvbdGraphColoring.ListMaxOffset + AvbdGraphColoring.MaxColors, AvbdGraphColoring.WorkWords, "the longest list of every color ends the buffer");
             Assert.Less(AvbdGraphColoring.ColorCountWord, AvbdGraphColoring.ControlWords);
             Assert.AreEqual(3 * sizeof(uint), AvbdGraphColoring.ArgsStride, "groups x, y and z");
             Assert.AreEqual(65535, AvbdGraphColoring.RowGroups, "the limit of one dimension of a dispatch");

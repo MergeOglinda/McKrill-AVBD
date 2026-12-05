@@ -44,6 +44,8 @@ Both designs use several threads per body, each stamping a share of the body's c
 
 **Status: implemented on branch `per-color-primal-lanes`** (8 lanes below 4096 bodies in a color, 4 from 4096, 2 from 32768, never 1; `AvbdPrimalLanes` in `AvbdColoringParams.hlsl`, mirrored by `AvbdGraphColoring.PrimalLanesFor`; both `ColorPlan` and `Primal` compute it from the size of the color, so the lane count is not stored anywhere). Not compiled, not run, not measured. The text below describes the situation before that change.
 
+**Update (branch `primal-solve-regs`).** The rule is now by the longest list of the color, not by its body count: the smallest power of two that covers the longest list, from 2 to 32 lanes (`ColorBucket` records the longest list per color with an atomic max, `ColorArgs` sizes the dispatch from it, and `Primal` reads the same word; see `gpu-data-layout.md`). Not compiled, not run, not measured.
+
 The difference: ours was `AvbdGraphColoring.PrimalLanes = 8`, a compile-time constant for every color. Theirs picks 1/2/4/8 per color **on the GPU** from the color's size (`primalLanes` rule: never 1, 2 lanes from 32k bodies, 4 from 4k, else 8), and the args kernel sizes each color's dispatch the same way.
 
 Their sweep (against one lane): wall smash −53%, chain mail −15%, jointed drop 34k −35%, settled pile 32k −19%, ring 110k −14%, gables 506k −15%, but box columns 100k +4%. Against the previous commit on AC: ring −12.7%, jointed drop −16.5%, gables −5.2%, columns +8.2%.
