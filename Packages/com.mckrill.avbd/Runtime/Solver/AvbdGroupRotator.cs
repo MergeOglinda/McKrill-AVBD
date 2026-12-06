@@ -13,6 +13,9 @@ namespace McKrill.Avbd
 
         /// <summary>Rotate the linear velocity, the previous linear velocity and the angular velocity of each body by the rotation too, so that a group that moves keeps moving the way it moved, relative to itself.</summary>
         RotateVelocities = 1u << 0,
+
+        /// <summary>Set by <see cref="AvbdGroupRotator.RotateAboutLocalAxis"/>, not to be passed by callers: the rotation is an axis in the frame of the pivot body and an angle. Mirrors AVBD_ROTATE_AXIS_LOCAL.</summary>
+        AxisInPivotFrame = 1u << 1,
     }
 
     /// <summary>One rotation of a group, for <see cref="AvbdGroupRotator.RotateAll"/>. See <see cref="AvbdGroupRotator.Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/> for the fields.</summary>
@@ -74,7 +77,7 @@ namespace McKrill.Avbd
         readonly int clearKernel;
         readonly HashSet<int> listed = new HashSet<int>();
         GraphicsBuffer bitmap;     // the selection, one bit per body slot
-        GraphicsBuffer pivot;      // one float4: the center of rotation in world space, w = 1 if it was found
+        GraphicsBuffer pivot;      // two float4: the center of rotation in world space (w = 1 if it was found), then the rotation in world space
         GraphicsBuffer jointList;  // the joints to patch, grown when a call needs more
         GraphicsBuffer noHot;      // placeholders for the plastic arrays of buffers made without a plastic capacity
         GraphicsBuffer noCold;
@@ -132,11 +135,38 @@ namespace McKrill.Avbd
                 throw new ArgumentNullException(nameof(group));
             if (group.Capacity != bodies.Capacity)
                 throw new ArgumentException("The selection is for " + group.Capacity + " slots, the body buffers have " + bodies.Capacity + ".", nameof(group));
-            if (!math.all(math.isfinite(pivotLocal)))
-                throw new ArgumentException("The pivot point must be finite.", nameof(pivotLocal));
             float4 q = rotation.value;
             if (!math.all(math.isfinite(q)) || !(math.lengthsq(q) > 0f))
                 throw new ArgumentException("The rotation must be finite and not zero.", nameof(rotation));
+            RotateCore(group, pivotBody, pivotLocal, math.normalize(q), joints, options & ~GroupRotateOptions.AxisInPivotFrame);
+        }
+
+        /// <summary>
+        /// Like <see cref="Rotate(BodySelection, BodyHandle, float3, float3, float, IReadOnlyList{int}, GroupRotateOptions)"/>, but the axis is given in the frame of the pivot body: the GPU turns it into
+        /// a world axis with the pose that body has when the call runs, so the axis stays fixed to the pivot body (the hinge of a plate that is attached to a body that has turned or tilted).
+        /// </summary>
+        public void RotateAboutLocalAxis(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float angle, IReadOnlyList<int> joints = null,
+            GroupRotateOptions options = GroupRotateOptions.RotateVelocities)
+        {
+            if (!math.all(math.isfinite(axisLocal)) || !(math.lengthsq(axisLocal) > 0f))
+                throw new ArgumentException("The axis must be finite and not zero.", nameof(axisLocal));
+            if (!math.isfinite(angle))
+                throw new ArgumentException("The angle must be finite.", nameof(angle));
+            float3 axis = math.normalize(axisLocal);
+            RotateCore(group, pivotBody, pivotLocal, new float4(axis, angle), joints, options | GroupRotateOptions.AxisInPivotFrame);
+        }
+
+        // quatOrAxisAngle: a unit quaternion in world space, or with AxisInPivotFrame the unit axis in the pivot body's frame (xyz) and the angle (w).
+        void RotateCore(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float4 quatOrAxisAngle, IReadOnlyList<int> joints, GroupRotateOptions options)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            if (group == null)
+                throw new ArgumentNullException(nameof(group));
+            if (group.Capacity != bodies.Capacity)
+                throw new ArgumentException("The selection is for " + group.Capacity + " slots, the body buffers have " + bodies.Capacity + ".", nameof(group));
+            if (!math.all(math.isfinite(pivotLocal)))
+                throw new ArgumentException("The pivot point must be finite.", nameof(pivotLocal));
             if (!pivotBody.IsValid || !bodies.IsAlive(pivotBody))
                 throw new ArgumentException("The pivot body is invalid or stale.", nameof(pivotBody));
             int jointCount = joints != null ? joints.Count : 0;
@@ -151,7 +181,7 @@ namespace McKrill.Avbd
             if (count <= 0)
                 return;
 
-            q = math.normalize(q);
+            float4 q = quatOrAxisAngle;
             uint bit = bits.Acquire();
             try
             {
@@ -278,7 +308,7 @@ namespace McKrill.Avbd
                 bitmap = new GraphicsBuffer(GraphicsBuffer.Target.Structured, words, sizeof(uint));
             }
             if (pivot == null)
-                pivot = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4 * sizeof(float));
+                pivot = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2, 4 * sizeof(float)); // [0] the center, [1] the rotation
             if (noHot == null)
             {
                 noHot = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 2 * 4 * sizeof(float));

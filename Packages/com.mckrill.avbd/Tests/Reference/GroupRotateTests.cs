@@ -267,6 +267,37 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
+        public void RotateAboutLocalAxis_UsesTheAxisOfThePivotBodyAsItIsNow_LikeTheOracle()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var rotator = new AvbdGroupRotator(buffers))
+            {
+                // The pivot body is turned a quarter about y: its local z axis is the world x axis.
+                BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, float3.zero);
+                d.rotation = quaternion.RotateY(math.PI * 0.5f);
+                BodyHandle pivot = buffers.Spawn(d);
+                BodyHandle a = Spawn(buffers, new float3(0f, 1f, 0f), 1f, 1u, float3.zero);
+                var applied = new List<EditCommand>();
+                buffers.ApplyEdits(applied);
+                var oracle = new CpuBodyArrays(16);
+                oracle.Apply(applied);
+
+                var group = new BodySelection(buffers.Capacity);
+                group.Set(a);
+                rotator.RotateAboutLocalAxis(group, pivot, float3.zero, new float3(0f, 0f, 2f), math.PI * 0.5f);
+                CpuGroupRotate.RunAboutLocalAxis(oracle, buffers.HighWaterMark, group, pivot.Slot, float3.zero, new float3(0f, 0f, 2f), math.PI * 0.5f, GroupRotateOptions.RotateVelocities, null, null, null);
+
+                // A quarter about the world x axis takes (0, 1, 0) to (0, 0, 1).
+                Snapshot after = Read(buffers);
+                AssertNear(new float3(0f, 0f, 1f), after.State[a.Slot].position.xyz, "about the axis of the pivot body", 1e-5f);
+                Assert.Less(MaxDiff(oracle.State[a.Slot], after.State[a.Slot]), 5e-4f, "like the oracle");
+                Assert.AreEqual(0u, after.Meta[a.Slot].ident.y & ScratchBit);
+                Assert.Throws<ArgumentException>(() => rotator.RotateAboutLocalAxis(group, pivot, float3.zero, float3.zero, 1f), "no axis");
+            }
+        }
+
+        [Test]
         public void Rotate_PivotVoxelInsideTheGroup_IsFoundBeforeAnyBodyMoves()
         {
             RequireCompute();

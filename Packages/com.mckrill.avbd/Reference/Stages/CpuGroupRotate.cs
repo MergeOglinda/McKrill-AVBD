@@ -41,7 +41,23 @@ namespace McKrill.Avbd.Reference
         {
             if (!ResolvePivot(bodies, pivotSlot, pivotLocal, out float3 pivot))
                 return;
-            quaternion r = new quaternion(math.normalize(rotation.value));
+            Apply(bodies, count, group, pivot, new quaternion(math.normalize(rotation.value)), options, records, plastic, joints);
+        }
+
+        /// <summary>The call with the axis fixed to the pivot body (<c>AVBD_ROTATE_AXIS_LOCAL</c>): the world axis is the local one turned by the pose the pivot body has before the move.</summary>
+        public static void RunAboutLocalAxis(CpuBodyArrays bodies, int count, BodySelection group, int pivotSlot, float3 pivotLocal, float3 axisLocal, float angle, GroupRotateOptions options,
+            ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> joints)
+        {
+            if (!ResolvePivot(bodies, pivotSlot, pivotLocal, out float3 pivot))
+                return;
+            float3 axis = AvbdQuat.Rotate(new quaternion(bodies.State[pivotSlot].rotation), math.normalize(axisLocal));
+            float half = 0.5f * angle;
+            Apply(bodies, count, group, pivot, new quaternion(math.normalize(new float4(axis * math.sin(half), math.cos(half)))), options, records, plastic, joints);
+        }
+
+        static void Apply(CpuBodyArrays bodies, int count, BodySelection group, float3 pivot, quaternion r, GroupRotateOptions options,
+            ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> joints)
+        {
             if (joints != null && records != null)
                 PatchJoints(bodies, group, pivot, r, records, plastic, joints);
             RotateBodies(bodies, count, group, pivot, r, options);
