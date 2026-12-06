@@ -447,6 +447,18 @@ namespace McKrill.Avbd
             }
         }
 
+        /// <summary>
+        /// The CPU copy of the record at <paramref name="index"/>, as it was when the joint was built: no readback. Only what the GPU never changes can be trusted in it: the bodies, the
+        /// kind, the creation flags (not <see cref="ConstraintFlags.Broken"/>), the stiffness words. The anchors, the plastic state and the solver state are the GPU's.
+        /// </summary>
+        internal ConstraintRecord CpuRecord(int index)
+        {
+            ThrowIfDisposed();
+            if ((uint)index >= (uint)recordCount)
+                throw new ArgumentOutOfRangeException(nameof(index));
+            return records[index];
+        }
+
         /// <summary>Reads the first <paramref name="destination"/>.Length records back in the CPU form (<see cref="ReadRecords(ConstraintRecord[], int, int)"/>).</summary>
         internal void ReadRecords(ConstraintRecord[] destination) => ReadRecords(destination, 0, destination.Length);
 
