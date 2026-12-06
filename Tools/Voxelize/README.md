@@ -28,6 +28,7 @@ python3 Tools/Voxelize/voxelize_stl.py model.stl -o model.voxels.json --voxel-si
 | `--zup-to-yup` | Rotates the mesh from a z-up frame (most CAD tools) to Unity's y-up frame: `(x, y, z) -> (x, z, -y)`. |
 | `--smooth` | Also bake the smooth surface of the mesh into the voxels on the surface (see *Smooth surface* below). Larger files. |
 | `--crease D` | With `--smooth`: the angle in degrees up to which the normals of neighboring triangles are smoothed (default 50); a sharper edge keeps its crease. |
+| `--remove-box X0,Y0,Z0,X1,Y1,Z1` | Cuts a box out of the mesh before anything else, and can be given more than once (see *Removing a part of the model*). The numbers are in the frame and units of the mesh file, before `--scale` and `--zup-to-yup`. A box with a negative first number needs the form `--remove-box=-1,2,3,4,5,6`. |
 | `--max-cells N` | Refuses a grid with more cells than this (default 200 million) instead of running out of memory. |
 
 The grid starts at the minimum corner of the (scaled, rotated) mesh. The script prints the voxel count, the joint count
@@ -128,6 +129,20 @@ for (int m = 0; m < data.jointCount; m++)
 
 The package's *JSON Mesh Import Demo* sample does this: it reads a list of voxel files, spawns the boxes and joints on the GPU solver and lets you shoot or blow them up (`Packages/com.mckrill.avbd/Samples~/JsonMeshImportDemo`, which also has a ready-made `VoxelMeshData` class that reads and checks the file).
 
+## Removing a part of the model (`--remove-box`)
+
+A model that was welded together from parts has no seam where a part meets the rest: the parts share vertices, so the part is not a shell of its own that could be left out. `--remove-box` subtracts a box from the solid instead (`mesh_edit.py`). The mesh outside the box stays; the cut is **closed**, so the result is still a watertight surface and the fill does not leak into the inside through the place where the part was.
+
+```
+python3 Tools/Voxelize/voxelize_stl.py AS7-Ar.stl -o Atlas.json --scale 0.2 --zup-to-yup --resolution 62 --surface touch --connectivity 18 --smooth \
+        --remove-box 51.34,40.0,33.6,54.48,46.2,38.70
+```
+
+- The box is axis-aligned and in the **frame and units of the mesh file**, before `--scale` and `--zup-to-yup` (z is up in this file). Open the mesh in a viewer that shows coordinates, or find the extent of the part with a few lines of numpy, and give a box that is a hair larger than the part on the sides where it is in the air, and ends at the surface it grows out of on the side where it is attached.
+- The cut is made in **one shell**: the one that has the most triangles reaching into the box. A different shell that happens to touch the box (the sleeve beside a pod, say) is a separate part and is not touched. If the part is a shell of its own and lies wholly inside the box, it just goes away.
+- Every face of the box that is inside the solid gets a cap, the cross-section of the solid with the face (the inside test is the ray test of the fill, so the winding of the triangles does not matter); a face in the air gets none. A box that cuts into a second part below the first leaves a flat cut there. The script prints what it did (`--remove-box ...: cut N triangles of shell S ...`) and stops if the box reaches no triangle.
+- The cap is made from triangles of its own, so the edges of the cut can have T-junctions (a vertex of a cap on the edge of a neighbor). That is no hole: the fill and `--smooth` do not care. The check of the input for open edges is made on the file as it is, before the cut.
+
 ## Smooth surface (`--smooth`)
 
 The voxels are boxes, so an object made of them looks like a pile of cubes. With `--smooth` the script also bakes, for each voxel on the surface, a **chunk**: the piece of the original mesh's surface that lies in that voxel's cell, as a closed triangle mesh. A renderer that draws every surface block as its chunk (rigidly bound to the block) shows the smooth surface of the STL while the object is intact, and a block that breaks off is still a block: a curved outside and flat faces where it was cut from its neighbors. Voxels that are not on the surface get no chunk and stay plain cubes. The physics is not affected: the bodies are still the boxes.
@@ -151,6 +166,8 @@ All chunks of a file are stored in a few flat arrays:
 
 Numbers from the shipped samples (voxel size 0.25 and 0.2): about 40 to 46 triangles per chunk (60% of them caps), 250 to 870 KB for the whole file. The triangle count follows the resolution of the STL: a finely tessellated mesh gives many tiny triangles in each chunk, so decimate the mesh first if the file is too large.
 
+Time and memory: the inside tests and the other-shell tests of the baking are vectorized (a few seconds for a million points); the clipping of the triangles against the cells and the caps are Python loops over the triangles. A mesh of 445 thousand triangles (the 22 MB `AS7-Ar.stl`, at a grid of 49 x 62 x 26) takes about 3 minutes and produces a file of about 80 MB, because the triangle count of the chunks follows the STL's: decimate such a mesh first if you do not need that much detail.
+
 Limits of the method: the mesh must be closed (the caps need a reliable inside test); a part thinner than a cell can be left without its own chunk; the sum of the chunk volumes equals the mesh volume only up to about 0.1% (the script nudges the mesh by a tiny amount so that no triangle lies exactly on a cell face).
 
 ### The sample meshes
@@ -170,7 +187,9 @@ The tests check that the voxels, joints and chunks of the shipped files are what
 ## Limits
 
 - The mesh should be **closed** (watertight). For an open mesh the flood fill can leak into the inside and leave it
-  empty; the script warns when it finds open edges.
+  empty. The script warns when it finds a **hole**: an edge that belongs to only one triangle (it says where, as a box in the mesh's coordinates). An edge that belongs
+  to three or more triangles (two parts of the mesh that touch along an edge, which the welded models of games and CAD often have) is only a **note**: it opens nothing
+  and closes nothing, the outside cannot get through it, and the fill and `--smooth` are not affected.
 - Pieces that share vertices with each other (two boxes that touch in a corner or along an edge, with the vertices at the same place) are one shell, so
   the overlap rule does not apply between them, in the voxel fill and in `--smooth` alike.
 - With `--smooth`, a mesh whose shells overlap gets chunks that make up the union, except along the line in which the surfaces meet, where a chunk can be open by a sliver (see *Smooth surface*). A face of the mesh that lies on the plane between two cells (within about a ten-thousandth of a cell) next to a cell that the other shell makes solid can get a doubled face there; the offset of the mesh that the baking applies (`GUARD`) keeps most meshes clear of it.

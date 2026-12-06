@@ -46,40 +46,95 @@ FACES = [(axis, side) for axis in range(3) for side in (-1, 1)]  # the six faces
 
 # ---- the inside test ------------------------------------------------------------------------------------------------
 
+MAX_BIN_SIZE = 0.25    # cells: the triangles are binned by their x, y box in bins of about four times the usual size of a triangle, but not above this (the rays of the inside test go along z)
+MIN_BIN_SIZE = 0.002   # cells: and not below this
+MAX_BINS = 20_000_000  # bins: a mesh of tiny triangles over a large grid gets larger bins than that, so that the table of bins stays small
+PAIR_BATCH = 4_000_000  # most (point, triangle) pairs tested in one array operation
+
+
 class PointParity:
     """Tells for points whether they are inside a closed mesh: the number of crossings of the ray up (+z) from the point is odd. Like RayParity of
-    voxelize_stl.py, but for any point; the triangles are binned by their x, y box (one bin per cell column)."""
+    voxelize_stl.py, but for any point; the triangles are binned by their x, y box (bins of a few triangles a side, see MAX_BIN_SIZE, kept as sorted arrays), so
+    that a point only meets the triangles of its own bin. inside() is for one point, inside_many() for an array of them (the work of a few million points takes seconds)."""
 
     def __init__(self, tris):
         self.tris = tris
         a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]
         self.area2 = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
-        lo = np.floor(tris[..., :2].min(axis=1)).astype(np.int64)
-        hi = np.floor(tris[..., :2].max(axis=1)).astype(np.int64)
-        bins = defaultdict(list)
-        for t in np.nonzero(np.abs(self.area2) > 1e-14)[0]:  # a triangle seen edge-on has no crossings
-            for bx in range(lo[t, 0], hi[t, 0] + 1):
-                for by in range(lo[t, 1], hi[t, 1] + 1):
-                    bins[(bx, by)].append(t)
-        self.bins = {key: np.array(value, dtype=np.int64) for key, value in bins.items()}
+        usable = np.nonzero(np.abs(self.area2) > 1e-14)[0]   # a triangle seen edge-on has no crossings
+        self.empty = len(usable) == 0
+        if self.empty:
+            return
+        box_low = tris[usable][..., :2].min(axis=1)
+        box_high = tris[usable][..., :2].max(axis=1)
+        usual = float(np.median((box_high - box_low).max(axis=1)))
+        self.bin = min(MAX_BIN_SIZE, max(MIN_BIN_SIZE, 4.0 * usual))
+        span = box_high.max(axis=0) - box_low.min(axis=0)
+        self.bin = max(self.bin, float(np.sqrt(span[0] * span[1] / MAX_BINS)))
+        low = np.floor(box_low / self.bin).astype(np.int64)
+        high = np.floor(box_high / self.bin).astype(np.int64)
+        self.origin = low.min(axis=0)
+        low -= self.origin
+        high -= self.origin
+        self.shape = high.max(axis=0) + 1
+        width = high - low + 1                                # the bins of every triangle: width[0] * width[1] of them
+        counts = width[:, 0] * width[:, 1]
+        owner = np.repeat(np.arange(len(usable)), counts)
+        within = np.arange(len(owner)) - np.repeat(np.cumsum(counts) - counts, counts)
+        bin_x = low[owner, 0] + within % width[owner, 0]
+        bin_y = low[owner, 1] + within // width[owner, 0]
+        keys = bin_x * self.shape[1] + bin_y
+        order = np.argsort(keys, kind="stable")
+        self.bin_triangles = usable[owner[order]]             # the triangles of every bin, one bin after the other
+        self.bin_start = np.searchsorted(keys[order], np.arange(int(self.shape[0]) * int(self.shape[1]) + 1))
+
+    def inside_many(self, points):
+        """For an array of points (Q, 3): is each one inside the mesh? A boolean array."""
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+        result = np.zeros(len(points), dtype=bool)
+        if self.empty or len(points) == 0:
+            return result
+        x = points[:, 0] + QUERY_JITTER[0]
+        y = points[:, 1] + QUERY_JITTER[1]
+        bx = np.floor(x / self.bin).astype(np.int64) - self.origin[0]
+        by = np.floor(y / self.bin).astype(np.int64) - self.origin[1]
+        valid = (bx >= 0) & (bx < self.shape[0]) & (by >= 0) & (by < self.shape[1])
+        index = np.nonzero(valid)[0]                          # the points that are over a bin that has a chance of having triangles
+        key = bx[index] * self.shape[1] + by[index]
+        begin = self.bin_start[key]
+        length = self.bin_start[key + 1] - begin
+        keep = length > 0
+        index, begin, length = index[keep], begin[keep], length[keep]
+        # the pairs (point, triangle of its bin), in batches of at most PAIR_BATCH
+        cumulative = np.cumsum(length)
+        first = 0
+        while first < len(index):
+            base = cumulative[first - 1] if first else 0
+            last = int(np.searchsorted(cumulative, base + PAIR_BATCH, side="right"))
+            last = max(last, first + 1)                        # a single point with a longer list than the batch still goes through
+            sel = slice(first, last)
+            counts = length[sel]
+            owner = np.repeat(np.arange(first, last), counts)
+            within = np.arange(len(owner)) - np.repeat(np.cumsum(counts) - counts, counts)
+            t = self.bin_triangles[begin[owner] + within]
+            point = index[owner]
+            tri = self.tris[t]
+            s = self.area2[t]
+            px, py, pz = x[point], y[point], points[point, 2]
+            ax, ay, az = tri[:, 0, 0], tri[:, 0, 1], tri[:, 0, 2]
+            bx_, by_, bz = tri[:, 1, 0], tri[:, 1, 1], tri[:, 1, 2]
+            cx, cy, cz = tri[:, 2, 0], tri[:, 2, 1], tri[:, 2, 2]
+            la = ((bx_ - px) * (cy - py) - (by_ - py) * (cx - px)) / s   # barycentric coordinates of the ray in the projected triangle
+            lb = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) / s
+            lc = 1.0 - la - lb
+            hit = (la >= 0) & (lb >= 0) & (lc >= 0) & ((la * az + lb * bz + lc * cz) > pz)
+            odd = np.bincount(point[hit], minlength=len(points)) % 2 == 1
+            result |= odd
+            first = last
+        return result
 
     def inside(self, point):
-        x = point[0] + QUERY_JITTER[0]
-        y = point[1] + QUERY_JITTER[1]
-        candidates = self.bins.get((math.floor(x), math.floor(y)))
-        if candidates is None:
-            return False
-        t = self.tris[candidates]
-        s = self.area2[candidates]
-        ax, ay, az = t[:, 0, 0], t[:, 0, 1], t[:, 0, 2]
-        bx, by, bz = t[:, 1, 0], t[:, 1, 1], t[:, 1, 2]
-        cx, cy, cz = t[:, 2, 0], t[:, 2, 1], t[:, 2, 2]
-        la = ((bx - x) * (cy - y) - (by - y) * (cx - x)) / s   # barycentric coordinates of the ray in the projected triangle
-        lb = ((cx - x) * (ay - y) - (cy - y) * (ax - x)) / s
-        lc = 1.0 - la - lb
-        hit = (la >= 0) & (lb >= 0) & (lc >= 0)
-        z = la * az + lb * bz + lc * cz
-        return int(np.count_nonzero(hit & (z > point[2]))) % 2 == 1
+        return bool(self.inside_many(np.asarray(point, dtype=np.float64).reshape(1, 3))[0])
 
 
 class ShellPointParity:
@@ -101,6 +156,19 @@ class ShellPointParity:
                 return True
         return False
 
+    def inside_many(self, points, skip=None):
+        """For an array of points (Q, 3): is each one inside at least one shell? `skip` (an integer array of shape (Q,), or None) leaves out, for every point, the shell
+        with that label."""
+        points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
+        result = np.zeros(len(points), dtype=bool)
+        for label, low, high, parity in self.shells:
+            near = np.all((points >= low) & (points <= high), axis=1) & ~result
+            if skip is not None:
+                near &= skip != label
+            if near.any():
+                result[near] = parity.inside_many(points[near])
+        return result
+
 
 SPLIT_DEPTH = 4   # how often a piece that straddles the surface of another shell is split in four: the error along the line in which the shells meet is a cell / 2^depth
 
@@ -109,12 +177,18 @@ def _midpoint(a, b):
     return tuple(0.5 * (a[k] + b[k]) for k in range(6))
 
 
-def outside_of_other_shells(polygon, skip, shells, depth=SPLIT_DEPTH):
+def polygon_probes(polygon):
+    """The points at which a piece is tested against the other shells: its corners and its center."""
+    return [np.array(v[:3]) for v in polygon] + [np.mean([v[:3] for v in polygon], axis=0)]
+
+
+def outside_of_other_shells(polygon, skip, shells, depth=SPLIT_DEPTH, inside=None):
     """The parts of a convex polygon (a piece of a triangle of shell `skip`) that are not inside another shell, as polygons: the whole polygon if its corners
     and its center are outside, nothing if they are inside, and else the polygon is cut into triangles that are split in four (the normals interpolated), down to
-    `depth` levels, where a piece is judged by its center. Returns (polygons, count of pieces left out)."""
-    probes = [np.array(v[:3]) for v in polygon] + [np.mean([v[:3] for v in polygon], axis=0)]
-    inside = [shells.inside(q, skip=skip) for q in probes]
+    `depth` levels, where a piece is judged by its center. Returns (polygons, count of pieces left out). `inside` is the result of the test at the points of
+    polygon_probes, when the caller has done it for many pieces at once."""
+    if inside is None:
+        inside = [shells.inside(q, skip=skip) for q in polygon_probes(polygon)]
     if not any(inside):
         return [polygon], 0
     if all(inside):
@@ -156,7 +230,7 @@ def orient_outward(tris, labels):
     for label in np.unique(labels):
         mine = np.nonzero(labels == label)[0]
         parity = PointParity(tris[mine])
-        flip[mine] = [parity.inside(probes[t]) for t in mine]
+        flip[mine] = parity.inside_many(probes[mine])
     tris = tris.copy()
     tris[flip] = tris[flip][:, [0, 2, 1]]
     return tris, labels
@@ -512,18 +586,33 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
     # For the inside test of the caps, a triangle that is inside another shell stays: it is not the wall of a cavity of its own shell but, for example, the
     # root of a wing that is buried in the fuselage, and a ray through the wing that leaves it there has to count it.
     if shells is not None:
-        for t in np.nonzero(cavity_walls)[0]:
-            if shells.inside(tris[t].mean(axis=0), skip=int(labels[t])):
-                cavity_walls[t] = False
+        walls = np.nonzero(cavity_walls)[0]
+        if len(walls):
+            cavity_walls[walls[shells.inside_many(tris[walls].mean(axis=1), labels[walls])]] = False
 
     # 1b. a mesh of several shells is the union of them: the pieces of a shell that are inside another shell are inside the object, so they are not
     #     part of its surface (a piece that the surface of another shell crosses is split, see outside_of_other_shells)
     inside_other_shells = 0
     if shells is not None:
+        # the first test of every piece, for all pieces at once (a mesh of hundreds of thousands of triangles has as many pieces)
+        probe_points, probe_skip, probe_count = [], [], []
+        for cell in pieces:
+            for t, polygon in pieces[cell]:
+                probes = polygon_probes(polygon)
+                probe_points.extend(probes)
+                probe_skip.extend([int(labels[t])] * len(probes))
+                probe_count.append(len(probes))
+        probe_inside = shells.inside_many(np.array(probe_points).reshape(-1, 3), np.array(probe_skip, dtype=np.int64)) if probe_points else np.zeros(0, dtype=bool)
+        at = 0
+        piece_number = 0
         for cell in list(pieces):
             kept = []
             for t, polygon in pieces[cell]:
-                parts, left_out = outside_of_other_shells(polygon, int(labels[t]), shells)
+                count = probe_count[piece_number]
+                piece_number += 1
+                first_test = [bool(x) for x in probe_inside[at:at + count]]
+                at += count
+                parts, left_out = outside_of_other_shells(polygon, int(labels[t]), shells, inside=first_test)
                 inside_other_shells += left_out
                 kept.extend((t, part) for part in parts)
             if kept:

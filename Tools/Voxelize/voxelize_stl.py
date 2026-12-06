@@ -16,10 +16,14 @@ is solid when it is inside the outer surface:
     can vanish.
   * --surface touch: the voxel touches the mesh or is inside it. The object is up to one voxel larger; nothing is lost.
 The fill needs a closed mesh: the outside is found by flooding the grid from its corner, so a hole in the surface bigger than a voxel lets the flood into the
-inside and leaves the model hollow (the script warns when the mesh has open edges). The center test counts the crossings of a ray with the mesh, so it
+inside and leaves the model hollow (the script warns when the mesh has a hole, an edge that belongs to only one triangle; an edge shared by three or more triangles is
+only a note, it lets nothing through). The center test counts the crossings of a ray with the mesh, so it
 does not depend on the direction of the triangles. It does so for every shell of the mesh on its own (the triangles that are connected through shared
 vertices; a mesh made of several pieces has one per piece) and a center is inside if it is inside any of them, so pieces that are put partly inside each
 other make up the union of the pieces and the overlap does not count as outside.
+
+--remove-box x0,y0,z0,x1,y1,z1 (can be repeated) cuts a box out of the mesh first, in the frame and the units of the mesh file: a part that is welded to the rest
+(so that it is not a shell of its own) is removed and the cut is closed (mesh_edit.py).
 
 Each voxel is a box of voxel-size edges, and every voxel is linked to its immediate neighbors (--connectivity 6: the voxels that share a face; 18 adds
 the ones that share an edge; 26 the ones that share a corner) by one ball-socket joint, once per pair. The joint's anchor is the middle between the two
@@ -148,14 +152,48 @@ def welded_vertex_ids(triangles):
     return ids.reshape(-1, 3)
 
 
-def open_edge_count(triangles):
-    """The number of edges that do not belong to exactly two triangles (after welding the vertices that coincide): 0 for a closed mesh."""
+def edge_defects(triangles):
+    """The edges of the mesh that do not belong to exactly two triangles (after welding the vertices that coincide), in two kinds:
+    (boundary, non_manifold): two arrays of edges, each of shape (E, 2, 3) (the two end points), for the edges that belong to one triangle only (the border of a
+    hole) and for the edges that belong to three or more (pieces that touch along an edge, or a sliver). Both are empty for a closed mesh that is a manifold."""
     ids = welded_vertex_ids(triangles)
+    flat = triangles.reshape(-1, 3)
+    position = np.zeros((int(ids.max()) + 1, 3))
+    position[ids.reshape(-1)] = flat
     edges = np.concatenate([ids[:, [0, 1]], ids[:, [1, 2]], ids[:, [2, 0]]])
     edges.sort(axis=1)
     edges = edges[edges[:, 0] != edges[:, 1]]  # an edge of a collapsed triangle
-    _, counts = np.unique(edges, axis=0, return_counts=True)
-    return int(np.count_nonzero(counts != 2))
+    unique, counts = np.unique(edges, axis=0, return_counts=True)
+    return position[unique[counts == 1]], position[unique[counts > 2]]
+
+
+def open_edge_count(triangles):
+    """The number of edges that do not belong to exactly two triangles (after welding the vertices that coincide): 0 for a closed mesh."""
+    boundary, non_manifold = edge_defects(triangles)
+    return len(boundary) + len(non_manifold)
+
+
+def _where(edges):
+    """The box around a set of edges, as text for a message."""
+    points = edges.reshape(-1, 3)
+    low, high = points.min(axis=0), points.max(axis=0)
+    return "x %.5g to %.5g, y %.5g to %.5g, z %.5g to %.5g" % (low[0], high[0], low[1], high[1], low[2], high[2])
+
+
+def closedness_messages(triangles):
+    """What to tell about the edges of the mesh, as a list of (kind, text) with the kind 'warning' or 'note'.
+
+    Only an edge that belongs to ONE triangle is the border of a hole, and only a hole lets the flood fill from outside into the inside. An edge that belongs to three or
+    more triangles (two parts of the mesh that touch along an edge) closes nothing and opens nothing: the outside cannot get through it, so it is a note."""
+    boundary, non_manifold = edge_defects(triangles)
+    messages = []
+    if len(boundary):
+        messages.append(("warning", "the mesh is not closed (%d edges belong to only one triangle, around %s): the outside can leak into the inside through a hole "
+                                    "and leave the model hollow" % (len(boundary), _where(boundary))))
+    if len(non_manifold):
+        messages.append(("note", "%d edges are shared by more than two triangles (around %s; parts of the mesh that touch along an edge): the outside cannot get "
+                                 "through them, so the fill and --smooth are not affected" % (len(non_manifold), _where(non_manifold))))
+    return messages
 
 
 def mesh_volume(triangles):
@@ -542,15 +580,27 @@ def main(argv=None):
     p.add_argument("--zup-to-yup", action="store_true", help="rotate the mesh from a z-up tool's frame into Unity's y-up frame: (x, y, z) -> (x, z, -y)")
     p.add_argument("--smooth", action="store_true", help="also bake the smooth surface of the mesh into the blocks on the surface (a chunk each, see smooth_chunks.py); larger files")
     p.add_argument("--crease", type=float, default=50.0, help="with --smooth: the angle in degrees up to which the normals of neighboring triangles are smoothed (default 50)")
+    p.add_argument("--remove-box", action="append", default=[], metavar="X0,Y0,Z0,X1,Y1,Z1",
+                   help="cut a box out of the mesh before anything else (can be given more than once): the part of the model inside the box is removed and the cut is closed. "
+                        "The numbers are in the frame and the units of the mesh file, before --scale and --zup-to-yup (see mesh_edit.py)")
     p.add_argument("--max-cells", type=int, default=200_000_000, help="refuse a grid with more cells than this (with a margin), default 200 million")
     args = p.parse_args(argv)
 
     output = args.output or os.path.splitext(args.mesh)[0] + ".voxels.json"
     try:
-        triangles = transform(read_mesh(args.mesh), args.scale, args.zup_to_yup)
+        triangles = read_mesh(args.mesh)
         if not np.all(np.isfinite(triangles)):
             raise ValueError("the mesh has vertices that are not finite numbers")
-        open_edges = open_edge_count(triangles)
+        messages = closedness_messages(transform(triangles, args.scale, args.zup_to_yup))   # of the file as it is: the cuts below close their own
+        removals = []
+        if args.remove_box:
+            import mesh_edit
+            for text in args.remove_box:
+                low, high = mesh_edit.parse_box(text)
+                triangles, info = mesh_edit.remove_box(triangles, low, high)
+                removals.append("--remove-box %s: cut %d triangles of shell %d, %d of them wholly inside; the cut is closed with %d triangles" % (
+                    text, info["triangles_in_box"], info["shell"], info["removed"], info["cap_triangles"]))
+        triangles = transform(triangles, args.scale, args.zup_to_yup)
         solid, origin, voxel_size = voxelize(triangles, args.voxel_size, args.resolution, args.surface, args.max_cells)
         voxels, joints = build_joints(solid, args.connectivity)
         chunks = None
@@ -561,9 +611,8 @@ def main(argv=None):
         print("error: %s" % error, file=sys.stderr)
         return 1
 
-    if open_edges:
-        print("warning: the mesh is not closed (%d edges do not belong to exactly two triangles): the outside can leak into the inside through a hole "
-              "and leave the model hollow" % open_edges, file=sys.stderr)
+    for kind, text in messages:
+        print("%s: %s" % (kind, text), file=sys.stderr)
     if len(voxels) == 0:
         print("warning: no voxel is solid: the voxel size is too large for this mesh (try a smaller one, or --surface touch)", file=sys.stderr)
 
@@ -571,6 +620,8 @@ def main(argv=None):
 
     mesh_vol = mesh_volume(triangles)
     voxel_vol = len(voxels) * voxel_size ** 3
+    for text in removals:
+        print(text)
     print("%s: %d triangles, grid %d x %d x %d, voxel size %.6g" % (os.path.basename(args.mesh), len(triangles), *solid.shape, voxel_size))
     print("%d voxels, %d joints (%d-neighborhood); voxel volume %.6g, mesh volume %.6g%s" % (
         len(voxels), len(joints), args.connectivity, voxel_vol, mesh_vol, " (%.1f%%)" % (100.0 * voxel_vol / mesh_vol) if mesh_vol > 0 else ""))
