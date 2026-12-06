@@ -1,0 +1,74 @@
+// Skinning: the target pose of every skinned voxel, once per step before the solver's step (AvbdSkeletonPins.Apply). A voxel is moved by up to four bones with
+// linear blend skinning: its target position is the weighted sum of what each bone's skinning matrix makes of the voxel's rest position (bone matrix times
+// rest offset, for the one bone that moves it alone), and its target rotation is the rotation of the weighted sum of the bone matrices' 3x3 parts (made orthonormal, so a
+// blend of bones that turn differently, or a bone with a uniform scale, still gives a rotation) times the voxel's own rest rotation.
+// The kernel writes the target into the voxel's pin (a constraint record of kind AVBD_CONSTRAINT_KIND_PIN, AvbdConstraintRecords.hlsl) and nothing else: the pin's stiffness
+// and force limit are in the record already, and the primal sweep does the rest. Only the two state words that hold the target change.
+// One thread per voxel; the voxels write different records, so there is no ordering.
+// Mirrored by Reference/Stages/CpuSkinning.cs, which the tests compare against.
+
+#pragma kernel Skin
+
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSkinRecords.hlsl"
+
+StructuredBuffer<SkinVoxelRecord>    _SkinVoxels; // the voxels, [0, _Count)
+StructuredBuffer<SkinBoneRecord>     _SkinBones;  // the skinning matrix of every bone
+RWStructuredBuffer<ConstraintRecord> _Constraints;
+
+uint _Base;
+uint _Count;
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void Skin(uint3 id : SV_DispatchThreadID)
+{
+    uint index = _Base + id.x;
+    if (index >= _Count)
+        return;
+
+    SkinVoxelRecord voxel = _SkinVoxels[index];
+    uint bones[AVBD_SKIN_MAX_INFLUENCES];
+    bones[0] = voxel.ident.y & 0xFFFFu;
+    bones[1] = voxel.ident.y >> 16;
+    bones[2] = voxel.ident.z & 0xFFFFu;
+    bones[3] = voxel.ident.z >> 16;
+    float weights[AVBD_SKIN_MAX_INFLUENCES];
+    weights[0] = voxel.weights.x;
+    weights[1] = voxel.weights.y;
+    weights[2] = voxel.weights.z;
+    weights[3] = voxel.weights.w;
+
+    float3 rest = voxel.restPosition.xyz;
+    float3 position = float3(0.0, 0.0, 0.0);
+    float3 axisX = float3(0.0, 0.0, 0.0);
+    float3 axisY = float3(0.0, 0.0, 0.0);
+    float3 axisZ = float3(0.0, 0.0, 0.0);
+    uint count = min(voxel.ident.w, (uint)AVBD_SKIN_MAX_INFLUENCES);
+
+    [unroll]
+    for (uint i = 0; i < AVBD_SKIN_MAX_INFLUENCES; i++)
+    {
+        if (i < count)
+        {
+            SkinBoneRecord m = _SkinBones[bones[i]];
+            float w = weights[i];
+            position += w * (m.column0.xyz * rest.x + m.column1.xyz * rest.y + m.column2.xyz * rest.z + m.column3.xyz);
+            axisX += w * m.column0.xyz;
+            axisY += w * m.column1.xyz;
+            axisZ += w * m.column2.xyz;
+        }
+    }
+
+    // The blended 3x3 part is not a rotation when the bones differ (or have a scale): Gram-Schmidt on its first two columns, the third made by the cross product, which
+    // is the rotation nearest to it for a bone that only turns (and scales evenly), and a rotation for any blend.
+    float3 x = normalize(axisX);
+    float3 y = normalize(axisY - dot(axisY, x) * x);
+    float3 z = cross(x, y);
+    float4 rotation = normalize(AvbdQuatMul(AvbdSkinQuatOfBasis(x, y, z), voxel.restRotation));
+    if (rotation.w < 0.0)
+        rotation = -rotation; // the same rotation; the sign the CPU oracle takes too
+
+    // Only the two words that hold the target are written; the pin's other words are the record's own (and the lists and the sweeps read them meanwhile only in other dispatches).
+    _Constraints[voxel.ident.x].state0 = float4(position, rotation.x);
+    _Constraints[voxel.ident.x].state1 = float4(rotation.y, rotation.z, rotation.w, 0.0);
+}

@@ -3,7 +3,7 @@
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdCommon.hlsl"
 
-// Constraint (joint and spring) records. Field-by-field mirror of Runtime/Layout/ConstraintRecords.cs.
+// Constraint (joint, spring and pin) records. Field-by-field mirror of Runtime/Layout/ConstraintRecords.cs.
 // Built from float4 and uint4 words only (packing rules P1 and P2).
 
 // Flag bits (rule P7), low 24 bits of ident.z.
@@ -25,8 +25,9 @@
 #define AVBD_CONSTRAINT_KIND_SPRING 1u
 // Kind 2 is the CPU oracle's contact record. The GPU stores contacts as manifolds (pair record + 64 B points, AvbdContactRecords.hlsl), not as
 // constraint records.
+#define AVBD_CONSTRAINT_KIND_PIN    3u // a body tied to a target pose, with no second body (see the accessors of the pin below)
 
-// 128 B: a joint or a spring. Eight 16 B words with no padding: the primal sweep reads this record twice per iteration for every joint (once for each
+// 128 B: a joint, a spring or a pin. Eight 16 B words with no padding: the primal sweep reads this record twice per iteration for every joint (once for each
 // of its bodies), so its size is most of what the sweep streams from memory, and 128 B is four 32 B sectors and one cache line, aligned. The CPU oracle's
 // ConstraintRecord (Runtime/Layout/ConstraintRecords.cs, 160 B) is the same information in the form that is easy to compute with; ConstraintRecordCodec
 // packs it into this one: the fracture thresholds take the w of the anchors of a hard row (the stiffness that a hard row ignores), the mark of the fused dual update takes
@@ -48,6 +49,24 @@ float3 AvbdPenaltyLin(ConstraintRecord c) { return c.state0.xyz; }
 float3 AvbdPenaltyAng(ConstraintRecord c) { return float3(c.state0.w, c.state1.x, c.state1.y); }
 float3 AvbdLambdaLin(ConstraintRecord c) { return float3(c.state1.z, c.state1.w, c.state2.x); }
 float3 AvbdLambdaAng(ConstraintRecord c) { return c.state2.yzw; }
+
+// A pin (AVBD_CONSTRAINT_KIND_PIN) ties one body to a target pose that something else sets every step (the skinning kernel, AvbdSkin.compute). It is a plain
+// implicit force, like a spring: finite stiffness, no multiplier and no penalty, so ConstraintInit and Dual skip it and nothing but the primal sweep reads it.
+// It has no second body: ident.x is AVBD_INVALID (the world, as in a joint pinned to the world, which makes no edge of the coloring and is listed for body B only),
+// ident.y is the pinned body and ident.w is unused. The target pose sits in the state words, which a pin does not need for penalties or multipliers; the
+// limits of the force take the xyz of the anchors, which a pin does not need for anchors (it acts on the center of mass).
+//   anchorA.x = the largest force the linear row exerts in N (0 = no limit),   anchorA.w = linear stiffness in N/m (0 = no linear row)
+//   anchorB.x = the largest torque the angular row exerts in N m (0 = no limit), anchorB.w = angular stiffness in N m/rad (0 = no angular row)
+//   state0.xyz = target position,  (state0.w, state1.xyz) = target rotation as x, y, z, w
+float3 AvbdPinTargetPosition(ConstraintRecord c) { return c.state0.xyz; }
+float4 AvbdPinTargetRotation(ConstraintRecord c) { return float4(c.state0.w, c.state1.x, c.state1.y, c.state1.z); }
+
+// Sets the target pose of a pin. Only state0 and state1 change; state1.w and state2 stay (zero).
+void AvbdSetPinTarget(inout ConstraintRecord c, float3 position, float4 rotation)
+{
+    c.state0 = float4(position, rotation.x);
+    c.state1 = float4(rotation.y, rotation.z, rotation.w, c.state1.w);
+}
 
 // Sets the four state vectors (the penalties and multipliers of the linear and angular rows) together: they share the last three words.
 void AvbdSetConstraintState(inout ConstraintRecord c, float3 penaltyLin, float3 penaltyAng, float3 lambdaLin, float3 lambdaAng)

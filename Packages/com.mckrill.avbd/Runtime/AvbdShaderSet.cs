@@ -26,6 +26,7 @@ namespace McKrill.Avbd
         [SerializeField] ComputeShader raycast;
         [SerializeField] ComputeShader groupLabel;
         [SerializeField] ComputeShader groupMove;
+        [SerializeField] ComputeShader skin;
         [SerializeField] Shader instancedBoxes;
         [SerializeField] Shader blockChunks;
 
@@ -67,6 +68,9 @@ namespace McKrill.Avbd
 
         /// <summary>Moves the bodies of a group directly (<see cref="AvbdGroupMover"/>).</summary>
         public ComputeShader GroupMove => groupMove;
+
+        /// <summary>Computes the target pose of every skinned voxel from the bone matrices and writes it into the voxel's pin (<see cref="AvbdSkeletonPins"/>).</summary>
+        public ComputeShader Skin => skin;
 
         /// <summary>
         /// Draw shader for boxes read straight from the body state buffer, one instance per box (<c>Shaders/Rendering/AvbdInstancedBoxes.shader</c>).

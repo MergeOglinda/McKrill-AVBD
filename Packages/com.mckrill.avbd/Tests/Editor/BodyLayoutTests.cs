@@ -308,9 +308,63 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)ConstraintFlagLayout.KindShift, d["AVBD_CONSTRAINT_KIND_SHIFT"]);
             Assert.AreEqual((uint)ConstraintKind.Joint, d["AVBD_CONSTRAINT_KIND_JOINT"]);
             Assert.AreEqual((uint)ConstraintKind.Spring, d["AVBD_CONSTRAINT_KIND_SPRING"]);
+            Assert.AreEqual((uint)ConstraintKind.Pin, d["AVBD_CONSTRAINT_KIND_PIN"]);
 
             // The HLSL record is the GPU form (128 B), not the CPU form the oracles use.
             AssertStructMatches(ReadInclude("AvbdConstraintRecords.hlsl"), "ConstraintRecord", typeof(GpuConstraintRecord));
+        }
+
+        [Test]
+        public void ConstraintRecordCodec_RoundTripsAPin_AndKeepsItsTargetInTheStateWords()
+        {
+            quaternion rotation = quaternion.AxisAngle(math.normalize(new float3(1f, 2f, 3f)), 0.7f);
+            ConstraintRecord pin = ConstraintRecordFactory.Pin(5u, 300f, 40f, 20f, float.PositiveInfinity, new float3(1f, 2f, 3f), rotation);
+            Assert.AreEqual(AvbdConst.Invalid, pin.ident.x, "a pin has no body A: the world");
+            Assert.AreEqual(5u, pin.ident.y);
+            Assert.AreEqual(ConstraintKind.Pin, ConstraintFlagLayout.KindOf(pin.ident.z));
+            Assert.AreEqual(0f, pin.anchorB.x, "no torque limit is stored as 0");
+
+            GpuConstraintRecord gpu = ConstraintRecordCodec.Pack(pin);
+            float4 q = pin.penaltyAng; // the rotation as the factory stored it (normalized)
+            Assert.AreEqual(new float4(1f, 2f, 3f, q.x), gpu.state0, "state0 = target position, rotation x");
+            Assert.AreEqual(new float4(q.y, q.z, q.w, 0f), gpu.state1, "state1 = rotation y, z, w");
+            Assert.AreEqual(1f, math.length(q), 1e-6f);
+            Assert.AreEqual(float4.zero, gpu.state2);
+            Assert.AreEqual(300f, gpu.anchorA.w);
+            Assert.AreEqual(40f, gpu.anchorA.x);
+            Assert.AreEqual(20f, gpu.anchorB.w);
+            Assert.AreEqual(pin, ConstraintRecordCodec.Unpack(gpu));
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => ConstraintRecordFactory.Pin(0u, float.PositiveInfinity, 1f, 0f, 1f, float3.zero, quaternion.identity), "a pin has a finite stiffness");
+            Assert.Throws<ArgumentOutOfRangeException>(() => ConstraintRecordFactory.Pin(0u, 1f, -1f, 0f, 1f, float3.zero, quaternion.identity), "a limit is not negative");
+        }
+
+        [Test]
+        public void SkinRecords_HaveTheDocumentedSize_AndMatchTheHlslStructs()
+        {
+            Assert.AreEqual(SkinRecordStrides.Voxel, UnsafeUtility.SizeOf<SkinVoxelRecord>());
+            Assert.AreEqual(SkinRecordStrides.Bone, UnsafeUtility.SizeOf<SkinBoneRecord>());
+            Assert.AreEqual(SkinRecordStrides.Bone, UnsafeUtility.SizeOf<float4x4>(), "the host uploads the matrices as float4x4");
+            Assert.AreEqual(0, SkinRecordStrides.Voxel % 32, "the voxels are gathered by index, so the stride is a multiple of 32 (rule P3)");
+
+            Dictionary<string, uint> d = ReadDefines("AvbdSkinRecords.hlsl");
+            Assert.AreEqual((uint)SkinRecordStrides.MaxInfluences, d["AVBD_SKIN_MAX_INFLUENCES"]);
+            Assert.AreEqual((uint)SkinRecordStrides.MaxBones, d["AVBD_SKIN_MAX_BONES"]);
+
+            string hlsl = ReadInclude("AvbdSkinRecords.hlsl");
+            AssertStructMatches(hlsl, "SkinVoxelRecord", typeof(SkinVoxelRecord));
+            AssertStructMatches(hlsl, "SkinBoneRecord", typeof(SkinBoneRecord));
+        }
+
+        [Test]
+        public void SkinVoxelRecord_PacksFourBonesIntoTwoWords()
+        {
+            uint2 packed = SkinVoxelRecord.PackBones(1, 65535, 300, 7);
+            var r = new SkinVoxelRecord { ident = new uint4(0u, packed.x, packed.y, 4u) };
+            Assert.AreEqual(1u, SkinVoxelRecord.BoneOf(r, 0));
+            Assert.AreEqual(65535u, SkinVoxelRecord.BoneOf(r, 1));
+            Assert.AreEqual(300u, SkinVoxelRecord.BoneOf(r, 2));
+            Assert.AreEqual(7u, SkinVoxelRecord.BoneOf(r, 3));
         }
 
         [Test]

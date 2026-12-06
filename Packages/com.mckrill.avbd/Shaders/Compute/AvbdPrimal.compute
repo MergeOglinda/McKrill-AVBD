@@ -5,7 +5,7 @@
 // walked by several threads instead of one, which is what bounds the time of a color when the colors are small.
 // Dispatched (indirectly) once per graph color and iteration: the bodies of one color share no constraint, so a body writes only its own
 // pose and reads the others' poses from other colors, with no atomics (except the failure counter).
-// A list entry is a joint or spring, or a whole manifold: the lane that takes a manifold stamps all its points, so a pair with several points is one
+// A list entry is a joint, spring or pin, or a whole manifold: the lane that takes a manifold stamps all its points, so a pair with several points is one
 // unit of work (about as much as several joints). Mirrored by Reference/Stages/CpuPrimal.cs, which the tests compare against. The sum of the lanes adds the terms in another order than the
 // reference does, so the two agree to rounding, not bit for bit.
 
@@ -14,6 +14,10 @@
 // Compiled in only when the constraint buffers have a plastic array (AvbdSolver switches the keyword): the angular row of a plastic joint then holds
 // body B at the joint's rest rotation relative to body A. See AvbdDual.compute.
 #pragma multi_compile_local _ AVBD_PLASTIC_JOINTS
+
+// Compiled in only when the constraint buffers have a pin (AvbdSolver switches the keyword): the stamp of a pin (StampPin) is then in the list loop. Without it the
+// loop is the one of a solver with no pins, which matters because this kernel is bound by its registers.
+#pragma multi_compile_local _ AVBD_PIN_CONSTRAINTS
 
 // Compiled in when the solver fuses the dual update of the joints and the contacts into the sweeps (AvbdSolver.FuseDualUpdate): the dual update of a joint after sweep k
 // then runs at the start of sweep k + 1, in the thread of the first body of the joint that is solved in that sweep, which writes the joint and marks it
@@ -265,6 +269,57 @@ void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, 
     sys.rhsLin += jLin * f;
     sys.rhsAng += jAng * f;
 }
+
+#if defined(AVBD_PIN_CONSTRAINTS)
+// A pin: the body is tied to a target pose with a force that is a function of the distance, so it is implicit (evaluated at the pose the sweep is solving for, not
+// at the pose the step started from). Two independent rows on the body's own coordinates, with no second body and no lever arm (the pin acts on the center of mass):
+//   linear:  f = k (x - xTarget),                      its Jacobian is the identity
+//   angular: t = kAng (q - qTarget) (a rotation vector), its Jacobian is the identity (the angular update is a rotation vector too)
+// Each force is cut to its limit by scaling it to the limit's length, and the matrix the row adds is the secant stiffness |f| / |C| of the cut force, which is the stiffness
+// k while the limit is not reached and smaller after: a force that does not grow with the distance does not pull harder at a distance, and a stiffness of k
+// there would hold the body back from the step that the inertia and the other constraints ask for. The matrix is the same in all three directions, so there are no
+// cross terms. A force limit of 0 is no limit. A pin has no multiplier, so the dual update has nothing to do with it.
+// The target rotation is taken on the side of the quaternion's double cover that the body's rotation is on, so the row always turns the short way round.
+void StampPin(ConstraintRecord c, float3 selfPos, float4 selfRot, inout PrimalSystem sys)
+{
+    float stiffnessLin = c.anchorA.w;
+    if (stiffnessLin > 0.0)
+    {
+        float3 force = stiffnessLin * (selfPos - AvbdPinTargetPosition(c));
+        float limit = c.anchorA.x;
+        float length2 = dot(force, force);
+        float scale = 1.0;
+        if (limit > 0.0 && length2 > limit * limit)
+        {
+            scale = limit * rsqrt(length2);
+            force *= scale;
+        }
+        float k = stiffnessLin * scale;
+        sys.lhsLin += AvbdDiagonal(float3(k, k, k));
+        sys.rhsLin += force;
+    }
+
+    float stiffnessAng = c.anchorB.w;
+    if (stiffnessAng > 0.0)
+    {
+        float4 target = AvbdPinTargetRotation(c);
+        if (dot(selfRot, target) < 0.0)
+            target = -target;
+        float3 torque = stiffnessAng * AvbdQuatDifference(selfRot, target);
+        float limit = c.anchorB.x;
+        float length2 = dot(torque, torque);
+        float scale = 1.0;
+        if (limit > 0.0 && length2 > limit * limit)
+        {
+            scale = limit * rsqrt(length2);
+            torque *= scale;
+        }
+        float k = stiffnessAng * scale;
+        sys.lhsAng += AvbdDiagonal(float3(k, k, k));
+        sys.rhsAng += torque;
+    }
+}
+#endif
 
 // The contact points of manifold slot `manifold` (the math of Include/AvbdContactSolve.hlsl, written out for the one body that is solved). The bodies, their displacements from the start of the step
 // and the contact basis are the same for every point of the pair, so they are loaded and made once; both bodies' displacements enter the
@@ -897,6 +952,10 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                             StampJoint(c, flags, entry, slot, position, rotation, plasticReads[b2], sys);
                         else if (kind == AVBD_CONSTRAINT_KIND_SPRING)
                             StampSpring(c, slot, position, rotation, sys);
+#if defined(AVBD_PIN_CONSTRAINTS)
+                        else if (kind == AVBD_CONSTRAINT_KIND_PIN)
+                            StampPin(c, position, rotation, sys);
+#endif
                     }
                 }
             }

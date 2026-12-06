@@ -1,3 +1,4 @@
+using System;
 using Unity.Mathematics;
 
 namespace McKrill.Avbd
@@ -114,6 +115,29 @@ namespace McKrill.Avbd
                 ident = new uint4(slotA, slotB, ConstraintFlagLayout.Pack(ConstraintFlags.None, ConstraintKind.Spring), 0u),
                 anchorA = new float4(rA, stiffness),
                 anchorB = new float4(rB, rest),
+            };
+        }
+
+        /// <summary>
+        /// A pin: ties <paramref name="body"/> to a target pose with a force that grows with the distance (<paramref name="linearStiffness"/> N/m for the position,
+        /// <paramref name="angularStiffness"/> N m/rad for the rotation) up to a limit (<paramref name="maxForce"/> N, <paramref name="maxTorque"/> N m; infinity is
+        /// no limit, and is stored as 0). A stiffness of 0 switches its row off. There is no second body: the world is body A (so the pin makes no edge of the coloring)
+        /// and <paramref name="body"/> is body B. The target pose is where the pin starts; <see cref="AvbdSkeletonPins"/> moves it every step. See <see cref="ConstraintKind.Pin"/>.
+        /// </summary>
+        public static ConstraintRecord Pin(uint body, float linearStiffness, float maxForce, float angularStiffness, float maxTorque, float3 targetPosition, quaternion targetRotation)
+        {
+            if (!(linearStiffness >= 0f) || float.IsInfinity(linearStiffness) || !(angularStiffness >= 0f) || float.IsInfinity(angularStiffness))
+                throw new ArgumentOutOfRangeException(nameof(linearStiffness), "A pin has a finite stiffness, zero or more (zero: no row).");
+            if (!(maxForce >= 0f) || !(maxTorque >= 0f))
+                throw new ArgumentOutOfRangeException(nameof(maxForce), "A limit is zero or more (infinity or zero: no limit).");
+
+            return new ConstraintRecord
+            {
+                ident = new uint4(AvbdConst.Invalid, body, ConstraintFlagLayout.Pack(ConstraintFlags.None, ConstraintKind.Pin), 0u),
+                anchorA = new float4(float.IsInfinity(maxForce) ? 0f : maxForce, 0f, 0f, linearStiffness),
+                anchorB = new float4(float.IsInfinity(maxTorque) ? 0f : maxTorque, 0f, 0f, angularStiffness),
+                penaltyLin = new float4(targetPosition, 0f),
+                penaltyAng = math.normalize(targetRotation).value,
             };
         }
     }

@@ -9,7 +9,7 @@ namespace McKrill.Avbd
     /// Owns the GPU arrays of joints and springs and the per-step schedule the primal stage needs: each solved body's constraint
     /// list and the bodies bucketed by graph color.
     ///
-    /// AddJoint and AddSpring only record the constraint on the CPU. <see cref="Rebuild"/> (which <see cref="AvbdSolver.Step"/>
+    /// AddJoint, AddSpring and AddPin only record the constraint on the CPU. <see cref="Rebuild"/> (which <see cref="AvbdSolver.Step"/>
     /// calls when constraints are pending) applies the pending body edits, completes and uploads the records, builds the per-body lists
     /// (stage G) and colors the graph and buckets the bodies (stage C), both on the GPU.
     ///
@@ -56,6 +56,10 @@ namespace McKrill.Avbd
             public float fractureLinear; // joint: linear multiplier norm above which it breaks, +infinity = never
             public float yieldLinear;    // joint: linear multiplier norm above which it yields, +infinity = not plastic in the linear row
             public float stretchLimit;   // joint: meters of stretch above which a linearly plastic joint breaks, +infinity = none
+            public float maxForce;       // pin: largest force of the linear row (+infinity or 0 = none). stiffnessLin and stiffnessAng are the stiffnesses of the pin's rows
+            public float maxTorque;      // pin: largest torque of the angular row (+infinity or 0 = none)
+            public float3 targetPosition; // pin: where the target pose starts (the skinning kernel sets it every step)
+            public quaternion targetRotation;
         }
 
         readonly AvbdBodyBuffers bodies;
@@ -99,6 +103,7 @@ namespace McKrill.Avbd
         readonly HashSet<int> dirtySlots = new HashSet<int>();
         bool dirtyUploaded;
 
+        int pinCount;      // pins added, counting those that are not built yet
         int recordCount;   // records in the CPU array
         int uploadedCount; // records already on the GPU
         bool topologyDirty;
@@ -245,6 +250,12 @@ namespace McKrill.Avbd
         /// joint kernels that read it; without it they are the kernels of a solver that has no plastic joints.
         /// </summary>
         public bool HasPlasticJoints => plasticSlots > 0;
+
+        /// <summary>
+        /// True once a pin has been added (<see cref="AddPin"/>). <see cref="AvbdSolver"/> then runs the variant of the primal kernel that has the stamp of a pin
+        /// (AVBD_PIN_CONSTRAINTS); without a pin it is the kernel of a solver that has none.
+        /// </summary>
+        public bool HasPins => pinCount > 0;
 
         /// <summary>Number of joints that can be plastic.</summary>
         public int PlasticCapacity => plasticSlots;
@@ -682,6 +693,43 @@ namespace McKrill.Avbd
             });
         }
 
+        /// <summary>
+        /// Adds a pin: ties <paramref name="body"/> to a target pose with a plain implicit force that grows with the distance, <paramref name="linearStiffness"/> N/m for the
+        /// position and <paramref name="angularStiffness"/> N m/rad for the rotation (0 switches a row off), cut to <paramref name="maxForce"/> N and
+        /// <paramref name="maxTorque"/> N m (infinity: no limit). A pin has no second body and makes no edge of the coloring. Its target starts at
+        /// <paramref name="targetPosition"/> and <paramref name="targetRotation"/> and is moved every step, usually by <see cref="AvbdSkeletonPins"/>, which adds the pins of a skeleton's voxels.
+        /// Only a body the solver solves (not kinematic, not free, with mass) feels it. The force is a spring's: it needs no iterations to be stiff, but a very stiff pin on a light
+        /// body needs the iterations a stiff spring needs. Returns the constraint index, or -1 if the buffers are full.
+        /// </summary>
+        public int AddPin(BodyHandle body, float linearStiffness, float maxForce, float angularStiffness, float maxTorque, float3 targetPosition, quaternion targetRotation)
+        {
+            ThrowIfDisposed();
+            if (!bodies.IsAlive(body)) throw new ArgumentException("body is invalid or stale.", nameof(body));
+            RequireFinite(targetPosition, nameof(targetPosition));
+            if (!(linearStiffness >= 0f) || !math.isfinite(linearStiffness)) throw new ArgumentException("linearStiffness must be finite and not negative.", nameof(linearStiffness));
+            if (!(angularStiffness >= 0f) || !math.isfinite(angularStiffness)) throw new ArgumentException("angularStiffness must be finite and not negative.", nameof(angularStiffness));
+            if (!(maxForce >= 0f)) throw new ArgumentException("maxForce must be zero or more (infinity or zero: no limit).", nameof(maxForce));
+            if (!(maxTorque >= 0f)) throw new ArgumentException("maxTorque must be zero or more (infinity or zero: no limit).", nameof(maxTorque));
+            if (!math.all(math.isfinite(targetRotation.value)) || math.lengthsq(targetRotation.value) < 1e-12f)
+                throw new ArgumentException("targetRotation must be a non-zero finite quaternion.", nameof(targetRotation));
+
+            int index = Enqueue(new Spec
+            {
+                kind = ConstraintKind.Pin,
+                slotA = AvbdConst.Invalid,
+                slotB = (uint)body.Slot,
+                stiffnessLin = linearStiffness,
+                stiffnessAng = angularStiffness,
+                maxForce = maxForce,
+                maxTorque = maxTorque,
+                targetPosition = targetPosition,
+                targetRotation = targetRotation,
+            });
+            if (index >= 0)
+                pinCount++;
+            return index;
+        }
+
         // Adds a finished record (the warm-start state included). For tests, which build records with the CPU oracle.
         internal int AddRecord(in ConstraintRecord record)
         {
@@ -693,6 +741,8 @@ namespace McKrill.Avbd
                 OverflowCount++;
                 return -1;
             }
+            if (ConstraintFlagLayout.KindOf(record.ident.z) == ConstraintKind.Pin)
+                pinCount++;
             records[recordCount] = record;
             topologyDirty = true;
             return recordCount++;
@@ -764,7 +814,9 @@ namespace McKrill.Avbd
                 for (int i = 0; i < pending.Count; i++)
                 {
                     Spec s = pending[i];
-                    records[recordCount] = s.kind == ConstraintKind.Joint
+                    records[recordCount] = s.kind == ConstraintKind.Pin
+                        ? ConstraintRecordFactory.Pin(s.slotB, s.stiffnessLin, s.maxForce, s.stiffnessAng, s.maxTorque, s.targetPosition, s.targetRotation)
+                        : s.kind == ConstraintKind.Joint
                         ? ConstraintRecordFactory.Joint(
                             s.slotA, s.slotB, s.rA, s.rB, s.stiffnessLin, s.stiffnessAng, s.fractureOrRest,
                             TorqueArm(shape, s.slotA, s.slotB), s.fractureLinear)

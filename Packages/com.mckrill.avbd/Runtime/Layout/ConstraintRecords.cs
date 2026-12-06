@@ -19,6 +19,13 @@ namespace McKrill.Avbd
         /// to this form. Never added by the user. See <see cref="ContactLayout"/>.
         /// </summary>
         Contact = 2,
+
+        /// <summary>
+        /// A body tied to a target pose that something else sets every step (<see cref="AvbdSkeletonPins"/>): a plain implicit force with a finite stiffness and a limit,
+        /// no multiplier and no penalty, so the dual update skips it. It has no second body: body A is the world (AVBD_INVALID), body B is the pinned body, so the
+        /// pin makes no edge of the coloring. Its target pose is in the state words (see <see cref="ConstraintRecordFactory.Pin"/>).
+        /// </summary>
+        Pin = 3,
     }
 
     /// <summary>
@@ -149,6 +156,23 @@ namespace McKrill.Avbd
         /// </summary>
         public static GpuConstraintRecord Pack(in ConstraintRecord r)
         {
+            if (ConstraintFlagLayout.KindOf(r.ident.z) == ConstraintKind.Pin)
+            {
+                // A pin has no penalties and no multipliers, so its target pose takes the state words: the position is penaltyLin.xyz and the rotation (x, y, z, w) is
+                // penaltyAng, whose w the CPU form has room for. The limits are in the xyz of the anchors, as they are on the CPU.
+                return new GpuConstraintRecord
+                {
+                    ident = r.ident,
+                    anchorA = r.anchorA,
+                    anchorB = r.anchorB,
+                    c0Lin = r.c0Lin,
+                    c0Ang = new float4(r.c0Ang.x, r.c0Ang.y, r.c0Ang.z, r.reserved.w),
+                    state0 = new float4(r.penaltyLin.x, r.penaltyLin.y, r.penaltyLin.z, r.penaltyAng.x),
+                    state1 = new float4(r.penaltyAng.y, r.penaltyAng.z, r.penaltyAng.w, 0f),
+                    state2 = float4.zero,
+                };
+            }
+
             ConstraintFlags flags = ConstraintFlagLayout.FlagsOf(r.ident.z);
             float4 anchorA = r.anchorA;
             float4 anchorB = r.anchorB;
@@ -181,6 +205,21 @@ namespace McKrill.Avbd
         /// </summary>
         public static ConstraintRecord Unpack(in GpuConstraintRecord g)
         {
+            if (ConstraintFlagLayout.KindOf(g.ident.z) == ConstraintKind.Pin)
+            {
+                return new ConstraintRecord
+                {
+                    ident = g.ident,
+                    anchorA = g.anchorA,
+                    anchorB = g.anchorB,
+                    c0Lin = g.c0Lin,
+                    c0Ang = new float4(g.c0Ang.x, g.c0Ang.y, g.c0Ang.z, 0f),
+                    penaltyLin = new float4(g.state0.x, g.state0.y, g.state0.z, 0f),
+                    penaltyAng = new float4(g.state0.w, g.state1.x, g.state1.y, g.state1.z),
+                    reserved = new float4(0f, 0f, 0f, g.c0Ang.w),
+                };
+            }
+
             ConstraintFlags flags = ConstraintFlagLayout.FlagsOf(g.ident.z);
             float4 anchorA = g.anchorA;
             float4 anchorB = g.anchorB;
@@ -220,12 +259,13 @@ namespace McKrill.Avbd
         public uint4 ident;
 
         /// <summary>
-        /// xyz = anchor on body A in body space (a world-space point if A is the world). w = linear stiffness of a joint, stiffness of a spring.
+        /// xyz = anchor on body A in body space (a world-space point if A is the world). w = linear stiffness of a joint, stiffness of a spring, linear stiffness of a pin.
+        /// A pin has no anchors: x = the largest force of its linear row in N (0 = no limit).
         /// Owner of xyz: constraint creation; stage D too, for a joint with <see cref="ConstraintFlags.PlasticLinear"/>, whose anchor moves when it yields.
         /// </summary>
         public float4 anchorA;
 
-        /// <summary>xyz = anchor on body B in body space. w = angular stiffness of a joint, rest length of a spring.</summary>
+        /// <summary>xyz = anchor on body B in body space. w = angular stiffness of a joint, rest length of a spring, angular stiffness of a pin (whose x is the largest torque in N m, 0 = no limit).</summary>
         public float4 anchorB;
 
         /// <summary>xyz = linear constraint value at the start of the step (C0). w = torque arm (joint).</summary>
@@ -234,10 +274,10 @@ namespace McKrill.Avbd
         /// <summary>xyz = angular constraint value at the start of the step. w = angular fracture threshold (joint): in the w of anchorB on the GPU (hard angular row only, see <see cref="ConstraintRecordCodec.Pack"/>).</summary>
         public float4 c0Ang;
 
-        /// <summary>Per-axis penalty of the linear rows. w unused.</summary>
+        /// <summary>Per-axis penalty of the linear rows. w unused. For a <see cref="ConstraintKind.Pin"/>: xyz = the target position.</summary>
         public float4 penaltyLin;
 
-        /// <summary>Per-axis penalty of the angular rows. w unused.</summary>
+        /// <summary>Per-axis penalty of the angular rows. w unused. For a <see cref="ConstraintKind.Pin"/>: the target rotation (x, y, z, w), the one place where w is used.</summary>
         public float4 penaltyAng;
 
         /// <summary>Multiplier of the linear rows. w unused.</summary>

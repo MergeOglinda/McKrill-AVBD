@@ -70,6 +70,9 @@ namespace McKrill.Avbd.Reference
                     case ConstraintKind.Contact:
                         StampContact(bodies, c, (uint)slot, position, rotation, settings, ref sys);
                         break;
+                    case ConstraintKind.Pin:
+                        StampPin(c, position, rotation, ref sys);
+                        break;
                 }
             }
 
@@ -190,6 +193,51 @@ namespace McKrill.Avbd.Reference
 
             CpuContactMath.Eval e = CpuContactMath.EvaluateAt(bodies, c, posA, rotA, posB, rotB, settings.alpha);
             CpuContactMath.Stamp(e, c.penaltyLin.xyz, c.ident.x == slot, ref sys);
+        }
+
+        /// <summary>
+        /// A pin: the body is tied to the target pose in the record's state words (<see cref="ConstraintKind.Pin"/>) by a force that is a function of the distance, evaluated at the pose the sweep
+        /// solves for, so it is implicit. Linear row: f = k (x - xTarget); angular row: t = kAng (q - qTarget), a rotation vector, with the target on the side of the double cover that
+        /// the body is on. Both Jacobians are the identity (no second body, no lever arm). Each force is scaled to its limit when it is above it (a limit of 0 is none), and the matrix a row adds is
+        /// the secant stiffness |f| / |C| of the cut force: k below the limit, k limit / |kC| above, the same in the three directions. A pin has no multiplier: the dual update skips it.
+        /// Mirrors StampPin in AvbdPrimal.compute.
+        /// </summary>
+        public static void StampPin(in ConstraintRecord c, float3 selfPos, quaternion selfRot, ref AvbdPrimalSystem sys)
+        {
+            float stiffnessLin = c.anchorA.w;
+            if (stiffnessLin > 0f)
+            {
+                float3 force = stiffnessLin * (selfPos - c.penaltyLin.xyz);
+                float limit = c.anchorA.x;
+                float length2 = math.lengthsq(force);
+                float scale = 1f;
+                if (limit > 0f && length2 > limit * limit)
+                {
+                    scale = limit * math.rsqrt(length2);
+                    force *= scale;
+                }
+                sys.lhsLin += float3x3.identity * (stiffnessLin * scale);
+                sys.rhsLin += force;
+            }
+
+            float stiffnessAng = c.anchorB.w;
+            if (stiffnessAng > 0f)
+            {
+                float4 target = c.penaltyAng;
+                if (math.dot(selfRot.value, target) < 0f)
+                    target = -target;
+                float3 torque = stiffnessAng * AvbdQuat.DifferenceRaw(selfRot, new quaternion(target));
+                float limit = c.anchorB.x;
+                float length2 = math.lengthsq(torque);
+                float scale = 1f;
+                if (limit > 0f && length2 > limit * limit)
+                {
+                    scale = limit * math.rsqrt(length2);
+                    torque *= scale;
+                }
+                sys.lhsAng += float3x3.identity * (stiffnessAng * scale);
+                sys.rhsAng += torque;
+            }
         }
 
         static void StampSpring(CpuBodyArrays bodies, in ConstraintRecord c, uint slot, float3 selfPos, quaternion selfRot, ref AvbdPrimalSystem sys)

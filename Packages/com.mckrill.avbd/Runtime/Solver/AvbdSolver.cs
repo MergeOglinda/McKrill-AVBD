@@ -58,6 +58,7 @@ namespace McKrill.Avbd
 
         // Keyword of the variants of the primal and dual shaders that read the plastic array (AvbdPlasticRecords.hlsl).
         const string PlasticKeyword = "AVBD_PLASTIC_JOINTS";
+        const string PinKeyword = "AVBD_PIN_CONSTRAINTS";
         // Keyword of the variant of the primal shader that runs the dual update of the joints itself (see FuseDualUpdate).
         const string FusedDualKeyword = "AVBD_FUSED_DUAL";
         static readonly int PlasticHotId = Shader.PropertyToID("_PlasticHot");
@@ -539,6 +540,10 @@ namespace McKrill.Avbd
             bodies.BindTo(shader, primalKernel);
             shader.SetBuffer(primalKernel, RecordsId, constraints.Records);
             BindPlastic(shader, primalKernel);
+            if (constraints.HasPins)
+                shader.EnableKeyword(PinKeyword); // the stamp of a pin is compiled into the sweep only when there is one
+            else
+                shader.DisableKeyword(PinKeyword);
             shader.SetBuffer(primalKernel, ContactPairsId, constraints.ContactPairsBuffer);
             shader.SetBuffer(primalKernel, ContactPointsId, constraints.ContactPointsBuffer);
             shader.SetBuffer(primalKernel, ListId, constraints.List);
