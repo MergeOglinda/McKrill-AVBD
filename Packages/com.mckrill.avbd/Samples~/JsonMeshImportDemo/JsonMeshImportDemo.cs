@@ -267,6 +267,40 @@ namespace McKrill.Avbd.Samples
         // go, the blocks keep the velocity of the point and fly on. Their mass and moments of inertia are not touched.
         AvbdGroupLabeler labeler;
         AvbdGroupMover mover;
+
+        // The elevators (the horizontal stabilators) of the F-18 file: the left plate and the right plate (side 0 and 1) are groups of voxels that the slider turns about the
+        // span axis through the plate (AvbdGroupRotator). The group of each side is a BodySelection (a bitmap over the body slots), the center of rotation is a point in the frame of
+        // one voxel of the plate, and the joints that join the plate to the rest of the airplane are patched with the rotation. The plates are selected by their cells, as follows:
+        // the nose of the shipped f18.json points to -x and the model is y-up, so the pilot's left is -z. The tail plates are single layers of voxels (j = 4) in the cells from i = 84
+        // on, and nothing else of the airplane (wings, fuselage, fins) is beyond i = 84 and outside the fuselage (cells 26 to 48 of k), so the cell ranges pick exactly the two plates.
+        // Another file is not touched.
+        const string ElevatorFile = "f18";
+        const int ElevatorFirstI = 84, LeftElevatorLastK = 25, RightElevatorFirstK = 49;
+        const float LeftElevatorHue = 0f, RightElevatorHue = 1f / 3f, ElevatorSaturation = 0.85f;
+        const float ElevatorPivotChord = 1f / 3f; // the axis is this far from the leading edge, as a fraction of the chord
+        AvbdGroupRotator rotator;
+        readonly BodySelection[] elevatorGroup = new BodySelection[2];
+        readonly BodyHandle[] elevatorPivot = new BodyHandle[2];
+        readonly float3[] elevatorPivotLocal = new float3[2];
+        readonly List<int>[] elevatorJoints = { new List<int>(), new List<int>() };
+        bool hasElevators;
+        float elevatorDegrees;         // the slider: where the elevators should be, -90 to 90
+        float elevatorApplied;         // where they are (the rotation is applied by the difference)
+
+        // 0 for a voxel of the left elevator, 1 for the right one, -1 for any other voxel (and for any other file).
+        static int ElevatorSide(VoxelMeshData data, int number)
+        {
+            if (string.IsNullOrEmpty(data.source) || !string.Equals(System.IO.Path.GetFileNameWithoutExtension(data.source), ElevatorFile, System.StringComparison.OrdinalIgnoreCase))
+                return -1;
+            if (data.voxels[3 * number] < ElevatorFirstI)
+                return -1;
+            int k = data.voxels[3 * number + 2];
+            if (k <= LeftElevatorLastK)
+                return 0;
+            if (k >= RightElevatorFirstK)
+                return 1;
+            return -1;
+        }
         int requestGrabDirect = -1;    // 1 or 0 to switch the grab style, or -1 (applied in Update, like the mode)
         bool grabIsDirect;             // the style of the grab that is active (the setting can change while it is held: it ends the grab)
         float3 grabLastTarget;         // direct grab: where the held point was at the last frame
@@ -451,6 +485,7 @@ namespace McKrill.Avbd.Samples
 
             MoveCamera();
             UpdateGrab();
+            UpdateElevators();
             tunnelRisk = shotSpeed * solver.Settings.dt > shotSize;
 
             // The settings (the panel at the right) take effect at the next step.
@@ -611,6 +646,7 @@ namespace McKrill.Avbd.Samples
             staticHandleList.Clear();
             staticImmobileList.Clear();
             var positions = new float3[voxelTotal]; // world position of every voxel, in the same order
+            var elevatorSide = new sbyte[voxelTotal]; // 0 or 1 for the voxels of an elevator, else -1
 
             // Ground: a static slab whose top face is the plane y = 0.
             var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);
@@ -634,9 +670,12 @@ namespace McKrill.Avbd.Samples
                 {
                     float3 position = data.VoxelCenter(n) + o.offset;
                     positions[first + n] = position;
+                    elevatorSide[first + n] = (sbyte)ElevatorSide(data, n);
                     descriptors.Add(sphereVoxels ? DemoSphere(0.5f * edge, density, position) : DemoBox(size, density, position));
                     instanceSizes.Add(size);
-                    instanceColors.Add(VoxelColor(i, depths[n], deepest));
+                    instanceColors.Add(elevatorSide[first + n] >= 0
+                        ? Color.HSVToRGB(elevatorSide[first + n] == 0 ? LeftElevatorHue : RightElevatorHue, ElevatorSaturation, SurfaceBrightness)
+                        : VoxelColor(i, depths[n], deepest));
                 }
                 first += data.voxelCount;
             }
@@ -702,18 +741,92 @@ namespace McKrill.Avbd.Samples
             System.Array.Sort(pairKeys, pairIds);
 
             jointCount = 0;
+            elevatorJoints[0].Clear();
+            elevatorJoints[1].Clear();
             for (int m = 0; m < pairCount; m++)
             {
                 int a = pairA[pairIds[m]];
                 int b = pairB[pairIds[m]];
-                Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b]);
+                int joint = Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b]);
+                // A joint with one voxel in an elevator and the other outside it crosses the border of the group: the rotation patches it.
+                if (joint >= 0 && elevatorSide[a] != elevatorSide[b])
+                    elevatorJoints[elevatorSide[a] >= 0 ? elevatorSide[a] : elevatorSide[b]].Add(joint);
             }
             bodies.ApplyEdits();
+            BuildElevators(spawned, positions, elevatorSide);
 
             CreateInstanceBuffer();
 
             accumulator = 0f;
             stepMs = 0f;
+        }
+
+        // The group (a bitmap over the slots), the pivot voxel and the pivot point of each elevator. The axis goes through the plate at ElevatorPivotChord of its chord from the
+        // leading edge (the smaller i), in the middle of its span; the pivot voxel is the voxel of the plate nearest to that point, and the point is given in its frame.
+        void BuildElevators(BodyHandle[] spawned, float3[] positions, sbyte[] side)
+        {
+            hasElevators = false;
+            elevatorDegrees = 0f;
+            elevatorApplied = 0f;
+            for (int s = 0; s < 2; s++)
+            {
+                elevatorGroup[s] = new BodySelection(bodies.Capacity);
+                elevatorPivot[s] = BodyHandle.Invalid;
+            }
+            for (int s = 0; s < 2; s++)
+            {
+                float3 min = new float3(float.MaxValue), max = new float3(float.MinValue);
+                int count = 0;
+                for (int g = 0; g < side.Length; g++)
+                {
+                    if (side[g] != s || !spawned[1 + g].IsValid)
+                        continue;
+                    elevatorGroup[s].Set(spawned[1 + g]);
+                    min = math.min(min, positions[g]);
+                    max = math.max(max, positions[g]);
+                    count++;
+                }
+                if (count == 0)
+                    continue;
+
+                float3 target = (min + max) * 0.5f;
+                target.x = math.lerp(min.x, max.x, ElevatorPivotChord);
+                int best = -1;
+                float bestDistance = float.MaxValue;
+                for (int g = 0; g < side.Length; g++)
+                {
+                    if (side[g] != s || !spawned[1 + g].IsValid)
+                        continue;
+                    float d = math.lengthsq(positions[g] - target);
+                    if (d < bestDistance)
+                    {
+                        bestDistance = d;
+                        best = g;
+                    }
+                }
+                elevatorPivot[s] = spawned[1 + best];
+                elevatorPivotLocal[s] = target - positions[best]; // the voxels start unrotated, so the offset in the world is the offset in the voxel's frame
+                hasElevators = true;
+            }
+            rotator = new AvbdGroupRotator(bodies, constraints);
+        }
+
+        // Turns the elevators by the change of the slider since the last frame, about the world z axis (the span) through the pivot point of each plate: the rotation is made on the
+        // GPU, before the steps of the frame, and the joints at the root of the plates are turned with it. Positive: the trailing edge goes up.
+        void UpdateElevators()
+        {
+            if (!hasElevators || rotator == null)
+                return;
+            float delta = elevatorDegrees - elevatorApplied;
+            if (Mathf.Abs(delta) < 0.01f)
+                return;
+            if (constraints.HasPendingChanges)
+                constraints.Rebuild(); // the joints must be on the GPU to be patched
+            float radians = delta * Mathf.Deg2Rad;
+            for (int s = 0; s < 2; s++)
+                if (elevatorPivot[s].IsValid && bodies.IsAlive(elevatorPivot[s]))
+                    rotator.Rotate(elevatorGroup[s], elevatorPivot[s], elevatorPivotLocal[s], new float3(0f, 0f, 1f), radians, elevatorJoints[s]);
+            elevatorApplied = elevatorDegrees;
         }
 
         // The mesh of all chunks, and the record of each (the body slot and the color of its block). The chunks of a file are stored one after the other, so the
@@ -780,10 +893,10 @@ namespace McKrill.Avbd.Samples
 
         // A ball-socket joint at the middle between the two voxels (the middle of the face they share, for neighbors by a face), with a rigid angle lock.
         // Both anchors are that point, so the joint starts satisfied.
-        void Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB)
+        int Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB)
         {
             if (!a.IsValid || !b.IsValid)
-                return;
+                return -1;
             float3 anchor = (positionA + positionB) * 0.5f;
             float linear = rigidJoints ? float.PositiveInfinity : jointStiffness;
             float yield = plasticJoints ? yieldThreshold : float.PositiveInfinity;
@@ -792,9 +905,11 @@ namespace McKrill.Avbd.Samples
             float fractureLinear = rigidJoints && linearFracture ? linearFractureThreshold : float.PositiveInfinity;
             float yieldLinear = rigidJoints && linearYield ? linearYieldThreshold : float.PositiveInfinity;
             float stretchLimit = rigidJoints && linearYield && stretchBreak ? stretchBreakMeters : float.PositiveInfinity;
-            if (constraints.AddJoint(a, b, anchor - positionA, anchor - positionB, linear, float.PositiveInfinity, fractureThreshold, yield, bendLimit,
-                    fractureLinear, yieldLinear, stretchLimit) >= 0)
+            int index = constraints.AddJoint(a, b, anchor - positionA, anchor - positionB, linear, float.PositiveInfinity, fractureThreshold, yield, bendLimit,
+                fractureLinear, yieldLinear, stretchLimit);
+            if (index >= 0)
                 jointCount++;
+            return index;
         }
 
         // Brightness of a block on the surface of an object, and of the blocks deepest inside it (an object that is one block thick is all surface).
@@ -998,6 +1113,9 @@ namespace McKrill.Avbd.Samples
             labeler = null;
             if (mover != null) mover.Dispose();
             mover = null;
+            if (rotator != null) rotator.Dispose();
+            rotator = null;
+            hasElevators = false;
             if (raycaster != null) raycaster.Dispose();
             raycaster = null;
             if (solver != null) solver.Dispose();
@@ -1699,6 +1817,15 @@ namespace McKrill.Avbd.Samples
                 DrawPlasticSettings();
             if (Foldout(Fold.Linear, "Linear fracture and yield (stretching)"))
                 DrawLinearSettings();
+
+            if (hasElevators)
+            {
+                GUILayout.Space(4f);
+                GUILayout.Label("Elevators (F-18): " + elevatorDegrees.ToString("0") + " degrees" + (plasticJoints ? "" : "   (turn on plastic joints: rigid joints without a rest rotation pull the plates back)"));
+                elevatorDegrees = Mathf.Round(GUILayout.HorizontalSlider(elevatorDegrees, -90f, 90f));
+                if (GUILayout.Button("Elevators to 0"))
+                    elevatorDegrees = 0f;
+            }
 
             GUILayout.Space(4f);
             GUILayout.Label("bodies " + (staticCount + chunkBlockCount + shots.Count) + "   shots " + shots.Count + "/" + maxShots);
