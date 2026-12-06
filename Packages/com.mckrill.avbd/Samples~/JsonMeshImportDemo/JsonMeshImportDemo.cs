@@ -636,7 +636,9 @@ namespace McKrill.Avbd.Samples
                     positions[first + n] = position;
                     descriptors.Add(sphereVoxels ? DemoSphere(0.5f * edge, density, position) : DemoBox(size, density, position));
                     instanceSizes.Add(size);
-                    instanceColors.Add(VoxelColor(i, depths[n], deepest));
+                    instanceColors.Add(ElevatorHue(data, n) is float elevatorHue
+                        ? VoxelColor(elevatorHue, ElevatorSaturation, depths[n], deepest)
+                        : VoxelColor(i, depths[n], deepest));
                 }
                 first += data.voxelCount;
             }
@@ -805,9 +807,35 @@ namespace McKrill.Avbd.Samples
         // edge or a corner), and the brightness falls in a line from SurfaceBrightness to CoreBrightness at the deepest block of the object.
         static Color VoxelColor(int objectIndex, int depth, int deepest)
         {
-            float hue = Mathf.Repeat(0.02f + 0.17f * objectIndex, 1f);
+            return VoxelColor(Mathf.Repeat(0.02f + 0.17f * objectIndex, 1f), 0.55f, depth, deepest);
+        }
+
+        static Color VoxelColor(float hue, float saturation, int depth, int deepest)
+        {
             float t = deepest > 0 ? (float)depth / deepest : 0f;
-            return Color.HSVToRGB(hue, 0.55f, Mathf.Lerp(SurfaceBrightness, CoreBrightness, t));
+            return Color.HSVToRGB(hue, saturation, Mathf.Lerp(SurfaceBrightness, CoreBrightness, t));
+        }
+
+        // The elevators (the horizontal stabilators) of the F-18 file are colored by side: the left one red, the right one green. The nose of the shipped f18.json
+        // points to -x and the model is y-up, so the pilot's left is -z. The tail plates are single layers of voxels (j = 4) in the cells from i = 84 on, and nothing else
+        // of the airplane (wings, fuselage, fins) is beyond i = 84 and outside the fuselage (cells 26 to 48 of k), so the cell ranges pick exactly the two plates.
+        // Another file is not touched. Returns the hue of the voxel, or null for a voxel that is not part of an elevator.
+        const string ElevatorFile = "f18";
+        const int ElevatorFirstI = 84, LeftElevatorLastK = 25, RightElevatorFirstK = 49;
+        const float LeftElevatorHue = 0f, RightElevatorHue = 1f / 3f, ElevatorSaturation = 0.85f;
+
+        static float? ElevatorHue(VoxelMeshData data, int number)
+        {
+            if (string.IsNullOrEmpty(data.source) || !string.Equals(System.IO.Path.GetFileNameWithoutExtension(data.source), ElevatorFile, System.StringComparison.OrdinalIgnoreCase))
+                return null;
+            if (data.voxels[3 * number] < ElevatorFirstI)
+                return null;
+            int k = data.voxels[3 * number + 2];
+            if (k <= LeftElevatorLastK)
+                return LeftElevatorHue;
+            if (k >= RightElevatorFirstK)
+                return RightElevatorHue;
+            return null;
         }
 
         // The depth of every voxel of the file: the number of blocks between it and the nearest empty cell. A breadth-first sweep from the blocks that have an empty
