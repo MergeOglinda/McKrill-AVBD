@@ -1,0 +1,672 @@
+using System;
+using System.Collections.Generic;
+using NUnit.Framework;
+using Unity.Mathematics;
+using UnityEngine;
+using McKrill.Avbd.Reference;
+
+namespace McKrill.Avbd.Tests
+{
+    /// <summary>
+    /// The group rotation: the scratch bit allocator and the bitmap by hand, the joint patch on the CPU (the oracle keeps what it promises), and the GPU kernels
+    /// (<see cref="AvbdGroupRotator"/>) by hand and against the oracle.
+    /// </summary>
+    public class GroupRotateTests
+    {
+        const uint Reserved = GroupBitAllocator.DefaultReservedMask;
+        const uint ScratchBit = 0x01000000u; // the lowest bit of the default reserved mask: the one a call takes when none is held
+
+        // ---- the allocator ---------------------------------------------------------------------------------
+
+        [Test]
+        public void Allocator_HandsOutTheLowestFreeBit_AndRecyclesIt()
+        {
+            var bits = new GroupBitAllocator(0xF0u);
+            Assert.AreEqual(4, bits.Capacity);
+            Assert.AreEqual(0x10u, bits.Acquire());
+            Assert.AreEqual(0x20u, bits.Acquire());
+            Assert.AreEqual(2, bits.InUse);
+            Assert.AreEqual(0x30u, bits.InUseMask);
+
+            bits.Release(0x10u);
+            Assert.AreEqual(0x10u, bits.Acquire(), "the lowest free bit is the one that was given back");
+            Assert.AreEqual(0x40u, bits.Acquire());
+            Assert.AreEqual(0x80u, bits.Acquire());
+            Assert.IsFalse(bits.TryAcquire(out uint none));
+            Assert.AreEqual(0u, none);
+            Assert.Throws<InvalidOperationException>(() => bits.Acquire(), "all four are taken");
+
+            // The same bit, taken and given back many times: more groups than bits.
+            var one = new GroupBitAllocator(1u << 31);
+            for (int i = 0; i < 100; i++)
+            {
+                uint bit = one.Acquire();
+                Assert.AreEqual(1u << 31, bit);
+                one.Release(bit);
+            }
+            Assert.AreEqual(0, one.InUse);
+        }
+
+        [Test]
+        public void Allocator_RejectsMisuse_AndALeaseGivesTheBitBack()
+        {
+            Assert.Throws<ArgumentException>(() => new GroupBitAllocator(0u));
+            var bits = new GroupBitAllocator();
+            Assert.AreEqual(Reserved, bits.ReservedMask);
+            Assert.AreEqual(8, bits.Capacity);
+
+            Assert.Throws<InvalidOperationException>(() => bits.Release(0x01000000u), "not taken");
+            uint bit = bits.Acquire();
+            Assert.Throws<InvalidOperationException>(() => bits.Release(0u), "no bit");
+            Assert.Throws<InvalidOperationException>(() => bits.Release(bit << 1), "another bit");
+            Assert.Throws<InvalidOperationException>(() => bits.Release(bit | (bit << 1)), "two bits");
+            bits.Release(bit);
+            Assert.Throws<InvalidOperationException>(() => bits.Release(bit), "twice");
+
+            using (GroupBitAllocator.Lease lease = bits.Rent())
+            {
+                Assert.AreEqual(0x01000000u, lease.Bit);
+                Assert.AreEqual(1, bits.InUse);
+            }
+            Assert.AreEqual(0, bits.InUse, "the lease gave it back");
+        }
+
+        // ---- the bitmap ------------------------------------------------------------------------------------
+
+        [Test]
+        public void Selection_SetsClearsAndCounts()
+        {
+            var s = new BodySelection(70);
+            Assert.IsTrue(s.IsEmpty);
+            Assert.AreEqual(3, s.Words.Length, "70 slots take three words");
+
+            s.Set(0);
+            s.Set(31);
+            s.Set(32);
+            s.Set(69);
+            Assert.AreEqual(4, s.Count);
+            Assert.AreEqual(1u | (1u << 31), s.Words[0]);
+            Assert.AreEqual(1u, s.Words[1]);
+            Assert.AreEqual(1u << 5, s.Words[2]);
+            Assert.IsTrue(s.Contains(31));
+            Assert.IsFalse(s.Contains(30));
+            Assert.IsFalse(s.Contains(70), "out of range is not in the selection");
+            Assert.IsFalse(s.Contains(-1));
+
+            s.SetRange(10, 5);
+            Assert.AreEqual(9, s.Count);
+            s.Clear(12);
+            Assert.IsFalse(s.Contains(12));
+            Assert.AreEqual(8, s.Count);
+            s.Clear();
+            Assert.IsTrue(s.IsEmpty);
+
+            Assert.Throws<ArgumentOutOfRangeException>(() => s.Set(70));
+            Assert.Throws<ArgumentOutOfRangeException>(() => s.SetRange(60, 11));
+            Assert.Throws<ArgumentOutOfRangeException>(() => new BodySelection(0));
+            Assert.Throws<ArgumentException>(() => s.Set(BodyHandle.Invalid));
+            Assert.IsFalse(s.Contains(BodyHandle.Invalid));
+        }
+
+        // ---- the joint patch keeps what it promises (CPU) --------------------------------------------------
+
+        // Which body turns: B (A stays), A (B stays), or B of a joint to the world.
+        [Test]
+        public void Oracle_JointPatch_KeepsTheDeformationOfTheJoint_AndTheBendAndStretch()
+        {
+            var rng = new System.Random(11);
+            float worst = 0f;
+            for (int trial = 0; trial < 600; trial++)
+            {
+                int which = trial % 3;
+                var bodies = new CpuBodyArrays(3);
+                for (int i = 0; i < 3; i++)
+                    PutBody(bodies, i, RandomPoint(rng, 4f), RandomRotation(rng), 1f);
+                if (which == 2)
+                    bodies.State[0].rotation = new float4(0f, 0f, 0f, 1f);
+
+                uint a = which == 2 ? AvbdConst.Invalid : 0u;
+                var group = new BodySelection(3);
+                group.Set(which == 1 ? 0 : 1);
+
+                float3 rA = RandomPoint(rng, 1f);
+                float3 rB = RandomPoint(rng, 1f);
+                var record = new ConstraintRecord
+                {
+                    ident = new uint4(a, 1u, ConstraintFlagLayout.Pack(ConstraintFlags.HardLinear | ConstraintFlags.HardAngular | ConstraintFlags.Plastic | ConstraintFlags.PlasticLinear, ConstraintKind.Joint), 0u),
+                    anchorA = new float4(rA, 0f),
+                    anchorB = new float4(rB, 0f),
+                };
+                var plastic = new PlasticRecord
+                {
+                    rest = RandomRotation(rng).value,
+                    restStart = RandomRotation(rng).value,
+                    reserved = new float4(rA + RandomPoint(rng, 0.25f), 0f),
+                    limits = new float4(1f, 1f, 1f, 1f),
+                };
+                var records = new[] { record };
+                var plasticRecords = new[] { plastic };
+
+                Probe before = Measure(bodies, records[0], plasticRecords[0]);
+                quaternion r = quaternion.AxisAngle(math.normalize(RandomPoint(rng, 1f) + new float3(0.01f)), (float)rng.NextDouble() * 6f);
+                CpuGroupRotate.Run(bodies, 3, group, 2, RandomPoint(rng, 1f), r, GroupRotateOptions.RotateVelocities, records, plasticRecords, new[] { 0 });
+                Probe after = Measure(bodies, records[0], plasticRecords[0]);
+
+                worst = math.max(worst, math.cmax(math.abs(after.linear - before.linear)));
+                worst = math.max(worst, math.cmax(math.abs(after.angular - before.angular)));
+                worst = math.max(worst, math.abs(after.bend - before.bend));
+                worst = math.max(worst, math.abs(after.stretch - before.stretch));
+            }
+            Assert.Less(worst, 2e-4f, "the constraint values, the bend and the stretch of the joint are what they were");
+        }
+
+        [Test]
+        public void Oracle_JointWithBothBodiesInTheGroupOrNone_IsLeftAlone()
+        {
+            var bodies = new CpuBodyArrays(4);
+            for (int i = 0; i < 4; i++)
+                PutBody(bodies, i, new float3(i, 0f, 0f), quaternion.identity, 1f);
+            var record = new ConstraintRecord
+            {
+                ident = new uint4(0u, 1u, ConstraintFlagLayout.Pack(ConstraintFlags.HardLinear, ConstraintKind.Joint), 0u),
+                anchorA = new float4(0.5f, 0f, 0f, 0f),
+                anchorB = new float4(-0.5f, 0f, 0f, 0f),
+            };
+
+            var both = new BodySelection(4);
+            both.Set(0);
+            both.Set(1);
+            var none = new BodySelection(4);
+            none.Set(3);
+            foreach (BodySelection group in new[] { both, none })
+            {
+                ConstraintRecord[] records = { record };
+                CpuGroupRotate.Run(bodies, 4, group, 2, float3.zero, quaternion.RotateZ(1f), GroupRotateOptions.None, records, null, new[] { 0 });
+                Assert.AreEqual(record.anchorA, records[0].anchorA);
+                Assert.AreEqual(record.anchorB, records[0].anchorB);
+                for (int i = 0; i < 4; i++) // put the bodies back for the next case
+                    PutBody(bodies, i, new float3(i, 0f, 0f), quaternion.identity, 1f);
+            }
+        }
+
+        // ---- the GPU ---------------------------------------------------------------------------------------
+
+        [Test]
+        public void Rotate_TurnsTheGroupAboutThePivot_AndNothingElse()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(32))
+            using (var rotator = new AvbdGroupRotator(buffers))
+            {
+                BodyHandle pivot = Spawn(buffers, new float3(1f, 0f, 0f), 1f, 1u, float3.zero);
+                BodyHandle a = Spawn(buffers, new float3(2f, 0f, 0f), 1f, 1u, new float3(1f, 0f, 0f));
+                BodyHandle b = Spawn(buffers, new float3(1f, 1f, 0f), 2f, 1u, float3.zero);
+                BodyHandle other = Spawn(buffers, new float3(5f, 5f, 5f), 1f, 0xFFFFFFFFu, float3.zero);
+                BodyHandle wall = Spawn(buffers, new float3(1f, 2f, 0f), 0f, 1u, float3.zero); // static, in the selection
+                buffers.ApplyEdits();
+                Snapshot before = Read(buffers);
+
+                var group = new BodySelection(buffers.Capacity);
+                group.Set(a);
+                group.Set(b);
+                group.Set(wall);
+                rotator.Rotate(group, pivot, float3.zero, quaternion.RotateZ(math.PI * 0.5f));
+                Snapshot after = Read(buffers);
+
+                AssertNear(new float3(1f, 1f, 0f), after.State[a.Slot].position.xyz, "a: the offset (1, 0, 0) turned to (0, 1, 0)", 1e-5f);
+                AssertNear(new float3(0f, 0f, 0f), after.State[b.Slot].position.xyz, "b: the offset (0, 1, 0) turned to (-1, 0, 0)", 1e-5f);
+                AssertQuaternionNear(quaternion.RotateZ(math.PI * 0.5f).value, after.State[a.Slot].rotation, "the rotation turned too");
+                Assert.AreEqual(before.State[pivot.Slot], after.State[pivot.Slot], "the pivot body is not in the group");
+                Assert.AreEqual(before.State[other.Slot], after.State[other.Slot], "another body");
+                Assert.AreEqual(before.State[wall.Slot], after.State[wall.Slot], "a static body is not moved even if it is in the selection");
+
+                foreach (BodyHandle h in new[] { a, b })
+                {
+                    Assert.AreEqual(after.State[h.Slot].position, after.State[h.Slot].startPosition, "a teleport: the step-start pose follows");
+                    Assert.AreEqual(after.State[h.Slot].rotation, after.State[h.Slot].startRotation);
+                    Assert.AreEqual(before.Mass[h.Slot].momentMass, after.Mass[h.Slot].momentMass, "mass and moments");
+                    Assert.AreEqual(before.Shape[h.Slot].sizeFriction, after.Shape[h.Slot].sizeFriction, "shape");
+                    Assert.AreEqual(before.Flags[h.Slot], after.Flags[h.Slot], "flags");
+                }
+                AssertNear(new float3(0f, 1f, 0f), after.Motion[a.Slot].linearVel.xyz, "the velocity turned with the group", 1e-5f);
+                AssertNear(math.mul(quaternion.RotateZ(math.PI * 0.5f), new float3(0.1f, 0.2f, 0.3f)), after.Motion[a.Slot].angularVel.xyz, "so did the angular velocity", 1e-5f);
+
+                // The group mask: the scratch bit is gone from every body (the default mask of `other` had it), everything else is as it was.
+                for (int slot = 0; slot < buffers.HighWaterMark; slot++)
+                    Assert.AreEqual(before.Meta[slot].ident.y & ~ScratchBit, after.Meta[slot].ident.y, "mask of slot " + slot);
+                Assert.AreEqual(0, rotator.Bits.InUse, "the bit was given back");
+
+                // Without the velocities option the velocities stay.
+                rotator.Rotate(group, pivot, float3.zero, new float3(0f, 0f, 1f), 0.5f, null, GroupRotateOptions.None);
+                Snapshot again = Read(buffers);
+                Assert.AreEqual(after.Motion[a.Slot], again.Motion[a.Slot], "no velocity option, no change of velocity");
+                Assert.AreNotEqual(after.State[a.Slot].position, again.State[a.Slot].position);
+            }
+        }
+
+        [Test]
+        public void Rotate_PivotGivenInTheFrameOfAVoxel_FollowsItsPoseNow()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var rotator = new AvbdGroupRotator(buffers))
+            {
+                // The pivot voxel is turned a quarter about y, so its local x axis points to -z: the point (1, 0, 0) in its frame is at (3, 0, -1).
+                BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, new float3(3f, 0f, 0f));
+                d.rotation = quaternion.RotateY(math.PI * 0.5f);
+                BodyHandle pivot = buffers.Spawn(d);
+                BodyHandle a = Spawn(buffers, new float3(3f, 0f, -3f), 1f, 1u, float3.zero);
+                buffers.ApplyEdits();
+
+                var group = new BodySelection(buffers.Capacity);
+                group.Set(a);
+                rotator.Rotate(group, pivot, new float3(1f, 0f, 0f), new float3(0f, 1f, 0f), math.PI * 0.5f);
+                // a's offset from the center (3, 0, -1) is (0, 0, -2); a quarter turn about y takes -z to -x: the new position is (3 - 2, 0, -1).
+                AssertNear(new float3(1f, 0f, -1f), Read(buffers).State[a.Slot].position.xyz, "about the point of the pivot voxel's frame", 1e-5f);
+            }
+        }
+
+        [Test]
+        public void Rotate_PivotVoxelInsideTheGroup_IsFoundBeforeAnyBodyMoves()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var rotator = new AvbdGroupRotator(buffers))
+            {
+                BodyHandle p = Spawn(buffers, new float3(2f, 0f, 0f), 1f, 1u, float3.zero);
+                BodyHandle q = Spawn(buffers, new float3(4f, 0f, 0f), 1f, 1u, float3.zero);
+                buffers.ApplyEdits();
+
+                // The center is the point (1, 0, 0) of p's frame: (3, 0, 0), found before p moves. Both bodies of the group turn about it by a quarter about z:
+                // p is at the offset (-1, 0, 0), which goes to (0, -1, 0), and q at (1, 0, 0), which goes to (0, 1, 0).
+                var group = new BodySelection(buffers.Capacity);
+                group.Set(p);
+                group.Set(q);
+                rotator.Rotate(group, p, new float3(1f, 0f, 0f), new float3(0f, 0f, 1f), math.PI * 0.5f);
+                Snapshot after = Read(buffers);
+                AssertNear(new float3(3f, -1f, 0f), after.State[p.Slot].position.xyz, "p", 1e-5f);
+                AssertNear(new float3(3f, 1f, 0f), after.State[q.Slot].position.xyz, "q");
+            }
+        }
+
+        [Test]
+        public void RotateAll_RotatesMoreGroupsThanTheMaskHasBits_AndKeepsTheOrder()
+        {
+            RequireCompute();
+            const int Groups = 45; // more than the 32 bits of a mask, with one scratch bit
+            using (var buffers = new AvbdBodyBuffers(64))
+            {
+                var handles = new BodyHandle[Groups];
+                for (int i = 0; i < Groups; i++)
+                    handles[i] = Spawn(buffers, new float3(i * 2f, 0f, 0f), 1f, 1u, float3.zero);
+                buffers.ApplyEdits();
+
+                var bits = new GroupBitAllocator(1u << 31);
+                using (var rotator = new AvbdGroupRotator(buffers, null, bits))
+                {
+                    var requests = new List<GroupRotation>();
+                    for (int i = 0; i < Groups; i++)
+                    {
+                        var group = new BodySelection(buffers.Capacity);
+                        group.Set(handles[i]);
+                        // Each group turns about its own voxel: the place stays, the rotation turns.
+                        requests.Add(new GroupRotation(group, handles[i], float3.zero, quaternion.RotateZ(0.01f * (i + 1))));
+                    }
+                    rotator.RotateAll(requests);
+                }
+                Assert.AreEqual(0, bits.InUse, "every call gave its bit back");
+
+                Snapshot after = Read(buffers);
+                for (int i = 0; i < Groups; i++)
+                {
+                    AssertNear(new float3(i * 2f, 0f, 0f), after.State[handles[i].Slot].position.xyz, "position of " + i, 1e-5f);
+                    AssertQuaternionNear(quaternion.RotateZ(0.01f * (i + 1)).value, after.State[handles[i].Slot].rotation, "rotation of " + i);
+                    Assert.AreEqual(1u, after.Meta[handles[i].Slot].ident.y, "the scratch bit is not left on body " + i);
+                }
+
+                // Two calls on the same voxel add up: the second starts from the pose the first left.
+                using (var rotator = new AvbdGroupRotator(buffers, null, new GroupBitAllocator()))
+                {
+                    var group = new BodySelection(buffers.Capacity);
+                    group.Set(handles[0]);
+                    rotator.Rotate(group, handles[0], float3.zero, quaternion.RotateZ(0.5f));
+                    rotator.Rotate(group, handles[0], float3.zero, quaternion.RotateZ(0.25f));
+                    AssertQuaternionNear(quaternion.RotateZ(0.01f + 0.75f).value, Read(buffers).State[handles[0].Slot].rotation, "the rotations add up");
+                }
+            }
+        }
+
+        [Test]
+        public void Rotate_NeedsAFreeBit_AndLeavesNothingBehindWithout()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            {
+                BodyHandle a = Spawn(buffers, float3.zero, 1f, 1u, float3.zero);
+                buffers.ApplyEdits();
+                var bits = new GroupBitAllocator(1u << 30);
+                using (var rotator = new AvbdGroupRotator(buffers, null, bits))
+                {
+                    var group = new BodySelection(buffers.Capacity);
+                    group.Set(a);
+                    uint held = bits.Acquire();
+                    Assert.Throws<InvalidOperationException>(() => rotator.Rotate(group, a, float3.zero, quaternion.RotateZ(1f)), "no bit is free");
+                    AssertNear(float3.zero, Read(buffers).State[a.Slot].position.xyz, "nothing moved");
+                    Assert.AreEqual(1, bits.InUse, "the bit of the owner is still its own");
+                    bits.Release(held);
+                    Assert.DoesNotThrow(() => rotator.Rotate(group, a, float3.zero, quaternion.RotateZ(1f)));
+                    Assert.AreEqual(0, bits.InUse);
+                }
+            }
+        }
+
+        [Test]
+        public void Rotate_Gpu_MatchesTheOracle_OnRandomBodiesAndSelections()
+        {
+            RequireCompute();
+            var rng = new System.Random(21);
+            const int Capacity = 192;
+            var oracle = new CpuBodyArrays(Capacity);
+            var applied = new List<EditCommand>();
+
+            using (var buffers = new AvbdBodyBuffers(Capacity))
+            using (var rotator = new AvbdGroupRotator(buffers))
+            {
+                var handles = new List<BodyHandle>();
+                for (int i = 0; i < 150; i++)
+                {
+                    BodyDescriptor d = BodyDescriptor.Box(new float3(0.5f + (float)rng.NextDouble()), i % 7 == 0 ? 0f : 0.5f + (float)rng.NextDouble(),
+                        RandomPoint(rng, 10f));
+                    d.rotation = RandomRotation(rng);
+                    d.linearVelocity = RandomPoint(rng, 3f);
+                    d.angularVelocity = RandomPoint(rng, 3f);
+                    d.kinematic = i % 11 == 0;
+                    d.groupMask = (uint)rng.Next(0, 8);
+                    handles.Add(buffers.Spawn(d));
+                }
+                buffers.Remove(buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, float3.zero))); // a free slot below the high-water mark
+                buffers.ApplyEdits(applied);
+                oracle.Apply(applied);
+
+                for (int round = 0; round < 6; round++)
+                {
+                    var group = new BodySelection(Capacity);
+                    for (int i = 0; i < 150; i++)
+                        if (rng.Next(0, 2) == 0)
+                            group.Set(handles[i]);
+                    group.Set(150); // the free slot: nothing happens to it
+                    BodyHandle pivot = handles[rng.Next(0, 150)];
+                    float3 local = RandomPoint(rng, 2f);
+                    quaternion r = RandomRotation(rng);
+                    GroupRotateOptions options = round % 2 == 0 ? GroupRotateOptions.RotateVelocities : GroupRotateOptions.None;
+
+                    rotator.Rotate(group, pivot, local, r, null, options);
+                    CpuGroupRotate.Run(oracle, buffers.HighWaterMark, group, pivot.Slot, local, r, options, null, null, null);
+                }
+
+                Snapshot gpu = Read(buffers);
+                for (int slot = 0; slot < Capacity; slot++)
+                {
+                    Assert.Less(MaxDiff(oracle.State[slot], gpu.State[slot]), 5e-4f, "state of slot " + slot);
+                    Assert.Less(MaxDiff(oracle.Motion[slot], gpu.Motion[slot]), 5e-4f, "motion of slot " + slot);
+                    Assert.AreEqual(oracle.Mass[slot], gpu.Mass[slot], "mass of slot " + slot);
+                    Assert.AreEqual(oracle.Meta[slot].ident.y & ~Reserved, gpu.Meta[slot].ident.y & ~Reserved, "the other mask bits of slot " + slot);
+                    if (!oracle.IsFree(slot))
+                        Assert.AreEqual(0u, gpu.Meta[slot].ident.y & ScratchBit, "the scratch bit is cleared on slot " + slot);
+                }
+            }
+        }
+
+        [Test]
+        public void Rotate_PatchesTheJointsThatCrossTheBorder_LikeTheOracle()
+        {
+            RequireCompute();
+            const int Capacity = 32;
+            using (var buffers = new AvbdBodyBuffers(Capacity))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 32, null, 0, 32))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            {
+                var h = new BodyHandle[8];
+                for (int i = 0; i < 8; i++)
+                {
+                    BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, new float3(i, 0.1f * i, 0f));
+                    d.rotation = quaternion.RotateZ(0.1f * i);
+                    h[i] = buffers.Spawn(d);
+                }
+                var applied = new List<EditCommand>();
+                buffers.ApplyEdits(applied);
+                var oracle = new CpuBodyArrays(Capacity);
+                oracle.Apply(applied);
+
+                float inf = float.PositiveInfinity;
+                var half = new float3(0.5f, 0f, 0f);
+                int outside = constraints.AddJoint(h[2], h[3], half, -half);                                                         // neither in the group
+                int cross = constraints.AddJoint(h[3], h[4], half, -half, inf, inf, inf, 1e9f, 1.0f, inf, 1e9f, 3f);                // B in the group: plastic in both rows
+                int inside = constraints.AddJoint(h[4], h[5], half, -half, inf, inf, inf, 1e9f, 1.0f);                               // both in the group
+                int world = constraints.AddJoint(BodyHandle.Invalid, h[5], new float3(5f, 0.5f, 0f), -half);                         // a joint to the world: B in the group
+                int reversed = constraints.AddJoint(h[6], h[1], half, -half, inf, inf, inf, 1e9f, 1.0f, inf, 1e9f, 3f);             // A in the group
+                int spring = constraints.AddSpring(h[3], h[4], half, -half, 100f);
+                constraints.Rebuild();
+                int count = constraints.Count;
+
+                var recordsBefore = new ConstraintRecord[count];
+                constraints.ReadRecords(recordsBefore);
+                PlasticRecord[] plasticBefore = constraints.ReadPlastic();
+
+                var group = new BodySelection(Capacity);
+                for (int i = 4; i <= 7; i++)
+                    group.Set(h[i]);
+                var listed = new List<int> { outside, cross, inside, world, reversed, spring };
+                quaternion r = quaternion.AxisAngle(math.normalize(new float3(0.3f, 1f, 0.5f)), 0.9f);
+                float3 local = new float3(0.5f, 0f, 0.25f);
+                rotator.Rotate(group, h[3], local, r, listed);
+
+                // The oracle on the same records.
+                var recordsOracle = (ConstraintRecord[])recordsBefore.Clone();
+                var plasticOracle = (PlasticRecord[])plasticBefore.Clone();
+                CpuGroupRotate.Run(oracle, buffers.HighWaterMark, group, h[3].Slot, local, r, GroupRotateOptions.RotateVelocities, recordsOracle, plasticOracle, listed);
+
+                var recordsGpu = new ConstraintRecord[count];
+                constraints.ReadRecords(recordsGpu);
+                PlasticRecord[] plasticGpu = constraints.ReadPlastic();
+                for (int j = 0; j < count; j++)
+                {
+                    Assert.Less(MaxDiff(recordsOracle[j].anchorA, recordsGpu[j].anchorA), 5e-4f, "anchor A of joint " + j);
+                    Assert.Less(MaxDiff(recordsOracle[j].anchorB, recordsGpu[j].anchorB), 5e-4f, "anchor B of joint " + j);
+                    Assert.AreEqual(recordsBefore[j].ident, recordsGpu[j].ident, "bodies and flags of joint " + j);
+                    Assert.AreEqual(recordsBefore[j].lambdaLin, recordsGpu[j].lambdaLin, "the multipliers are kept, joint " + j);
+                }
+                for (int s = 0; s < plasticGpu.Length; s++)
+                {
+                    Assert.Less(MaxDiff(plasticOracle[s].rest, plasticGpu[s].rest), 5e-4f, "rest of plastic slot " + s);
+                    Assert.Less(MaxDiff(plasticOracle[s].restStart, plasticGpu[s].restStart), 5e-4f, "rest at creation of plastic slot " + s);
+                    Assert.Less(MaxDiff(plasticOracle[s].reserved, plasticGpu[s].reserved), 5e-4f, "stretch origin of plastic slot " + s);
+                    Assert.AreEqual(plasticBefore[s].limits, plasticGpu[s].limits, "the limits are kept, plastic slot " + s);
+                }
+
+                // What the patch does, by joint: the ones that move as a whole or not at all are as they were, the ones that cross changed.
+                Assert.AreEqual(recordsBefore[outside].anchorA, recordsGpu[outside].anchorA);
+                Assert.AreEqual(recordsBefore[outside].anchorB, recordsGpu[outside].anchorB);
+                Assert.AreEqual(recordsBefore[inside].anchorA, recordsGpu[inside].anchorA);
+                Assert.AreEqual(recordsBefore[inside].anchorB, recordsGpu[inside].anchorB);
+                Assert.AreEqual(recordsBefore[cross].anchorA, recordsGpu[cross].anchorA, "A did not move: its anchor stays");
+                Assert.AreNotEqual(recordsBefore[cross].anchorB, recordsGpu[cross].anchorB, "B moved: its anchor is re-expressed");
+                Assert.AreEqual(recordsBefore[world].anchorA, recordsGpu[world].anchorA, "the world point stays");
+                Assert.AreNotEqual(recordsBefore[world].anchorB, recordsGpu[world].anchorB);
+                Assert.AreNotEqual(recordsBefore[reversed].anchorA, recordsGpu[reversed].anchorA, "here A moved");
+                Assert.AreEqual(recordsBefore[reversed].anchorB, recordsGpu[reversed].anchorB);
+                PoseMirror.Assert(buffers, "after a rotation");
+            }
+        }
+
+        [Test]
+        public void Rotate_RejectsBadInput()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 8))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var withoutJoints = new AvbdGroupRotator(buffers))
+            {
+                BodyHandle a = Spawn(buffers, float3.zero, 1f, 1u, float3.zero);
+                BodyHandle b = Spawn(buffers, new float3(1f, 0f, 0f), 1f, 1u, float3.zero);
+                buffers.ApplyEdits();
+                var group = new BodySelection(buffers.Capacity);
+                group.Set(a);
+                quaternion q = quaternion.RotateZ(1f);
+
+                Assert.Throws<ArgumentNullException>(() => rotator.Rotate(null, a, float3.zero, q));
+                Assert.Throws<ArgumentException>(() => rotator.Rotate(new BodySelection(8), a, float3.zero, q), "a selection for another capacity");
+                Assert.Throws<ArgumentException>(() => rotator.Rotate(group, BodyHandle.Invalid, float3.zero, q));
+                Assert.Throws<ArgumentException>(() => rotator.Rotate(group, a, new float3(float.NaN, 0f, 0f), q));
+                Assert.Throws<ArgumentException>(() => rotator.Rotate(group, a, float3.zero, new quaternion(0f, 0f, 0f, 0f)));
+                Assert.Throws<ArgumentException>(() => rotator.Rotate(group, a, float3.zero, float3.zero, 1f), "no axis");
+                Assert.Throws<ArgumentException>(() => rotator.Rotate(group, a, float3.zero, new float3(0f, 0f, 1f), float.NaN));
+
+                buffers.Remove(b);
+                buffers.ApplyEdits();
+                Assert.Throws<ArgumentException>(() => rotator.Rotate(group, b, float3.zero, q), "a stale pivot body");
+
+                BodyHandle c = Spawn(buffers, new float3(2f, 0f, 0f), 1f, 1u, float3.zero);
+                buffers.ApplyEdits();
+                int joint = constraints.AddJoint(a, c, new float3(0.5f, 0f, 0f), new float3(-0.5f, 0f, 0f));
+                Assert.Throws<InvalidOperationException>(() => rotator.Rotate(group, a, float3.zero, q, new[] { joint }), "not rebuilt yet");
+                constraints.Rebuild();
+                Assert.Throws<ArgumentOutOfRangeException>(() => rotator.Rotate(group, a, float3.zero, q, new[] { 5 }), "no such joint");
+                Assert.Throws<ArgumentOutOfRangeException>(() => rotator.Rotate(group, a, float3.zero, q, new[] { -1 }));
+                Assert.Throws<ArgumentException>(() => rotator.Rotate(group, a, float3.zero, q, new[] { joint, joint }), "a joint listed twice");
+                Assert.Throws<InvalidOperationException>(() => withoutJoints.Rotate(group, a, float3.zero, q, new[] { joint }), "no constraint buffers");
+                Assert.DoesNotThrow(() => rotator.Rotate(group, a, float3.zero, q, new[] { joint }));
+                Assert.DoesNotThrow(() => rotator.Rotate(new BodySelection(buffers.Capacity), a, float3.zero, q), "an empty group does nothing");
+
+                rotator.Dispose();
+                Assert.Throws<ObjectDisposedException>(() => rotator.Rotate(group, a, float3.zero, q));
+            }
+        }
+
+        // ---- helpers --------------------------------------------------------------------------------------
+
+        // What a joint holds, measured at the current poses: the linear and angular constraint values (before the torque arm and the stabilization), the bend of the rest
+        // rotation from its start, and the distance of the anchor on A from the stretch origin.
+        struct Probe
+        {
+            public float3 linear;
+            public float3 angular;
+            public float bend;
+            public float stretch;
+        }
+
+        static Probe Measure(CpuBodyArrays bodies, ConstraintRecord c, PlasticRecord p)
+        {
+            bool world = c.ident.x == AvbdConst.Invalid;
+            BodyStateRecord sa = world ? default : bodies.State[c.ident.x];
+            BodyStateRecord sb = bodies.State[c.ident.y];
+            quaternion rotA = world ? quaternion.identity : new quaternion(sa.rotation);
+            quaternion rotB = new quaternion(sb.rotation);
+            float3 worldA = world ? c.anchorA.xyz : sa.position.xyz + AvbdQuat.Rotate(rotA, c.anchorA.xyz);
+            float3 worldB = sb.position.xyz + AvbdQuat.Rotate(rotB, c.anchorB.xyz);
+            float4 d = AvbdQuat.Mul(AvbdQuat.Conjugate(new quaternion(p.restStart)), new quaternion(p.rest)).value;
+            return new Probe
+            {
+                linear = worldA - worldB,
+                angular = AvbdQuat.JointAngularError(rotA, rotB, new quaternion(p.rest)),
+                bend = 2f * math.atan2(math.length(d.xyz), math.abs(d.w)),
+                stretch = math.length(c.anchorA.xyz - p.reserved.xyz),
+            };
+        }
+
+        static void PutBody(CpuBodyArrays bodies, int slot, float3 position, quaternion rotation, float mass)
+        {
+            bodies.Flags[slot] = 0u;
+            bodies.State[slot] = new BodyStateRecord
+            {
+                position = new float4(position, 0f),
+                rotation = rotation.value,
+                startPosition = new float4(position, 0f),
+                startRotation = rotation.value,
+            };
+            bodies.Mass[slot] = new BodyMassRecord { momentMass = new float4(1f, 1f, 1f, mass) };
+        }
+
+        static float3 RandomPoint(System.Random rng, float scale)
+        {
+            return new float3((float)rng.NextDouble() * 2f - 1f, (float)rng.NextDouble() * 2f - 1f, (float)rng.NextDouble() * 2f - 1f) * scale;
+        }
+
+        static quaternion RandomRotation(System.Random rng)
+        {
+            return quaternion.EulerXYZ((float)rng.NextDouble() * 6f, (float)rng.NextDouble() * 6f, (float)rng.NextDouble() * 6f);
+        }
+
+        static float MaxDiff(float4 a, float4 b) => math.cmax(math.abs(a - b));
+
+        static float MaxDiff(BodyStateRecord a, BodyStateRecord b)
+        {
+            return math.max(math.max(MaxDiff(a.position, b.position), MaxDiff(a.rotation, b.rotation)), math.max(MaxDiff(a.startPosition, b.startPosition), MaxDiff(a.startRotation, b.startRotation)));
+        }
+
+        static float MaxDiff(BodyMotionRecord a, BodyMotionRecord b)
+        {
+            return math.max(MaxDiff(a.linearVel, b.linearVel), math.max(MaxDiff(a.angularVel, b.angularVel), MaxDiff(a.prevLinearVel, b.prevLinearVel)));
+        }
+
+        struct Snapshot
+        {
+            public BodyStateRecord[] State;
+            public BodyMotionRecord[] Motion;
+            public BodyMassRecord[] Mass;
+            public BodyShapeRecord[] Shape;
+            public BodyMetaRecord[] Meta;
+            public uint[] Flags;
+        }
+
+        static Snapshot Read(AvbdBodyBuffers buffers)
+        {
+            var s = new Snapshot
+            {
+                State = new BodyStateRecord[buffers.Capacity],
+                Motion = new BodyMotionRecord[buffers.Capacity],
+                Mass = new BodyMassRecord[buffers.Capacity],
+                Shape = new BodyShapeRecord[buffers.Capacity],
+                Meta = new BodyMetaRecord[buffers.Capacity],
+                Flags = new uint[buffers.Capacity],
+            };
+            buffers.State.GetData(s.State);
+            PoseMirror.Assert(buffers, "after a rotation");
+            buffers.Motion.GetData(s.Motion);
+            buffers.Mass.GetData(s.Mass);
+            buffers.Shape.GetData(s.Shape);
+            buffers.Meta.GetData(s.Meta);
+            buffers.Flags.GetData(s.Flags);
+            return s;
+        }
+
+        // A box of 1 m with the given density (0: static); a small angular velocity so that rotating it shows.
+        static BodyHandle Spawn(AvbdBodyBuffers buffers, float3 position, float density, uint groupMask, float3 linearVelocity)
+        {
+            BodyDescriptor d = BodyDescriptor.Box(new float3(1f), density, position);
+            d.groupMask = groupMask;
+            d.linearVelocity = linearVelocity;
+            d.angularVelocity = new float3(0.1f, 0.2f, 0.3f);
+            return buffers.Spawn(d);
+        }
+
+        static void AssertNear(float3 expected, float3 actual, string what, float tolerance = 1e-4f)
+        {
+            Assert.IsTrue(math.all(math.abs(expected - actual) < tolerance), what + ": expected " + expected + " but was " + actual);
+        }
+
+        // Equal as rotations: q and -q are the same.
+        static void AssertQuaternionNear(float4 expected, float4 actual, string what)
+        {
+            float4 sign = math.dot(expected, actual) < 0f ? -actual : actual;
+            Assert.IsTrue(math.all(math.abs(expected - sign) < 1e-4f), what + ": expected " + expected + " but was " + actual);
+        }
+
+        static void RequireCompute()
+        {
+            if (!SystemInfo.supportsComputeShaders)
+                Assert.Ignore("Compute shaders are not supported on this device.");
+        }
+    }
+}

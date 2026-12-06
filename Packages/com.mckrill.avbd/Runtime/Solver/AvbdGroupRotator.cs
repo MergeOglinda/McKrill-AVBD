@@ -1,0 +1,311 @@
+using System;
+using System.Collections.Generic;
+using Unity.Mathematics;
+using UnityEngine;
+
+namespace McKrill.Avbd
+{
+    /// <summary>What <see cref="AvbdGroupRotator.Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/> does besides turning the poses. Mirrors AVBD_ROTATE_* in AvbdGroupRotate.compute.</summary>
+    [Flags]
+    public enum GroupRotateOptions : uint
+    {
+        None = 0,
+
+        /// <summary>Rotate the linear velocity, the previous linear velocity and the angular velocity of each body by the rotation too, so that a group that moves keeps moving the way it moved, relative to itself.</summary>
+        RotateVelocities = 1u << 0,
+    }
+
+    /// <summary>One rotation of a group, for <see cref="AvbdGroupRotator.RotateAll"/>. See <see cref="AvbdGroupRotator.Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/> for the fields.</summary>
+    public struct GroupRotation
+    {
+        public BodySelection group;
+        public BodyHandle pivotBody;
+        public float3 pivotLocal;
+        public quaternion rotation;
+        public IReadOnlyList<int> joints;
+        public GroupRotateOptions options;
+
+        public GroupRotation(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, quaternion rotation, IReadOnlyList<int> joints = null,
+            GroupRotateOptions options = GroupRotateOptions.RotateVelocities)
+        {
+            this.group = group;
+            this.pivotBody = pivotBody;
+            this.pivotLocal = pivotLocal;
+            this.rotation = rotation;
+            this.joints = joints;
+            this.options = options;
+        }
+    }
+
+    /// <summary>
+    /// Rotates a group of bodies about a point, on the GPU, and rotates the joints that join the group to the rest with it: a lower arm turns relative to an upper arm, and the
+    /// joints at the elbow turn with it, so that the arm is still one piece and nothing pulls it back.
+    ///
+    /// <b>The group</b> is a <see cref="BodySelection"/>, a bitmap with a bit per body slot, uploaded and turned into a group mask bit on the GPU in one dispatch whatever its size. The bit
+    /// is a scratch bit that the call takes from a <see cref="GroupBitAllocator"/> when it starts and gives back when it has submitted the work that clears it: the GPU runs the work in
+    /// the order it was submitted, so the next call can use the same bit at once, and a frame can rotate any number of groups, one after another (<see cref="RotateAll"/>), with a few bits.
+    ///
+    /// <b>The center of rotation</b> is given as one body (the pivot voxel) and a point in that body's frame. The GPU turns it into a world position from the pose the body has when the call
+    /// runs, before any body of the group moves (the pivot body may be in the group): after the steps, and after the rotations earlier in the frame, so a joint of a skeleton can pivot on
+    /// a voxel that the shoulder's rotation has just moved.
+    ///
+    /// <b>The bodies</b> are turned as a teleport, like <see cref="AvbdGroupMover"/> moves them: position' = pivot + R (position - pivot), rotation' = R * rotation, the step-start pose follows,
+    /// nothing else changes (mass, moments, shape, friction, flags, group mask). Free slots and static bodies (mass 0) are never moved; kinematic bodies are. With
+    /// <see cref="GroupRotateOptions.RotateVelocities"/> the velocities are rotated too.
+    ///
+    /// <b>The joints</b> are the ones you list (the indices <see cref="AvbdConstraintBuffers.AddJoint"/> returned): normally the ones that cross the border of the group. A listed joint with both
+    /// bodies in the group, or none, is left alone. One with exactly one body in the group is kept where it is in the world and keeps its deformation, so that it exerts no force from the rotation
+    /// alone: the anchor on the body that moved is re-expressed in that body's new frame, and the rest rotation of a plastic joint (and the rotation it started from, which the bend limit is measured
+    /// from) is rotated to match. A joint that is not plastic has no rest rotation to change; if it has an angular row it keeps pulling the bodies back to the relative rotation they had, and a warning
+    /// says so once. Make such joints plastic (a large yield) to rotate them. Multipliers and penalties are warm start values and are kept.
+    ///
+    /// No readback: nothing of the bodies or the joints is read by the CPU. Calls are submitted in order with the steps and edits before and after them.
+    /// </summary>
+    public sealed class AvbdGroupRotator : IDisposable
+    {
+        readonly AvbdBodyBuffers bodies;
+        readonly AvbdConstraintBuffers constraints;
+        readonly GroupBitAllocator bits;
+        readonly ComputeShader shader;
+        readonly int selectKernel;
+        readonly int resolveKernel;
+        readonly int patchKernel;
+        readonly int rotateKernel;
+        readonly int clearKernel;
+        readonly HashSet<int> listed = new HashSet<int>();
+        GraphicsBuffer bitmap;     // the selection, one bit per body slot
+        GraphicsBuffer pivot;      // one float4: the center of rotation in world space, w = 1 if it was found
+        GraphicsBuffer jointList;  // the joints to patch, grown when a call needs more
+        GraphicsBuffer noHot;      // placeholders for the plastic arrays of buffers made without a plastic capacity
+        GraphicsBuffer noCold;
+        uint[] jointStaging = new uint[0];
+        bool warnedAngular;
+        bool disposed;
+
+        static readonly int BitmapId = Shader.PropertyToID("_RotateBitmap");
+        static readonly int JointsId = Shader.PropertyToID("_RotateJoints");
+        static readonly int PivotId = Shader.PropertyToID("_RotatePivot");
+        static readonly int ConstraintsId = Shader.PropertyToID("_Constraints");
+        static readonly int PlasticHotId = Shader.PropertyToID("_PlasticHot");
+        static readonly int PlasticColdId = Shader.PropertyToID("_PlasticCold");
+        static readonly int QuatId = Shader.PropertyToID("_RotateQuat");
+        static readonly int LocalId = Shader.PropertyToID("_RotateLocal");
+        static readonly int ControlId = Shader.PropertyToID("_RotateControl");
+        static readonly int JointControlId = Shader.PropertyToID("_RotateJointControl");
+
+        /// <param name="bodies">The bodies to rotate.</param>
+        /// <param name="constraints">The joints that can be listed in a call, or null if no joint is ever listed.</param>
+        /// <param name="bits">Where the scratch bit of a call comes from; null makes an allocator with <see cref="GroupBitAllocator.DefaultReservedMask"/>. Share one allocator between everything that uses scratch bits.</param>
+        public AvbdGroupRotator(AvbdBodyBuffers bodies, AvbdConstraintBuffers constraints = null, GroupBitAllocator bits = null, AvbdShaderSet shaderSet = null)
+        {
+            this.bodies = bodies ?? throw new ArgumentNullException(nameof(bodies));
+            this.constraints = constraints;
+            this.bits = bits ?? new GroupBitAllocator();
+            AvbdShaderSet shaders = shaderSet != null ? shaderSet : AvbdShaderSet.Load();
+            if (shaders == null)
+                throw new InvalidOperationException("The AvbdShaderSet asset was not found.");
+            shader = shaders.GroupRotate != null ? shaders.GroupRotate : throw new InvalidOperationException("The AvbdShaderSet has no group rotate shader.");
+            selectKernel = shader.FindKernel("Select");
+            resolveKernel = shader.FindKernel("ResolvePivot");
+            patchKernel = shader.FindKernel("PatchJoints");
+            rotateKernel = shader.FindKernel("RotateBodies");
+            clearKernel = shader.FindKernel("ClearBit");
+        }
+
+        /// <summary>Where the scratch bits come from.</summary>
+        public GroupBitAllocator Bits => bits;
+
+        /// <summary>
+        /// Rotates the bodies of <paramref name="group"/> by <paramref name="rotation"/> about a point, and patches the joints in <paramref name="joints"/> that cross the border of the group.
+        /// </summary>
+        /// <param name="group">The bodies to rotate: a bitmap over the slots of the body buffers (same capacity). Empty does nothing.</param>
+        /// <param name="pivotBody">The body whose frame the center of rotation is given in. It must be alive; it need not be in the group.</param>
+        /// <param name="pivotLocal">The center of rotation in the frame of <paramref name="pivotBody"/>, in m: the GPU turns it into a world position with the pose that body has when the call runs.</param>
+        /// <param name="rotation">The rotation in world space, a quaternion that is not zero (it is normalized).</param>
+        /// <param name="joints">Constraint indices of the joints (or springs) to patch, without repeats, or null. They need a <see cref="AvbdConstraintBuffers.Rebuild"/> since they were added.</param>
+        public void Rotate(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, quaternion rotation, IReadOnlyList<int> joints = null,
+            GroupRotateOptions options = GroupRotateOptions.RotateVelocities)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            if (group == null)
+                throw new ArgumentNullException(nameof(group));
+            if (group.Capacity != bodies.Capacity)
+                throw new ArgumentException("The selection is for " + group.Capacity + " slots, the body buffers have " + bodies.Capacity + ".", nameof(group));
+            if (!math.all(math.isfinite(pivotLocal)))
+                throw new ArgumentException("The pivot point must be finite.", nameof(pivotLocal));
+            float4 q = rotation.value;
+            if (!math.all(math.isfinite(q)) || !(math.lengthsq(q) > 0f))
+                throw new ArgumentException("The rotation must be finite and not zero.", nameof(rotation));
+            if (!pivotBody.IsValid || !bodies.IsAlive(pivotBody))
+                throw new ArgumentException("The pivot body is invalid or stale.", nameof(pivotBody));
+            int jointCount = joints != null ? joints.Count : 0;
+            if (jointCount > 0)
+                ValidateJoints(group, joints);
+
+            if (group.IsEmpty)
+                return;
+
+            bodies.ApplyEdits();
+            int count = bodies.HighWaterMark;
+            if (count <= 0)
+                return;
+
+            q = math.normalize(q);
+            uint bit = bits.Acquire();
+            try
+            {
+                Submit(group, pivotBody, pivotLocal, q, joints, jointCount, options, bit, count);
+            }
+            finally
+            {
+                // The work that clears the bit is submitted and the GPU runs it in order: the bit is free for the next call.
+                bits.Release(bit);
+            }
+        }
+
+        /// <summary>Rotates the group about an axis through the pivot point (a world-space axis, not zero) by an angle in radians: <see cref="Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/>.</summary>
+        public void Rotate(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float3 axis, float angle, IReadOnlyList<int> joints = null,
+            GroupRotateOptions options = GroupRotateOptions.RotateVelocities)
+        {
+            if (!math.all(math.isfinite(axis)) || !(math.lengthsq(axis) > 0f))
+                throw new ArgumentException("The axis must be finite and not zero.", nameof(axis));
+            if (!math.isfinite(angle))
+                throw new ArgumentException("The angle must be finite.", nameof(angle));
+            Rotate(group, pivotBody, pivotLocal, quaternion.AxisAngle(math.normalize(axis), angle), joints, options);
+        }
+
+        /// <summary>
+        /// Applies the rotations one after another, in the order of the list: each starts from what the ones before it left (the pivot of the second is found in the poses after the first), as
+        /// if they were separate calls. A frame can rotate more groups than the group mask has bits, because every one of them gives its bit back for the next.
+        /// </summary>
+        public void RotateAll(IReadOnlyList<GroupRotation> rotations)
+        {
+            if (rotations == null)
+                throw new ArgumentNullException(nameof(rotations));
+            for (int i = 0; i < rotations.Count; i++)
+            {
+                GroupRotation r = rotations[i];
+                Rotate(r.group, r.pivotBody, r.pivotLocal, r.rotation, r.joints, r.options);
+            }
+        }
+
+        void Submit(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float4 q, IReadOnlyList<int> joints, int jointCount, GroupRotateOptions options, uint bit, int count)
+        {
+            EnsureBuffers(jointCount);
+            bitmap.SetData(group.Words);
+            if (jointCount > 0)
+            {
+                if (jointStaging.Length < jointCount)
+                    jointStaging = new uint[jointCount];
+                for (int i = 0; i < jointCount; i++)
+                    jointStaging[i] = (uint)joints[i];
+                jointList.SetData(jointStaging, 0, 0, jointCount);
+            }
+
+            shader.SetVector(QuatId, new Vector4(q.x, q.y, q.z, q.w));
+            shader.SetVector(LocalId, new Vector4(pivotLocal.x, pivotLocal.y, pivotLocal.z, 0f));
+            shader.SetInts(ControlId, (int)bit, (int)options, pivotBody.Slot, bodies.Capacity);
+            bool plastic = constraints != null && constraints.PlasticHotBuffer != null;
+            shader.SetInts(JointControlId, jointCount, plastic ? 1 : 0, constraints != null ? constraints.RecordCount : 0, 0);
+
+            bodies.BindTo(shader, selectKernel);
+            shader.SetBuffer(selectKernel, BitmapId, bitmap);
+            bodies.BindTo(shader, resolveKernel);
+            shader.SetBuffer(resolveKernel, PivotId, pivot);
+            bodies.BindTo(shader, rotateKernel);
+            shader.SetBuffer(rotateKernel, PivotId, pivot);
+            bodies.BindTo(shader, clearKernel);
+
+            AvbdDispatch.Linear(shader, selectKernel, count);
+            shader.Dispatch(resolveKernel, 1, 1, 1);
+            if (jointCount > 0)
+            {
+                bodies.BindTo(shader, patchKernel);
+                shader.SetBuffer(patchKernel, PivotId, pivot);
+                shader.SetBuffer(patchKernel, JointsId, jointList);
+                shader.SetBuffer(patchKernel, ConstraintsId, constraints.Records);
+                shader.SetBuffer(patchKernel, PlasticHotId, plastic ? constraints.PlasticHotBuffer : noHot);
+                shader.SetBuffer(patchKernel, PlasticColdId, plastic ? constraints.PlasticColdBuffer : noCold);
+                AvbdDispatch.Linear(shader, patchKernel, jointCount);
+            }
+            AvbdDispatch.Linear(shader, rotateKernel, count);
+            AvbdDispatch.Linear(shader, clearKernel, count);
+        }
+
+        // The joints must exist on the GPU, be joints or springs, and not repeat (a joint patched twice would be moved twice). A joint that crosses the border and has an angular row without a rest
+        // rotation to change is reported once.
+        void ValidateJoints(BodySelection group, IReadOnlyList<int> joints)
+        {
+            if (constraints == null)
+                throw new InvalidOperationException("The rotator was made without constraint buffers, so no joint can be listed.");
+            if (constraints.HasPendingChanges)
+                throw new InvalidOperationException("Rebuild the constraint buffers first: the joints that were added since are not on the GPU yet.");
+
+            listed.Clear();
+            for (int i = 0; i < joints.Count; i++)
+            {
+                int joint = joints[i];
+                if ((uint)joint >= (uint)constraints.RecordCount)
+                    throw new ArgumentOutOfRangeException(nameof(joints), "Joint " + joint + " is not a constraint of the buffers (" + constraints.RecordCount + " are built).");
+                if (!listed.Add(joint))
+                    throw new ArgumentException("Joint " + joint + " is listed twice: it would be patched twice.", nameof(joints));
+
+                ConstraintRecord r = constraints.CpuRecord(joint);
+                ConstraintKind kind = ConstraintFlagLayout.KindOf(r.ident.z);
+                if (kind != ConstraintKind.Joint && kind != ConstraintKind.Spring)
+                    throw new ArgumentException("Constraint " + joint + " is not a joint or a spring.", nameof(joints));
+
+                if (warnedAngular || kind != ConstraintKind.Joint)
+                    continue;
+                ConstraintFlags flags = ConstraintFlagLayout.FlagsOf(r.ident.z);
+                bool angularRow = (flags & ConstraintFlags.HardAngular) != 0 || r.anchorB.w > 0f;
+                bool crosses = (r.ident.x != AvbdConst.Invalid && group.Contains((int)r.ident.x)) != group.Contains((int)r.ident.y);
+                if (angularRow && crosses && (flags & ConstraintFlags.Plastic) == 0)
+                {
+                    warnedAngular = true;
+                    Debug.LogWarning("AvbdGroupRotator: joint " + joint + " crosses the border of the group and has an angular row, but it is not plastic, so it has no rest rotation that can be rotated: it will pull the bodies back to the relative rotation they had. Give such joints a large yield to rotate them. (Shown once.)");
+                }
+            }
+        }
+
+        void EnsureBuffers(int jointCount)
+        {
+            int words = (bodies.Capacity + 31) / 32;
+            if (bitmap == null || bitmap.count != words)
+            {
+                bitmap?.Release();
+                bitmap = new GraphicsBuffer(GraphicsBuffer.Target.Structured, words, sizeof(uint));
+            }
+            if (pivot == null)
+                pivot = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4 * sizeof(float));
+            if (noHot == null)
+            {
+                noHot = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 2 * 4 * sizeof(float));
+                noCold = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 2 * 4 * sizeof(float));
+            }
+            if (jointCount > 0 && (jointList == null || jointList.count < jointCount))
+            {
+                int size = Math.Max(64, jointList != null ? jointList.count * 2 : 0);
+                size = Math.Max(size, jointCount);
+                jointList?.Release();
+                jointList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, size, sizeof(uint));
+            }
+        }
+
+        public void Dispose()
+        {
+            disposed = true;
+            bitmap?.Release();
+            bitmap = null;
+            pivot?.Release();
+            pivot = null;
+            jointList?.Release();
+            jointList = null;
+            noHot?.Release();
+            noHot = null;
+            noCold?.Release();
+            noCold = null;
+        }
+    }
+}
