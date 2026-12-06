@@ -1,4 +1,6 @@
 // Rotates a group of bodies about a point, on the GPU, and rotates the joints that cross the border of the group with them. Used by AvbdGroupRotator.
+// The axis of the rotation is either given in world space (a quaternion) or fixed to the pivot body (AVBD_ROTATE_AXIS_LOCAL: an axis in that body's frame and an angle; ResolvePivot turns it
+// into world space with the pose the body has now, so a plate that is hinged to a rotated body turns about the hinge). ResolvePivot writes the rotation to _RotatePivot[1] for the kernels after it.
 // Five kernels, dispatched in this order by one call (the semantics are mirrored by Reference/Stages/CpuGroupRotate.cs):
 //
 //   Select        bitmap -> group mask bit. Every body that is not free gets the bit if its bit in the bitmap is set and loses it otherwise, so the bit means exactly "in the
@@ -34,6 +36,7 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdPlasticRecords.hlsl"
 
 #define AVBD_ROTATE_VELOCITIES 1u // _RotateControl.y: rotate the velocities too
+#define AVBD_ROTATE_AXIS_LOCAL 2u // _RotateControl.y: _RotateQuat is (axis in the frame of the pivot body, angle) instead of a rotation in world space
 
 RWStructuredBuffer<BodyStateRecord>  _BodyState;
 RWStructuredBuffer<BodyPoseRecord>   _BodyPose; // a copy of the pose in _BodyState (see BodyPoseRecord)
@@ -44,13 +47,13 @@ RWStructuredBuffer<BodyMetaRecord>   _BodyMeta;       // the group mask (ident.y
 
 StructuredBuffer<uint>               _RotateBitmap;   // bit (slot & 31) of word (slot >> 5): the slot is in the group
 StructuredBuffer<uint>               _RotateJoints;   // constraint indices of the joints to patch
-RWStructuredBuffer<float4>           _RotatePivot;    // [0]: xyz = the center of rotation in world space, w = 1 if it was found (0: the pivot body is free, nothing rotates)
+RWStructuredBuffer<float4>           _RotatePivot;    // [0]: xyz = the center of rotation in world space, w = 1 if it was found (0: the pivot body is free, nothing rotates); [1]: the rotation R in world space (unit quaternion)
 
 RWStructuredBuffer<ConstraintRecord> _Constraints;
 RWStructuredBuffer<PlasticHotRecord>  _PlasticHot;    // by joint index; bound to a placeholder without plastic joints (then _RotateJointControl.y = 0)
 RWStructuredBuffer<PlasticColdRecord> _PlasticCold;   // by plastic slot
 
-float4 _RotateQuat;        // the rotation R, a unit quaternion (x, y, z, w), in world space
+float4 _RotateQuat;        // the rotation R, a unit quaternion (x, y, z, w), in world space; with AVBD_ROTATE_AXIS_LOCAL: xyz = the unit axis in the frame of the pivot body, w = the angle in radians
 float4 _RotateLocal;       // xyz: the center of rotation in the frame of the pivot body
 uint4  _RotateControl;     // x: the scratch bit (a mask with one bit), y: options (AVBD_ROTATE_*), z: slot of the pivot body, w: capacity of the body arrays
 uint4  _RotateJointControl; // x: number of joints in _RotateJoints, y: 1 if the plastic arrays are bound, z: number of constraint records
@@ -104,12 +107,21 @@ void ResolvePivot(uint3 id : SV_DispatchThreadID)
 {
     uint slot = _RotateControl.z;
     float4 pivot = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r = _RotateQuat;
     if (slot < _RotateControl.w && !(_BodyFlags[slot] & AVBD_BODY_FLAG_FREE))
     {
         BodyPoseRecord pose = _BodyPose[slot];
         pivot = float4(pose.position.xyz + AvbdQuatRotate(pose.rotation, _RotateLocal.xyz), 1.0);
+        if (_RotateControl.y & AVBD_ROTATE_AXIS_LOCAL)
+        {
+            // The axis is fixed to the pivot body: the world axis is the local one turned by the pose the body has now.
+            float3 axis = AvbdQuatRotate(pose.rotation, _RotateQuat.xyz);
+            float half = 0.5 * _RotateQuat.w;
+            r = float4(axis * sin(half), cos(half));
+        }
     }
     _RotatePivot[0] = pivot;
+    _RotatePivot[1] = normalize(r);
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -142,7 +154,7 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
         return; // the joint moves as a whole, or does not move
 
     float3 pivot = pivotWord.xyz;
-    float4 r = _RotateQuat;
+    float4 r = _RotatePivot[1];
 
     // The pose of the body that moves, before and after. Its anchor is re-expressed: the world point it has now, in the frame it will have.
     uint mover = inA ? a : b;
@@ -203,7 +215,7 @@ void RotateBodies(uint3 id : SV_DispatchThreadID)
     if (pivotWord.w == 0.0 || !IsMember(slot))
         return;
 
-    float4 r = _RotateQuat;
+    float4 r = _RotatePivot[1];
     BodyStateRecord s = _BodyState[slot];
     float3 position2;
     float4 rotation2;
