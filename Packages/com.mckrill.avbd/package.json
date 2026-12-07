@@ -58,6 +58,11 @@
       "displayName": "Voxel Impact Demo",
       "description": "The 34 880-voxel, 241 872-joint scene of the performance test Scenario6_VoxelImpact35k: two cubes, two spheres and two toruses made of fracturing voxels collide head-on at 50 m/s. Shoot boxes at them, change the speed and the joint settings.",
       "path": "Samples~/VoxelImpactDemo"
+    },
+    {
+      "displayName": "Voxel Object Editor Demo",
+      "description": "Loads a voxel file (JSON made from an STL mesh by Tools/Voxelize/voxelize_stl.py), lets you add and remove voxels and joints with the mouse (undo, redo, brush, joint connectivity) and saves the edited object as a voxel file that the JSON Mesh Import Demo reads. No simulation.",
+      "path": "Samples~/VoxelObjectEditorDemo"
     }
   ]
 }

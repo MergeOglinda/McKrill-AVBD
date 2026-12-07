@@ -1,0 +1,55 @@
+# Voxel Object Editor Demo
+
+Loads a voxel file (the JSON that `Tools/Voxelize/voxelize_stl.py` writes from an STL mesh, the same files the *JSON Mesh Import Demo* spawns), lets you **add and remove voxels and joints** with the mouse, and **saves the edited object** as a voxel file. There is no simulation here: the voxels and joints are only drawn. To see an edited object fall apart, put the saved file in the *JSON Mesh Import Demo*'s folder (see below).
+
+## Run it
+
+1. Open **Window > Package Manager**, select **McKrill AVBD**, open the **Samples** tab and press **Import** next to *Voxel Object Editor Demo*.
+2. Open the imported scene `VoxelObjectEditor` and press **Play**, or add the *Voxel Object Editor Demo* component to any scene (**GameObject > McKrill AVBD > Voxel Object Editor Demo**).
+
+The project needs a render pipeline that draws the package's instanced box shader (the one the other demos use) and compute buffer support. The scene has no camera or light of its own; the component makes them when the scene has none.
+
+## What is drawn
+
+Every voxel is a box and every joint is a thin orange bar between the centers of the two voxels it joins. The voxels are drawn at 80% of their cell so that the joints can be seen between them (**View > Voxel size on the screen**; 100% hides the joints inside the boxes). A joint between voxels that share an edge or a corner is a diagonal bar. Over 300 000 joints are not drawn (the panel says so); the editing still works.
+
+## The tools (left click)
+
+| Tool | Key | What it does |
+| --- | --- | --- |
+| Add voxel | `1` | Click a face of a voxel to add a voxel next to it. Click empty space to add one on the grid layer (the grid is drawn at the bottom of the layer; `[` and `]`, or the buttons, change the layer). A green box shows where the voxel goes. Drag to paint. *Brush* makes it a cube of up to 5 x 5 x 5 voxels. With *Join a new voxel to its neighbors* on, the new voxel gets a joint to every neighbor that the connectivity says. |
+| Remove voxel | `2` | Click a voxel to remove it, together with every joint that ends at it. Drag to remove more; the brush works here too. |
+| Joint | `3` | Click a voxel (it turns magenta), then a voxel next to it (sharing a face, an edge or a corner): the two are joined. If they already have a joint it is cut instead. The second voxel is the start of the next joint, so a chain of clicks joins a row of voxels. `Esc`, or a click on the same voxel or on nothing, clears the selection. |
+| Cut joint | `4` | Click a joint (an orange bar) to remove it. The joint closest to the mouse ray is taken, so it can also be one inside the object: draw the voxels smaller to see what you cut. |
+
+`Ctrl+Z` and `Ctrl+Y` (or `Ctrl+Shift+Z`) undo and redo, up to 200 edits; a drag is one edit, so is *Rebuild all joints*. `Right drag` looks around, `W A S D Q E` move (`Shift` is three times faster), the wheel moves forward and back, `F` frames the object, `Ctrl+S` saves.
+
+**Joints of the whole object** (panel): the *connectivity* (6: face neighbors, 18: and edge neighbors, 26: and corner neighbors) used for new voxels and for **Rebuild all joints**, which replaces every joint by the ones that connectivity gives; **Remove all joints** (every voxel becomes a free body); **Count parts** (the groups of voxels joined to each other, and how many voxels have no joint at all, which is a quick way to find a piece that an edit cut off).
+
+## Loading and saving
+
+The panel's **Files** group lists the objects of `Resources/VoxelObjectEditorDemo` (the sample ships a cube, a sphere and a torus, made from the files of the JSON Mesh Import Demo without the smooth-surface chunks) and the `.json` files in the save folder. Type a path and press **Load this path** to open any voxel file, and **Save** writes the object to the path in the box. The default path is in `Application.persistentDataPath/VoxelObjectEditorDemo`, which is where **Saved files** looks; type another path (for example one inside your project's `Assets`) to save somewhere else.
+
+- A file that was not loaded from that path and already exists is not overwritten by the first click on **Save**: the panel asks you to press it again.
+- Loading or **New block** with unsaved edits asks you to press the same button again.
+- A voxel file needs at least one voxel, so an empty object is not saved.
+- The file is written the way `voxelize_stl.py` writes it (see `Tools/Voxelize/README.md`): the grid is moved so that the lowest voxel has index 0 and the origin moves with it, so no voxel changes its place in the world; the voxels are in the order i, j, k; each joint is a pair of voxel numbers. The format version, the voxel size, the connectivity, `surface` and `source` are kept from the file that was loaded.
+
+### Using the result in the JSON Mesh Import Demo
+
+Copy the saved file into a `Resources/JsonMeshImportDemo` folder of the project (the imported sample's one, for example) and press Play or **Reset** in that demo. The file is read there like any other voxel file.
+
+## Limits
+
+- **The smooth surface is not kept.** A file made with `--smooth` has baked pieces of the smooth surface for the voxels on the outside. They belong to the voxels of the original mesh, so the editor ignores them when loading and a saved file does not have them: in the JSON Mesh Import Demo the object is drawn as cubes. To get a smooth surface, edit the mesh (see `--remove-box` in `Tools/Voxelize/README.md`) and voxelize it again.
+- **A joint joins neighbors only.** The joints of a voxel file are between voxels that share a face, an edge or a corner, and the editor keeps to that: a joint between voxels that are not neighbors cannot be made, and one in a loaded file is dropped (the panel says how many).
+- Voxels can be added outside the grid of the file, also at negative indices; the saved file has a grid and an origin that contain them.
+- Not compiled and not run when it was written (there was no Unity editor); `VoxelObjectModel.cs` does not use the engine, so its logic can be read and tested on its own.
+
+## The code
+
+| File | What it is |
+| --- | --- |
+| `VoxelObjectModel.cs` | The voxels and joints, the edits, undo and redo, the ray traversal that finds the voxel under the mouse and the joint nearest a ray. No engine code. |
+| `VoxelObjectFile.cs` | Reads and writes the voxel JSON. |
+| `VoxelObjectEditorDemo.cs` | The component: camera, tools, the panel, and the drawing with the package's instanced box shader (one draw call for the voxels, the joints and the highlights, from a buffer of poses of its own). Input is read through IMGUI events, so it works with the Input Manager and with the Input System package. |
