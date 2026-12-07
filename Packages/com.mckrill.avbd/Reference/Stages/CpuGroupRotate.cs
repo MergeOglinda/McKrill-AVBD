@@ -55,6 +55,77 @@ namespace McKrill.Avbd.Reference
             Apply(bodies, count, group, pivot, new quaternion(math.normalize(new float4(axis * math.sin(half), math.cos(half)))), options, records, plastic, joints);
         }
 
+        /// <summary>
+        /// Oracle of the walk that finds the group (<c>PivotGate</c>, <c>FloodInit</c>, <c>FloodPass</c>, <c>FloodNext</c>): the pivot body and every body joined to it through intact joints
+        /// of <paramref name="links"/>, or null when the call does nothing. The GPU lets the threads of one pass see each other's additions, so it may need fewer passes than this level-by-level
+        /// walk: the oracle is exact for the group, and for the pass count whenever the walk is clearly long enough or clearly too short.
+        /// </summary>
+        /// <param name="records">The joints in the CPU form, by constraint index.</param>
+        /// <param name="blocked">A joint of <paramref name="pivotJoints"/> is broken (or not a constraint).</param>
+        /// <param name="unfinished">The last of <paramref name="maxPasses"/> passes still added a body.</param>
+        public static BodySelection FindConnected(int capacity, int pivotSlot, ConstraintRecord[] records, IReadOnlyList<int> links, IReadOnlyList<int> pivotJoints, int maxPasses,
+            out bool blocked, out bool unfinished)
+        {
+            blocked = false;
+            unfinished = false;
+            for (int i = 0; i < pivotJoints.Count; i++)
+            {
+                int j = pivotJoints[i];
+                if ((uint)j >= (uint)records.Length || (ConstraintFlagLayout.FlagsOf(records[j].ident.z) & ConstraintFlags.Broken) != 0)
+                    blocked = true;
+            }
+            if (blocked)
+                return null;
+
+            var reached = new BodySelection(capacity);
+            reached.Set(pivotSlot);
+            var added = new List<int>();
+            for (int pass = 0; pass < maxPasses; pass++)
+            {
+                added.Clear();
+                for (int i = 0; i < links.Count; i++)
+                {
+                    int j = links[i];
+                    if ((uint)j >= (uint)records.Length)
+                        continue;
+                    ConstraintRecord c = records[j];
+                    if (ConstraintFlagLayout.KindOf(c.ident.z) != ConstraintKind.Joint || (ConstraintFlagLayout.FlagsOf(c.ident.z) & ConstraintFlags.Broken) != 0)
+                        continue;
+                    if (c.ident.x >= (uint)capacity || c.ident.y >= (uint)capacity)
+                        continue;
+                    bool a = reached.Contains((int)c.ident.x);
+                    bool b = reached.Contains((int)c.ident.y);
+                    if (a != b)
+                        added.Add((int)(a ? c.ident.y : c.ident.x));
+                }
+                // The additions of a pass are seen by the next one (a body found twice counts once).
+                int fresh = 0;
+                for (int i = 0; i < added.Count; i++)
+                {
+                    if (!reached.Contains(added[i]))
+                    {
+                        reached.Set(added[i]);
+                        fresh++;
+                    }
+                }
+                unfinished = fresh > 0;
+                if (fresh == 0)
+                    break;
+            }
+            return unfinished ? null : reached;
+        }
+
+        /// <summary>The call that finds its group by the walk (<see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/>): nothing happens if the walk is blocked or unfinished.</summary>
+        public static bool RunConnectedAboutLocalAxis(CpuBodyArrays bodies, int count, int pivotSlot, float3 pivotLocal, float3 axisLocal, float angle, GroupRotateOptions options,
+            ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> links, IReadOnlyList<int> pivotJoints, int maxPasses, IReadOnlyList<int> joints)
+        {
+            BodySelection group = FindConnected(bodies.Capacity, pivotSlot, records, links, pivotJoints, maxPasses, out _, out _);
+            if (group == null)
+                return false;
+            RunAboutLocalAxis(bodies, count, group, pivotSlot, pivotLocal, axisLocal, angle, options, records, plastic, joints);
+            return true;
+        }
+
         static void Apply(CpuBodyArrays bodies, int count, BodySelection group, float3 pivot, quaternion r, GroupRotateOptions options,
             ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> joints)
         {
