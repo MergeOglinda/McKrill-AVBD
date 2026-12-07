@@ -288,6 +288,11 @@ namespace McKrill.Avbd.Samples
         bool hasElevators;
         float elevatorDegrees;         // the slider: where the elevators should be, -90 to 90
         float elevatorApplied;         // where they are (the rotation is applied by the difference)
+        readonly int[] elevatorPivotJoints = new int[2];           // the number of joints the pivot voxel of each plate was built with
+        readonly BodySelection[] elevatorConnected = new BodySelection[2]; // the voxels of the plate that are joined to the pivot voxel now: what is rotated
+        readonly List<int2> elevatorLinks = new List<int2>();      // the joints that are intact (read back when the slider moves)
+        float elevatorNextCheck;       // the intact joints are read back at most ten times a second while the slider is dragged
+        string elevatorStatus = "";
 
         // 0 for a voxel of the left elevator, 1 for the right one, -1 for any other voxel (and for any other file). (The color of a plate; the root row has its own test below.)
         static int ElevatorSide(VoxelMeshData data, int number)
@@ -649,6 +654,7 @@ namespace McKrill.Avbd.Samples
             staticImmobileList.Clear();
             var positions = new float3[voxelTotal]; // world position of every voxel, in the same order
             var elevatorSide = new sbyte[voxelTotal]; // 0 or 1 for the voxels of an elevator, else -1
+            var jointsOfVoxel = new int[voxelTotal];  // the number of joints each voxel was built with
             var rootRow = new bool[voxelTotal];       // true for the voxels of the root row of an elevator (the row next to the fuselage): the pivot voxel is one of them
 
             // Ground: a static slab whose top face is the plane y = 0.
@@ -753,12 +759,17 @@ namespace McKrill.Avbd.Samples
                 int a = pairA[pairIds[m]];
                 int b = pairB[pairIds[m]];
                 int joint = Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b]);
+                if (joint >= 0)
+                {
+                    jointsOfVoxel[a]++;
+                    jointsOfVoxel[b]++;
+                }
                 // The joints between a plate and the fuselage (a voxel that is in no elevator) are the ones the rotation patches: the plate is the group, so they cross its border.
                 if (joint >= 0 && (elevatorSide[a] >= 0) != (elevatorSide[b] >= 0))
                     elevatorJoints[elevatorSide[a] >= 0 ? elevatorSide[a] : elevatorSide[b]].Add(joint);
             }
             bodies.ApplyEdits();
-            BuildElevators(spawned, positions, elevatorSide, rootRow);
+            BuildElevators(spawned, positions, elevatorSide, rootRow, jointsOfVoxel);
 
             CreateInstanceBuffer();
 
@@ -769,14 +780,17 @@ namespace McKrill.Avbd.Samples
         // The group (a bitmap over the slots: the whole plate), the pivot voxel and the pivot point of each elevator. The axis goes through the root row (the row of the plate that borders
         // the fuselage) at ElevatorPivotChord of the chord from the leading edge (the smaller i); the pivot voxel is the voxel of the root row nearest to that point, and the point is given
         // in its frame.
-        void BuildElevators(BodyHandle[] spawned, float3[] positions, sbyte[] side, bool[] rootRow)
+        void BuildElevators(BodyHandle[] spawned, float3[] positions, sbyte[] side, bool[] rootRow, int[] jointsOfVoxel)
         {
             hasElevators = false;
             elevatorDegrees = 0f;
             elevatorApplied = 0f;
+            elevatorStatus = "";
+            elevatorNextCheck = 0f;
             for (int s = 0; s < 2; s++)
             {
                 elevatorGroup[s] = new BodySelection(bodies.Capacity);
+                elevatorConnected[s] = new BodySelection(bodies.Capacity);
                 elevatorPivot[s] = BodyHandle.Invalid;
             }
             for (int s = 0; s < 2; s++)
@@ -816,6 +830,7 @@ namespace McKrill.Avbd.Samples
                     }
                 }
                 elevatorPivot[s] = spawned[1 + best];
+                elevatorPivotJoints[s] = jointsOfVoxel[best];
                 elevatorPivotLocal[s] = target - positions[best]; // the voxels start unrotated, so the offset in the world is the offset in the voxel's frame
                 hasElevators = true;
             }
@@ -831,13 +846,74 @@ namespace McKrill.Avbd.Samples
             float delta = elevatorDegrees - elevatorApplied;
             if (Mathf.Abs(delta) < 0.01f)
                 return;
+            if (Time.unscaledTime < elevatorNextCheck)
+                return; // the joints are read back for every rotation: not more than ten times a second; the difference waits
+            elevatorNextCheck = Time.unscaledTime + 0.1f;
             if (constraints.HasPendingChanges)
                 constraints.Rebuild(); // the joints must be on the GPU to be patched
+            constraints.ReadIntactJointLinks(elevatorLinks);
+
             float radians = delta * Mathf.Deg2Rad;
+            elevatorStatus = "";
             for (int s = 0; s < 2; s++)
-                if (elevatorPivot[s].IsValid && bodies.IsAlive(elevatorPivot[s]))
-                    rotator.RotateAboutLocalAxis(elevatorGroup[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, radians, elevatorJoints[s]);
+            {
+                if (!elevatorPivot[s].IsValid || !bodies.IsAlive(elevatorPivot[s]))
+                    continue;
+                if (!SelectConnectedToPivot(s))
+                {
+                    elevatorStatus += (elevatorStatus.Length > 0 ? "\n" : "") + (s == 0 ? "Left" : "Right") + " elevator: a joint of the pivot voxel is broken, it does not turn.";
+                    continue;
+                }
+                rotator.RotateAboutLocalAxis(elevatorConnected[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, radians, elevatorJoints[s]);
+            }
             elevatorApplied = elevatorDegrees;
+        }
+
+        // Fills elevatorConnected[side] with the voxels of the plate that are joined to the pivot voxel through intact joints between voxels of the plate (a breadth-first walk over elevatorLinks,
+        // read back just now), so a piece of the plate that has broken off stays where it is. Returns false, with nothing selected, if one of the joints the pivot voxel was built with
+        // is broken (fewer of its joints are intact than it has): then the plate does not turn.
+        bool SelectConnectedToPivot(int side)
+        {
+            BodySelection plate = elevatorGroup[side];
+            BodySelection connected = elevatorConnected[side];
+            connected.Clear();
+            int pivotSlot = elevatorPivot[side].Slot;
+
+            int pivotIntact = 0;
+            var neighbors = new Dictionary<int, List<int>>(); // the intact joints between voxels of the plate
+            foreach (int2 link in elevatorLinks)
+            {
+                if (link.x == pivotSlot || link.y == pivotSlot)
+                    pivotIntact++;
+                if (!plate.Contains(link.x) || !plate.Contains(link.y))
+                    continue;
+                if (!neighbors.TryGetValue(link.x, out List<int> listX))
+                    neighbors[link.x] = listX = new List<int>();
+                if (!neighbors.TryGetValue(link.y, out List<int> listY))
+                    neighbors[link.y] = listY = new List<int>();
+                listX.Add(link.y);
+                listY.Add(link.x);
+            }
+            if (pivotIntact < elevatorPivotJoints[side])
+                return false;
+
+            var pending = new Stack<int>();
+            connected.Set(pivotSlot);
+            pending.Push(pivotSlot);
+            while (pending.Count > 0)
+            {
+                int slot = pending.Pop();
+                if (!neighbors.TryGetValue(slot, out List<int> list))
+                    continue;
+                foreach (int next in list)
+                {
+                    if (connected.Contains(next))
+                        continue;
+                    connected.Set(next);
+                    pending.Push(next);
+                }
+            }
+            return true;
         }
 
         // The mesh of all chunks, and the record of each (the body slot and the color of its block). The chunks of a file are stored one after the other, so the
@@ -1836,6 +1912,8 @@ namespace McKrill.Avbd.Samples
                 elevatorDegrees = Mathf.Round(GUILayout.HorizontalSlider(elevatorDegrees, -90f, 90f));
                 if (GUILayout.Button("Elevators to 0"))
                     elevatorDegrees = 0f;
+                if (elevatorStatus.Length > 0)
+                    GUILayout.Label(elevatorStatus);
             }
 
             GUILayout.Space(4f);
