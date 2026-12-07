@@ -11,7 +11,7 @@ namespace McKrill.Avbd
     {
         None = 0,
 
-        /// <summary>Rotate the linear velocity, the previous linear velocity and the angular velocity of each body by the rotation too, so that a group that moves keeps moving the way it moved, relative to itself.</summary>
+        /// <summary>Rotate the linear velocity, the previous linear velocity and the angular velocity of each body by the rotation too, so that a group that moves keeps moving the way it moved, relative to itself. Not the default: without it the velocity vectors (in world space) are exactly what they were before the rotation.</summary>
         RotateVelocities = 1u << 0,
 
         /// <summary>Set by <see cref="AvbdGroupRotator.RotateAboutLocalAxis"/>, not to be passed by callers: the rotation is an axis in the frame of the pivot body and an angle. Mirrors AVBD_ROTATE_AXIS_LOCAL.</summary>
@@ -40,7 +40,7 @@ namespace McKrill.Avbd
         public GroupRotateOptions options;
 
         public GroupRotation(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, quaternion rotation, IReadOnlyList<int> joints = null,
-            GroupRotateOptions options = GroupRotateOptions.RotateVelocities)
+            GroupRotateOptions options = GroupRotateOptions.None)
         {
             this.group = group;
             this.pivotBody = pivotBody;
@@ -64,8 +64,8 @@ namespace McKrill.Avbd
     /// a voxel that the shoulder's rotation has just moved.
     ///
     /// <b>The bodies</b> are turned as a teleport, like <see cref="AvbdGroupMover"/> moves them: position' = pivot + R (position - pivot), rotation' = R * rotation, the step-start pose follows,
-    /// nothing else changes (mass, moments, shape, friction, flags, group mask). Free slots and static bodies (mass 0) are never moved; kinematic bodies are. With
-    /// <see cref="GroupRotateOptions.RotateVelocities"/> the velocities are rotated too.
+    /// nothing else changes (mass, moments, shape, friction, flags, group mask). Free slots and static bodies (mass 0) are never moved; kinematic bodies are. The velocities are not
+    /// touched, so every velocity vector is the same after the rotation as before it; with <see cref="GroupRotateOptions.RotateVelocities"/> they are rotated too.
     ///
     /// <b>The joints</b> are the ones you list (the indices <see cref="AvbdConstraintBuffers.AddJoint"/> returned): normally the ones that cross the border of the group. A listed joint with both
     /// bodies in the group, or none, is left alone. One with exactly one body in the group is kept where it is in the world and keeps its deformation, so that it exerts no force from the rotation
@@ -162,7 +162,7 @@ namespace McKrill.Avbd
         /// <param name="rotation">The rotation in world space, a quaternion that is not zero (it is normalized).</param>
         /// <param name="joints">Constraint indices of the joints (or springs) to patch, without repeats, or null. They need a <see cref="AvbdConstraintBuffers.Rebuild"/> since they were added.</param>
         public void Rotate(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, quaternion rotation, IReadOnlyList<int> joints = null,
-            GroupRotateOptions options = GroupRotateOptions.RotateVelocities)
+            GroupRotateOptions options = GroupRotateOptions.None)
         {
             if (disposed)
                 throw new ObjectDisposedException(nameof(AvbdGroupRotator));
@@ -181,7 +181,7 @@ namespace McKrill.Avbd
         /// a world axis with the pose that body has when the call runs, so the axis stays fixed to the pivot body (the hinge of a plate that is attached to a body that has turned or tilted).
         /// </summary>
         public void RotateAboutLocalAxis(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float angle, IReadOnlyList<int> joints = null,
-            GroupRotateOptions options = GroupRotateOptions.RotateVelocities)
+            GroupRotateOptions options = GroupRotateOptions.None)
         {
             if (!math.all(math.isfinite(axisLocal)) || !(math.lengthsq(axisLocal) > 0f))
                 throw new ArgumentException("The axis must be finite and not zero.", nameof(axisLocal));
@@ -208,7 +208,7 @@ namespace McKrill.Avbd
         /// <param name="joints">The joints to patch, as for <see cref="Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/>: the ones between the group and the rest.</param>
         /// <param name="maxPasses">Passes to submit, at least 1.</param>
         public void RotateConnectedAboutLocalAxis(BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float angle, IReadOnlyList<int> connectingJoints, IReadOnlyList<int> pivotJoints,
-            IReadOnlyList<int> joints = null, int maxPasses = DefaultFloodPasses, GroupRotateOptions options = GroupRotateOptions.RotateVelocities)
+            IReadOnlyList<int> joints = null, int maxPasses = DefaultFloodPasses, GroupRotateOptions options = GroupRotateOptions.None)
         {
             if (!math.all(math.isfinite(axisLocal)) || !(math.lengthsq(axisLocal) > 0f))
                 throw new ArgumentException("The axis must be finite and not zero.", nameof(axisLocal));
@@ -290,7 +290,7 @@ namespace McKrill.Avbd
 
         /// <summary>Rotates the group about an axis through the pivot point (a world-space axis, not zero) by an angle in radians: <see cref="Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/>.</summary>
         public void Rotate(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float3 axis, float angle, IReadOnlyList<int> joints = null,
-            GroupRotateOptions options = GroupRotateOptions.RotateVelocities)
+            GroupRotateOptions options = GroupRotateOptions.None)
         {
             if (!math.all(math.isfinite(axis)) || !(math.lengthsq(axis) > 0f))
                 throw new ArgumentException("The axis must be finite and not zero.", nameof(axis));
