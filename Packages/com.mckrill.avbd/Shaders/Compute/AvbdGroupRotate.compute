@@ -2,15 +2,12 @@
 // The axis of the rotation is either given in world space (a quaternion) or fixed to the pivot body (AVBD_ROTATE_AXIS_LOCAL: an axis in that body's frame and an angle; ResolvePivot turns it
 // into world space with the pose the body has now, so a plate that is hinged to a rotated body turns about the hinge). ResolvePivot writes the rotation to _RotatePivot[1] for the kernels after it.
 // Connected mode (AVBD_ROTATE_CONNECTED, AvbdGroupRotator.RotateConnectedAboutLocalAxis): the group is not given as a bitmap but found on the GPU, as the bodies that are joined to the pivot body
-// through intact joints of a list the caller gives (the joints inside a plate, so both bodies of each are candidates by construction). Before Select, four more kernels:
-//   PivotGate     one thread per joint the pivot body was built with: if any of them is broken (AVBD_CONSTRAINT_FLAG_BROKEN) the call is blocked (_RotateFlood[1] = 1) and nothing rotates.
-//   FloodInit     the arguments of the first pass: one thread per listed joint, or none if the call is blocked.
-//   FloodPass     one thread per listed joint, an indirect dispatch: an intact joint with exactly one body in the reached set (the bitmap, which starts as the pivot body alone) adds the other
-//                 one (an atomic OR); every new body counts in _RotateFlood[0]. Bits are only ever added, so threads of one pass that see each other's writes or not do not change the result.
-//   FloodNext     after each pass: the arguments of the next one are a full dispatch if the pass reached a new body and an empty one (0 x 1 x 1: the dispatch does nothing) if not, and the flag of
-//                 the last pass is kept in _RotateFlood[2]. The caller submits a fixed number of (pass, next) pairs; once the set stops growing the rest are empty dispatches.
-// If the last pass still reached a new body, the walk may not be finished (more passes than the caller allowed): ResolvePivot then finds nothing and the call does nothing, rather than rotate
-// a part of the group. After them Select turns the reached set into the mask bit, as for a bitmap given by the caller.
+// through intact joints of a list the caller gives (the joints inside a plate). One more kernel runs before Select, as a single thread group:
+//   FloodConnected  first the joints the pivot body was built with are checked: if one is broken (AVBD_CONSTRAINT_FLAG_BROKEN) the call is blocked (_RotateFlood[1] = 1) and nothing rotates.
+//                   Then the group loops: each round the threads share the listed joints, an intact joint with exactly one body in the reached set (the bitmap, which starts as the pivot body
+//                   alone) adds the other one (an atomic OR), and the group synchronizes; it stops after a round that added nothing. Every round that goes on added a body, so there are at most as
+//                   many rounds as bodies; _RotateFlood[2] is set only if the safety limit of rounds (_RotateFloodControl.y) was reached first, which blocks the call too.
+// After it Select turns the reached set into the mask bit, as for a bitmap given by the caller.
 // Five kernels, dispatched in this order by one call (the semantics are mirrored by Reference/Stages/CpuGroupRotate.cs):
 //
 //   Select        bitmap -> group mask bit. Every body that is not free gets the bit if its bit in the bitmap is set and loses it otherwise, so the bit means exactly "in the
@@ -38,17 +35,13 @@
 #pragma kernel PatchJoints
 #pragma kernel RotateBodies
 #pragma kernel ClearBit
-#pragma kernel PivotGate
-#pragma kernel FloodInit
-#pragma kernel FloodPass
-#pragma kernel FloodNext
+#pragma kernel FloodConnected
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSolverParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdMath.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdPlasticRecords.hlsl"
-#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdIndirect.hlsl"
 
 #define AVBD_ROTATE_VELOCITIES 1u // _RotateControl.y: rotate the velocities too
 #define AVBD_ROTATE_CONNECTED 4u  // _RotateControl.y: the group was found by the flood (see above); a blocked or unfinished flood rotates nothing
@@ -66,8 +59,7 @@ StructuredBuffer<uint>               _RotateJoints;   // constraint indices of t
 RWStructuredBuffer<uint>             _RotateReached;  // the same buffer as _RotateBitmap, written by the flood: the bodies reached so far
 StructuredBuffer<uint>               _RotateLinks;    // constraint indices of the joints the flood walks (the joints inside the plate)
 StructuredBuffer<uint>               _RotatePivotJoints; // constraint indices of the joints of the pivot body: none of them may be broken
-RWStructuredBuffer<uint>             _RotateFlood;    // [0]: bodies the current pass reached, [1]: 1 if a joint of the pivot body is broken, [2]: 1 if the last pass reached a body
-RWByteAddressBuffer                  _RotateFloodArgs; // the arguments (groups x, y, z) of the next FloodPass
+RWStructuredBuffer<uint>             _RotateFlood;    // [1]: 1 if a joint of the pivot body is broken, [2]: 1 if the flood hit its limit of rounds ([0] is not used)
 RWStructuredBuffer<float4>           _RotatePivot;    // [0]: xyz = the center of rotation in world space, w = 1 if it was found (0: the pivot body is free, nothing rotates); [1]: the rotation R in world space (unit quaternion)
 
 RWStructuredBuffer<ConstraintRecord> _Constraints;
@@ -78,7 +70,9 @@ float4 _RotateQuat;        // the rotation R, a unit quaternion (x, y, z, w), in
 float4 _RotateLocal;       // xyz: the center of rotation in the frame of the pivot body
 uint4  _RotateControl;     // x: the scratch bit (a mask with one bit), y: options (AVBD_ROTATE_*), z: slot of the pivot body, w: capacity of the body arrays
 uint4  _RotateJointControl; // x: number of joints in _RotateJoints, y: 1 if the plastic arrays are bound, z: number of constraint records
-uint4  _RotateFloodControl; // x: number of joints in _RotateLinks
+uint4  _RotateFloodControl; // x: number of joints in _RotateLinks, y: the limit of rounds, z: number of joints in _RotatePivotJoints
+
+#define AVBD_FLOOD_THREADS 512 // the one thread group of FloodConnected
 
 uint _Base;
 uint _Count; // items to process: [0, _Count)
@@ -273,73 +267,90 @@ void ClearBit(uint3 id : SV_DispatchThreadID)
     _BodyMeta[slot].ident.y &= ~_RotateControl.x;
 }
 
-[numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void PivotGate(uint3 id : SV_DispatchThreadID)
-{
-    uint item = _Base + id.x;
-    if (item >= _Count)
-        return;
+groupshared uint gFloodBlocked;
+groupshared uint gFloodChanged;
 
-    uint j = _RotatePivotJoints[item];
-    if (j >= _RotateJointControl.z)
+[numthreads(AVBD_FLOOD_THREADS, 1, 1)]
+void FloodConnected(uint3 tid : SV_GroupThreadID)
+{
+    uint t = tid.x;
+    uint linkCount = _RotateFloodControl.x;
+    uint pivotCount = _RotateFloodControl.z;
+
+    if (t == 0u)
     {
-        _RotateFlood[1] = 1u; // not a joint of the buffers: nothing is known about it, so nothing rotates
-        return;
+        gFloodBlocked = 0u;
+        gFloodChanged = 0u;
     }
-    if (_Constraints[j].ident.z & AVBD_CONSTRAINT_FLAG_BROKEN)
-        _RotateFlood[1] = 1u;
-}
+    GroupMemoryBarrierWithGroupSync();
 
-[numthreads(1, 1, 1)]
-void FloodInit(uint3 id : SV_DispatchThreadID)
-{
-    uint3 groups = _RotateFlood[1] != 0u ? uint3(0u, 1u, 1u) : AvbdIndirectGroups(_RotateFloodControl.x);
-    _RotateFloodArgs.Store3(0, groups);
-}
-
-[numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void FloodPass(uint3 id : SV_DispatchThreadID)
-{
-    uint item = AvbdIndirectItem(id);
-    if (item >= _RotateFloodControl.x)
-        return;
-
-    uint j = _RotateLinks[item];
-    if (j >= _RotateJointControl.z)
-        return;
-
-    uint4 ident = _Constraints[j].ident;
-    uint kind = ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
-    if (kind != AVBD_CONSTRAINT_KIND_JOINT || (ident.z & AVBD_CONSTRAINT_FLAG_BROKEN))
-        return;
-
-    uint a = ident.x;
-    uint b = ident.y;
-    if (a >= _RotateControl.w || b >= _RotateControl.w)
-        return; // a joint to the world, or a slot that does not exist
-
-    bool reachedA = ((_RotateReached[a >> 5] >> (a & 31u)) & 1u) != 0u;
-    bool reachedB = ((_RotateReached[b >> 5] >> (b & 31u)) & 1u) != 0u;
-    if (reachedA == reachedB)
-        return;
-
-    uint other = reachedA ? b : a;
-    uint bit = 1u << (other & 31u);
-    uint before;
-    InterlockedOr(_RotateReached[other >> 5], bit, before);
-    if ((before & bit) == 0u)
+    // The joints of the pivot body: a broken one (or one that is not a constraint of the buffers) blocks the call.
+    for (uint p = t; p < pivotCount; p += AVBD_FLOOD_THREADS)
     {
-        uint count;
-        InterlockedAdd(_RotateFlood[0], 1u, count);
+        uint j = _RotatePivotJoints[p];
+        if (j >= _RotateJointControl.z || (_Constraints[j].ident.z & AVBD_CONSTRAINT_FLAG_BROKEN))
+            gFloodBlocked = 1u;
     }
-}
+    GroupMemoryBarrierWithGroupSync();
+    if (gFloodBlocked != 0u)
+    {
+        if (t == 0u)
+            _RotateFlood[1] = 1u;
+        return; // every thread sees the same value: the whole group leaves
+    }
 
-[numthreads(1, 1, 1)]
-void FloodNext(uint3 id : SV_DispatchThreadID)
-{
-    uint reached = _RotateFlood[0];
-    _RotateFlood[0] = 0u;
-    _RotateFlood[2] = reached != 0u ? 1u : 0u;
-    uint3 groups = reached != 0u ? AvbdIndirectGroups(_RotateFloodControl.x) : uint3(0u, 1u, 1u);
-    _RotateFloodArgs.Store3(0, groups);
+    uint round = 0u;
+    [loop]
+    while (true)
+    {
+        if (t == 0u)
+            gFloodChanged = 0u;
+        AllMemoryBarrierWithGroupSync();
+
+        for (uint item = t; item < linkCount; item += AVBD_FLOOD_THREADS)
+        {
+            uint j = _RotateLinks[item];
+            if (j >= _RotateJointControl.z)
+                continue;
+
+            uint4 ident = _Constraints[j].ident;
+            uint kind = ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
+            if (kind != AVBD_CONSTRAINT_KIND_JOINT || (ident.z & AVBD_CONSTRAINT_FLAG_BROKEN))
+                continue;
+
+            uint a = ident.x;
+            uint b = ident.y;
+            if (a >= _RotateControl.w || b >= _RotateControl.w)
+                continue; // a joint to the world, or a slot that does not exist
+
+            // Read with an atomic: the other threads of the group write these words in the same round.
+            uint wordA, wordB;
+            InterlockedOr(_RotateReached[a >> 5], 0u, wordA);
+            InterlockedOr(_RotateReached[b >> 5], 0u, wordB);
+            bool reachedA = ((wordA >> (a & 31u)) & 1u) != 0u;
+            bool reachedB = ((wordB >> (b & 31u)) & 1u) != 0u;
+            if (reachedA == reachedB)
+                continue;
+
+            uint other = reachedA ? b : a;
+            uint bit = 1u << (other & 31u);
+            uint before;
+            InterlockedOr(_RotateReached[other >> 5], bit, before);
+            if ((before & bit) == 0u)
+                gFloodChanged = 1u;
+        }
+        AllMemoryBarrierWithGroupSync();
+
+        uint changed = gFloodChanged;
+        AllMemoryBarrierWithGroupSync(); // everyone has read it before thread 0 clears it for the next round
+        if (changed == 0u)
+            break;
+        round++;
+        if (round >= _RotateFloodControl.y)
+        {
+            if (t == 0u)
+                _RotateFlood[2] = 1u; // the limit: the set may be incomplete, the call does nothing
+            break;
+        }
+    }
 }

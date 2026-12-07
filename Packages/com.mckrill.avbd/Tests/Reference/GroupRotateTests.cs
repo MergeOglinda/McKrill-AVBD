@@ -539,7 +539,7 @@ namespace McKrill.Avbd.Tests
         public void RotateConnected_WholeChain_MovesEveryBodyOfIt_LikeTheOracle()
         {
             RequireCompute();
-            var r = RunChain(6, 0, new int[0], 8);
+            var r = RunChain(6, 0, new int[0]);
             Assert.IsFalse(r.blocked);
             Assert.IsFalse(r.unfinished);
             Assert.AreEqual(6, r.moved, "every body joined to the pivot body moves, and the one outside the chain does not");
@@ -549,7 +549,7 @@ namespace McKrill.Avbd.Tests
         public void RotateConnected_PivotInTheMiddle_FindsBothSides()
         {
             RequireCompute();
-            var r = RunChain(6, 3, new int[0], 5);
+            var r = RunChain(6, 3, new int[0]);
             Assert.IsFalse(r.unfinished);
             Assert.AreEqual(6, r.moved);
         }
@@ -559,7 +559,7 @@ namespace McKrill.Avbd.Tests
         {
             RequireCompute();
             // Joint 2 joins bodies 2 and 3. The pivot body is 0, and none of its joints is broken.
-            var r = RunChain(6, 0, new[] { 2 }, 8);
+            var r = RunChain(6, 0, new[] { 2 });
             Assert.IsFalse(r.blocked);
             Assert.IsFalse(r.unfinished);
             Assert.AreEqual(3, r.moved, "bodies 0, 1 and 2 are still joined to the pivot body, 3, 4 and 5 are not");
@@ -569,22 +569,23 @@ namespace McKrill.Avbd.Tests
         public void RotateConnected_BrokenJointOfThePivotBody_RotatesNothing()
         {
             RequireCompute();
-            var r = RunChain(6, 0, new[] { 0 }, 8);
+            var r = RunChain(6, 0, new[] { 0 });
             Assert.IsTrue(r.blocked);
             Assert.AreEqual(0, r.moved, "a broken joint of the pivot body blocks the whole rotation, the bodies it still holds do not move either");
 
-            r = RunChain(6, 3, new[] { 3 }, 8);
+            r = RunChain(6, 3, new[] { 3 });
             Assert.IsTrue(r.blocked, "it does not matter which side of the pivot body the broken joint is on");
             Assert.AreEqual(0, r.moved);
         }
 
         [Test]
-        public void RotateConnected_TooFewPasses_DoesNothing_InsteadOfARotationOfAPartOfTheGroup()
+        public void RotateConnected_LongPath_NeedsNoPassCount()
         {
             RequireCompute();
-            var r = RunChain(6, 0, new int[0], 1);
-            Assert.IsTrue(r.unfinished, "one pass reaches only the neighbor");
-            Assert.AreEqual(0, r.moved);
+            // A chain of 25 bodies: the farthest is 24 joints from the pivot body, and one dispatch finds all of it.
+            var r = RunChain(25, 0, new int[0]);
+            Assert.IsFalse(r.unfinished);
+            Assert.AreEqual(25, r.moved);
         }
 
         [Test]
@@ -648,7 +649,6 @@ namespace McKrill.Avbd.Tests
                 Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, none, null));
                 Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, float3.zero, 1f, none, none), "no axis");
                 Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, float.NaN, none, none));
-                Assert.Throws<ArgumentOutOfRangeException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, none, none, null, 0), "no pass");
                 Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(BodyHandle.Invalid, float3.zero, up, 1f, none, none));
                 Assert.Throws<ArgumentOutOfRangeException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, new[] { 9 }, none), "no such joint");
                 Assert.Throws<ArgumentOutOfRangeException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, none, new[] { -1 }), "no such joint");
@@ -662,7 +662,7 @@ namespace McKrill.Avbd.Tests
         // A chain of `length` bodies (0 .. length-1) joined in a row along x, and a body outside it that is joined to body 2 by a joint to patch. Some links are broken first. The group is
         // found on the GPU and rotated about the z axis of the pivot body, through its center, by the call and by the oracle, and the two must agree on every body and every joint.
         // Returns what the call reported and how many bodies of the chain moved.
-        static (bool blocked, bool unfinished, int moved) RunChain(int length, int pivotIndex, int[] broken, int maxPasses)
+        static (bool blocked, bool unfinished, int moved) RunChain(int length, int pivotIndex, int[] broken)
         {
             const int Capacity = 32;
             using (var buffers = new AvbdBodyBuffers(Capacity))
@@ -706,8 +706,8 @@ namespace McKrill.Avbd.Tests
                 const float Angle = 0.7f;
 
                 bool oracleRotated = CpuGroupRotate.RunConnectedAboutLocalAxis(oracle, buffers.HighWaterMark, h[pivotIndex].Slot, local, axis, Angle, GroupRotateOptions.None,
-                    recordsOracle, plasticOracle, links, pivotJoints, maxPasses, listed);
-                rotator.RotateConnectedAboutLocalAxis(h[pivotIndex], local, axis, Angle, links, pivotJoints, listed, maxPasses);
+                    recordsOracle, plasticOracle, links, pivotJoints, listed);
+                rotator.RotateConnectedAboutLocalAxis(h[pivotIndex], local, axis, Angle, links, pivotJoints, listed);
                 var status = rotator.ReadFloodStatus();
                 Snapshot after = Read(buffers);
 
