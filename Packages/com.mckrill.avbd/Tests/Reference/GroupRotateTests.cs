@@ -228,18 +228,21 @@ namespace McKrill.Avbd.Tests
                     Assert.AreEqual(before.Shape[h.Slot].sizeFriction, after.Shape[h.Slot].sizeFriction, "shape");
                     Assert.AreEqual(before.Flags[h.Slot], after.Flags[h.Slot], "flags");
                 }
-                AssertNear(new float3(0f, 1f, 0f), after.Motion[a.Slot].linearVel.xyz, "the velocity turned with the group", 1e-5f);
-                AssertNear(math.mul(quaternion.RotateZ(math.PI * 0.5f), new float3(0.1f, 0.2f, 0.3f)), after.Motion[a.Slot].angularVel.xyz, "so did the angular velocity", 1e-5f);
+                foreach (BodyHandle h in new[] { pivot, a, b, other, wall })
+                    Assert.AreEqual(before.Motion[h.Slot], after.Motion[h.Slot], "the velocity vectors are what they were before the rotation");
 
                 // The group mask: the scratch bit is gone from every body (the default mask of `other` had it), everything else is as it was.
                 for (int slot = 0; slot < buffers.HighWaterMark; slot++)
                     Assert.AreEqual(before.Meta[slot].ident.y & ~ScratchBit, after.Meta[slot].ident.y, "mask of slot " + slot);
                 Assert.AreEqual(0, rotator.Bits.InUse, "the bit was given back");
 
-                // Without the velocities option the velocities stay.
-                rotator.Rotate(group, pivot, float3.zero, new float3(0f, 0f, 1f), 0.5f, null, GroupRotateOptions.None);
+                // With the velocities option they turn with the group.
+                rotator.Rotate(group, pivot, float3.zero, new float3(0f, 0f, 1f), 0.5f, null, GroupRotateOptions.RotateVelocities);
                 Snapshot again = Read(buffers);
-                Assert.AreEqual(after.Motion[a.Slot], again.Motion[a.Slot], "no velocity option, no change of velocity");
+                quaternion turn = quaternion.AxisAngle(new float3(0f, 0f, 1f), 0.5f);
+                AssertNear(math.mul(turn, new float3(1f, 0f, 0f)), again.Motion[a.Slot].linearVel.xyz, "the velocity turned with the group", 1e-5f);
+                AssertNear(math.mul(turn, new float3(0.1f, 0.2f, 0.3f)), again.Motion[a.Slot].angularVel.xyz, "so did the angular velocity", 1e-5f);
+                Assert.AreEqual(after.Motion[pivot.Slot], again.Motion[pivot.Slot], "the pivot body is not in the group");
                 Assert.AreNotEqual(after.State[a.Slot].position, again.State[a.Slot].position);
             }
         }
@@ -286,7 +289,7 @@ namespace McKrill.Avbd.Tests
                 var group = new BodySelection(buffers.Capacity);
                 group.Set(a);
                 rotator.RotateAboutLocalAxis(group, pivot, float3.zero, new float3(0f, 0f, 2f), math.PI * 0.5f);
-                CpuGroupRotate.RunAboutLocalAxis(oracle, buffers.HighWaterMark, group, pivot.Slot, float3.zero, new float3(0f, 0f, 2f), math.PI * 0.5f, GroupRotateOptions.RotateVelocities, null, null, null);
+                CpuGroupRotate.RunAboutLocalAxis(oracle, buffers.HighWaterMark, group, pivot.Slot, float3.zero, new float3(0f, 0f, 2f), math.PI * 0.5f, GroupRotateOptions.None, null, null, null);
 
                 // A quarter about the world x axis takes (0, 1, 0) to (0, 0, 1).
                 Snapshot after = Read(buffers);
@@ -495,7 +498,7 @@ namespace McKrill.Avbd.Tests
                 // The oracle on the same records.
                 var recordsOracle = (ConstraintRecord[])recordsBefore.Clone();
                 var plasticOracle = (PlasticRecord[])plasticBefore.Clone();
-                CpuGroupRotate.Run(oracle, buffers.HighWaterMark, group, h[3].Slot, local, r, GroupRotateOptions.RotateVelocities, recordsOracle, plasticOracle, listed);
+                CpuGroupRotate.Run(oracle, buffers.HighWaterMark, group, h[3].Slot, local, r, GroupRotateOptions.None, recordsOracle, plasticOracle, listed);
 
                 var recordsGpu = new ConstraintRecord[count];
                 constraints.ReadRecords(recordsGpu);
@@ -702,7 +705,7 @@ namespace McKrill.Avbd.Tests
                 float3 axis = new float3(0f, 0f, 1f);
                 const float Angle = 0.7f;
 
-                bool oracleRotated = CpuGroupRotate.RunConnectedAboutLocalAxis(oracle, buffers.HighWaterMark, h[pivotIndex].Slot, local, axis, Angle, GroupRotateOptions.RotateVelocities,
+                bool oracleRotated = CpuGroupRotate.RunConnectedAboutLocalAxis(oracle, buffers.HighWaterMark, h[pivotIndex].Slot, local, axis, Angle, GroupRotateOptions.None,
                     recordsOracle, plasticOracle, links, pivotJoints, maxPasses, listed);
                 rotator.RotateConnectedAboutLocalAxis(h[pivotIndex], local, axis, Angle, links, pivotJoints, listed, maxPasses);
                 var status = rotator.ReadFloodStatus();
