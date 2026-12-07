@@ -530,6 +530,212 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // ---- the group found on the GPU -----------------------------------------------------------------------
+
+        [Test]
+        public void RotateConnected_WholeChain_MovesEveryBodyOfIt_LikeTheOracle()
+        {
+            RequireCompute();
+            var r = RunChain(6, 0, new int[0], 8);
+            Assert.IsFalse(r.blocked);
+            Assert.IsFalse(r.unfinished);
+            Assert.AreEqual(6, r.moved, "every body joined to the pivot body moves, and the one outside the chain does not");
+        }
+
+        [Test]
+        public void RotateConnected_PivotInTheMiddle_FindsBothSides()
+        {
+            RequireCompute();
+            var r = RunChain(6, 3, new int[0], 5);
+            Assert.IsFalse(r.unfinished);
+            Assert.AreEqual(6, r.moved);
+        }
+
+        [Test]
+        public void RotateConnected_StopsAtABrokenJoint_AndLeavesTheFarSideWhereItIs()
+        {
+            RequireCompute();
+            // Joint 2 joins bodies 2 and 3. The pivot body is 0, and none of its joints is broken.
+            var r = RunChain(6, 0, new[] { 2 }, 8);
+            Assert.IsFalse(r.blocked);
+            Assert.IsFalse(r.unfinished);
+            Assert.AreEqual(3, r.moved, "bodies 0, 1 and 2 are still joined to the pivot body, 3, 4 and 5 are not");
+        }
+
+        [Test]
+        public void RotateConnected_BrokenJointOfThePivotBody_RotatesNothing()
+        {
+            RequireCompute();
+            var r = RunChain(6, 0, new[] { 0 }, 8);
+            Assert.IsTrue(r.blocked);
+            Assert.AreEqual(0, r.moved, "a broken joint of the pivot body blocks the whole rotation, the bodies it still holds do not move either");
+
+            r = RunChain(6, 3, new[] { 3 }, 8);
+            Assert.IsTrue(r.blocked, "it does not matter which side of the pivot body the broken joint is on");
+            Assert.AreEqual(0, r.moved);
+        }
+
+        [Test]
+        public void RotateConnected_TooFewPasses_DoesNothing_InsteadOfARotationOfAPartOfTheGroup()
+        {
+            RequireCompute();
+            var r = RunChain(6, 0, new int[0], 1);
+            Assert.IsTrue(r.unfinished, "one pass reaches only the neighbor");
+            Assert.AreEqual(0, r.moved);
+        }
+
+        [Test]
+        public void RotateConnected_CanBeCalledAgain_AfterABlockedCall()
+        {
+            RequireCompute();
+            const int Capacity = 16;
+            using (var buffers = new AvbdBodyBuffers(Capacity))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            {
+                var h = new BodyHandle[3];
+                for (int i = 0; i < 3; i++)
+                    h[i] = Spawn(buffers, new float3(i, 0f, 0f), 1f, 1u, float3.zero);
+                var half = new float3(0.5f, 0f, 0f);
+                int j0 = constraints.AddJoint(h[0], h[1], half, -half);
+                int j1 = constraints.AddJoint(h[1], h[2], half, -half);
+                buffers.ApplyEdits();
+                constraints.Rebuild();
+                var links = new[] { j0, j1 };
+                var records = new ConstraintRecord[constraints.Count];
+                constraints.ReadRecords(records);
+
+                records[j0].ident.z |= (uint)ConstraintFlags.Broken;
+                constraints.WriteRecords(records);
+                rotator.RotateConnectedAboutLocalAxis(h[0], float3.zero, new float3(0f, 0f, 1f), 1f, links, new[] { j0 });
+                Assert.IsTrue(rotator.ReadFloodStatus().blocked);
+                var blocked = Read(buffers);
+                Assert.AreEqual(new float4(2f, 0f, 0f, blocked.State[h[2].Slot].position.w), blocked.State[h[2].Slot].position, "nothing moved");
+
+                records[j0].ident.z &= ~(uint)ConstraintFlags.Broken;
+                constraints.WriteRecords(records);
+                rotator.RotateConnectedAboutLocalAxis(h[0], float3.zero, new float3(0f, 0f, 1f), 1f, links, new[] { j0 });
+                Assert.IsFalse(rotator.ReadFloodStatus().blocked, "the state of the walk starts clean");
+                var moved = Read(buffers);
+                Assert.AreNotEqual(blocked.State[h[2].Slot].position, moved.State[h[2].Slot].position, "the joint is whole again: the chain turns");
+            }
+        }
+
+        [Test]
+        public void RotateConnected_RejectsBadInput()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 8))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var withoutJoints = new AvbdGroupRotator(buffers))
+            {
+                BodyHandle a = Spawn(buffers, float3.zero, 1f, 1u, float3.zero);
+                BodyHandle b = Spawn(buffers, new float3(1f, 0f, 0f), 1f, 1u, float3.zero);
+                buffers.ApplyEdits();
+                var half = new float3(0.5f, 0f, 0f);
+                int joint = constraints.AddJoint(a, b, half, -half);
+                int spring = constraints.AddSpring(a, b, half, -half, 100f);
+                var up = new float3(0f, 0f, 1f);
+                var none = new int[0];
+
+                Assert.Throws<InvalidOperationException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, new[] { joint }, none), "not rebuilt yet");
+                constraints.Rebuild();
+                Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, null, none));
+                Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, none, null));
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, float3.zero, 1f, none, none), "no axis");
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, float.NaN, none, none));
+                Assert.Throws<ArgumentOutOfRangeException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, none, none, null, 0), "no pass");
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(BodyHandle.Invalid, float3.zero, up, 1f, none, none));
+                Assert.Throws<ArgumentOutOfRangeException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, new[] { 9 }, none), "no such joint");
+                Assert.Throws<ArgumentOutOfRangeException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, none, new[] { -1 }), "no such joint");
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, new[] { spring }, none), "a spring does not hold a body to the plate");
+                Assert.Throws<InvalidOperationException>(() => withoutJoints.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, new[] { joint }, none), "no constraint buffers");
+                Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, new[] { joint }, new[] { joint }, new[] { spring }));
+                Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, none, none), "a pivot body with no joints turns alone");
+            }
+        }
+
+        // A chain of `length` bodies (0 .. length-1) joined in a row along x, and a body outside it that is joined to body 2 by a joint to patch. Some links are broken first. The group is
+        // found on the GPU and rotated about the z axis of the pivot body, through its center, by the call and by the oracle, and the two must agree on every body and every joint.
+        // Returns what the call reported and how many bodies of the chain moved.
+        static (bool blocked, bool unfinished, int moved) RunChain(int length, int pivotIndex, int[] broken, int maxPasses)
+        {
+            const int Capacity = 32;
+            using (var buffers = new AvbdBodyBuffers(Capacity))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 32, null, 0, 32))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            {
+                var h = new BodyHandle[length + 1];
+                for (int i = 0; i <= length; i++)
+                    h[i] = Spawn(buffers, new float3(i, 0.1f * i, i == length ? 1.5f : 0f), 1f, 1u, new float3(0f, 1f, 0f));
+                var applied = new List<EditCommand>();
+                buffers.ApplyEdits(applied);
+                var oracle = new CpuBodyArrays(Capacity);
+                oracle.Apply(applied);
+
+                var half = new float3(0.5f, 0f, 0f);
+                var links = new List<int>();
+                for (int i = 0; i < length - 1; i++)
+                    links.Add(constraints.AddJoint(h[i], h[i + 1], half, -half));
+                int cross = constraints.AddJoint(h[2], h[length], new float3(0f, 0f, 0.5f), new float3(0f, 0f, -0.5f));
+                constraints.Rebuild();
+
+                var pivotJoints = new List<int>();
+                if (pivotIndex > 0)
+                    pivotJoints.Add(links[pivotIndex - 1]);
+                if (pivotIndex < length - 1)
+                    pivotJoints.Add(links[pivotIndex]);
+
+                var records = new ConstraintRecord[constraints.Count];
+                constraints.ReadRecords(records);
+                for (int i = 0; i < broken.Length; i++)
+                    records[links[broken[i]]].ident.z |= (uint)ConstraintFlags.Broken;
+                constraints.WriteRecords(records);
+                PlasticRecord[] plastic = constraints.ReadPlastic();
+
+                Snapshot before = Read(buffers);
+                var recordsOracle = (ConstraintRecord[])records.Clone();
+                var plasticOracle = (PlasticRecord[])plastic.Clone();
+                var listed = new List<int> { cross };
+                float3 local = new float3(0.25f, 0f, 0f);
+                float3 axis = new float3(0f, 0f, 1f);
+                const float Angle = 0.7f;
+
+                bool oracleRotated = CpuGroupRotate.RunConnectedAboutLocalAxis(oracle, buffers.HighWaterMark, h[pivotIndex].Slot, local, axis, Angle, GroupRotateOptions.RotateVelocities,
+                    recordsOracle, plasticOracle, links, pivotJoints, maxPasses, listed);
+                rotator.RotateConnectedAboutLocalAxis(h[pivotIndex], local, axis, Angle, links, pivotJoints, listed, maxPasses);
+                var status = rotator.ReadFloodStatus();
+                Snapshot after = Read(buffers);
+
+                int moved = 0;
+                for (int i = 0; i < length; i++)
+                {
+                    int slot = h[i].Slot;
+                    if (MaxDiff(before.State[slot], after.State[slot]) > 1e-6f)
+                        moved++;
+                }
+                for (int i = 0; i <= length; i++)
+                {
+                    int slot = h[i].Slot;
+                    Assert.Less(MaxDiff(oracle.State[slot], after.State[slot]), 5e-4f, "pose of body " + i);
+                    Assert.Less(MaxDiff(oracle.Motion[slot], after.Motion[slot]), 5e-4f, "velocity of body " + i);
+                }
+                Assert.AreEqual(0f, MaxDiff(before.State[h[length].Slot], after.State[h[length].Slot]), "the body outside the chain is never moved");
+
+                var recordsGpu = new ConstraintRecord[constraints.Count];
+                constraints.ReadRecords(recordsGpu);
+                for (int j = 0; j < recordsGpu.Length; j++)
+                {
+                    Assert.Less(MaxDiff(recordsOracle[j].anchorA, recordsGpu[j].anchorA), 5e-4f, "anchor A of joint " + j);
+                    Assert.Less(MaxDiff(recordsOracle[j].anchorB, recordsGpu[j].anchorB), 5e-4f, "anchor B of joint " + j);
+                }
+                Assert.AreEqual(oracleRotated, moved > 0, "the oracle and the call agree on whether anything turned");
+                PoseMirror.Assert(buffers, "after a connected rotation");
+                return (status.blocked, status.unfinished, moved);
+            }
+        }
+
         [Test]
         public void Rotate_RejectsBadInput()
         {
