@@ -630,8 +630,8 @@ namespace McKrill.Avbd.Tests
             RequireCompute();
             using (var buffers = new AvbdBodyBuffers(16))
             using (var constraints = new AvbdConstraintBuffers(buffers, 8))
-            using (var rotator = new AvbdGroupRotator(buffers, constraints))
-            using (var withoutJoints = new AvbdGroupRotator(buffers))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints) { ValidateInput = true })
+            using (var withoutJoints = new AvbdGroupRotator(buffers) { ValidateInput = true })
             {
                 BodyHandle a = Spawn(buffers, float3.zero, 1f, 1u, float3.zero);
                 BodyHandle b = Spawn(buffers, new float3(1f, 0f, 0f), 1f, 1u, float3.zero);
@@ -745,8 +745,8 @@ namespace McKrill.Avbd.Tests
             RequireCompute();
             using (var buffers = new AvbdBodyBuffers(16))
             using (var constraints = new AvbdConstraintBuffers(buffers, 8))
-            using (var rotator = new AvbdGroupRotator(buffers, constraints))
-            using (var withoutJoints = new AvbdGroupRotator(buffers))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints) { ValidateInput = true })
+            using (var withoutJoints = new AvbdGroupRotator(buffers) { ValidateInput = true })
             {
                 BodyHandle a = Spawn(buffers, float3.zero, 1f, 1u, float3.zero);
                 BodyHandle b = Spawn(buffers, new float3(1f, 0f, 0f), 1f, 1u, float3.zero);

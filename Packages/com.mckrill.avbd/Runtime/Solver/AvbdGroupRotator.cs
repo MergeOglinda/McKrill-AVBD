@@ -147,6 +147,14 @@ namespace McKrill.Avbd
             floodNextKernel = shader.FindKernel("FloodNext");
         }
 
+        /// <summary>
+        /// Whether the lists of joints are checked on every call: each index in range, the kind, no joint listed twice, and the one-time warning about angular rows. Off by default, because the checks
+        /// walk every listed joint on the CPU each call. The kernels ignore an index that is out of range and a constraint of the wrong kind or a broken one, so the checks change nothing for good
+        /// input; what they alone catch is a joint listed twice in <c>joints</c>, which is patched twice. Turn it on in tests and while building the lists. The checks that cost nothing (the
+        /// constraint buffers exist, none is waiting for a rebuild) always run.
+        /// </summary>
+        public bool ValidateInput { get; set; }
+
         /// <summary>The number of flood passes <see cref="RotateConnectedAboutLocalAxis"/> allows unless it is given another number.</summary>
         public const int DefaultFloodPasses = 64;
 
@@ -409,6 +417,8 @@ namespace McKrill.Avbd
                 throw new InvalidOperationException("The rotator was made without constraint buffers, so no joint can be listed.");
             if (constraints.HasPendingChanges)
                 throw new InvalidOperationException("Rebuild the constraint buffers first: the joints that were added since are not on the GPU yet.");
+            if (!ValidateInput)
+                return;
             for (int i = 0; i < flood.links.Count; i++)
             {
                 int joint = flood.links[i];
@@ -433,6 +443,8 @@ namespace McKrill.Avbd
                 throw new InvalidOperationException("The rotator was made without constraint buffers, so no joint can be listed.");
             if (constraints.HasPendingChanges)
                 throw new InvalidOperationException("Rebuild the constraint buffers first: the joints that were added since are not on the GPU yet.");
+            if (!ValidateInput)
+                return;
 
             listed.Clear();
             for (int i = 0; i < joints.Count; i++)
