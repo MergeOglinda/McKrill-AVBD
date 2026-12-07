@@ -26,7 +26,6 @@ namespace McKrill.Avbd
     {
         public IReadOnlyList<int> links;
         public IReadOnlyList<int> pivotJoints;
-        public int maxPasses;
     }
 
     /// <summary>One rotation of a group, for <see cref="AvbdGroupRotator.RotateAll"/>. See <see cref="AvbdGroupRotator.Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/> for the fields.</summary>
@@ -86,18 +85,14 @@ namespace McKrill.Avbd
         readonly int patchKernel;
         readonly int rotateKernel;
         readonly int clearKernel;
-        readonly int gateKernel;
-        readonly int floodInitKernel;
-        readonly int floodPassKernel;
-        readonly int floodNextKernel;
+        readonly int floodKernel;
         readonly HashSet<int> listed = new HashSet<int>();
         GraphicsBuffer bitmap;     // the selection, one bit per body slot
         GraphicsBuffer pivot;      // two float4: the center of rotation in world space (w = 1 if it was found), then the rotation in world space
         GraphicsBuffer jointList;  // the joints to patch, grown when a call needs more
         GraphicsBuffer linkList;   // the joints the flood walks (connected mode)
         GraphicsBuffer pivotJointList; // the joints of the pivot body (connected mode)
-        GraphicsBuffer floodState; // four words: [0] bodies reached by the current pass, [1] a joint of the pivot body is broken, [2] the last pass reached a body
-        GraphicsBuffer floodArgs;  // the arguments of the next flood pass (an indirect dispatch)
+        GraphicsBuffer floodState; // four words: [1] a joint of the pivot body is broken, [2] the flood hit its limit of rounds
         BodySelection pivotOnly;   // the start of the flood: the pivot body alone
         uint[] linkStaging = new uint[0];
         uint[] pivotJointStaging = new uint[0];
@@ -114,7 +109,6 @@ namespace McKrill.Avbd
         static readonly int LinksId = Shader.PropertyToID("_RotateLinks");
         static readonly int PivotJointsId = Shader.PropertyToID("_RotatePivotJoints");
         static readonly int FloodId = Shader.PropertyToID("_RotateFlood");
-        static readonly int FloodArgsId = Shader.PropertyToID("_RotateFloodArgs");
         static readonly int FloodControlId = Shader.PropertyToID("_RotateFloodControl");
         static readonly int ConstraintsId = Shader.PropertyToID("_Constraints");
         static readonly int PlasticHotId = Shader.PropertyToID("_PlasticHot");
@@ -141,10 +135,7 @@ namespace McKrill.Avbd
             patchKernel = shader.FindKernel("PatchJoints");
             rotateKernel = shader.FindKernel("RotateBodies");
             clearKernel = shader.FindKernel("ClearBit");
-            gateKernel = shader.FindKernel("PivotGate");
-            floodInitKernel = shader.FindKernel("FloodInit");
-            floodPassKernel = shader.FindKernel("FloodPass");
-            floodNextKernel = shader.FindKernel("FloodNext");
+            floodKernel = shader.FindKernel("FloodConnected");
         }
 
         /// <summary>
@@ -154,9 +145,6 @@ namespace McKrill.Avbd
         /// constraint buffers exist, none is waiting for a rebuild) always run.
         /// </summary>
         public bool ValidateInput { get; set; }
-
-        /// <summary>The number of flood passes <see cref="RotateConnectedAboutLocalAxis"/> allows unless it is given another number.</summary>
-        public const int DefaultFloodPasses = 64;
 
         /// <summary>Where the scratch bits come from.</summary>
         public GroupBitAllocator Bits => bits;
@@ -205,18 +193,16 @@ namespace McKrill.Avbd
         /// There is no readback and no wait: the walk runs on the GPU, in order with the steps before it, and the rotation of the same call follows it.
         /// </summary>
         /// <remarks>
-        /// The walk is a flood fill: a pass looks at every connecting joint once and adds the body at the far end of an intact joint that has one body in the set and one outside; the next pass is an
-        /// indirect dispatch that is as big as the list if the pass added a body and empty if not. The call submits <paramref name="maxPasses"/> passes, so a set whose farthest body is more than
-        /// that many joints from the pivot body (the longest shortest path) is not finished; the call then does nothing, which is better than rotating a part of the group, and
-        /// <see cref="ReadFloodStatus"/> says so. Each pass is two small dispatches, so a larger number only costs submission time.
+        /// The walk is one dispatch of one thread group: it loops over the listed joints, adding the far body of every intact joint that has one body in the set, and synchronizes after each
+        /// round until a round adds nothing. It needs no number of passes, however long the longest path is. The cost is one compute unit's worth of work, which is plenty for a plate of a few
+        /// hundred joints, and the walk is not parallel across plates (each call is its own dispatch).
         /// </remarks>
         /// <param name="pivotBody">The body whose frame the center and the axis are given in. It is where the walk starts, so it is in the group.</param>
         /// <param name="connectingJoints">Constraint indices of the joints the walk may follow: the joints inside the object to rotate, such as the joints between the voxels of a plate (not the ones to the rest). Springs and joints to the world are ignored.</param>
         /// <param name="pivotJoints">Constraint indices of every joint the pivot body was built with, to the plate and to the rest: if any is broken the call is blocked. May be empty.</param>
         /// <param name="joints">The joints to patch, as for <see cref="Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/>: the ones between the group and the rest.</param>
-        /// <param name="maxPasses">Passes to submit, at least 1.</param>
         public void RotateConnectedAboutLocalAxis(BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float angle, IReadOnlyList<int> connectingJoints, IReadOnlyList<int> pivotJoints,
-            IReadOnlyList<int> joints = null, int maxPasses = DefaultFloodPasses, GroupRotateOptions options = GroupRotateOptions.None)
+            IReadOnlyList<int> joints = null, GroupRotateOptions options = GroupRotateOptions.None)
         {
             if (!math.all(math.isfinite(axisLocal)) || !(math.lengthsq(axisLocal) > 0f))
                 throw new ArgumentException("The axis must be finite and not zero.", nameof(axisLocal));
@@ -226,16 +212,14 @@ namespace McKrill.Avbd
                 throw new ArgumentNullException(nameof(connectingJoints));
             if (pivotJoints == null)
                 throw new ArgumentNullException(nameof(pivotJoints));
-            if (maxPasses < 1)
-                throw new ArgumentOutOfRangeException(nameof(maxPasses), "At least one pass.");
             float3 axis = math.normalize(axisLocal);
-            var flood = new FloodRequest { links = connectingJoints, pivotJoints = pivotJoints, maxPasses = maxPasses };
+            var flood = new FloodRequest { links = connectingJoints, pivotJoints = pivotJoints };
             RotateCore(null, pivotBody, pivotLocal, new float4(axis, angle), joints, options | GroupRotateOptions.AxisInPivotFrame | GroupRotateOptions.ConnectedToPivot, flood);
         }
 
         /// <summary>
-        /// What the last <see cref="RotateConnectedAboutLocalAxis"/> found: whether a joint of the pivot body was broken, and whether the walk was not finished within its passes. Either one means that
-        /// nothing was rotated. Reads the GPU, so it waits: for tests and diagnostics, not for every frame.
+        /// What the last <see cref="RotateConnectedAboutLocalAxis"/> found: whether a joint of the pivot body was broken, and whether the walk hit its safety limit of rounds (not expected: every round
+        /// that goes on adds a body, so there are never more rounds than listed joints). Either one means that nothing was rotated. Reads the GPU, so it waits: for tests and diagnostics, not for every frame.
         /// </summary>
         public (bool blocked, bool unfinished) ReadFloodStatus()
         {
@@ -369,7 +353,7 @@ namespace McKrill.Avbd
             AvbdDispatch.Linear(shader, clearKernel, count);
         }
 
-        // The walk that finds the group: the pivot body is the only body of the bitmap (uploaded by Submit), the passes add to it. The state starts at zero.
+        // The walk that finds the group: the pivot body is the only body of the bitmap (uploaded by Submit), the one dispatch adds to it. The state starts at zero.
         void SubmitFlood(FloodRequest flood)
         {
             int linkCount = flood.links.Count;
@@ -388,26 +372,14 @@ namespace McKrill.Avbd
                 pivotJointList.SetData(pivotJointStaging, 0, 0, pivotCount);
             floodState.SetData(new uint[4]);
 
-            shader.SetInts(FloodControlId, linkCount, 0, 0, 0);
-            shader.SetBuffer(gateKernel, ConstraintsId, constraints.Records);
-            shader.SetBuffer(gateKernel, PivotJointsId, pivotJointList);
-            shader.SetBuffer(gateKernel, FloodId, floodState);
-            shader.SetBuffer(floodInitKernel, FloodId, floodState);
-            shader.SetBuffer(floodInitKernel, FloodArgsId, floodArgs);
-            shader.SetBuffer(floodPassKernel, ConstraintsId, constraints.Records);
-            shader.SetBuffer(floodPassKernel, LinksId, linkList);
-            shader.SetBuffer(floodPassKernel, ReachedId, bitmap);
-            shader.SetBuffer(floodPassKernel, FloodId, floodState);
-            shader.SetBuffer(floodNextKernel, FloodId, floodState);
-            shader.SetBuffer(floodNextKernel, FloodArgsId, floodArgs);
-
-            AvbdDispatch.Linear(shader, gateKernel, pivotCount);
-            shader.Dispatch(floodInitKernel, 1, 1, 1);
-            for (int pass = 0; pass < flood.maxPasses; pass++)
-            {
-                shader.DispatchIndirect(floodPassKernel, floodArgs, 0);
-                shader.Dispatch(floodNextKernel, 1, 1, 1);
-            }
+            // The limit of rounds: every round that goes on adds a body, so a walk over linkCount joints needs at most linkCount + 1 rounds.
+            shader.SetInts(FloodControlId, linkCount, linkCount + 2, pivotCount, 0);
+            shader.SetBuffer(floodKernel, ConstraintsId, constraints.Records);
+            shader.SetBuffer(floodKernel, LinksId, linkList);
+            shader.SetBuffer(floodKernel, PivotJointsId, pivotJointList);
+            shader.SetBuffer(floodKernel, ReachedId, bitmap);
+            shader.SetBuffer(floodKernel, FloodId, floodState);
+            shader.Dispatch(floodKernel, 1, 1, 1);
         }
 
         // The joints of a walk must exist on the GPU; the connecting ones must be joints.
@@ -490,9 +462,6 @@ namespace McKrill.Avbd
             {
                 floodState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4, sizeof(uint));
                 floodState.SetData(new uint[4]);
-                // Written by a compute shader (a raw byte-address buffer) and read by DispatchIndirect.
-                floodArgs = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 3, sizeof(uint));
-                floodArgs.SetData(new uint[] { 0u, 1u, 1u });
             }
             if (flood != null)
             {
@@ -546,8 +515,6 @@ namespace McKrill.Avbd
             pivotJointList = null;
             floodState?.Release();
             floodState = null;
-            floodArgs?.Release();
-            floodArgs = null;
         }
     }
 }
