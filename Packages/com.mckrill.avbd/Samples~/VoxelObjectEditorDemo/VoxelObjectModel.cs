@@ -81,6 +81,15 @@ namespace McKrill.Avbd.Samples
         public override string ToString() => a + " - " + b;
     }
 
+    /// <summary>How <see cref="VoxelObjectModel.ApplySelection"/> combines cells with the selection.</summary>
+    public enum SelectionOp
+    {
+        Replace, // the cells are the new selection
+        Add,
+        Remove,
+        Toggle,
+    }
+
     /// <summary>What <see cref="VoxelObjectModel.AddLink"/> did.</summary>
     public enum LinkResult
     {
@@ -92,7 +101,7 @@ namespace McKrill.Avbd.Samples
 
     /// <summary>
     /// The voxels and joints of an object, and the edits of the editor: add or remove a voxel (with or without joints to its neighbors), add or remove a joint,
-    /// rebuild all joints for a connectivity, with undo and redo. It does not use the Unity engine, so the code can be read (and tested) on its own.
+    /// rebuild all joints for a connectivity, a selection of voxels, and named labels on sets of voxels, with undo and redo (not for the selection). It does not use the Unity engine, so the code can be read (and tested) on its own.
     ///
     /// The object is a set of cells and a set of joints between cells. A joint is stored as the pair of its two cells, not as voxel numbers, so removing a voxel
     /// removes its joints and nothing renumbers: numbers exist only in the file (see <see cref="VoxelObjectFile"/>). A joint always joins two voxels that share
@@ -227,6 +236,8 @@ namespace McKrill.Avbd.Samples
         {
             if (!voxels.Remove(cell))
                 return false;
+            if (selection.Remove(cell))
+                SelectionVersion++;
             boundsDirty = true;
             Version++;
             return true;
@@ -273,6 +284,10 @@ namespace McKrill.Avbd.Samples
             AddLink,
             RemoveLink,
             Links, // many joints at once (rebuild, remove all), as the two lists of the joints that were added and removed
+            LabelCreate,
+            LabelDelete, // with the cells it had and its place in the list, so that undo brings it back as it was
+            LabelRename,
+            LabelCells,  // cells added to a label (flag true) or taken from it (flag false); only the cells that changed
         }
 
         struct Op
@@ -281,6 +296,10 @@ namespace McKrill.Avbd.Samples
             public VoxelCell a, b;
             public VoxelLink[] added, removed;
             public int connectivityBefore, connectivityAfter;
+            public string label, label2;
+            public VoxelCell[] cells;
+            public bool flag;
+            public int index;
         }
 
         sealed class Group
@@ -358,6 +377,26 @@ namespace McKrill.Avbd.Samples
                     connectivity = forward ? op.connectivityAfter : op.connectivityBefore;
                     break;
                 }
+                case OpKind.LabelCreate:
+                    if (forward) LabelCreateRaw(op.label, -1); else LabelDeleteRaw(op.label);
+                    break;
+                case OpKind.LabelDelete:
+                    if (forward)
+                    {
+                        LabelDeleteRaw(op.label);
+                    }
+                    else
+                    {
+                        LabelCreateRaw(op.label, op.index);
+                        LabelCellsRaw(op.label, op.cells, true);
+                    }
+                    break;
+                case OpKind.LabelRename:
+                    if (forward) LabelRenameRaw(op.label, op.label2); else LabelRenameRaw(op.label2, op.label);
+                    break;
+                case OpKind.LabelCells:
+                    LabelCellsRaw(op.label, op.cells, forward ? op.flag : !op.flag);
+                    break;
             }
         }
 
@@ -432,6 +471,14 @@ namespace McKrill.Avbd.Samples
                     Record(new Op { kind = OpKind.RemoveLink, a = link.a, b = link.b });
                     removedLinks++;
                 }
+            }
+            foreach (string label in labelNames)
+            {
+                if (!labelCells[label].Contains(cell))
+                    continue;
+                var one = new[] { cell };
+                LabelCellsRaw(label, one, false);
+                Record(new Op { kind = OpKind.LabelCells, label = label, cells = one, flag = false });
             }
             RemoveVoxelRaw(cell);
             Record(new Op { kind = OpKind.RemoveVoxel, a = cell });
@@ -523,6 +570,324 @@ namespace McKrill.Avbd.Samples
             Record(op);
             EndGroup();
         }
+
+        // ---- selection -----------------------------------------------------------------------------------
+        // The selection is a set of voxels for the editor's tools. It is not part of the object: it is not saved and undo does not touch it
+        // (removing a voxel takes it out of the selection).
+
+        readonly HashSet<VoxelCell> selection = new HashSet<VoxelCell>();
+
+        public IReadOnlyCollection<VoxelCell> Selection => selection;
+        public int SelectedCount => selection.Count;
+        public bool IsSelected(VoxelCell cell) => selection.Contains(cell);
+
+        /// <summary>Counts every change of the selection, so that a view can tell that it must be redrawn.</summary>
+        public int SelectionVersion { get; private set; }
+
+        public void ClearSelection()
+        {
+            if (selection.Count == 0)
+                return;
+            selection.Clear();
+            SelectionVersion++;
+        }
+
+        /// <summary>Combines cells with the selection. Cells without a voxel are skipped. Returns how many cells changed their state (for <see cref="SelectionOp.Replace"/>, the cells selected).</summary>
+        public int ApplySelection(IEnumerable<VoxelCell> cells, SelectionOp op)
+        {
+            if (op == SelectionOp.Replace)
+            {
+                ClearSelection();
+                op = SelectionOp.Add;
+            }
+            int changed = 0;
+            foreach (VoxelCell cell in cells)
+            {
+                if (!voxels.Contains(cell))
+                    continue;
+                bool did = op == SelectionOp.Add ? selection.Add(cell) : op == SelectionOp.Remove ? selection.Remove(cell) : (selection.Remove(cell) || selection.Add(cell));
+                if (did)
+                    changed++;
+            }
+            if (changed > 0)
+                SelectionVersion++;
+            return changed;
+        }
+
+        public void SelectAll() => ApplySelection(voxels, SelectionOp.Replace);
+
+        public void InvertSelection()
+        {
+            var rest = new List<VoxelCell>();
+            foreach (VoxelCell cell in voxels)
+                if (!selection.Contains(cell))
+                    rest.Add(cell);
+            ApplySelection(rest, SelectionOp.Replace);
+        }
+
+        /// <summary>Adds the voxels that share a face with a selected voxel.</summary>
+        public int GrowSelection()
+        {
+            var added = new List<VoxelCell>();
+            foreach (VoxelCell cell in selection)
+                foreach (VoxelCell offset in allOffsets6)
+                {
+                    VoxelCell neighbor = cell + offset;
+                    if (voxels.Contains(neighbor) && !selection.Contains(neighbor))
+                        added.Add(neighbor);
+                }
+            return ApplySelection(added, SelectionOp.Add);
+        }
+
+        /// <summary>Takes out the selected voxels that have a face neighbor that is not selected (a cell without a voxel is not selected either).</summary>
+        public int ShrinkSelection()
+        {
+            var edge = new List<VoxelCell>();
+            foreach (VoxelCell cell in selection)
+                foreach (VoxelCell offset in allOffsets6)
+                    if (!selection.Contains(cell + offset))
+                    {
+                        edge.Add(cell);
+                        break;
+                    }
+            return ApplySelection(edge, SelectionOp.Remove);
+        }
+
+        /// <summary>Combines the voxel and every voxel that is joined to it, directly or through other voxels, with the selection: the part it belongs to.</summary>
+        public int SelectConnected(VoxelCell start, SelectionOp op)
+        {
+            if (!voxels.Contains(start))
+                return 0;
+            var part = new List<VoxelCell> { start };
+            var seen = new HashSet<VoxelCell> { start };
+            VoxelCell[] offsets = AllOffsets(26);
+            for (int n = 0; n < part.Count; n++)
+                foreach (VoxelCell offset in offsets)
+                {
+                    VoxelCell neighbor = part[n] + offset;
+                    if (links.Contains(new VoxelLink(part[n], neighbor)) && seen.Add(neighbor))
+                        part.Add(neighbor);
+                }
+            return ApplySelection(part, op);
+        }
+
+        /// <summary>Selects the voxels that have no joint.</summary>
+        public int SelectLoose()
+        {
+            var loose = new List<VoxelCell>();
+            VoxelCell[] offsets = AllOffsets(26);
+            foreach (VoxelCell cell in voxels)
+            {
+                bool joined = false;
+                foreach (VoxelCell offset in offsets)
+                    if (links.Contains(new VoxelLink(cell, cell + offset)))
+                    {
+                        joined = true;
+                        break;
+                    }
+                if (!joined)
+                    loose.Add(cell);
+            }
+            return ApplySelection(loose, SelectionOp.Replace);
+        }
+
+        /// <summary>Removes the selected voxels and their joints and labels, as one edit. Returns how many voxels were removed.</summary>
+        public int RemoveSelectedVoxels()
+        {
+            var chosen = new List<VoxelCell>(selection);
+            BeginGroup();
+            int removed = 0;
+            foreach (VoxelCell cell in chosen)
+                if (RemoveVoxel(cell) >= 0)
+                    removed++;
+            EndGroup();
+            return removed;
+        }
+
+        // ---- labels --------------------------------------------------------------------------------------
+        // A label is a name and a set of voxels. A voxel can have any number of labels. The labels are in the file (see VoxelObjectFile), in the order of creation.
+
+        public const int MaxLabelNameLength = 64;
+
+        readonly List<string> labelNames = new List<string>();
+        readonly Dictionary<string, HashSet<VoxelCell>> labelCells = new Dictionary<string, HashSet<VoxelCell>>();
+
+        public IReadOnlyList<string> LabelNames => labelNames;
+        public bool HasLabel(string label) => label != null && labelCells.ContainsKey(label);
+        public int LabelVoxelCount(string label) => label != null && labelCells.TryGetValue(label, out HashSet<VoxelCell> set) ? set.Count : 0;
+        public bool CellHasLabel(VoxelCell cell, string label) => label != null && labelCells.TryGetValue(label, out HashSet<VoxelCell> set) && set.Contains(cell);
+
+        /// <summary>The voxels of a label (an empty collection for a label that does not exist).</summary>
+        public IReadOnlyCollection<VoxelCell> LabelVoxels(string label) => label != null && labelCells.TryGetValue(label, out HashSet<VoxelCell> set) ? set : (IReadOnlyCollection<VoxelCell>)Array.Empty<VoxelCell>();
+
+        /// <summary>Fills <paramref name="into"/> with the labels of a voxel, in the order of the list.</summary>
+        public void GetLabelsOf(VoxelCell cell, List<string> into)
+        {
+            into.Clear();
+            foreach (string label in labelNames)
+                if (labelCells[label].Contains(cell))
+                    into.Add(label);
+        }
+
+        /// <summary>A label name is 1 to 64 characters, with no space at either end and no control characters.</summary>
+        public static bool IsValidLabelName(string name, out string error)
+        {
+            error = null;
+            if (string.IsNullOrEmpty(name))
+                error = "the label name is empty";
+            else if (name.Length > MaxLabelNameLength)
+                error = "the label name is longer than " + MaxLabelNameLength + " characters";
+            else if (name != name.Trim())
+                error = "the label name starts or ends with a space";
+            else
+                foreach (char c in name)
+                    if (c < ' ')
+                    {
+                        error = "the label name has a control character";
+                        break;
+                    }
+            return error == null;
+        }
+
+        void LabelCreateRaw(string label, int index)
+        {
+            if (labelCells.ContainsKey(label))
+                return;
+            labelCells[label] = new HashSet<VoxelCell>();
+            if (index < 0 || index >= labelNames.Count)
+                labelNames.Add(label);
+            else
+                labelNames.Insert(index, label);
+            Version++;
+        }
+
+        void LabelDeleteRaw(string label)
+        {
+            if (!labelCells.Remove(label))
+                return;
+            labelNames.Remove(label);
+            Version++;
+        }
+
+        void LabelRenameRaw(string from, string to)
+        {
+            if (!labelCells.TryGetValue(from, out HashSet<VoxelCell> set) || labelCells.ContainsKey(to))
+                return;
+            labelNames[labelNames.IndexOf(from)] = to;
+            labelCells.Remove(from);
+            labelCells[to] = set;
+            Version++;
+        }
+
+        void LabelCellsRaw(string label, VoxelCell[] cells, bool add)
+        {
+            if (!labelCells.TryGetValue(label, out HashSet<VoxelCell> set))
+                return;
+            bool changed = false;
+            foreach (VoxelCell cell in cells)
+                changed |= add ? set.Add(cell) : set.Remove(cell);
+            if (changed)
+                Version++;
+        }
+
+        /// <summary>Adds a label with its voxels without recording it in the history. For loading a file. False for a name that is not valid or is taken.</summary>
+        public bool AddLabelUnrecorded(string label, IEnumerable<VoxelCell> cells)
+        {
+            if (!IsValidLabelName(label, out _) || labelCells.ContainsKey(label))
+                return false;
+            LabelCreateRaw(label, -1);
+            HashSet<VoxelCell> set = labelCells[label];
+            foreach (VoxelCell cell in cells)
+                if (voxels.Contains(cell))
+                    set.Add(cell);
+            return true;
+        }
+
+        /// <summary>Makes an empty label at the end of the list. False, with the reason, when the name is not valid or there is a label of that name.</summary>
+        public bool CreateLabel(string label, out string error)
+        {
+            if (!IsValidLabelName(label, out error))
+                return false;
+            if (labelCells.ContainsKey(label))
+            {
+                error = "there is a label \"" + label + "\" already";
+                return false;
+            }
+            BeginGroup();
+            LabelCreateRaw(label, -1);
+            Record(new Op { kind = OpKind.LabelCreate, label = label });
+            EndGroup();
+            return true;
+        }
+
+        /// <summary>Removes a label (the voxels stay). False when there is none.</summary>
+        public bool DeleteLabel(string label)
+        {
+            if (!HasLabel(label))
+                return false;
+            var cells = new VoxelCell[labelCells[label].Count];
+            labelCells[label].CopyTo(cells);
+            BeginGroup();
+            int index = labelNames.IndexOf(label);
+            LabelDeleteRaw(label);
+            Record(new Op { kind = OpKind.LabelDelete, label = label, cells = cells, index = index });
+            EndGroup();
+            return true;
+        }
+
+        /// <summary>Gives a label another name (it keeps its place in the list). False, with the reason, when there is no such label, the new name is not valid or is taken.</summary>
+        public bool RenameLabel(string from, string to, out string error)
+        {
+            error = null;
+            if (!HasLabel(from))
+            {
+                error = "there is no label \"" + from + "\"";
+                return false;
+            }
+            if (!IsValidLabelName(to, out error))
+                return false;
+            if (from == to)
+                return true;
+            if (labelCells.ContainsKey(to))
+            {
+                error = "there is a label \"" + to + "\" already";
+                return false;
+            }
+            BeginGroup();
+            LabelRenameRaw(from, to);
+            Record(new Op { kind = OpKind.LabelRename, label = from, label2 = to });
+            EndGroup();
+            return true;
+        }
+
+        /// <summary>Gives the voxels the label. Returns how many did not have it yet, or -1 when there is no such label.</summary>
+        public int AssignLabel(string label, IEnumerable<VoxelCell> cells) => ChangeLabelCells(label, cells, true);
+
+        /// <summary>Takes the label from the voxels. Returns how many had it, or -1 when there is no such label.</summary>
+        public int UnassignLabel(string label, IEnumerable<VoxelCell> cells) => ChangeLabelCells(label, cells, false);
+
+        int ChangeLabelCells(string label, IEnumerable<VoxelCell> cells, bool add)
+        {
+            if (!HasLabel(label))
+                return -1;
+            HashSet<VoxelCell> set = labelCells[label];
+            var changed = new List<VoxelCell>();
+            var seen = new HashSet<VoxelCell>();
+            foreach (VoxelCell cell in cells)
+                if (voxels.Contains(cell) && set.Contains(cell) != add && seen.Add(cell))
+                    changed.Add(cell);
+            if (changed.Count == 0)
+                return 0;
+            VoxelCell[] array = changed.ToArray();
+            BeginGroup();
+            LabelCellsRaw(label, array, add);
+            Record(new Op { kind = OpKind.LabelCells, label = label, cells = array, flag = add });
+            EndGroup();
+            return array.Length;
+        }
+
+        /// <summary>Combines the voxels of a label with the selection.</summary>
+        public int SelectLabel(string label, SelectionOp op) => ApplySelection(new List<VoxelCell>(LabelVoxels(label)), op);
 
         // ---- queries -------------------------------------------------------------------------------------
 

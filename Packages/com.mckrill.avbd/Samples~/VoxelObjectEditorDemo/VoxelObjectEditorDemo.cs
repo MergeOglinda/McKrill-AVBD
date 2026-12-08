@@ -47,20 +47,34 @@ namespace McKrill.Avbd.Samples
             RemoveVoxel,
             Joint,
             CutJoint,
+            Select,
+            PaintLabel,
+        }
+
+        // What a click or a drag does with the Select tool: paints the selection with a brush, selects what a rectangle on the screen covers, or selects the part under the mouse.
+        enum SelectMode
+        {
+            Paint,
+            Box,
+            Part,
         }
 
         enum Fold
         {
             ToolOptions,
+            Selection,
+            Labels,
             Joints,
             View,
             File,
             Help,
         }
 
-        static readonly string[] ToolNames = { "1 Add voxel", "2 Remove voxel", "3 Joint", "4 Cut joint" };
+        static readonly string[] ToolNames = { "1 Add voxel", "2 Remove voxel", "3 Joint", "4 Cut joint", "5 Select", "6 Label paint" };
+        static readonly string[] SelectModeNames = { "Paint", "Box", "Part" };
 
         const string PathControl = "VoxelObjectEditorPath";
+        const string LabelControl = "VoxelObjectEditorLabel";
         const string SaveFolderName = "VoxelObjectEditorDemo";
 
         // The room in the buffers for what is drawn besides the model (the grid, the highlights), and the most joints that are drawn (a joint is a box).
@@ -78,6 +92,7 @@ namespace McKrill.Avbd.Samples
         static readonly Color RemoveColor = new Color(0.95f, 0.25f, 0.20f);
         static readonly Color AnchorColor = new Color(0.95f, 0.25f, 0.85f);
         static readonly Color HoverColor = new Color(1.0f, 0.92f, 0.25f);
+        static readonly Color SelectedColor = new Color(0.25f, 0.85f, 0.95f);
 
         // ---- state -------------------------------------------------------------------------------------
 
@@ -92,6 +107,13 @@ namespace McKrill.Avbd.Samples
         Tool tool = Tool.AddVoxel;
         int brush = 1;
         bool joinNewVoxels = true;
+        SelectMode selectMode = SelectMode.Paint;
+        string labelField = "";       // the name in the text field of the Labels group
+        string activeLabel;           // the label that Label paint, "Label new voxels" and the buttons of the Labels group work on; null for none
+        bool labelNewVoxels = true;
+        bool showLabels = true;
+        readonly List<string> labelScratch = new List<string>();
+        readonly List<VoxelCell> brushScratch = new List<VoxelCell>();
         int layer;                    // the layer (j) of the grid that clicks in empty space add voxels on
         VoxelCell anchor;             // the first voxel of a joint
         bool anchorSet;
@@ -115,17 +137,23 @@ namespace McKrill.Avbd.Samples
         // A stroke of the mouse (one undo step): the cells added in it are skipped by the ray, so a stroke does not grow towards the camera.
         bool strokeOpen;
         readonly HashSet<VoxelCell> strokeCells = new HashSet<VoxelCell>();
-        int strokeAdded, strokeRemoved;
+        int strokeAdded, strokeRemoved, strokeLabeled, strokeUnlabeled;
+        bool strokeShift, strokeControl; // the modifier keys when the stroke began: Shift adds to the selection (and takes a label away), Ctrl takes from it
+        bool boxActive;                  // a rectangle of the Select tool is being dragged
+        Vector2 boxStart;
+        bool boxClickValid;              // a click without a drag in Box mode selects the voxel that was under the mouse at the press
+        VoxelCell boxClickCell;
         Vector2 lastProcessedMouse;
 
         // Input, set in OnGUI and used in Update.
         Vector2 mouse;                // IMGUI coordinates: y down
         bool leftHeld, leftPressed, looking;
-        bool typingInPath;            // the text field of the path has the keyboard focus (set in OnGUI)
+        bool typingInText;            // a text field of the panel has the keyboard focus (set in OnGUI)
+        bool pressShift, pressControl; // the modifier keys at the press of the left button
         readonly HashSet<KeyCode> held = new HashSet<KeyCode>();
         Rect panelRect;
         Vector2 panelScroll;
-        readonly bool[] foldOpen = { true, false, false, true, false };
+        readonly bool[] foldOpen = { true, true, true, false, false, true, false };
         readonly Queue<Action> requests = new Queue<Action>(); // what the panel asks for; done in Update, so the controls never change between Layout and Repaint
         string discardKey, overwriteKey;
         GUIStyle boldLabel, foldoutStyle, wrapLabel;
@@ -149,6 +177,8 @@ namespace McKrill.Avbd.Samples
         BoxInstance[] instances;
         int modelCount, overlayCount;
         int builtVersion = -1;
+        int builtSelectionVersion = -1;
+        bool builtShowLabels;
         float builtScale;
         bool builtJoints;
         bool forceRebuild;
@@ -241,6 +271,8 @@ namespace McKrill.Avbd.Samples
 
             if (partsVersion != model.Version)
                 partsText = "";
+            if (activeLabel != null && !model.HasLabel(activeLabel))
+                activeLabel = null;
 
             MoveCamera();
             ApplyCamera();
@@ -347,6 +379,8 @@ namespace McKrill.Avbd.Samples
         void ResetViewOfModel()
         {
             anchorSet = false;
+            activeLabel = null;
+            boxActive = false;
             partsText = "";
             builtVersion = -1;
             layer = model.TryGetBounds(out VoxelCell min, out _) ? min.j : 0;
@@ -419,7 +453,7 @@ namespace McKrill.Avbd.Samples
             strokeOpen = true;
             model.BeginGroup();
             strokeCells.Clear();
-            strokeAdded = strokeRemoved = 0;
+            strokeAdded = strokeRemoved = strokeLabeled = strokeUnlabeled = 0;
         }
 
         void EndStroke()
@@ -429,9 +463,13 @@ namespace McKrill.Avbd.Samples
             strokeOpen = false;
             model.EndGroup();
             strokeCells.Clear();
-            if (strokeAdded > 0 || strokeRemoved > 0)
-                status = (strokeAdded > 0 ? "added " + strokeAdded + " voxels" : "") + (strokeAdded > 0 && strokeRemoved > 0 ? ", " : "") + (strokeRemoved > 0 ? "removed " + strokeRemoved + " voxels" : "")
-                    + " (" + model.VoxelCount + " voxels, " + model.LinkCount + " joints)";
+            var done = new List<string>();
+            if (strokeAdded > 0) done.Add("added " + strokeAdded + " voxels");
+            if (strokeRemoved > 0) done.Add("removed " + strokeRemoved + " voxels");
+            if (strokeLabeled > 0) done.Add("gave \"" + activeLabel + "\" to " + strokeLabeled + " voxels");
+            if (strokeUnlabeled > 0) done.Add("took \"" + activeLabel + "\" from " + strokeUnlabeled + " voxels");
+            if (done.Count > 0)
+                status = string.Join(", ", done) + " (" + model.VoxelCount + " voxels, " + model.LinkCount + " joints)";
         }
 
         void UpdateEditing()
@@ -451,16 +489,73 @@ namespace McKrill.Avbd.Samples
             if (pressed && usable)
             {
                 BeginStroke();
-                ApplyTool(true, ray);
+                strokeShift = pressShift;
+                strokeControl = pressControl;
+                if (tool == Tool.Select)
+                    BeginSelect();
+                else
+                    ApplyTool(true, ray);
                 lastProcessedMouse = mouse;
             }
-            else if (leftHeld && strokeOpen && usable && (tool == Tool.AddVoxel || tool == Tool.RemoveVoxel) && (mouse - lastProcessedMouse).sqrMagnitude >= 9f)
+            else if (leftHeld && strokeOpen && usable && IsDragTool() && (mouse - lastProcessedMouse).sqrMagnitude >= 9f)
             {
                 ApplyTool(false, ray);
                 lastProcessedMouse = mouse;
             }
             if (!leftHeld)
+            {
+                if (boxActive)
+                    FinishBox();
                 EndStroke();
+            }
+        }
+
+        // The tools whose drag goes on working as the mouse moves.
+        bool IsDragTool() => tool == Tool.AddVoxel || tool == Tool.RemoveVoxel || tool == Tool.PaintLabel || (tool == Tool.Select && selectMode == SelectMode.Paint);
+
+        // A click with the Select tool: without Shift or Ctrl it starts a new selection.
+        void BeginSelect()
+        {
+            if (!strokeShift && !strokeControl)
+                model.ClearSelection();
+            if (selectMode == SelectMode.Box)
+            {
+                boxActive = true;
+                boxStart = mouse;
+                boxClickValid = hoverVoxel;
+                boxClickCell = hoverHit;
+            }
+            else
+            {
+                ApplyTool(true, default);
+            }
+        }
+
+        // The mouse button of a rectangle went up: select the voxels whose centers are inside it, also those behind others. A rectangle smaller than a few pixels is a click.
+        void FinishBox()
+        {
+            boxActive = false;
+            SelectionOp op = strokeControl ? SelectionOp.Remove : SelectionOp.Add;
+            if ((mouse - boxStart).magnitude < 4f)
+            {
+                if (boxClickValid)
+                    model.ApplySelection(new[] { boxClickCell }, op);
+                return;
+            }
+            if (cam == null)
+                return;
+            float x0 = Mathf.Min(boxStart.x, mouse.x), x1 = Mathf.Max(boxStart.x, mouse.x);
+            float y0 = Mathf.Min(boxStart.y, mouse.y), y1 = Mathf.Max(boxStart.y, mouse.y); // IMGUI coordinates: y down
+            var inside = new List<VoxelCell>();
+            foreach (VoxelCell cell in model.Voxels)
+            {
+                Vector3 screen = cam.WorldToScreenPoint(CellCenter(cell));
+                float y = Screen.height - screen.y;
+                if (screen.z > 0f && screen.x >= x0 && screen.x <= x1 && y >= y0 && y <= y1)
+                    inside.Add(cell);
+            }
+            int changed = model.ApplySelection(inside, op);
+            status = (op == SelectionOp.Remove ? "took " : "selected ") + changed + " voxels " + (op == SelectionOp.Remove ? "out of the selection" : "(" + model.SelectedCount + " selected)");
         }
 
         void ComputeHover(Ray ray)
@@ -485,7 +580,10 @@ namespace McKrill.Avbd.Samples
                 hoverLink = model.PickLink(o.x, o.y, o.z, d.x, d.y, d.z, JointPickRadius(), out hoverLinkValue);
 
             if (hoverVoxel)
-                hoverText = "voxel " + hoverHit + ", " + CountLinksOf(hoverHit) + " joints";
+            {
+                model.GetLabelsOf(hoverHit, labelScratch);
+                hoverText = "voxel " + hoverHit + ", " + CountLinksOf(hoverHit) + " joints" + (labelScratch.Count > 0 ? ", labels: " + string.Join(", ", labelScratch) : "");
+            }
             else if (hoverPlane)
                 hoverText = "empty cell " + hoverPlaneCell;
             if (hoverLink)
@@ -539,6 +637,8 @@ namespace McKrill.Avbd.Samples
                                 {
                                     strokeCells.Add(cell);
                                     strokeAdded++;
+                                    if (labelNewVoxels && model.HasLabel(activeLabel))
+                                        model.AssignLabel(activeLabel, new[] { cell });
                                 }
                             }
                     break;
@@ -564,7 +664,63 @@ namespace McKrill.Avbd.Samples
                     if (press)
                         ClickToCutJoint(ray);
                     break;
+                case Tool.Select:
+                {
+                    if (selectMode == SelectMode.Box || !hoverVoxel)
+                        return;
+                    SelectionOp op = strokeControl ? SelectionOp.Remove : SelectionOp.Add;
+                    if (selectMode == SelectMode.Part)
+                    {
+                        if (press)
+                            model.SelectConnected(hoverHit, op);
+                        return;
+                    }
+                    CollectBrush(hoverHit, brushScratch);
+                    model.ApplySelection(brushScratch, op);
+                    break;
+                }
+                case Tool.PaintLabel:
+                {
+                    if (!model.HasLabel(activeLabel))
+                    {
+                        if (press)
+                            status = "label paint: pick a label or make one first (the Labels group)";
+                        return;
+                    }
+                    if (!hoverVoxel)
+                        return;
+                    CollectBrush(hoverHit, brushScratch);
+                    if (strokeShift || strokeControl)
+                        strokeUnlabeled += Mathf.Max(0, model.UnassignLabel(activeLabel, brushScratch));
+                    else
+                        strokeLabeled += Mathf.Max(0, model.AssignLabel(activeLabel, brushScratch));
+                    break;
+                }
             }
+        }
+
+        // The voxels of the brush around a cell (the cells that have a voxel).
+        void CollectBrush(VoxelCell center, List<VoxelCell> into)
+        {
+            into.Clear();
+            BrushRange(brush, out int low, out int high);
+            for (int i = low; i <= high; i++)
+                for (int j = low; j <= high; j++)
+                    for (int k = low; k <= high; k++)
+                    {
+                        var cell = new VoxelCell(center.i + i, center.j + j, center.k + k);
+                        if (model.Contains(cell))
+                            into.Add(cell);
+                    }
+        }
+
+        // A color for a label that does not change when other labels come and go: the hue comes from a hash of the name.
+        static Color LabelColor(string label)
+        {
+            uint hash = 2166136261u;
+            foreach (char c in label)
+                hash = (hash ^ c) * 16777619u;
+            return Color.HSVToRGB((hash % 360u) / 360f, 0.65f, 0.92f);
         }
 
         // The first click picks a voxel, the second one a neighbor of it: the joint between them is added, or removed if there is one. The second voxel is then the first of the next.
@@ -690,7 +846,7 @@ namespace McKrill.Avbd.Samples
 
         void MoveCamera()
         {
-            if (cam == null || typingInPath)
+            if (cam == null || typingInText)
                 return;
             Quaternion rotation = Quaternion.Euler(pitch, yaw, 0f);
             Vector3 move = Vector3.zero;
@@ -758,9 +914,29 @@ namespace McKrill.Avbd.Samples
 
             float size = model.voxelSize;
             Vector3 voxelBox = Vector3.one * (size * voxelScale);
+            // Voxels with a label take the color of their first label; the selection is drawn over it.
+            Dictionary<VoxelCell, Color> labeled = null;
+            if (showLabels && model.LabelNames.Count > 0)
+            {
+                labeled = new Dictionary<VoxelCell, Color>();
+                for (int l = model.LabelNames.Count - 1; l >= 0; l--)
+                {
+                    Color labelColor = LabelColor(model.LabelNames[l]);
+                    foreach (VoxelCell cell in model.LabelVoxels(model.LabelNames[l]))
+                        labeled[cell] = labelColor;
+                }
+            }
+
             int n = 0;
             foreach (VoxelCell cell in model.Voxels)
-                Put(n++, CellCenter(cell), Quaternion.identity, voxelBox, ((cell.i + cell.j + cell.k) & 1) == 0 ? VoxelColorA : VoxelColorB);
+            {
+                Color color = ((cell.i + cell.j + cell.k) & 1) == 0 ? VoxelColorA : VoxelColorB;
+                if (labeled != null && labeled.TryGetValue(cell, out Color labelColor))
+                    color = labelColor;
+                if (model.IsSelected(cell))
+                    color = SelectedColor;
+                Put(n++, CellCenter(cell), Quaternion.identity, voxelBox, color);
+            }
 
             if (linkCount > 0)
             {
@@ -780,6 +956,8 @@ namespace McKrill.Avbd.Samples
                 instanceBuffer.SetData(instances, 0, 0, n);
             }
             builtVersion = model.Version;
+            builtSelectionVersion = model.SelectionVersion;
+            builtShowLabels = showLabels;
             builtScale = voxelScale;
             builtJoints = showJoints;
             forceRebuild = false;
@@ -854,6 +1032,30 @@ namespace McKrill.Avbd.Samples
                 if (anchorSet && model.Contains(anchor))
                     AddOverlay(CellCenter(anchor), Quaternion.identity, enlarged, AnchorColor);
             }
+            else if (tool == Tool.Select)
+            {
+                if (hoverVoxel && selectMode == SelectMode.Paint)
+                {
+                    CollectBrush(hoverHit, brushScratch);
+                    foreach (VoxelCell cell in brushScratch)
+                        AddOverlay(CellCenter(cell), Quaternion.identity, enlarged, HoverColor);
+                }
+                else if (hoverVoxel && selectMode == SelectMode.Part)
+                {
+                    AddOverlay(CellCenter(hoverHit), Quaternion.identity, enlarged, HoverColor);
+                }
+            }
+            else if (tool == Tool.PaintLabel)
+            {
+                if (hoverVoxel)
+                {
+                    bool taking = held.Contains(KeyCode.LeftShift) || held.Contains(KeyCode.RightShift);
+                    Color previewColor = taking || !model.HasLabel(activeLabel) ? RemoveColor : LabelColor(activeLabel);
+                    CollectBrush(hoverHit, brushScratch);
+                    foreach (VoxelCell cell in brushScratch)
+                        AddOverlay(CellCenter(cell), Quaternion.identity, enlarged, previewColor);
+                }
+            }
             else if (tool == Tool.CutJoint && hoverLink)
             {
                 Vector3 a = CellCenter(hoverLinkValue.a), b = CellCenter(hoverLinkValue.b);
@@ -868,7 +1070,7 @@ namespace McKrill.Avbd.Samples
             if (boxMaterial == null || cubeMesh == null)
                 return;
 
-            if (poseBuffer == null || forceRebuild || model.Version != builtVersion || !Mathf.Approximately(builtScale, voxelScale) || builtJoints != showJoints)
+            if (poseBuffer == null || forceRebuild || model.Version != builtVersion || model.SelectionVersion != builtSelectionVersion || builtShowLabels != showLabels || !Mathf.Approximately(builtScale, voxelScale) || builtJoints != showJoints)
                 RebuildModelSection();
 
             overlayCount = 0;
@@ -934,8 +1136,11 @@ namespace McKrill.Avbd.Samples
 
             bool overPanel = panelRect.Contains(e.mousePosition);
             DrawPanel();
-            typingInPath = GUI.GetNameOfFocusedControl() == PathControl;
-            if (typingInPath)
+            string focused = GUI.GetNameOfFocusedControl();
+            typingInText = focused == PathControl || focused == LabelControl;
+            if (e.type == EventType.Repaint && boxActive && leftHeld)
+                DrawBoxRectangle();
+            if (typingInText)
                 held.Clear();
             HandleInput(e, overPanel);
         }
@@ -949,6 +1154,8 @@ namespace McKrill.Avbd.Samples
                 {
                     leftHeld = true;
                     leftPressed = true;
+                    pressShift = e.shift;
+                    pressControl = e.control || e.command;
                 }
                 else if (e.button == 1)
                 {
@@ -965,7 +1172,7 @@ namespace McKrill.Avbd.Samples
                 // The wheel moves the camera forward and back. IMGUI gives the wheel as a delta of a few units per notch, positive when scrolled down.
                 camPosition -= Quaternion.Euler(pitch, yaw, 0f) * Vector3.forward * (Mathf.Sign(e.delta.y) * moveSpeed * 0.25f);
             }
-            else if (e.type == EventType.KeyDown && !typingInPath)
+            else if (e.type == EventType.KeyDown && !typingInText)
             {
                 bool control = e.control || e.command;
                 switch (e.keyCode)
@@ -974,6 +1181,13 @@ namespace McKrill.Avbd.Samples
                     case KeyCode.Alpha2: Request(() => SetTool(Tool.RemoveVoxel)); break;
                     case KeyCode.Alpha3: Request(() => SetTool(Tool.Joint)); break;
                     case KeyCode.Alpha4: Request(() => SetTool(Tool.CutJoint)); break;
+                    case KeyCode.Alpha5: Request(() => SetTool(Tool.Select)); break;
+                    case KeyCode.Alpha6: Request(() => SetTool(Tool.PaintLabel)); break;
+                    case KeyCode.A when control: Request(() => model.SelectAll()); break;
+                    case KeyCode.Delete:
+                    case KeyCode.Backspace:
+                        Request(RemoveSelected);
+                        break;
                     case KeyCode.Z when control:
                         if (e.shift) Request(DoRedo); else Request(DoUndo);
                         break;
@@ -988,7 +1202,13 @@ namespace McKrill.Avbd.Samples
                         Request(() => layer++);
                         break;
                     case KeyCode.F when !control: Request(FrameObject); break;
-                    case KeyCode.Escape: Request(() => anchorSet = false); break;
+                    case KeyCode.Escape:
+                        Request(() =>
+                        {
+                            if (anchorSet) anchorSet = false;
+                            else model.ClearSelection();
+                        });
+                        break;
                     default:
                         if (!control && IsMoveKey(e.keyCode))
                             held.Add(e.keyCode);
@@ -1003,6 +1223,27 @@ namespace McKrill.Avbd.Samples
 
         static bool IsMoveKey(KeyCode key) =>
             key == KeyCode.W || key == KeyCode.A || key == KeyCode.S || key == KeyCode.D || key == KeyCode.Q || key == KeyCode.E || key == KeyCode.LeftShift || key == KeyCode.RightShift;
+
+        void DrawBoxRectangle()
+        {
+            var rect = Rect.MinMaxRect(Mathf.Min(boxStart.x, mouse.x), Mathf.Min(boxStart.y, mouse.y), Mathf.Max(boxStart.x, mouse.x), Mathf.Max(boxStart.y, mouse.y));
+            Color old = GUI.color;
+            GUI.color = new Color(SelectedColor.r, SelectedColor.g, SelectedColor.b, 0.18f);
+            GUI.DrawTexture(rect, Texture2D.whiteTexture);
+            GUI.color = new Color(SelectedColor.r, SelectedColor.g, SelectedColor.b, 0.9f);
+            GUI.DrawTexture(new Rect(rect.xMin, rect.yMin, rect.width, 1f), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(rect.xMin, rect.yMax - 1f, rect.width, 1f), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(rect.xMin, rect.yMin, 1f, rect.height), Texture2D.whiteTexture);
+            GUI.DrawTexture(new Rect(rect.xMax - 1f, rect.yMin, 1f, rect.height), Texture2D.whiteTexture);
+            GUI.color = old;
+        }
+
+        void RemoveSelected()
+        {
+            EndStroke();
+            int removed = model.RemoveSelectedVoxels();
+            status = removed > 0 ? "removed " + removed + " selected voxels (" + model.VoxelCount + " voxels left)" : "nothing is selected";
+        }
 
         void DoUndo()
         {
@@ -1052,16 +1293,19 @@ namespace McKrill.Avbd.Samples
 
             GUILayout.Space(4f);
             GUILayout.Label("Left click:", boldLabel);
-            GUILayout.BeginHorizontal();
-            for (int i = 0; i < ToolNames.Length; i++)
+            for (int row = 0; row < 2; row++)
             {
-                if (GUILayout.Toggle(tool == (Tool)i, ToolNames[i], GUI.skin.button) && tool != (Tool)i)
+                GUILayout.BeginHorizontal();
+                for (int i = 3 * row; i < 3 * row + 3; i++)
                 {
-                    Tool chosen = (Tool)i;
-                    Request(() => SetTool(chosen));
+                    if (GUILayout.Toggle(tool == (Tool)i, ToolNames[i], GUI.skin.button) && tool != (Tool)i)
+                    {
+                        Tool chosen = (Tool)i;
+                        Request(() => SetTool(chosen));
+                    }
                 }
+                GUILayout.EndHorizontal();
             }
-            GUILayout.EndHorizontal();
 
             GUILayout.BeginHorizontal();
             GUI.enabled = model.CanUndo;
@@ -1073,6 +1317,10 @@ namespace McKrill.Avbd.Samples
 
             if (Foldout(Fold.ToolOptions, "Tool options"))
                 DrawToolOptions();
+            if (Foldout(Fold.Selection, "Selection"))
+                DrawSelectionOptions();
+            if (Foldout(Fold.Labels, "Labels"))
+                DrawLabelOptions();
             if (Foldout(Fold.Joints, "Joints of the whole object"))
                 DrawJointOptions();
             if (Foldout(Fold.View, "View"))
@@ -1080,7 +1328,7 @@ namespace McKrill.Avbd.Samples
             if (Foldout(Fold.File, "Files: load, save, new"))
                 DrawFileOptions();
             if (Foldout(Fold.Help, "Controls"))
-                GUILayout.Label("Left click or drag: use the tool\nRight drag: look   W A S D Q E: move (Shift: faster)\nMouse wheel: forward and back\n1 2 3 4: tools   Ctrl+Z / Ctrl+Y: undo, redo   Ctrl+S: save\n[ and ] (or Page Down, Page Up): the layer of the grid   F: frame the object   Esc: clear the selected voxel", wrapLabel);
+                GUILayout.Label("Left click or drag: use the tool\nRight drag: look   W A S D Q E: move (Shift: faster)\nMouse wheel: forward and back\n1 2 3 4: tools   Ctrl+Z / Ctrl+Y: undo, redo   Ctrl+S: save\n[ and ] (or Page Down, Page Up): the layer of the grid   F: frame the object\nCtrl+A: select all   Delete: remove the selected voxels   Esc: clear the joint start, or the selection", wrapLabel);
 
             GUILayout.EndScrollView();
             GUILayout.EndVertical();
@@ -1094,7 +1342,7 @@ namespace McKrill.Avbd.Samples
 
         void DrawToolOptions()
         {
-            if (tool == Tool.AddVoxel || tool == Tool.RemoveVoxel)
+            if (tool == Tool.AddVoxel || tool == Tool.RemoveVoxel || tool == Tool.PaintLabel || (tool == Tool.Select && selectMode == SelectMode.Paint))
             {
                 GUILayout.Label("Brush: " + brush + " x " + brush + " x " + brush + " voxels");
                 brush = Mathf.RoundToInt(GUILayout.HorizontalSlider(brush, 1, 5));
@@ -1118,9 +1366,161 @@ namespace McKrill.Avbd.Samples
             {
                 GUILayout.Label("Click a voxel, then a voxel next to it (face, edge or corner): the two are joined, or the joint between them is cut if there is one. The second voxel is the start of the next joint. Esc or a click on the same voxel clears it.", wrapLabel);
             }
+            else if (tool == Tool.Select)
+            {
+                GUILayout.BeginHorizontal();
+                for (int i = 0; i < SelectModeNames.Length; i++)
+                {
+                    if (GUILayout.Toggle(selectMode == (SelectMode)i, SelectModeNames[i], GUI.skin.button) && selectMode != (SelectMode)i)
+                    {
+                        SelectMode chosen = (SelectMode)i;
+                        Request(() => selectMode = chosen);
+                    }
+                }
+                GUILayout.EndHorizontal();
+                GUILayout.Label(selectMode == SelectMode.Paint
+                    ? "Click or drag over voxels to select them (the brush sets how many)."
+                    : selectMode == SelectMode.Box
+                        ? "Drag a rectangle: every voxel whose center is inside it is selected, also those behind others. A click selects one voxel."
+                        : "Click a voxel to select its part: every voxel joined to it, directly or through others.", wrapLabel);
+                GUILayout.Label("A click or a new drag starts a new selection. Hold Shift to add to the selection and Ctrl to take from it.", wrapLabel);
+            }
+            else if (tool == Tool.PaintLabel)
+            {
+                GUILayout.Label(model.HasLabel(activeLabel)
+                    ? "Click or drag over voxels to give them the label \"" + activeLabel + "\". Hold Shift to take the label away."
+                    : "Pick a label, or make one, in the Labels group first.", wrapLabel);
+            }
             else
             {
                 GUILayout.Label("Click a joint to remove it. Joints are the orange bars between the voxels: draw the voxels smaller (View) to see them.", wrapLabel);
+            }
+        }
+
+        void DrawSelectionOptions()
+        {
+            GUILayout.Label(model.SelectedCount + " of " + model.VoxelCount + " voxels selected (shown in cyan)");
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Select all (Ctrl+A)")) Request(() => model.SelectAll());
+            GUI.enabled = model.SelectedCount > 0;
+            if (GUILayout.Button("Clear (Esc)")) Request(() => model.ClearSelection());
+            GUI.enabled = true;
+            if (GUILayout.Button("Invert")) Request(() => model.InvertSelection());
+            GUILayout.EndHorizontal();
+
+            GUILayout.BeginHorizontal();
+            GUI.enabled = model.SelectedCount > 0;
+            if (GUILayout.Button("Grow")) Request(() => model.GrowSelection());
+            if (GUILayout.Button("Shrink")) Request(() => model.ShrinkSelection());
+            GUI.enabled = true;
+            if (GUILayout.Button("Select loose"))
+                Request(() => status = model.SelectLoose() + " voxels without a joint selected");
+            GUILayout.EndHorizontal();
+
+            GUI.enabled = model.SelectedCount > 0;
+            if (GUILayout.Button("Remove the selected voxels (Delete)")) Request(RemoveSelected);
+            GUI.enabled = true;
+            GUILayout.Label("Grow adds the voxels that share a face with the selection, Shrink takes out those on its edge. The selection is not saved and undo does not change it; removing the selected voxels can be undone.", wrapLabel);
+        }
+
+        void DrawLabelOptions()
+        {
+            GUILayout.Label("Name:");
+            GUI.SetNextControlName(LabelControl);
+            labelField = GUILayout.TextField(labelField);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Create from selection")) Request(CreateLabelFromField);
+            if (GUILayout.Button("Rename active")) Request(RenameActiveLabel);
+            GUILayout.EndHorizontal();
+            labelNewVoxels = GUILayout.Toggle(labelNewVoxels, "Give the active label to new voxels (Add voxel)");
+            showLabels = GUILayout.Toggle(showLabels, "Color the voxels by label");
+
+            if (model.LabelNames.Count == 0)
+                GUILayout.Label("There are no labels. Select voxels, type a name and press Create from selection.", wrapLabel);
+            Color oldColor = GUI.contentColor;
+            for (int l = 0; l < model.LabelNames.Count; l++)
+            {
+                string label = model.LabelNames[l];
+                GUI.contentColor = LabelColor(label);
+                bool isActive = label == activeLabel;
+                if (GUILayout.Toggle(isActive, label + "  (" + model.LabelVoxelCount(label) + ")", GUI.skin.button) && !isActive)
+                    Request(() => activeLabel = label);
+            }
+            GUI.contentColor = oldColor;
+
+            if (activeLabel != null)
+            {
+                GUILayout.Label("Active label: " + activeLabel, boldLabel);
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Button("Select its voxels"))
+                    Request(() => status = model.SelectLabel(activeLabel, SelectionOp.Replace) + " voxels of \"" + activeLabel + "\" selected");
+                if (GUILayout.Button("Delete label"))
+                    Request(() =>
+                    {
+                        EndStroke();
+                        model.DeleteLabel(activeLabel);
+                        status = "label \"" + activeLabel + "\" deleted (the voxels stay)";
+                        activeLabel = null;
+                    });
+                GUILayout.EndHorizontal();
+                GUILayout.BeginHorizontal();
+                GUI.enabled = model.SelectedCount > 0;
+                if (GUILayout.Button("Give it to the selection"))
+                    Request(() =>
+                    {
+                        EndStroke();
+                        int changed = model.AssignLabel(activeLabel, new List<VoxelCell>(model.Selection));
+                        status = "\"" + activeLabel + "\" given to " + changed + " voxels";
+                    });
+                if (GUILayout.Button("Take it from the selection"))
+                    Request(() =>
+                    {
+                        EndStroke();
+                        int changed = model.UnassignLabel(activeLabel, new List<VoxelCell>(model.Selection));
+                        status = "\"" + activeLabel + "\" taken from " + changed + " voxels";
+                    });
+                GUI.enabled = true;
+                GUILayout.EndHorizontal();
+            }
+            GUILayout.Label("A voxel can have several labels. The labels are saved in the file (the optional labels array) with the voxels' numbers; the JSON Mesh Import Demo ignores them.", wrapLabel);
+        }
+
+        // Makes the label of the name in the text field from the selected voxels (or gives them the label if there is one of that name already) and makes it the active label.
+        void CreateLabelFromField()
+        {
+            EndStroke();
+            string name = labelField.Trim();
+            bool existed = model.HasLabel(name);
+            model.BeginGroup();
+            if (!existed && !model.CreateLabel(name, out string error))
+            {
+                model.EndGroup();
+                status = "label not created: " + error;
+                return;
+            }
+            int given = model.AssignLabel(name, new List<VoxelCell>(model.Selection));
+            model.EndGroup();
+            activeLabel = name;
+            status = existed ? "\"" + name + "\" given to " + given + " more voxels" : "label \"" + name + "\" created with " + given + " voxels";
+        }
+
+        void RenameActiveLabel()
+        {
+            if (activeLabel == null)
+            {
+                status = "pick the label to rename first";
+                return;
+            }
+            EndStroke();
+            string name = labelField.Trim();
+            if (model.RenameLabel(activeLabel, name, out string error))
+            {
+                status = "label \"" + activeLabel + "\" renamed to \"" + name + "\"";
+                activeLabel = name;
+            }
+            else
+            {
+                status = "not renamed: " + error;
             }
         }
 

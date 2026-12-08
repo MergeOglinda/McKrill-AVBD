@@ -13,6 +13,9 @@ namespace McKrill.Avbd.Samples
     ///
     /// Loading ignores the optional chunk arrays of a file made with <c>--smooth</c> (the baked pieces of the smooth surface), and saving does not write them: they belong to
     /// the voxels of the original mesh, and an edited object no longer matches them. A joint between two voxels that are not neighbors is dropped when a file is loaded.
+    ///
+    /// The file can have an optional <c>labels</c> array (an addition to version 1 that readers that do not know it ignore): <c>[{"name": "arm", "voxels": [3, 4, 5]}, ...]</c>, a name and
+    /// the numbers of the voxels that have it. A voxel can be in any number of labels, and the order of the labels is kept.
     /// </summary>
     public static class VoxelObjectFile
     {
@@ -35,6 +38,15 @@ namespace McKrill.Avbd.Samples
             public int jointCount;
             public int[] voxels;
             public int[] joints;
+            public LabelData[] labels; // optional
+        }
+
+        /// <summary>A label of the optional <c>labels</c> array: a name and the numbers of the voxels that have it.</summary>
+        [Serializable]
+        public sealed class LabelData
+        {
+            public string name;
+            public int[] voxels;
         }
 
         /// <summary>
@@ -153,6 +165,36 @@ namespace McKrill.Avbd.Samples
                     repeated++;
             }
 
+            if (data.labels != null)
+            {
+                for (int m = 0; m < data.labels.Length; m++)
+                {
+                    LabelData label = data.labels[m];
+                    string nameError = null;
+                    if (label == null || !VoxelObjectModel.IsValidLabelName(label.name, out nameError))
+                    {
+                        message = "label " + m + ": " + (label == null ? "it is empty" : nameError);
+                        return false;
+                    }
+                    var labelCells = new List<VoxelCell>();
+                    int[] numbers = label.voxels ?? new int[0];
+                    for (int q = 0; q < numbers.Length; q++)
+                    {
+                        if (numbers[q] < 0 || numbers[q] >= data.voxelCount)
+                        {
+                            message = "label \"" + label.name + "\" refers to a voxel that does not exist";
+                            return false;
+                        }
+                        labelCells.Add(cells[numbers[q]]);
+                    }
+                    if (!result.AddLabelUnrecorded(label.name, labelCells))
+                    {
+                        message = "the label \"" + label.name + "\" is there twice";
+                        return false;
+                    }
+                }
+            }
+
             result.ResetHistory();
             model = result;
 
@@ -249,7 +291,33 @@ namespace McKrill.Avbd.Samples
                 if (m > 0) text.Append(',');
                 text.Append((int)(pairs[m] >> 32)).Append(',').Append((int)(pairs[m] & 0xFFFFFFFFL));
             }
-            text.Append("]\n}\n");
+            text.Append(']');
+
+            // The labels, as the numbers of their voxels (the positions in the sorted list), increasing.
+            if (model.LabelNames.Count > 0)
+            {
+                text.Append(",\n  \"labels\": [");
+                var numbers = new List<int>();
+                for (int l = 0; l < model.LabelNames.Count; l++)
+                {
+                    string label = model.LabelNames[l];
+                    numbers.Clear();
+                    foreach (VoxelCell cell in model.LabelVoxels(label))
+                        if (number.TryGetValue(cell, out int labeled))
+                            numbers.Add(labeled);
+                    numbers.Sort();
+                    text.Append(l > 0 ? ",\n    " : "\n    ");
+                    text.Append("{\"name\": ").Append(Quote(label)).Append(", \"voxels\": [");
+                    for (int q = 0; q < numbers.Count; q++)
+                    {
+                        if (q > 0) text.Append(',');
+                        text.Append(numbers[q]);
+                    }
+                    text.Append("]}");
+                }
+                text.Append("\n  ]");
+            }
+            text.Append("\n}\n");
             return text.ToString();
         }
 

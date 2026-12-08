@@ -93,6 +93,8 @@ edge neighbors the middle of the shared edge, for corner neighbors the shared co
 
 With `--smooth` the file also has the arrays of the chunks (see below). They are optional and only added, so the format stays version 1 and a reader that does not know them ignores them.
 
+The *Voxel Object Editor Demo* sample can add one more optional key, `labels`: `[{"name": "arm", "voxels": [3, 4, 5]}, ...]`, a name (1 to 64 characters, no space at either end) and the numbers of the voxels that have it (positions in `voxels`, as in `joints`). A voxel can be in several labels and the order of the labels is kept. The script does not write labels, and readers that do not know the key ignore it.
+
 ### Reading it in Unity
 
 ```csharp
