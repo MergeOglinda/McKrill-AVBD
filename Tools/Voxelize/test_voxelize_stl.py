@@ -14,6 +14,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import voxelize_stl as vox  # noqa: E402
 import smooth_chunks as chunks_module  # noqa: E402
+import mesh_edit  # noqa: E402
 import make_sample_meshes as samples  # noqa: E402
 
 
@@ -231,6 +232,37 @@ class VoxelizerTests(unittest.TestCase):
         closed = box_mesh((0, 0, 0), (1, 1, 1))
         self.assertEqual(vox.open_edge_count(closed), 0)
         self.assertGreater(vox.open_edge_count(closed[:-2]), 0)  # a face missing
+
+    def test_a_hole_and_edges_shared_by_three_triangles_are_told_apart(self):
+        closed = box_mesh((0, 0, 0), (1, 1, 1))
+        boundary, non_manifold = vox.edge_defects(closed)
+        self.assertEqual((len(boundary), len(non_manifold)), (0, 0))
+        self.assertEqual(vox.closedness_messages(closed), [])
+        boundary, non_manifold = vox.edge_defects(closed[:-2])            # a face missing: the border of a hole
+        self.assertEqual((len(boundary), len(non_manifold)), (4, 0))
+        self.assertEqual([kind for kind, _ in vox.closedness_messages(closed[:-2])], ["warning"])
+        # two boxes that touch along one edge (x = 1, y = 1): that edge has four triangles, and it is no hole
+        touching = np.concatenate([box_mesh((0, 0, 0), (1, 1, 1)), box_mesh((1, 1, 0), (2, 2, 1))])
+        boundary, non_manifold = vox.edge_defects(touching)
+        self.assertEqual(len(boundary), 0)
+        self.assertEqual(len(non_manifold), 1)
+        messages = vox.closedness_messages(touching)
+        self.assertEqual([kind for kind, _ in messages], ["note"])
+        self.assertIn("1 edges are shared by more than two triangles", messages[0][1])
+        # and the fill is not hollow for it: the two boxes of 4 x 4 x 4 voxels each
+        solid, _, _ = vox.voxelize(touching, voxel_size=0.25)
+        self.assertEqual(int(solid.sum()), 2 * 64)
+
+    def test_the_command_line_notes_edges_shared_by_three_triangles_and_warns_about_holes_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            stl = os.path.join(d, "touching.stl")
+            write_binary(stl, np.concatenate([box_mesh((0, 0, 0), (1, 1, 1)), box_mesh((1, 1, 0), (2, 2, 1))]))
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(vox.main([stl, "-o", os.path.join(d, "o.json"), "--voxel-size", "0.25"]), 0)
+            self.assertIn("note: 1 edges are shared by more than two triangles", err.getvalue())
+            self.assertNotIn("warning", err.getvalue())
+            self.assertNotIn("not closed", err.getvalue())
 
     def test_the_fill_is_not_a_bounding_box(self):
         # a bar and a post that do not touch (two closed meshes): the empty corner beside the post stays empty, in both modes
@@ -527,6 +559,37 @@ class SmoothChunkTests(unittest.TestCase):
         self.assertFalse(parity.inside([4.0, 4.0, 8.3]))
         self.assertFalse(parity.inside([0.2, 0.2, 4.0]))
 
+    def test_the_inside_test_for_many_points_agrees_with_the_one_for_a_point_also_in_small_batches(self):
+        mesh = chunks_module.to_cell_units(icosphere(1.0, 2), np.array([-1.0, -1.0, -1.0]), 0.25, (8, 8, 8))
+        parity = chunks_module.PointParity(mesh)
+        points = np.random.RandomState(5).uniform(-0.5, 8.5, (300, 3))
+        expected = np.array([parity.inside(point) for point in points])
+        self.assertTrue(expected.any() and not expected.all())
+        self.assertTrue(np.array_equal(parity.inside_many(points), expected))
+        batch = chunks_module.PAIR_BATCH
+        chunks_module.PAIR_BATCH = 50          # a batch much smaller than the list of one point: every point goes through alone, or with a few others
+        try:
+            self.assertTrue(np.array_equal(parity.inside_many(points), expected))
+        finally:
+            chunks_module.PAIR_BATCH = batch
+        sphere = np.linalg.norm(points - 4.0, axis=1) < 3.7                    # well inside the sphere of radius 4 cells ...
+        self.assertTrue(expected[sphere].all())
+        self.assertFalse(expected[np.linalg.norm(points - 4.0, axis=1) > 4.3].any())   # ... and well outside
+
+    def test_the_other_shell_tests_of_many_pieces_at_once_give_the_result_of_one_at_a_time(self):
+        # a cube with a smaller cube that sticks out of it: the pieces of the small one that are inside the big one are left out, by the test for all pieces at once
+        big = box_mesh((0, 0, 0), (2, 2, 2))
+        small = box_mesh((1.2, 0.7, 0.7), (3.2, 1.7, 1.7))
+        mesh = np.concatenate([big, small])
+        points = np.random.RandomState(2).uniform(-0.5, 3.7, (400, 3))
+        labels = vox.shell_labels(mesh)[0]
+        shells = chunks_module.ShellPointParity(mesh, labels)
+        skip = np.random.RandomState(3).randint(0, 2, len(points))
+        many = shells.inside_many(points, skip)
+        one = np.array([shells.inside(point, skip=int(k)) for point, k in zip(points, skip)])
+        self.assertTrue(np.array_equal(many, one))
+        self.assertTrue(np.array_equal(shells.inside_many(points), np.array([shells.inside(point) for point in points])))
+
     def test_caps(self):
         full = chunks_module.cap_polygons([], 0.0, 1.0, 0.0, 1.0, lambda u, v: True)
         self.assertAlmostEqual(sum(0.5 * ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1]) - (t[1][1] - t[0][1]) * (t[2][0] - t[0][0])) for t in full), 1.0)
@@ -622,6 +685,134 @@ class SmoothChunkTests(unittest.TestCase):
             self.assertEqual(shipped.get("chunkCount"), baked.count, name + ": re-run the voxelizer with --smooth (see README.md)")
             self.assertEqual(shipped["chunkVoxels"], baked.voxel_numbers, name)
             self.assertEqual(len(shipped["chunkTriangles"]), 3 * baked.stats["triangles"], name)
+
+
+# ---- cutting a box out of the mesh -----------------------------------------------------------------------------------
+
+def signed_volume(mesh):
+    return float(np.einsum("ij,ij->i", mesh[:, 0], np.cross(mesh[:, 1], mesh[:, 2])).sum() / 6.0)
+
+
+class MeshEditTests(unittest.TestCase):
+    cube = box_mesh((0, 0, 0), (4, 4, 4))
+
+    def test_parse_box(self):
+        low, high = mesh_edit.parse_box("1,2,3, 4.5,6,7")
+        self.assertEqual((low.tolist(), high.tolist()), ([1.0, 2.0, 3.0], [4.5, 6.0, 7.0]))
+        low, high = mesh_edit.parse_box("4,6,7,1,2,3")           # the corners in either order
+        self.assertEqual((low.tolist(), high.tolist()), ([1.0, 2.0, 3.0], [4.0, 6.0, 7.0]))
+        for bad in ("1,2,3", "1,2,3,4,5", "a,b,c,d,e,f", "1,1,1,1,2,2", "1,2,3,4,5,nan"):
+            with self.assertRaises(ValueError, msg=bad):
+                mesh_edit.parse_box(bad)
+
+    def test_a_box_that_cuts_the_solid_leaves_the_rest_with_the_right_volume_and_faces_outward(self):
+        cases = (
+            ("half", (2, -1, -1), (5, 5, 5), 32.0),
+            ("a notch in a face", (1, 1, 3), (3, 3, 5), 64.0 - 2 * 2 * 1),
+            ("a corner", (2, 2, 2), (5, 5, 5), 64.0 - 8.0),
+            ("an edge", (-1, -1, 1), (1, 5, 3), 64.0 - 1 * 4 * 2),
+            ("everything", (-1, -1, -1), (5, 5, 5), 0.0),
+        )
+        for name, low, high, expected in cases:
+            result, info = mesh_edit.remove_box(self.cube, low, high)
+            self.assertAlmostEqual(signed_volume(result), expected, places=9, msg=name)   # positive: the cap faces outward like the rest
+            if expected:
+                self.assertAlmostEqual(vox.mesh_volume(result), expected, places=9, msg=name)
+            self.assertEqual(info["shell"], 0)
+
+    def test_the_cut_leaves_nothing_inside_the_box_and_the_rest_unchanged(self):
+        low, high = np.array([2.0, -1.0, -1.0]), np.array([5.0, 5.0, 5.0])
+        result, _ = mesh_edit.remove_box(self.cube, low, high)
+        self.assertLessEqual(result[..., 0].max(), 2.0 + 1e-9)       # nothing of the solid is on the removed side
+        self.assertEqual(result.min(axis=(0, 1)).tolist(), [0.0, 0.0, 0.0])
+        self.assertEqual(result.max(axis=(0, 1)).tolist(), [2.0, 4.0, 4.0])
+        # a triangle that the box does not reach comes back as it was
+        far = [t for t in self.cube if t.max() <= 0.0 or t[:, 0].max() <= 0.0]
+        for triangle in far:
+            self.assertTrue(any(np.allclose(triangle, r) for r in result))
+
+    def test_a_curved_surface_is_cut_and_capped(self):
+        sphere = icosphere(1.0, 3)
+        half, info = mesh_edit.remove_box(sphere, (0, -2, -2), (2, 2, 2))
+        self.assertAlmostEqual(vox.mesh_volume(half) / vox.mesh_volume(sphere), 0.5, delta=1e-9)   # the icosphere is symmetric: the plane x = 0 halves it
+        self.assertGreater(info["cap_triangles"], 0)
+        self.assertGreater(info["removed"], 0)
+        # a corner bite: what is left plus what was cut is the sphere
+        bite, _ = mesh_edit.remove_box(sphere, (0.3, 0.3, -2), (2, 2, 2))
+        kept_box = mesh_edit.remove_box(sphere, (-2, -2, -2), (0.3, 2, 2))[0]
+        self.assertLess(vox.mesh_volume(bite), vox.mesh_volume(sphere))
+        self.assertGreater(vox.mesh_volume(bite), 0.5 * vox.mesh_volume(sphere))
+        self.assertGreater(vox.mesh_volume(kept_box), 0.0)
+
+    def test_the_cut_is_the_same_whatever_the_winding(self):
+        flipped = self.cube[:, ::-1]
+        a, _ = mesh_edit.remove_box(self.cube, (1, 1, 3), (3, 3, 5))
+        b, _ = mesh_edit.remove_box(flipped, (1, 1, 3), (3, 3, 5))
+        self.assertAlmostEqual(vox.mesh_volume(a), vox.mesh_volume(b), places=9)
+        self.assertAlmostEqual(vox.mesh_volume(b), 60.0, places=9)
+        self.assertAlmostEqual(signed_volume(a), 60.0, places=9)       # the caps follow the winding of the shell
+        self.assertAlmostEqual(signed_volume(b), -60.0, places=9)
+
+    def test_only_the_shell_with_most_triangles_in_the_box_is_cut(self):
+        sphere = icosphere(1.0, 3)                                    # 1280 triangles, around the origin
+        neighbor = box_mesh((1.2, -0.5, -0.5), (2.2, 0.5, 0.5))      # a separate cube beside it, 12 triangles
+        mesh = np.concatenate([sphere, neighbor])
+        result, info = mesh_edit.remove_box(mesh, (0.5, -2, -2), (1.6, 2, 2))   # reaches into both
+        self.assertEqual(info["shell"], 0)
+        cube_left = [t for t in result if t[:, 0].min() >= 1.2 - 1e-9 and t[:, 0].max() <= 2.2 + 1e-9]
+        self.assertEqual(len(cube_left), 12, "the neighbor is a part of its own and is not cut")
+
+    def test_a_block_that_is_a_shell_of_its_own_is_removed_whole(self):
+        body = box_mesh((0, 0, 0), (4, 4, 4))
+        block = box_mesh((4.5, 1, 1), (6, 3, 3))
+        result, info = mesh_edit.remove_box(np.concatenate([body, block]), (4.2, 0.5, 0.5), (6.5, 3.5, 3.5))
+        self.assertEqual(info["removed"], 12)
+        self.assertEqual(info["cap_triangles"], 0)
+        self.assertEqual(len(result), 12)
+        self.assertAlmostEqual(vox.mesh_volume(result), 64.0)
+
+    def test_a_box_that_reaches_nothing_is_an_error(self):
+        with self.assertRaises(ValueError):
+            mesh_edit.remove_box(self.cube, (10, 10, 10), (11, 11, 11))
+        with self.assertRaises(ValueError):                           # inside the solid, touching no surface
+            mesh_edit.remove_box(self.cube, (1, 1, 1), (3, 3, 3))
+
+    def test_the_voxels_of_a_cut_mesh_are_the_voxels_of_what_is_left_and_it_is_not_hollow(self):
+        result, _ = mesh_edit.remove_box(self.cube, (1, 1, 2), (5, 5, 5))      # leaves an L: the 4 x 4 x 4 cube without the part x, y > 1, z > 2
+        solid, _, _ = vox.voxelize(result, voxel_size=0.5)
+        expected = np.ones((8, 8, 8), dtype=bool)
+        expected[2:, 2:, 4:] = False
+        self.assertTrue(np.array_equal(solid, expected))
+
+    def test_the_command_line_cuts_a_box_and_says_so_and_refuses_a_box_that_misses(self):
+        with tempfile.TemporaryDirectory() as d:
+            stl = os.path.join(d, "cube.stl")
+            write_binary(stl, self.cube)
+            out = os.path.join(d, "o.json")
+            text = io.StringIO()
+            with redirect_stdout(text), redirect_stderr(io.StringIO()):
+                self.assertEqual(vox.main([stl, "-o", out, "--voxel-size", "1", "--remove-box", "2,-1,-1,5,5,5"]), 0)
+            self.assertIn("--remove-box 2,-1,-1,5,5,5: cut ", text.getvalue())
+            with open(out) as f:
+                self.assertEqual(json.load(f)["voxelCount"], 32)          # half of the 4 x 4 x 4 voxels
+            # the box is in the frame of the file, before --scale: the same cut with the mesh in millimeters
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(vox.main([stl, "-o", out, "--scale", "0.001", "--voxel-size", "0.001", "--remove-box", "2,-1,-1,5,5,5"]), 0)
+            with open(out) as f:
+                self.assertEqual(json.load(f)["voxelCount"], 32)
+            # two boxes, one after the other
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(vox.main([stl, "-o", out, "--voxel-size", "1", "--remove-box", "2,-1,-1,5,5,5", "--remove-box=-1,2,-1,5,5,5"]), 0)
+            with open(out) as f:
+                self.assertEqual(json.load(f)["voxelCount"], 16)
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(vox.main([stl, "-o", out, "--voxel-size", "1", "--remove-box", "20,20,20,30,30,30"]), 1)
+            self.assertIn("no triangle of the mesh reaches into the box", err.getvalue())
+            err = io.StringIO()
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                self.assertEqual(vox.main([stl, "-o", out, "--voxel-size", "1", "--remove-box", "1,2,3"]), 1)
+            self.assertIn("six numbers", err.getvalue())
 
 
 if __name__ == "__main__":
