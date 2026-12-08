@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Unity.Mathematics;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace McKrill.Avbd
 {
@@ -274,6 +275,7 @@ namespace McKrill.Avbd
         internal int ApplyEdits(List<EditCommand> applied)
         {
             ThrowIfDisposed();
+            WaitForAsyncWork(); // the edit kernel, and the group movers and labelers that call this first, write what the async work reads
 
             drained.Clear();
             int total = queue.Drain(drained);
@@ -336,10 +338,55 @@ namespace McKrill.Avbd
 
         void BindBodyBuffers(int kernel) => BindTo(shader, kernel);
 
+        // ---- work on the async compute queue ------------------------------------------------------------
+
+        GraphicsFence asyncFence;
+        bool asyncPending;
+
+        /// <summary>True while the solver has work on the async compute queue that reads these buffers (see <see cref="AvbdSolver.OverlapTailWithRendering"/>) and nobody has made the graphics queue wait for it.</summary>
+        public bool HasAsyncWork => asyncPending;
+
+        /// <summary>
+        /// Makes the GPU's graphics queue wait for the work that the solver put on the async compute queue (the final dual update and the velocity update of the last
+        /// <see cref="AvbdSolver.Step"/>), if there is any. It returns at once on the CPU and does nothing when there is no such work. Everything that is dispatched or
+        /// copied afterwards sees the finished results. The solver calls it at the start of every step and <see cref="ApplyEdits()"/>, <see cref="AvbdGroupMover"/> and
+        /// <see cref="AvbdGroupLabeler"/> call it before they write the body buffers; call it yourself before any other GPU work that writes them or reads the velocities,
+        /// and before reading a buffer back. Drawing the poses needs no wait: the async work does not write them.
+        /// </summary>
+        public void WaitForAsyncWork()
+        {
+            if (!asyncPending)
+                return;
+            asyncPending = false;
+            Graphics.WaitOnAsyncGraphicsFence(asyncFence);
+        }
+
+        // The solver hands over the fence that the async work signals when it is done.
+        internal void SetAsyncWork(GraphicsFence fence)
+        {
+            asyncFence = fence;
+            asyncPending = true;
+        }
+
         /// <summary>
         /// Binds all eleven body arrays to a kernel under the standard names (_BodyState, _BodyPose, _BodyInertial, _BodyMass,
         /// _BodyMotion, _BodyShape, _BodyMeta, _BodyRange, _BodyFlags, _BodyColor, _BodySolve). A kernel that does not declare one of them ignores it.
         /// </summary>
+        internal void BindTo(CommandBuffer cmd, ComputeShader target, int kernel)
+        {
+            cmd.SetComputeBufferParam(target, kernel, BodyStateId, state);
+            cmd.SetComputeBufferParam(target, kernel, BodyPoseId, pose);
+            cmd.SetComputeBufferParam(target, kernel, BodyInertialId, inertial);
+            cmd.SetComputeBufferParam(target, kernel, BodyMassId, mass);
+            cmd.SetComputeBufferParam(target, kernel, BodyMotionId, motion);
+            cmd.SetComputeBufferParam(target, kernel, BodyShapeId, shape);
+            cmd.SetComputeBufferParam(target, kernel, BodyMetaId, meta);
+            cmd.SetComputeBufferParam(target, kernel, BodyRangeId, range);
+            cmd.SetComputeBufferParam(target, kernel, BodyFlagsId, flags);
+            cmd.SetComputeBufferParam(target, kernel, BodyColorId, color);
+            cmd.SetComputeBufferParam(target, kernel, BodySolveId, solve);
+        }
+
         internal void BindTo(ComputeShader target, int kernel)
         {
             target.SetBuffer(kernel, BodyStateId, state);
@@ -365,6 +412,7 @@ namespace McKrill.Avbd
         {
             if (disposed)
                 return;
+            WaitForAsyncWork();
             disposed = true;
 
             Release(ref state);

@@ -374,6 +374,88 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // The final dual update and the velocity update on the async compute queue (AvbdSolver.OverlapTailWithRendering) against the same two dispatches inline.
+        // It is the same work with the same words, so bodies, velocities and the points agree to rounding; and the pairs carry no mark afterwards. Ignored where
+        // the GPU has no async compute queue (the solver then runs the tail inline and the comparison would test nothing).
+        [TestCase("ground", 1)]
+        [TestCase("ground", 6)]
+        [TestCase("stack", 3)]
+        [TestCase("stack", 8)]
+        public void Gpu_Step_WithTheTailOnTheAsyncQueue_MatchesTheTailInline(string scene, int iterations)
+        {
+            RequireCompute();
+            if (!AvbdSolver.AsyncComputeSupported)
+                Assert.Ignore("This device has no async compute queue or no graphics fences.");
+            ReferenceSolver reference = Colored(scene, out AvbdSolverSettings settings);
+            settings.iterations = iterations;
+            SceneArrays arrays = ConstraintTestScenes.FromReference(reference, Capacity);
+            const int steps = 12;
+
+            using (var buffersA = new AvbdBodyBuffers(Capacity))
+            using (var constraintsA = new AvbdConstraintBuffers(buffersA, 4, null, ContactSlots))
+            using (var buffersB = new AvbdBodyBuffers(Capacity))
+            using (var constraintsB = new AvbdConstraintBuffers(buffersB, 4, null, ContactSlots))
+            {
+                foreach (BodyDescriptor d in arrays.descriptors)
+                {
+                    buffersA.Spawn(d);
+                    buffersB.Spawn(d);
+                }
+                var overlapped = new AvbdSolver(buffersA, settings, null, constraintsA) { OverlapTailWithRendering = true };
+                var inline = new AvbdSolver(buffersB, settings, null, constraintsB);
+                var stateA = new BodyStateRecord[Capacity];
+                var stateB = new BodyStateRecord[Capacity];
+                var motionA = new BodyMotionRecord[Capacity];
+                var motionB = new BodyMotionRecord[Capacity];
+
+                bool sawContacts = false;
+                for (int step = 1; step <= steps; step++)
+                {
+                    overlapped.Step();
+                    inline.Step();
+                    Assert.IsTrue(overlapped.LastStepUsedAsyncTail, "step " + step + ": the tail ran on the async queue");
+                    Assert.IsTrue(buffersA.HasAsyncWork, "step " + step + ": the fence of the tail is pending");
+                    Assert.IsFalse(inline.LastStepUsedAsyncTail);
+
+                    ContactSnapshot snapA = constraintsA.ReadContacts(); // waits for the tail
+                    Assert.IsFalse(buffersA.HasAsyncWork, "step " + step + ": reading the contacts waited for the tail");
+                    ContactSnapshot snapB = constraintsB.ReadContacts();
+                    sawContacts |= snapA.SlotsWithContacts > 0;
+                    Assert.AreEqual(snapB.SlotsWithContacts, snapA.SlotsWithContacts, scene + " step " + step + ": manifolds");
+                    ConstraintRecord[] recordsA = constraintsA.ReadContactRecords();
+                    ConstraintRecord[] recordsB = constraintsB.ReadContactRecords();
+                    var pairsA = constraintsA.ReadContactPairs();
+                    for (int a = 1; a < arrays.bodyCount; a++)
+                        for (int b = 0; b < a; b++)
+                        {
+                            Assert.AreEqual(snapB.CountOf(a, b), snapA.CountOf(a, b), scene + " step " + step + " pair (" + a + ", " + b + ") contacts");
+                            if (snapA.CountOf(a, b) == 0u)
+                                continue;
+                            int slotA = snapA.SlotOf(a, b);
+                            int slotB = snapB.SlotOf(a, b);
+                            Assert.AreEqual(0u, ContactCodec.Mark(pairsA[slotA]), scene + " step " + step + " pair (" + a + ", " + b + "): the step leaves no mark");
+                            for (int k = 0; k < (int)snapA.CountOf(a, b); k++)
+                                AssertRecordNear(recordsB[slotB * ContactLayout.MaxContactsPerPair + k], recordsA[slotA * ContactLayout.MaxContactsPerPair + k],
+                                    1e-4f, scene + " step " + step + " pair (" + a + ", " + b + ") contact " + k);
+                        }
+
+                    buffersA.State.GetData(stateA);
+                    buffersB.State.GetData(stateB);
+                    buffersA.Motion.GetData(motionA);
+                    buffersB.Motion.GetData(motionB);
+                    for (int s = 0; s < arrays.bodyCount; s++)
+                    {
+                        string what = scene + " step " + step + " slot " + s;
+                        AssertNear(stateB[s].position.xyz, stateA[s].position.xyz, 1e-4f, what + " position");
+                        AssertNear(stateB[s].rotation, stateA[s].rotation, 1e-4f, what + " rotation");
+                        AssertNear(motionB[s].linearVel.xyz, motionA[s].linearVel.xyz, 1e-4f, what + " linear velocity");
+                        AssertNear(motionB[s].angularVel.xyz, motionA[s].angularVel.xyz, 1e-4f, what + " angular velocity");
+                    }
+                }
+                Assert.IsTrue(sawContacts, scene + ": the scene never produced a contact, so nothing was tested");
+            }
+        }
+
         [Test]
         public void Gpu_Step_BoxesJoinedByAJointDoNotCollide()
         {

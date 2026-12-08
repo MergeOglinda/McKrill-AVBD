@@ -1,4 +1,5 @@
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace McKrill.Avbd
 {
@@ -17,6 +18,14 @@ namespace McKrill.Avbd
             shader.SetVector(Params0Id, new Vector4(s.dt, s.alpha, s.betaLin, s.betaAng));
             shader.SetVector(Params1Id, new Vector4(s.gamma, s.penaltyMin, s.penaltyMax, s.sphereContactAngularDamping));
             shader.SetVector(GravityId, new Vector4(s.gravity.x, s.gravity.y, s.gravity.z, 0f));
+        }
+
+        /// <summary>The same constants, recorded into a command buffer (the values are those of <paramref name="s"/> now, not at the time the buffer runs).</summary>
+        public static void Bind(CommandBuffer cmd, ComputeShader shader, in AvbdSolverSettings s)
+        {
+            cmd.SetComputeVectorParam(shader, Params0Id, new Vector4(s.dt, s.alpha, s.betaLin, s.betaAng));
+            cmd.SetComputeVectorParam(shader, Params1Id, new Vector4(s.gamma, s.penaltyMin, s.penaltyMax, s.sphereContactAngularDamping));
+            cmd.SetComputeVectorParam(shader, GravityId, new Vector4(s.gravity.x, s.gravity.y, s.gravity.z, 0f));
         }
     }
 }

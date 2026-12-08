@@ -1,5 +1,6 @@
 using Unity.Mathematics;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace McKrill.Avbd
 {
@@ -55,6 +56,32 @@ namespace McKrill.Avbd
         /// <c>ident.w</c> (above the stick bits); <c>DualContact</c> runs once after the last sweep instead of after every one.
         /// </summary>
         public bool FuseDualUpdate { get; set; } = true;
+
+        /// <summary>
+        /// Run the last two dispatches of a step, the final dual update and the velocity update (the "tail"), on the GPU's async compute queue, so that they can
+        /// overlap the work that the graphics queue does next: with shadows on, that is the URP shadow pass, which draws the bodies from the poses of this step
+        /// while the tail only reads those poses (it writes the velocities, the joint records and the contact pairs, which the renderer does not read). Set it from
+        /// whether the shadows are on; it is false by default and takes effect at the next <see cref="Step"/>.
+        ///
+        /// How it works: after the last primal sweep the graphics queue signals a fence, the tail is recorded into a command buffer that waits for it and runs on
+        /// the compute queue, and <see cref="AvbdBodyBuffers.WaitForAsyncWork"/> makes the graphics queue wait for the tail's own fence. The next
+        /// <see cref="Step"/> and everything that writes the body buffers through this package (<see cref="AvbdBodyBuffers.ApplyEdits()"/>, the group mover and
+        /// labeler) call it first. The CPU never waits. Nothing is changed for a platform without async compute and graphics fences
+        /// (<see cref="AsyncComputeSupported"/>), where the tail runs inline as usual. If you read the velocities, the constraints or the contacts back, or write
+        /// the body buffers yourself, call <see cref="AvbdBodyBuffers.WaitForAsyncWork"/> first. The poses can be drawn at once.
+        /// Whether it is faster depends on the GPU and the scene: an async queue shares the shader cores with the graphics queue. Compare in a GPU trace.
+        /// </summary>
+        public bool OverlapTailWithRendering { get; set; }
+
+        /// <summary>True if the GPU and graphics API support an async compute queue and graphics fences, which <see cref="OverlapTailWithRendering"/> needs.</summary>
+        public static bool AsyncComputeSupported => SystemInfo.supportsAsyncCompute && SystemInfo.supportsGraphicsFence;
+
+        /// <summary>True if the last <see cref="Step"/> ran its tail on the async compute queue.</summary>
+        public bool LastStepUsedAsyncTail { get; private set; }
+
+        CommandBuffer tailCommands;
+        LocalKeyword plasticLocalKeyword;
+        bool plasticLocalKeywordReady;
 
         // Keyword of the variants of the primal and dual shaders that read the plastic array (AvbdPlasticRecords.hlsl).
         const string PlasticKeyword = "AVBD_PLASTIC_JOINTS";
@@ -195,6 +222,7 @@ namespace McKrill.Avbd
         /// </summary>
         public void Step()
         {
+            bodies.WaitForAsyncWork(); // the tail of the step before may still be running on the compute queue
             bodies.ApplyEdits();
             if (constraints == null)
             {
@@ -227,7 +255,14 @@ namespace McKrill.Avbd
                     DispatchDualContacts(false);
                 }
             }
-            if (fused && settings.iterations > 0)
+            bool finalDual = fused && settings.iterations > 0;
+            LastStepUsedAsyncTail = OverlapTailWithRendering && AsyncComputeSupported;
+            if (LastStepUsedAsyncTail)
+            {
+                DispatchTailAsync(finalDual);
+                return;
+            }
+            if (finalDual)
                 DispatchFinalDual(); // the update of the last sweep, which no sweep follows, and the marks of the sweeps
             DispatchVelocity();
         }
@@ -406,6 +441,9 @@ namespace McKrill.Avbd
         /// <summary>Releases the constraint buffers the solver created for itself, if any, and the broadphase. Safe to call more than once.</summary>
         public void Dispose()
         {
+            bodies.WaitForAsyncWork(); // the tail may still use the buffers that are released below
+            tailCommands?.Release();
+            tailCommands = null;
             broadphase?.Dispose();
             broadphase = null;
             explosionBuffer?.Release();
@@ -505,6 +543,90 @@ namespace McKrill.Avbd
                 shader.SetBuffer(kernel, ContactPairsId, constraints.ContactPairsBuffer);
             }
             AvbdDispatch.Linear(shader, kernel, bodies.HighWaterMark);
+        }
+
+        // The tail of a step (the final dual update, if the step fused it, and the velocity update) on the async compute queue. The graphics queue has just
+        // issued the last sweep, so a fence created now is reached when the sweep is done; the commands wait for it on the compute queue, run, and signal a fence
+        // of their own, which the body buffers hand to the graphics queue at the next WaitForAsyncWork. Uniforms and buffer bindings are recorded into the
+        // commands, so the shaders' immediate state is not touched. The poses are not written by anything in here: the renderer can draw them meanwhile.
+        void DispatchTailAsync(bool finalDual)
+        {
+            GraphicsFence sweepsDone = Graphics.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
+
+            tailCommands ??= new CommandBuffer { name = "AVBD tail (async)" };
+            CommandBuffer cmd = tailCommands;
+            cmd.Clear();
+            cmd.SetExecutionFlags(CommandBufferExecutionFlags.AsyncCompute); // on an empty buffer, after every Clear, in case Clear resets the flags
+            cmd.WaitOnAsyncGraphicsFence(sweepsDone);
+            if (finalDual)
+                RecordFinalDual(cmd);
+            RecordVelocity(cmd);
+            GraphicsFence tailDone = cmd.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
+            Graphics.ExecuteCommandBufferAsync(cmd, ComputeQueueType.Default);
+            bodies.SetAsyncWork(tailDone);
+        }
+
+        // DispatchFinalDual for a command buffer: the same dispatches with the same words (final = true).
+        void RecordFinalDual(CommandBuffer cmd)
+        {
+            ComputeShader shader = shaders.Dual;
+            SolverUniforms.Bind(cmd, shader, settings);
+            cmd.SetComputeIntParam(shader, ClearMarksId, 1);
+            cmd.SetComputeIntParam(shader, LastSweepId, (int)lastDualSweep);
+            cmd.SetComputeIntParam(shader, FinalUpdatesId, settings.iterations);
+
+            if (constraints.RecordCount > 0)
+            {
+                bodies.BindTo(cmd, shader, dualKernel);
+                cmd.SetComputeBufferParam(shader, dualKernel, RecordsId, constraints.Records);
+                if (constraints.HasPlasticJoints)
+                {
+                    cmd.EnableKeyword(shader, PlasticKeywordFor(shader));
+                    cmd.SetComputeBufferParam(shader, dualKernel, PlasticHotId, constraints.PlasticHotBuffer);
+                    cmd.SetComputeBufferParam(shader, dualKernel, PlasticColdId, constraints.PlasticColdBuffer);
+                }
+                else
+                {
+                    cmd.DisableKeyword(shader, PlasticKeywordFor(shader));
+                }
+                AvbdDispatch.Linear(cmd, shader, dualKernel, constraints.RecordCount);
+            }
+
+            if (constraints.HasContacts)
+            {
+                bodies.BindTo(cmd, shader, dualContactKernel);
+                cmd.SetComputeBufferParam(shader, dualContactKernel, ContactPairsId, constraints.ContactPairsBuffer);
+                cmd.SetComputeBufferParam(shader, dualContactKernel, ContactPointsId, constraints.ContactPointsBuffer);
+                cmd.SetComputeBufferParam(shader, dualContactKernel, NpControlId, constraints.PoolControlBuffer);
+                cmd.SetComputeIntParam(shader, SlotCapacityId, constraints.ContactCapacity);
+                cmd.DispatchCompute(shader, dualContactKernel, constraints.NpArgsBuffer, NpArgsOffset(ContactLayout.PoolArgsDual));
+            }
+        }
+
+        // DispatchVelocity for a command buffer.
+        void RecordVelocity(CommandBuffer cmd)
+        {
+            ComputeShader shader = shaders.Velocity;
+            SolverUniforms.Bind(cmd, shader, settings);
+            bool damping = settings.sphereContactAngularDamping > 0f && constraints != null && constraints.HasContacts;
+            int kernel = damping ? velocityContactKernel : velocityKernel;
+            bodies.BindTo(cmd, shader, kernel);
+            if (damping)
+            {
+                cmd.SetComputeBufferParam(shader, kernel, ListId, constraints.List);
+                cmd.SetComputeBufferParam(shader, kernel, ContactPairsId, constraints.ContactPairsBuffer);
+            }
+            AvbdDispatch.Linear(cmd, shader, kernel, bodies.HighWaterMark);
+        }
+
+        LocalKeyword PlasticKeywordFor(ComputeShader shader)
+        {
+            if (!plasticLocalKeywordReady)
+            {
+                plasticLocalKeyword = new LocalKeyword(shader, PlasticKeyword);
+                plasticLocalKeywordReady = true;
+            }
+            return plasticLocalKeyword;
         }
 
         // Stage V: one primal sweep. One dispatch per color; the dispatches of one sweep run in order, because a body reads the
