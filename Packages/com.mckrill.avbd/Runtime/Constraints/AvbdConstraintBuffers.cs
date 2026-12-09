@@ -851,10 +851,28 @@ namespace McKrill.Avbd
             ColorStep(bodyCount);
         }
 
+        // Whether the coloring of the next step is the persistent one (see ColorStep), which dispatches and reads nothing back.
+        bool ColorsPersistently(int bodyCount) =>
+            PersistentColoring && coloringOrder == GraphColoringOrder.Hashed && coloring.HasBaseline && bodyCount <= AvbdGraphColoring.MaxPersistentBodies;
+
+        /// <summary>
+        /// True if everything the next step does with these buffers can be recorded into a command buffer: it needs no readback and no upload in the middle. A step without
+        /// contacts only runs the stored schedule; with contacts the coloring must be the persistent one (<see cref="PersistentColoring"/>, hashed order, a baseline from the
+        /// last rebuild, not too many bodies), because coloring from scratch waits for the GPU.
+        /// </summary>
+        internal bool CanColorWithoutWaiting()
+        {
+            ThrowIfDisposed();
+            return contactSlots == 0 || ColorsPersistently(bodies.HighWaterMark);
+        }
+
+        /// <summary>Makes the statistics request of the coloring that its last step could not make because it was recorded (see <see cref="AvbdGraphColoring.IssueDeferredStatistics"/>).</summary>
+        internal void IssueDeferredColoringStatistics() => coloring.IssueDeferredStatistics();
+
         // Stage C of a step with contacts: persistent when it may be, from scratch (and waiting) otherwise.
         void ColorStep(int bodyCount)
         {
-            if (PersistentColoring && coloringOrder == GraphColoringOrder.Hashed && coloring.HasBaseline && bodyCount <= AvbdGraphColoring.MaxPersistentBodies)
+            if (ColorsPersistently(bodyCount))
             {
                 colorCount = coloring.RunPersistent(bodies, bodyCount, recordBuffer, listBuffer, lists.Other, colorBuffer, coloringOrder);
                 scheduleValid = false;

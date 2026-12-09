@@ -30,6 +30,7 @@ namespace McKrill.Avbd
         static readonly int CommandCountId = Shader.PropertyToID("_CommandCount");
         static readonly int CommandsId = Shader.PropertyToID("_Commands");
         static readonly int BodyStateId = Shader.PropertyToID("_BodyState");
+        static readonly int RenderStateId = Shader.PropertyToID("_RenderState");
         static readonly int BodyPoseId = Shader.PropertyToID("_BodyPose");
         static readonly int BodyInertialId = Shader.PropertyToID("_BodyInertial");
         static readonly int BodyMassId = Shader.PropertyToID("_BodyMass");
@@ -45,6 +46,7 @@ namespace McKrill.Avbd
         readonly ComputeShader shader;
         readonly int clearKernel;
         readonly int applyKernel;
+        readonly int copyStateKernel;
         readonly int commandBatchSize;
         readonly List<EditCommand> drained = new List<EditCommand>();
         readonly HashSet<int> structuralSlots = new HashSet<int>();
@@ -81,6 +83,7 @@ namespace McKrill.Avbd
             this.commandBatchSize = commandBatchSize;
             clearKernel = shader.FindKernel("ClearBodies");
             applyKernel = shader.FindKernel("ApplyEdits");
+            copyStateKernel = shader.FindKernel("CopyState");
             queue = new BodyEditQueue(capacity);
 
             try
@@ -276,6 +279,8 @@ namespace McKrill.Avbd
         {
             ThrowIfDisposed();
             WaitForAsyncWork(); // the edit kernel, and the group movers and labelers that call this first, write what the async work reads
+            if (AvbdRecording.Current != null && queue.PendingSlotCount > 0)
+                throw new InvalidOperationException("Body edits cannot be applied while the solver records a step for the async compute queue: apply them before it (Step does).");
 
             drained.Clear();
             int total = queue.Drain(drained);
@@ -342,6 +347,7 @@ namespace McKrill.Avbd
 
         GraphicsFence asyncFence;
         bool asyncPending;
+        Action asyncDone; // runs on the CPU once the graphics queue has been made to wait for the async work: what has to follow it on the graphics queue
 
         /// <summary>True while the solver has work on the async compute queue that reads these buffers (see <see cref="AvbdSolver.OverlapTailWithRendering"/>) and nobody has made the graphics queue wait for it.</summary>
         public bool HasAsyncWork => asyncPending;
@@ -359,35 +365,67 @@ namespace McKrill.Avbd
                 return;
             asyncPending = false;
             Graphics.WaitOnAsyncGraphicsFence(asyncFence);
+            Action done = asyncDone;
+            asyncDone = null;
+            done?.Invoke();
         }
 
-        // The solver hands over the fence that the async work signals when it is done.
-        internal void SetAsyncWork(GraphicsFence fence)
+        // The solver hands over the fence that the async work signals when it is done, and what to do on the graphics queue right after waiting for it
+        // (the statistics readback of the coloring, which has to read what the async work wrote).
+        internal void SetAsyncWork(GraphicsFence fence, Action done = null)
         {
             asyncFence = fence;
             asyncPending = true;
+            asyncDone = done;
+        }
+
+        // ---- the poses for rendering, one frame behind --------------------------------------------------
+
+        GraphicsBuffer renderState;
+        bool renderStateInUse;
+
+        /// <summary>
+        /// The buffer that rendering should read the poses from (<see cref="BodyStateRecord"/>, same layout as <see cref="State"/>). With
+        /// <see cref="AvbdSolver.OverlapStepWithRendering"/> it is a copy of <see cref="State"/> that every <see cref="AvbdSolver.Step"/> makes before the physics of that step
+        /// starts, so it holds the poses of the end of the step before and the GPU can draw it while the physics of the step runs on the compute queue (one frame behind).
+        /// Otherwise it is <see cref="State"/> itself. The buffer changes when the option is switched, so bind it to the materials every frame (or when
+        /// <see cref="RenderStateIsCopy"/> changes), not once.
+        /// </summary>
+        public GraphicsBuffer RenderState => renderStateInUse ? renderState : state;
+
+        /// <summary>True if <see cref="RenderState"/> is the copy made by the solver, not <see cref="State"/>.</summary>
+        public bool RenderStateIsCopy => renderStateInUse;
+
+        // The solver switches the copy on and off with OverlapStepWithRendering. Switching on makes the buffer; it is filled by the first UpdateRenderState.
+        internal void SetRenderStateCopy(bool enabled)
+        {
+            ThrowIfDisposed();
+            if (enabled && renderState == null)
+                renderState = Create(Capacity, BodyRecordStrides.State);
+            renderStateInUse = enabled;
+        }
+
+        // Copies the poses of every slot in use into the render copy, in order with the graphics queue's work: call it after WaitForAsyncWork and before the
+        // fence that the next async work waits for, so the copy sees the finished step and the next step starts after the copy.
+        internal void UpdateRenderState()
+        {
+            ThrowIfDisposed();
+            if (!renderStateInUse)
+                return;
+            int count = HighWaterMark;
+            if (count <= 0)
+                return;
+            shader.SetBuffer(copyStateKernel, BodyStateId, state);
+            shader.SetBuffer(copyStateKernel, RenderStateId, renderState);
+            shader.SetInt(CapacityId, Capacity);
+            AvbdDispatch.Linear(shader, copyStateKernel, count);
         }
 
         /// <summary>
         /// Binds all eleven body arrays to a kernel under the standard names (_BodyState, _BodyPose, _BodyInertial, _BodyMass,
         /// _BodyMotion, _BodyShape, _BodyMeta, _BodyRange, _BodyFlags, _BodyColor, _BodySolve). A kernel that does not declare one of them ignores it.
         /// </summary>
-        internal void BindTo(CommandBuffer cmd, ComputeShader target, int kernel)
-        {
-            cmd.SetComputeBufferParam(target, kernel, BodyStateId, state);
-            cmd.SetComputeBufferParam(target, kernel, BodyPoseId, pose);
-            cmd.SetComputeBufferParam(target, kernel, BodyInertialId, inertial);
-            cmd.SetComputeBufferParam(target, kernel, BodyMassId, mass);
-            cmd.SetComputeBufferParam(target, kernel, BodyMotionId, motion);
-            cmd.SetComputeBufferParam(target, kernel, BodyShapeId, shape);
-            cmd.SetComputeBufferParam(target, kernel, BodyMetaId, meta);
-            cmd.SetComputeBufferParam(target, kernel, BodyRangeId, range);
-            cmd.SetComputeBufferParam(target, kernel, BodyFlagsId, flags);
-            cmd.SetComputeBufferParam(target, kernel, BodyColorId, color);
-            cmd.SetComputeBufferParam(target, kernel, BodySolveId, solve);
-        }
-
-        internal void BindTo(ComputeShader target, int kernel)
+        internal void BindTo(Cs target, int kernel)
         {
             target.SetBuffer(kernel, BodyStateId, state);
             target.SetBuffer(kernel, BodyPoseId, pose);
@@ -414,6 +452,8 @@ namespace McKrill.Avbd
                 return;
             WaitForAsyncWork();
             disposed = true;
+            Release(ref renderState);
+            renderStateInUse = false;
 
             Release(ref state);
             Release(ref pose);

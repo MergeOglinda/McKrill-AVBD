@@ -174,6 +174,8 @@ namespace McKrill.Avbd.Samples
         [SerializeField] bool controlCamera = true;
         [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade. With shadows on, the last two dispatches of a step (the final dual update and the velocity update) run on the async compute queue, overlapping the shadow pass, where the GPU supports it (AvbdSolver.OverlapTailWithRendering).")]
         [SerializeField] bool shadows = true;
+        [Tooltip("Runs the whole physics step on the GPU's async compute queue while the graphics queue draws the previous step: the picture is one frame behind the physics (AvbdSolver.OverlapStepWithRendering, drawing from AvbdBodyBuffers.RenderState). Only where the GPU and graphics API have an async compute queue and graphics fences (DX12, Vulkan, Metal; not in every editor setup); elsewhere the step runs as usual. Whether it is faster depends on how much of the frame the rendering takes: compare in a GPU trace.")]
+        [SerializeField] bool asyncPhysics = false;
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
@@ -1058,6 +1060,7 @@ namespace McKrill.Avbd.Samples
         void SelectAt(float3 point)
         {
             var state = new BodyStateRecord[bodies.Capacity];
+            bodies.WaitForAsyncWork(); // the step may be running on the compute queue
             bodies.State.GetData(state); // the poses of the last step; waits for the GPU once
 
             const float tolerance = 0.1f;
@@ -1237,6 +1240,7 @@ namespace McKrill.Avbd.Samples
             }
 
             var state = new BodyStateRecord[bodies.Capacity];
+            bodies.WaitForAsyncWork(); // the step may be running on the compute queue
             bodies.State.GetData(state);
             float3 centroid = float3.zero;
             foreach (BodyHandle h in handles)
@@ -1492,10 +1496,13 @@ namespace McKrill.Avbd.Samples
             dragFieldShielded = shieldBuriedVoxels;
         }
 
+        static bool SolverSupportsAsync => AvbdSolver.AsyncComputeSupported;
+
         void StepOnce()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             solver.OverlapTailWithRendering = shadows; // the tail of the step overlaps the shadow pass
+            solver.OverlapStepWithRendering = asyncPhysics; // or the whole step overlaps the drawing of the step before
             solver.Step();
             watch.Stop();
             float ms = (float)watch.Elapsed.TotalMilliseconds;
@@ -1506,6 +1513,11 @@ namespace McKrill.Avbd.Samples
         // when a shot was fired or removed.
         void DrawBodies()
         {
+            // The poses to draw: the solver's copy from before the last step when the physics runs on the compute queue (one frame behind), else the live ones.
+            boxMaterial.SetBuffer("_Poses", bodies.RenderState);
+            if (chunkMaterial != null)
+                chunkMaterial.SetBuffer("_Poses", bodies.RenderState);
+
             if (shotsChanged)
             {
                 for (int i = 0; i < shots.Count; i++)
@@ -1854,6 +1866,7 @@ namespace McKrill.Avbd.Samples
         {
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
             shadows = GUILayout.Toggle(shadows, "Shadows (URP)");
+            asyncPhysics = GUILayout.Toggle(asyncPhysics, "Physics on the async compute queue, drawing one frame behind" + (SolverSupportsAsync ? "" : "   (not supported here)"));
             sphereVoxels = GUILayout.Toggle(sphereVoxels, "Spheres instead of boxes   (applied on Reset)");
 
             GUILayout.Label("Voxel mass: " + voxelMass.ToString(voxelMass < 1f ? "0.000" : "0.0") + " kg");

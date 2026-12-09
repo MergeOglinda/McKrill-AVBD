@@ -85,7 +85,7 @@ namespace McKrill.Avbd
         const int MinGridCells = ScanGroup;
         const int MaxGridCells = ScanGroup * ScanGroup;
 
-        readonly ComputeShader shader;
+        readonly Cs shader;
         readonly int resetKernel, clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel;
 
         readonly int bodyCapacity;

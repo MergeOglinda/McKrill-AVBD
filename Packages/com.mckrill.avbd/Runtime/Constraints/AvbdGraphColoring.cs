@@ -105,7 +105,7 @@ namespace McKrill.Avbd
         // Statistics requests in flight at most; a step issues no new one while this many wait (the readback takes a few frames).
         const int MaxStatsRequests = 3;
 
-        readonly ComputeShader shader;
+        readonly Cs shader;
         readonly int resetKernel, beginKernel, initKernel, keepKernel, markKernel, releaseKernel, roundKernel, roundPlanKernel, forceKernel, countKernel, planKernel, bucketKernel;
         readonly int reduceBeginKernel, reduceRoundKernel, reduceApplyKernel;
         readonly ColoringTuner tuner = new ColoringTuner();
@@ -414,14 +414,53 @@ namespace McKrill.Avbd
         // step's numbers; the request completes a few frames later, and nothing waits for it.
         void RequestStatistics(bool fresh, int rounds, int cap)
         {
-            if (statsRequests.Count >= MaxStatsRequests)
+            if (statsRequests.Count >= MaxStatsRequests || deferred.pending)
                 return;
+            if (AvbdRecording.Current != null)
+            {
+                // The step is being recorded for the async compute queue, so the numbers do not exist yet: the request is made by IssueDeferredStatistics, on the
+                // graphics queue after it has waited for the step.
+                deferred = new DeferredStatistics { pending = true, fresh = fresh, rounds = rounds, cap = cap };
+                return;
+            }
             statsRequests.Enqueue(new StatsRequest
             {
                 request = AsyncGPUReadback.Request(work, WorkWords * sizeof(uint), 0),
                 fresh = fresh,
                 rounds = rounds,
                 cap = cap,
+            });
+        }
+
+        struct DeferredStatistics
+        {
+            public bool pending;
+            public bool fresh;
+            public int rounds;
+            public int cap;
+        }
+
+        DeferredStatistics deferred;
+
+        /// <summary>
+        /// Makes the statistics request that <see cref="RunPersistent"/> could not make while its step was recorded for the async compute queue. Call it on the graphics
+        /// queue after it has waited for that step (<see cref="AvbdBodyBuffers.WaitForAsyncWork"/> does, through the solver): the copy of the work buffer then holds that step's
+        /// numbers, and the next step, which starts only after the graphics queue's work so far, has not overwritten them. Does nothing if there is no deferred request.
+        /// </summary>
+        public void IssueDeferredStatistics()
+        {
+            if (!deferred.pending || disposed)
+                return;
+            DeferredStatistics d = deferred;
+            deferred = default;
+            if (statsRequests.Count >= MaxStatsRequests)
+                return;
+            statsRequests.Enqueue(new StatsRequest
+            {
+                request = AsyncGPUReadback.Request(work, WorkWords * sizeof(uint), 0),
+                fresh = d.fresh,
+                rounds = d.rounds,
+                cap = d.cap,
             });
         }
 

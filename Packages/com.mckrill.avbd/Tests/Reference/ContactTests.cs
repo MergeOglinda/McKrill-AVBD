@@ -456,6 +456,144 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // The whole step on the async compute queue (AvbdSolver.OverlapStepWithRendering) against the same step inline. The same kernels run on the same data in the same
+        // order, only through a command buffer on another queue, so bodies, velocities and the contact points agree to rounding (a little looser than for the tail alone: the
+        // coloring tuner learns from statistics that arrive some frames late, and when it changes its cap the order of the sweeps can differ). Ignored where the GPU has no
+        // async compute queue (the solver then runs inline and the comparison would test nothing).
+        [TestCase("ground", 1)]
+        [TestCase("ground", 6)]
+        [TestCase("stack", 3)]
+        [TestCase("stack", 8)]
+        public void Gpu_Step_OnTheAsyncQueue_MatchesTheStepInline(string scene, int iterations)
+        {
+            RequireCompute();
+            if (!AvbdSolver.AsyncComputeSupported)
+                Assert.Ignore("This device has no async compute queue or no graphics fences.");
+            ReferenceSolver reference = Colored(scene, out AvbdSolverSettings settings);
+            settings.iterations = iterations;
+            SceneArrays arrays = ConstraintTestScenes.FromReference(reference, Capacity);
+            const int steps = 12;
+
+            using (var buffersA = new AvbdBodyBuffers(Capacity))
+            using (var constraintsA = new AvbdConstraintBuffers(buffersA, 4, null, ContactSlots))
+            using (var buffersB = new AvbdBodyBuffers(Capacity))
+            using (var constraintsB = new AvbdConstraintBuffers(buffersB, 4, null, ContactSlots))
+            {
+                foreach (BodyDescriptor d in arrays.descriptors)
+                {
+                    buffersA.Spawn(d);
+                    buffersB.Spawn(d);
+                }
+                var async = new AvbdSolver(buffersA, settings, null, constraintsA) { OverlapStepWithRendering = true };
+                var inline = new AvbdSolver(buffersB, settings, null, constraintsB);
+                var stateA = new BodyStateRecord[Capacity];
+                var stateB = new BodyStateRecord[Capacity];
+                var motionA = new BodyMotionRecord[Capacity];
+                var motionB = new BodyMotionRecord[Capacity];
+
+                bool sawContacts = false;
+                int asyncSteps = 0;
+                for (int step = 1; step <= steps; step++)
+                {
+                    async.Step();
+                    inline.Step();
+                    if (async.LastStepUsedAsyncStep)
+                    {
+                        asyncSteps++;
+                        Assert.IsTrue(buffersA.HasAsyncWork, "step " + step + ": the fence of the step is pending");
+                    }
+                    Assert.IsFalse(inline.LastStepUsedAsyncStep);
+
+                    ContactSnapshot snapA = constraintsA.ReadContacts(); // waits for the step
+                    Assert.IsFalse(buffersA.HasAsyncWork, "step " + step + ": reading the contacts waited for the step");
+                    ContactSnapshot snapB = constraintsB.ReadContacts();
+                    sawContacts |= snapA.SlotsWithContacts > 0;
+                    Assert.AreEqual(snapB.SlotsWithContacts, snapA.SlotsWithContacts, scene + " step " + step + ": manifolds");
+                    ConstraintRecord[] recordsA = constraintsA.ReadContactRecords();
+                    ConstraintRecord[] recordsB = constraintsB.ReadContactRecords();
+                    for (int a = 1; a < arrays.bodyCount; a++)
+                        for (int b = 0; b < a; b++)
+                        {
+                            Assert.AreEqual(snapB.CountOf(a, b), snapA.CountOf(a, b), scene + " step " + step + " pair (" + a + ", " + b + ") contacts");
+                            if (snapA.CountOf(a, b) == 0u)
+                                continue;
+                            int slotA = snapA.SlotOf(a, b);
+                            int slotB = snapB.SlotOf(a, b);
+                            for (int k = 0; k < (int)snapA.CountOf(a, b); k++)
+                                AssertRecordNear(recordsB[slotB * ContactLayout.MaxContactsPerPair + k], recordsA[slotA * ContactLayout.MaxContactsPerPair + k],
+                                    1e-3f, scene + " step " + step + " pair (" + a + ", " + b + ") contact " + k);
+                        }
+
+                    buffersA.State.GetData(stateA);
+                    buffersB.State.GetData(stateB);
+                    buffersA.Motion.GetData(motionA);
+                    buffersB.Motion.GetData(motionB);
+                    for (int s = 0; s < arrays.bodyCount; s++)
+                    {
+                        string what = scene + " step " + step + " slot " + s;
+                        AssertNear(stateB[s].position.xyz, stateA[s].position.xyz, 1e-3f, what + " position");
+                        AssertNear(stateB[s].rotation, stateA[s].rotation, 1e-3f, what + " rotation");
+                        AssertNear(motionB[s].linearVel.xyz, motionA[s].linearVel.xyz, 1e-3f, what + " linear velocity");
+                        AssertNear(motionB[s].angularVel.xyz, motionA[s].angularVel.xyz, 1e-3f, what + " angular velocity");
+                    }
+                }
+                Assert.IsTrue(sawContacts, scene + ": the scene never produced a contact, so nothing was tested");
+                Assert.Greater(asyncSteps, steps / 2, "most steps ran on the async queue (only a step that has to color from scratch runs inline)");
+            }
+        }
+
+        // With OverlapStepWithRendering the buffer that rendering reads (AvbdBodyBuffers.RenderState) holds the poses of the end of the step before: after step k it equals what State
+        // held after step k - 1, bit for bit, whether the step ran on the async queue or (when it has to wait for the GPU) inline. Without the option it is State itself.
+        [TestCase(true)]
+        [TestCase(false)]
+        public void Gpu_Step_RenderStateIsOneStepBehind(bool persistentColoring)
+        {
+            RequireCompute();
+            if (!AvbdSolver.AsyncComputeSupported)
+                Assert.Ignore("This device has no async compute queue or no graphics fences.");
+            ReferenceSolver reference = Colored("stack", out AvbdSolverSettings settings);
+            SceneArrays arrays = ConstraintTestScenes.FromReference(reference, Capacity);
+
+            using (var buffers = new AvbdBodyBuffers(Capacity))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 4, null, ContactSlots) { PersistentColoring = persistentColoring })
+            {
+                foreach (BodyDescriptor d in arrays.descriptors)
+                    buffers.Spawn(d);
+                var solver = new AvbdSolver(buffers, settings, null, constraints);
+                Assert.AreSame(buffers.State, buffers.RenderState, "without the option the renderer reads State");
+                Assert.IsFalse(buffers.RenderStateIsCopy);
+
+                solver.OverlapStepWithRendering = true;
+                buffers.ApplyEdits();
+                var before = new BodyStateRecord[Capacity];
+                var render = new BodyStateRecord[Capacity];
+                buffers.State.GetData(before);
+
+                for (int step = 1; step <= 8; step++)
+                {
+                    solver.Step();
+                    Assert.IsTrue(buffers.RenderStateIsCopy, "step " + step);
+                    Assert.AreNotSame(buffers.State, buffers.RenderState);
+                    // A step with persistent coloring off has to color from scratch and runs inline; with it on, every step after the first rebuild is on the queue.
+                    if (!persistentColoring)
+                        Assert.IsFalse(solver.LastStepUsedAsyncStep, "step " + step + ": coloring from scratch waits for the GPU, so the step runs inline");
+                    buffers.WaitForAsyncWork();
+                    buffers.RenderState.GetData(render);
+                    for (int s = 0; s < arrays.bodyCount; s++)
+                    {
+                        Assert.AreEqual(before[s].position, render[s].position, "step " + step + " slot " + s + ": the rendered position is the one before this step");
+                        Assert.AreEqual(before[s].rotation, render[s].rotation, "step " + step + " slot " + s + ": the rendered rotation is the one before this step");
+                    }
+                    buffers.State.GetData(before);
+                }
+
+                solver.OverlapStepWithRendering = false;
+                solver.Step();
+                Assert.IsFalse(buffers.RenderStateIsCopy, "switched off again");
+                Assert.AreSame(buffers.State, buffers.RenderState);
+            }
+        }
+
         [Test]
         public void Gpu_Step_BoxesJoinedByAJointDoNotCollide()
         {
