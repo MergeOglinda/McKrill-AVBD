@@ -94,6 +94,12 @@ namespace McKrill.Avbd
         /// do to the bodies (the physics acts on it in the next step, the picture shows it one frame after that).
         /// Whether it is faster depends on the GPU and the scene, and how much of the frame the rendering takes: the two queues share the shader cores and the memory
         /// bandwidth. Compare in a GPU trace.
+        ///
+        /// With the URP renderer feature (<c>AvbdRenderGraphFeature</c>, Add Renderer Feature > AVBD Step) the copy of the poses and the step are not issued from <see cref="Step"/> but
+        /// from the render graph of the next camera that renders, right in front of the shadow pass: the copy on the graphics queue, the step on the compute queue, and a join
+        /// pass at the end of the frame that makes the graphics queue wait for the step in the frame (no fence is kept across frames). <see cref="Step"/> only does the CPU work
+        /// then (edits, rebuild, uploads) and queues the step. If no camera renders before the next <see cref="Step"/> or the next call that needs the buffers
+        /// (<see cref="AvbdBodyBuffers.WaitForAsyncWork"/>), the step runs from there as described above. <see cref="LastStepUsedRenderGraph"/> says whether a camera ran it.
         /// </summary>
         public bool OverlapStepWithRendering { get; set; }
 
@@ -107,6 +113,7 @@ namespace McKrill.Avbd
         public bool LastStepUsedAsyncStep { get; private set; }
 
         CommandBuffer asyncCommands;
+        readonly CommandBufferRecorder cmdRecorder = new CommandBufferRecorder();
 
         // Keyword of the variants of the primal and dual shaders that read the plastic array (AvbdPlasticRecords.hlsl).
         const string PlasticKeyword = "AVBD_PLASTIC_JOINTS";
@@ -260,9 +267,18 @@ namespace McKrill.Avbd
             // The renderer reads a copy of the poses made here, before this step moves anything: one frame behind, and free of the step's writes.
             bool delayedRendering = OverlapStepWithRendering && AsyncComputeSupported;
             bodies.SetRenderStateCopy(delayedRendering);
-            bodies.UpdateRenderState();
 
             LastStepUsedAsyncStep = delayedRendering && constraints.CanColorWithoutWaiting();
+            LastStepUsedRenderGraph = false;
+            if (LastStepUsedAsyncStep && AvbdRenderGraphStep.FeatureCount > 0)
+            {
+                // The URP renderer feature does the copy of the poses and the step itself, from the render graph, right in front of the shadow pass (QueueGraphStep).
+                // Until it does, or if no camera renders before the next call that needs the buffers, FlushGraphStep runs the step as below.
+                QueueGraphStep();
+                LastStepUsedAsyncTail = true;
+                return;
+            }
+            bodies.UpdateRenderState();
             if (LastStepUsedAsyncStep)
             {
                 StepOnComputeQueue();
@@ -271,6 +287,84 @@ namespace McKrill.Avbd
             }
             RunStages(false, OverlapTailWithRendering && AsyncComputeSupported);
         }
+
+        // ---- the step inside the URP render graph (AvbdRenderGraphFeature) ----------------------------------------------------------------------------------------------------
+
+        /// <summary>True if the last <see cref="Step"/> was left to the URP renderer feature, which has run it in the render graph of a camera (it is false again while the step is only queued).</summary>
+        public bool LastStepUsedRenderGraph { get; private set; }
+
+        bool graphStepQueued;
+
+        // What the CPU has to do before the step's dispatches goes first (the uploads), then the step is put on the list that the renderer feature takes from.
+        void QueueGraphStep()
+        {
+            if (constraints.HasContacts)
+                constraints.PrepareContacts();
+            PreparePredictInputs();
+            graphStepQueued = true;
+            AvbdRenderGraphStep.Queue(this);
+            bodies.SetPendingStepFlush(FlushGraphStep);
+        }
+
+        // The step was queued for the render graph and nothing ran it: does what Step does without the feature (the copy of the poses, then the step on the compute queue).
+        // Called by the body buffers when something needs the buffers (WaitForAsyncWork), and so at the start of the next Step.
+        void FlushGraphStep()
+        {
+            if (!graphStepQueued)
+                return;
+            graphStepQueued = false;
+            AvbdRenderGraphStep.Unqueue(this);
+            bodies.UpdateRenderState();
+            StepOnComputeQueue(true);
+        }
+
+        /// <summary>For the URP renderer feature: takes the queued step, if there is one. Returns false if none is queued (or it was flushed already).</summary>
+        internal bool TakeQueuedGraphStep()
+        {
+            if (!graphStepQueued)
+                return false;
+            graphStepQueued = false;
+            bodies.SetPendingStepFlush(null);
+            LastStepUsedRenderGraph = true;
+            return true;
+        }
+
+        /// <summary>For the URP renderer feature, graphics queue pass: the copy of the poses for rendering, recorded into <paramref name="recorder"/>.</summary>
+        internal void RecordRenderStateCopy(AvbdRecorder recorder)
+        {
+            AvbdRecording.Current = recorder;
+            try
+            {
+                bodies.UpdateRenderState();
+            }
+            finally
+            {
+                AvbdRecording.Current = null;
+            }
+        }
+
+        /// <summary>
+        /// For the URP renderer feature, async compute pass: every dispatch of the step, recorded into <paramref name="recorder"/>. The render graph makes the pass wait for the
+        /// copy of the poses and the graphics queue wait for the pass at the join pass, so no fence of ours is involved: the body buffers only have to run the statistics request
+        /// of the coloring when they are next asked to wait.
+        /// </summary>
+        internal void RecordStepInRenderGraph(AvbdRecorder recorder)
+        {
+            AvbdRecording.Current = recorder;
+            try
+            {
+                RunStages(true, false);
+            }
+            finally
+            {
+                AvbdRecording.Current = null;
+            }
+            LastStepUsedAsyncTail = true;
+            bodies.SetAsyncWorkInRenderGraph(constraints.IssueDeferredColoringStatistics);
+        }
+
+        /// <summary>For the URP renderer feature: the buffer that the copy of the poses writes, for the render graph's dependency tracking.</summary>
+        internal GraphicsBuffer RenderStateBuffer => bodies.RenderState;
 
         // The stages of a step, from the broadphase to the velocity update, as dispatches or, while AvbdRecording.Current is set, as commands in a buffer.
         // `uploadsDone`: the CPU-side inputs of the contacts and of predict have been uploaded already (StepOnComputeQueue does it before its fence).
@@ -316,15 +410,18 @@ namespace McKrill.Avbd
         // The whole step on the async compute queue (OverlapStepWithRendering). What has to be done on the CPU, or by commands on the graphics queue, comes first; a fence
         // made after it is what the compute queue waits for, so the dispatches that follow see it all. Nothing in the recorded part reads back or uploads (see
         // AvbdConstraintBuffers.CanColorWithoutWaiting), and the statistics request of the coloring, which needs the finished step, is made when the graphics queue has waited for it.
-        void StepOnComputeQueue()
+        void StepOnComputeQueue(bool uploadsDone = false)
         {
-            if (constraints.HasContacts)
-                constraints.PrepareContacts();
-            PreparePredictInputs();
+            if (!uploadsDone)
+            {
+                if (constraints.HasContacts)
+                    constraints.PrepareContacts();
+                PreparePredictInputs();
+            }
             GraphicsFence ready = Graphics.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
 
             CommandBuffer cmd = BeginAsyncCommands(ready);
-            AvbdRecording.Current = cmd;
+            AvbdRecording.Current = cmdRecorder;
             try
             {
                 RunStages(true, false);
@@ -341,6 +438,7 @@ namespace McKrill.Avbd
         {
             asyncCommands ??= new CommandBuffer { name = "AVBD step (async)" };
             CommandBuffer cmd = asyncCommands;
+            cmdRecorder.Cmd = cmd;
             cmd.Clear();
             cmd.SetExecutionFlags(CommandBufferExecutionFlags.AsyncCompute); // on an empty buffer, after every Clear, in case Clear resets the flags
             cmd.WaitOnAsyncGraphicsFence(ready);
@@ -529,6 +627,13 @@ namespace McKrill.Avbd
         /// <summary>Releases the constraint buffers the solver created for itself, if any, and the broadphase. Safe to call more than once.</summary>
         public void Dispose()
         {
+            if (graphStepQueued)
+            {
+                // A step that was queued for the render graph is dropped, not run: the solver is going away.
+                graphStepQueued = false;
+                AvbdRenderGraphStep.Unqueue(this);
+                bodies.SetPendingStepFlush(null);
+            }
             bodies.WaitForAsyncWork(); // the tail may still use the buffers that are released below
             asyncCommands?.Release();
             asyncCommands = null;
@@ -660,7 +765,7 @@ namespace McKrill.Avbd
         {
             GraphicsFence sweepsDone = Graphics.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
             CommandBuffer cmd = BeginAsyncCommands(sweepsDone);
-            AvbdRecording.Current = cmd;
+            AvbdRecording.Current = cmdRecorder;
             try
             {
                 if (finalDual)

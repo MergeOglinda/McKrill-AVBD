@@ -11,8 +11,37 @@ namespace McKrill.Avbd
     /// </summary>
     internal static class AvbdRecording
     {
-        /// <summary>The command buffer the step is being recorded into, or null.</summary>
-        public static CommandBuffer Current;
+        /// <summary>Where the step is being recorded to, or null.</summary>
+        public static AvbdRecorder Current;
+    }
+
+    /// <summary>
+    /// The commands of a recorded step, as the stages issue them. <see cref="CommandBufferRecorder"/> puts them into a <see cref="CommandBuffer"/> (the solver's own async
+    /// command buffer); the URP render graph feature (Runtime.URP) puts them into the command buffer of a render graph compute pass, which has a different type.
+    /// </summary>
+    internal abstract class AvbdRecorder
+    {
+        public abstract void SetBuffer(ComputeShader shader, int kernel, int id, GraphicsBuffer buffer);
+        public abstract void SetInt(ComputeShader shader, int id, int value);
+        public abstract void SetVector(ComputeShader shader, int id, Vector4 value);
+        public abstract void Dispatch(ComputeShader shader, int kernel, int groupsX, int groupsY, int groupsZ);
+        public abstract void DispatchIndirect(ComputeShader shader, int kernel, GraphicsBuffer arguments, uint offset);
+        public abstract void EnableKeyword(ComputeShader shader, LocalKeyword keyword);
+        public abstract void DisableKeyword(ComputeShader shader, LocalKeyword keyword);
+    }
+
+    /// <summary>Records into a plain <see cref="CommandBuffer"/>.</summary>
+    internal sealed class CommandBufferRecorder : AvbdRecorder
+    {
+        public CommandBuffer Cmd;
+
+        public override void SetBuffer(ComputeShader shader, int kernel, int id, GraphicsBuffer buffer) => Cmd.SetComputeBufferParam(shader, kernel, id, buffer);
+        public override void SetInt(ComputeShader shader, int id, int value) => Cmd.SetComputeIntParam(shader, id, value);
+        public override void SetVector(ComputeShader shader, int id, Vector4 value) => Cmd.SetComputeVectorParam(shader, id, value);
+        public override void Dispatch(ComputeShader shader, int kernel, int groupsX, int groupsY, int groupsZ) => Cmd.DispatchCompute(shader, kernel, groupsX, groupsY, groupsZ);
+        public override void DispatchIndirect(ComputeShader shader, int kernel, GraphicsBuffer arguments, uint offset) => Cmd.DispatchCompute(shader, kernel, arguments, offset);
+        public override void EnableKeyword(ComputeShader shader, LocalKeyword keyword) => Cmd.EnableKeyword(shader, keyword);
+        public override void DisableKeyword(ComputeShader shader, LocalKeyword keyword) => Cmd.DisableKeyword(shader, keyword);
     }
 
     /// <summary>
@@ -35,45 +64,45 @@ namespace McKrill.Avbd
 
         public void SetBuffer(int kernel, int id, GraphicsBuffer buffer)
         {
-            CommandBuffer cmd = AvbdRecording.Current;
+            AvbdRecorder cmd = AvbdRecording.Current;
             if (cmd != null)
-                cmd.SetComputeBufferParam(Asset, kernel, id, buffer);
+                cmd.SetBuffer(Asset, kernel, id, buffer);
             else
                 Asset.SetBuffer(kernel, id, buffer);
         }
 
         public void SetInt(int id, int value)
         {
-            CommandBuffer cmd = AvbdRecording.Current;
+            AvbdRecorder cmd = AvbdRecording.Current;
             if (cmd != null)
-                cmd.SetComputeIntParam(Asset, id, value);
+                cmd.SetInt(Asset, id, value);
             else
                 Asset.SetInt(id, value);
         }
 
         public void SetVector(int id, Vector4 value)
         {
-            CommandBuffer cmd = AvbdRecording.Current;
+            AvbdRecorder cmd = AvbdRecording.Current;
             if (cmd != null)
-                cmd.SetComputeVectorParam(Asset, id, value);
+                cmd.SetVector(Asset, id, value);
             else
                 Asset.SetVector(id, value);
         }
 
         public void Dispatch(int kernel, int groupsX, int groupsY, int groupsZ)
         {
-            CommandBuffer cmd = AvbdRecording.Current;
+            AvbdRecorder cmd = AvbdRecording.Current;
             if (cmd != null)
-                cmd.DispatchCompute(Asset, kernel, groupsX, groupsY, groupsZ);
+                cmd.Dispatch(Asset, kernel, groupsX, groupsY, groupsZ);
             else
                 Asset.Dispatch(kernel, groupsX, groupsY, groupsZ);
         }
 
         public void DispatchIndirect(int kernel, GraphicsBuffer arguments, uint offset)
         {
-            CommandBuffer cmd = AvbdRecording.Current;
+            AvbdRecorder cmd = AvbdRecording.Current;
             if (cmd != null)
-                cmd.DispatchCompute(Asset, kernel, arguments, offset);
+                cmd.DispatchIndirect(Asset, kernel, arguments, offset);
             else
                 Asset.DispatchIndirect(kernel, arguments, offset);
         }
@@ -93,7 +122,7 @@ namespace McKrill.Avbd
 
         public void EnableKeyword(string name)
         {
-            CommandBuffer cmd = AvbdRecording.Current;
+            AvbdRecorder cmd = AvbdRecording.Current;
             if (cmd != null)
                 cmd.EnableKeyword(Asset, KeywordOf(Asset, name));
             else
@@ -102,7 +131,7 @@ namespace McKrill.Avbd
 
         public void DisableKeyword(string name)
         {
-            CommandBuffer cmd = AvbdRecording.Current;
+            AvbdRecorder cmd = AvbdRecording.Current;
             if (cmd != null)
                 cmd.DisableKeyword(Asset, KeywordOf(Asset, name));
             else

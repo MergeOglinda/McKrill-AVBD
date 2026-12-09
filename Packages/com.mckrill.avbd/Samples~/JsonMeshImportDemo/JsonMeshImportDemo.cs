@@ -1867,6 +1867,10 @@ namespace McKrill.Avbd.Samples
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
             shadows = GUILayout.Toggle(shadows, "Shadows (URP)");
             asyncPhysics = GUILayout.Toggle(asyncPhysics, "Physics on the async compute queue, drawing one frame behind" + (SolverSupportsAsync ? "" : "   (not supported here)"));
+            if (asyncPhysics && SolverSupportsAsync && solver != null)
+                GUILayout.Label(solver.LastStepUsedRenderGraph
+                    ? "   the step runs in the render graph, in front of the shadow pass"
+                    : "   the step runs from Update (add the AVBD Step renderer feature to the URP renderer to run it in front of the shadow pass)");
             sphereVoxels = GUILayout.Toggle(sphereVoxels, "Spheres instead of boxes   (applied on Reset)");
 
             GUILayout.Label("Voxel mass: " + voxelMass.ToString(voxelMass < 1f ? "0.000" : "0.0") + " kg");
