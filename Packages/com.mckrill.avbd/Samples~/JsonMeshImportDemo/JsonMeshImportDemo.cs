@@ -361,7 +361,11 @@ namespace McKrill.Avbd.Samples
             if (cam != null)
             {
                 if (createdCamera) Destroy(cam.gameObject);
-                else if (controlCamera) cam.transform.SetPositionAndRotation(savedCameraPosition, savedCameraRotation);
+                else
+                {
+                    cam.enabled = true; // it may have been left to the step to render (RenderFrameNow)
+                    if (controlCamera) cam.transform.SetPositionAndRotation(savedCameraPosition, savedCameraRotation);
+                }
             }
             cam = null;
             createdCamera = false;
@@ -464,6 +468,11 @@ namespace McKrill.Avbd.Samples
             // Make spawns and removals visible to the readback below, also while paused.
             bodies.ApplyEdits();
 
+            // With asyncPhysics the camera is rendered by hand, from inside the step (RenderFrameNow), so it must not render by itself as well.
+            bool renderFromStep = RenderFromStep;
+            if (cam != null)
+                cam.enabled = !renderFromStep;
+
             if (requestStep)
             {
                 StepOnce();
@@ -485,7 +494,10 @@ namespace McKrill.Avbd.Samples
                     accumulator = 0f;
             }
 
-            DrawBodies();
+            if (renderFromStep)
+                RenderFrameNow(); // a frame without a step (paused), or a step that did not get as far as the hook, still has to be drawn
+            else
+                DrawBodies();
         }
 
         void LateUpdate()
@@ -1498,11 +1510,26 @@ namespace McKrill.Avbd.Samples
 
         static bool SolverSupportsAsync => AvbdSolver.AsyncComputeSupported;
 
+        // The frame is rendered from inside the step (AvbdSolver.RenderStateReady), right after the copy of the poses and before the step's commands are recorded, so the GPU
+        // starts on the shadow pass and the drawing while the CPU records the step, which runs on the compute queue beside them. The camera does not render by itself then.
+        bool RenderFromStep => asyncPhysics && SolverSupportsAsync && cam != null;
+        int renderedFrame = -1;
+
+        void RenderFrameNow()
+        {
+            if (renderedFrame == Time.frameCount)
+                return; // more than one step in a frame: the first one has rendered it
+            renderedFrame = Time.frameCount;
+            DrawBodies();
+            cam.Render();
+        }
+
         void StepOnce()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
             solver.OverlapTailWithRendering = shadows; // the tail of the step overlaps the shadow pass
             solver.OverlapStepWithRendering = asyncPhysics; // or the whole step overlaps the drawing of the step before
+            solver.RenderStateReady = RenderFromStep ? RenderFrameNow : null;
             solver.Step();
             watch.Stop();
             float ms = (float)watch.Elapsed.TotalMilliseconds;
@@ -1867,10 +1894,8 @@ namespace McKrill.Avbd.Samples
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
             shadows = GUILayout.Toggle(shadows, "Shadows (URP)");
             asyncPhysics = GUILayout.Toggle(asyncPhysics, "Physics on the async compute queue, drawing one frame behind" + (SolverSupportsAsync ? "" : "   (not supported here)"));
-            if (asyncPhysics && SolverSupportsAsync && solver != null)
-                GUILayout.Label(solver.LastStepUsedRenderGraph
-                    ? "   the step runs in the render graph, in front of the shadow pass"
-                    : "   the step runs from Update (add the AVBD Step renderer feature to the URP renderer to run it in front of the shadow pass)");
+            if (asyncPhysics && SolverSupportsAsync)
+                GUILayout.Label("   the frame is rendered from inside the step, right after the copy of the poses");
             sphereVoxels = GUILayout.Toggle(sphereVoxels, "Spheres instead of boxes   (applied on Reset)");
 
             GUILayout.Label("Voxel mass: " + voxelMass.ToString(voxelMass < 1f ? "0.000" : "0.0") + " kg");

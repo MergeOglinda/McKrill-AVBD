@@ -270,7 +270,7 @@ namespace McKrill.Avbd
 
             LastStepUsedAsyncStep = delayedRendering && constraints.CanColorWithoutWaiting();
             LastStepUsedRenderGraph = false;
-            if (LastStepUsedAsyncStep && AvbdRenderGraphStep.FeatureCount > 0)
+            if (LastStepUsedAsyncStep && AvbdRenderGraphStep.FeatureCount > 0 && RenderStateReady == null)
             {
                 // The URP renderer feature does the copy of the poses and the step itself, from the render graph, right in front of the shadow pass (QueueGraphStep).
                 // Until it does, or if no camera renders before the next call that needs the buffers, FlushGraphStep runs the step as below.
@@ -281,12 +281,26 @@ namespace McKrill.Avbd
             bodies.UpdateRenderState();
             if (LastStepUsedAsyncStep)
             {
-                StepOnComputeQueue();
+                StepOnComputeQueue(); // calls RenderStateReady when the graphics queue has done its part
                 LastStepUsedAsyncTail = true; // the tail is part of what ran there
                 return;
             }
+            if (delayedRendering)
+                RenderStateReady?.Invoke(); // a step that runs inline: the copy is made, the stages are still to be issued
             RunStages(false, OverlapTailWithRendering && AsyncComputeSupported);
         }
+
+        /// <summary>
+        /// Called by <see cref="Step"/> at the point where the rendering of the frame can be issued: with <see cref="OverlapStepWithRendering"/>, after the copy of the poses
+        /// (<see cref="AvbdBodyBuffers.RenderState"/>) and the uploads of the step have been issued and the fence that the step's commands wait for has been created, and before the
+        /// step's dispatches are recorded, which takes CPU time. Whatever the handler issues, typically the draw calls and <c>Camera.Render()</c> of the camera that shows the bodies,
+        /// goes to the graphics queue right behind the copy, so the GPU starts on the rendering while the CPU is still recording the step, and the step runs on the compute queue
+        /// beside it. The poses it draws are the copy, not the poses that the step writes. The handler must not call anything that waits for, writes or reads back the body or
+        /// constraint buffers (<see cref="AvbdBodyBuffers.ApplyEdits()"/>, <see cref="AvbdBodyBuffers.WaitForAsyncWork"/>, readbacks): the step is not issued yet. It is called once per
+        /// <see cref="Step"/>, so a handler that renders a frame has to render once per frame itself. Only called when the option is in effect (supported and on). While it is set,
+        /// the URP renderer feature does not take the step.
+        /// </summary>
+        public System.Action RenderStateReady { get; set; }
 
         // ---- the step inside the URP render graph (AvbdRenderGraphFeature) ----------------------------------------------------------------------------------------------------
 
@@ -419,6 +433,10 @@ namespace McKrill.Avbd
                 PreparePredictInputs();
             }
             GraphicsFence ready = Graphics.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
+
+            // The graphics queue has done everything the step's commands wait for (the copy of the poses, the uploads). What is issued from here on is queued behind it, and
+            // the commands below do not wait for it: the rendering can start on the graphics queue while the step is recorded and runs on the compute queue.
+            RenderStateReady?.Invoke();
 
             CommandBuffer cmd = BeginAsyncCommands(ready);
             AvbdRecording.Current = cmdRecorder;
