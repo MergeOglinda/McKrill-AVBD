@@ -54,6 +54,22 @@ namespace McKrill.Avbd.Samples
         /// <summary>The total number of triangles of all chunks.</summary>
         public int ChunkTriangleCount => HasChunks ? chunkTriangleStart[chunkCount] : 0;
 
+        /// <summary>
+        /// The number of joints between voxels that are not neighbors (they differ by more than one cell along some axis). The demo makes them like any other joint: a joint
+        /// between two voxels anywhere in the object, anchored at the middle between their centers.
+        /// </summary>
+        public int CountLongJoints()
+        {
+            int count = 0;
+            for (int m = 0; m < jointCount; m++)
+            {
+                int a = 3 * joints[2 * m], b = 3 * joints[2 * m + 1];
+                if (Mathf.Abs(voxels[a] - voxels[b]) > 1 || Mathf.Abs(voxels[a + 1] - voxels[b + 1]) > 1 || Mathf.Abs(voxels[a + 2] - voxels[b + 2]) > 1)
+                    count++;
+            }
+            return count;
+        }
+
         /// <summary>Center of voxel <paramref name="number"/> in the file's own frame.</summary>
         public float3 VoxelCenter(int number)
         {
@@ -156,6 +172,9 @@ namespace McKrill.Avbd.Samples
             for (int m = 0; m < 2 * jointCount; m++)
                 if (joints[m] < 0 || joints[m] >= voxelCount)
                     return "joint " + m / 2 + " refers to a voxel that does not exist";
+            for (int m = 0; m < jointCount; m++)
+                if (joints[2 * m] == joints[2 * m + 1])
+                    return "joint " + m + " joins a voxel to itself"; // any two different voxels can be joined, neighbors or not
             return ValidateChunks();
         }
 

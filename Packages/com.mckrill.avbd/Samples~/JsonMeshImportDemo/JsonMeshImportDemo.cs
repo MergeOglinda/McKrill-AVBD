@@ -8,7 +8,8 @@ namespace McKrill.Avbd.Samples
 {
     /// <summary>
     /// Spawns the objects of every voxel file in the <c>JsonMeshImportDemo</c> folder under <c>Resources</c> (JSON written by <c>Tools/Voxelize/voxelize_stl.py</c> from an STL mesh) on the GPU solver. Every voxel is a box
-    /// body and every joint of the file is a ball-socket joint with a hard angle lock between two neighboring boxes, at the middle between their centers, that
+    /// body and every joint of the file is a ball-socket joint with a hard angle lock between two boxes, at the middle between their centers (the two are
+    /// neighbors in a file from the voxelizer, but any two voxels can be joined: a joint of the Voxel Object Editor Demo may reach across the object), that
     /// fractures like the joints of the GPU Fracture Wall Demo. The objects stand on the ground 5 m apart (center to center, along x); you shoot boxes at them
     /// or blow them up.
     ///
@@ -558,7 +559,9 @@ namespace McKrill.Avbd.Samples
                 };
                 objects.Add(item);
                 voxelTotal += data.voxelCount;
-                objectLines.Add(name + ": " + data.voxelCount + " voxels, " + data.jointCount + " joints, "
+                int longJoints = data.CountLongJoints();
+                objectLines.Add(name + ": " + data.voxelCount + " voxels, " + data.jointCount + " joints"
+                    + (longJoints > 0 ? " (" + longJoints + " between voxels that are not neighbors)" : "") + ", "
                     + item.extent.x.ToString("0.0") + " x " + item.extent.y.ToString("0.0") + " x " + item.extent.z.ToString("0.0") + " m"
                     + (data.HasChunks ? ", " + data.chunkCount + " smooth blocks" : ", no smooth surface in the file"));
                 if (item.extent.x > ObjectSpacing || item.extent.z > ObjectSpacing)
@@ -792,7 +795,8 @@ namespace McKrill.Avbd.Samples
             chunkMaterial.SetBuffer("_Instances", chunkInstanceBuffer);
         }
 
-        // A ball-socket joint at the middle between the two voxels (the middle of the face they share, for neighbors by a face), with a rigid angle lock.
+        // A ball-socket joint at the middle between the two voxels (the middle of the face they share, for neighbors by a face; for two voxels that are far apart
+        // the middle of the line between them), with a rigid angle lock.
         // Both anchors are that point, so the joint starts satisfied.
         void Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB)
         {

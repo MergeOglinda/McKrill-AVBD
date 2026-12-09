@@ -87,6 +87,7 @@ namespace McKrill.Avbd.Samples
         static readonly Color VoxelColorA = new Color(0.62f, 0.70f, 0.82f);
         static readonly Color VoxelColorB = new Color(0.55f, 0.64f, 0.78f);
         static readonly Color JointColor = new Color(0.95f, 0.60f, 0.12f);
+        static readonly Color LongJointColor = new Color(0.15f, 0.85f, 0.90f); // a joint between voxels that are not neighbors
         static readonly Color GridColor = new Color(0.20f, 0.22f, 0.26f);
         static readonly Color GhostColor = new Color(0.25f, 0.90f, 0.35f);
         static readonly Color RemoveColor = new Color(0.95f, 0.25f, 0.20f);
@@ -115,6 +116,9 @@ namespace McKrill.Avbd.Samples
         readonly List<string> labelScratch = new List<string>();
         readonly List<VoxelCell> brushScratch = new List<VoxelCell>();
         int layer;                    // the layer (j) of the grid that clicks in empty space add voxels on
+        VoxelObjectModel longLinkModel;
+        int longLinkVersion, longLinkCount;
+        bool keepLongJoints = true;   // Rebuild all joints leaves the joints between voxels that are not neighbors alone
         VoxelCell anchor;             // the first voxel of a joint
         bool anchorSet;
         string partsText = "";
@@ -592,14 +596,7 @@ namespace McKrill.Avbd.Samples
 
         float JointPickRadius() => 0.12f * model.voxelSize;
 
-        int CountLinksOf(VoxelCell cell)
-        {
-            int count = 0;
-            foreach (VoxelCell offset in VoxelObjectModel.AllOffsets(26))
-                if (model.HasLink(cell, cell + offset))
-                    count++;
-            return count;
-        }
+        int CountLinksOf(VoxelCell cell) => model.LinkCountOf(cell);
 
         bool TryGetAddTarget(out VoxelCell target)
         {
@@ -723,7 +720,7 @@ namespace McKrill.Avbd.Samples
             return Color.HSVToRGB((hash % 360u) / 360f, 0.65f, 0.92f);
         }
 
-        // The first click picks a voxel, the second one a neighbor of it: the joint between them is added, or removed if there is one. The second voxel is then the first of the next.
+        // The first click picks a voxel, the second one any other voxel (a neighbor or one far away): the joint between them is added, or removed if there is one. The second voxel is then the first of the next.
         void ClickForJoint()
         {
             if (!hoverVoxel)
@@ -737,7 +734,7 @@ namespace McKrill.Avbd.Samples
             {
                 anchor = clicked;
                 anchorSet = true;
-                status = "joint: now click a voxel next to " + clicked + " (face, edge or corner) to join the two, or to cut the joint they have";
+                status = "joint: now click another voxel, next to " + clicked + " or far from it, to join the two, or to cut the joint they have";
                 return;
             }
             if (clicked.Equals(anchor))
@@ -756,11 +753,7 @@ namespace McKrill.Avbd.Samples
             switch (model.AddLink(anchor, clicked))
             {
                 case LinkResult.Added:
-                    status = "joint added between " + anchor + " and " + clicked;
-                    anchor = clicked;
-                    break;
-                case LinkResult.NotNeighbors:
-                    status = "joint: " + clicked + " is not next to " + anchor + ", so it is selected instead";
+                    status = "joint added between " + anchor + " and " + clicked + (anchor.IsNeighborOf(clicked) ? "" : " (not neighbors: drawn in cyan)");
                     anchor = clicked;
                     break;
                 default:
@@ -945,7 +938,8 @@ namespace McKrill.Avbd.Samples
                 {
                     Vector3 a = CellCenter(link.a), b = CellCenter(link.b);
                     Vector3 delta = b - a;
-                    Put(n++, (a + b) * 0.5f, Quaternion.FromToRotation(Vector3.right, delta), new Vector3(delta.magnitude, thickness, thickness), JointColor);
+                    Put(n++, (a + b) * 0.5f, Quaternion.FromToRotation(Vector3.right, delta), new Vector3(delta.magnitude, thickness, thickness),
+                        link.a.IsNeighborOf(link.b) ? JointColor : LongJointColor);
                 }
             }
 
@@ -1283,7 +1277,13 @@ namespace McKrill.Avbd.Samples
 
             GUILayout.Label("Voxel object editor", boldLabel);
             GUILayout.Label(model.name + (model.IsModified ? "  (unsaved edits)" : ""), boldLabel);
-            GUILayout.Label(model.VoxelCount + " voxels, " + model.LinkCount + " joints, voxel " + model.voxelSize.ToString("0.###") + " m, connectivity " + model.connectivity);
+            if (longLinkModel != model || longLinkVersion != model.Version)
+            {
+                longLinkCount = model.CountLongLinks(); // the joints between voxels that are not neighbors; counted again after a change only
+                longLinkModel = model;
+                longLinkVersion = model.Version;
+            }
+            GUILayout.Label(model.VoxelCount + " voxels, " + model.LinkCount + " joints" + (longLinkCount > 0 ? " (" + longLinkCount + " between voxels that are not neighbors)" : "") + ", voxel " + model.voxelSize.ToString("0.###") + " m, connectivity " + model.connectivity);
             if (model.TryGetBounds(out VoxelCell min, out VoxelCell max))
                 GUILayout.Label("size " + (max.i - min.i + 1) + " x " + (max.j - min.j + 1) + " x " + (max.k - min.k + 1) + " cells");
             else
@@ -1364,7 +1364,7 @@ namespace McKrill.Avbd.Samples
             }
             else if (tool == Tool.Joint)
             {
-                GUILayout.Label("Click a voxel, then a voxel next to it (face, edge or corner): the two are joined, or the joint between them is cut if there is one. The second voxel is the start of the next joint. Esc or a click on the same voxel clears it.", wrapLabel);
+                GUILayout.Label("Click a voxel, then any other voxel, next to it or far away: the two are joined, or the joint between them is cut if there is one. A joint between voxels that are not neighbors is drawn in cyan. The second voxel is the start of the next joint. Esc or a click on the same voxel clears it.", wrapLabel);
             }
             else if (tool == Tool.Select)
             {
@@ -1538,12 +1538,13 @@ namespace McKrill.Avbd.Samples
             }
             GUILayout.EndHorizontal();
             GUILayout.Label("6: face neighbors. 18: and edge neighbors. 26: and corner neighbors.", wrapLabel);
+            keepLongJoints = GUILayout.Toggle(keepLongJoints, "Rebuild keeps joints between voxels that are not neighbors");
 
             if (GUILayout.Button("Rebuild all joints with this connectivity"))
                 Request(() =>
                 {
                     EndStroke();
-                    model.RebuildLinks(model.connectivity, out int added, out int removed);
+                    model.RebuildLinks(model.connectivity, out int added, out int removed, keepLongJoints);
                     status = "rebuilt the joints: " + added + " added, " + removed + " removed (" + model.LinkCount + " joints)";
                 });
             if (GUILayout.Button("Remove all joints"))

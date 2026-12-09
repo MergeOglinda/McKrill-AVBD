@@ -11,7 +11,7 @@ The project needs a render pipeline that draws the package's instanced box shade
 
 ## What is drawn
 
-Every voxel is a box and every joint is a thin orange bar between the centers of the two voxels it joins. The voxels are drawn at 80% of their cell so that the joints can be seen between them (**View > Voxel size on the screen**; 100% hides the joints inside the boxes). A joint between voxels that share an edge or a corner is a diagonal bar. Over 300 000 joints are not drawn (the panel says so); the editing still works.
+Every voxel is a box and every joint is a thin orange bar between the centers of the two voxels it joins. The voxels are drawn at 80% of their cell so that the joints can be seen between them (**View > Voxel size on the screen**; 100% hides the joints inside the boxes). A joint between voxels that share an edge or a corner is a diagonal bar, and a joint between voxels that are not neighbors is a long bar drawn in **cyan** (it can run through other voxels: draw them smaller, or use the Cut joint tool to find it). Over 300 000 joints are not drawn (the panel says so); the editing still works.
 
 ## The tools (left click)
 
@@ -19,14 +19,14 @@ Every voxel is a box and every joint is a thin orange bar between the centers of
 | --- | --- | --- |
 | Add voxel | `1` | Click a face of a voxel to add a voxel next to it. Click empty space to add one on the grid layer (the grid is drawn at the bottom of the layer; `[` and `]`, or the buttons, change the layer). A green box shows where the voxel goes. Drag to paint. *Brush* makes it a cube of up to 5 x 5 x 5 voxels. With *Join a new voxel to its neighbors* on, the new voxel gets a joint to every neighbor that the connectivity says. |
 | Remove voxel | `2` | Click a voxel to remove it, together with every joint that ends at it. Drag to remove more; the brush works here too. |
-| Joint | `3` | Click a voxel (it turns magenta), then a voxel next to it (sharing a face, an edge or a corner): the two are joined. If they already have a joint it is cut instead. The second voxel is the start of the next joint, so a chain of clicks joins a row of voxels. `Esc`, or a click on the same voxel or on nothing, clears the selection. |
+| Joint | `3` | Click a voxel (it turns magenta), then any other voxel, next to it or far away: the two are joined. If they already have a joint it is cut instead. The second voxel is the start of the next joint, so a chain of clicks joins a row of voxels. `Esc`, or a click on the same voxel or on nothing, clears the selection. |
 | Cut joint | `4` | Click a joint (an orange bar) to remove it. The joint closest to the mouse ray is taken, so it can also be one inside the object: draw the voxels smaller to see what you cut. |
 | Select | `5` | Picks voxels for the Selection group (drawn in cyan). Three modes: **Paint** (click or drag over voxels, with the brush), **Box** (drag a rectangle on the screen: every voxel whose center is inside it is selected, also those behind others; a click selects one voxel) and **Part** (click a voxel to select every voxel joined to it, directly or through others). A click or a new drag starts a new selection; hold `Shift` to add to the selection and `Ctrl` to take from it. |
 | Label paint | `6` | Click or drag over voxels to give them the **active label** (the brush works here too); hold `Shift` to take the label away. |
 
 `Ctrl+Z` and `Ctrl+Y` (or `Ctrl+Shift+Z`) undo and redo, up to 200 edits; a drag is one edit, so is *Rebuild all joints*. Selecting is not an edit: it is not saved and undo does not change it. `Right drag` looks around, `W A S D Q E` move (`Shift` is three times faster), the wheel moves forward and back, `F` frames the object, `Ctrl+S` saves, `Ctrl+A` selects all, `Delete` removes the selected voxels, `Esc` clears the joint start or, if there is none, the selection.
 
-**Joints of the whole object** (panel): the *connectivity* (6: face neighbors, 18: and edge neighbors, 26: and corner neighbors) used for new voxels and for **Rebuild all joints**, which replaces every joint by the ones that connectivity gives; **Remove all joints** (every voxel becomes a free body); **Count parts** (the groups of voxels joined to each other, and how many voxels have no joint at all, which is a quick way to find a piece that an edit cut off).
+**Joints of the whole object** (panel): the *connectivity* (6: face neighbors, 18: and edge neighbors, 26: and corner neighbors) used for new voxels and for **Rebuild all joints**, which replaces the joints between neighbors by the ones that connectivity gives (the toggle *Rebuild keeps joints between voxels that are not neighbors*, on by default, leaves the long joints alone; off, they go too); **Remove all joints** (every voxel becomes a free body); **Count parts** (the groups of voxels joined to each other, and how many voxels have no joint at all, which is a quick way to find a piece that an edit cut off).
 
 ## Selection and labels
 
@@ -52,7 +52,7 @@ Copy the saved file into a `Resources/JsonMeshImportDemo` folder of the project 
 ## Limits
 
 - **The smooth surface is not kept.** A file made with `--smooth` has baked pieces of the smooth surface for the voxels on the outside. They belong to the voxels of the original mesh, so the editor ignores them when loading and a saved file does not have them: in the JSON Mesh Import Demo the object is drawn as cubes. To get a smooth surface, edit the mesh (see `--remove-box` in `Tools/Voxelize/README.md`) and voxelize it again.
-- **A joint joins neighbors only.** The joints of a voxel file are between voxels that share a face, an edge or a corner, and the editor keeps to that: a joint between voxels that are not neighbors cannot be made, and one in a loaded file is dropped (the panel says how many).
+- **A joint can join any two voxels.** A file from the voxelizer has joints between voxels that share a face, an edge or a corner, but the editor makes, keeps, loads and saves joints between any two different voxels (a rod or a rope between two parts of the object); the panel counts those that are not between neighbors. Removing a voxel removes all its joints, long ones too. A joint of a voxel to itself is refused (a file with one is not loaded by the JSON Mesh Import Demo). The JSON Mesh Import Demo anchors a joint at the middle between the two voxel centers, so a long joint is a rigid rod from there: its two voxels are held at the distance they have in the file, and they do not collide with each other.
 - Voxels can be added outside the grid of the file, also at negative indices; the saved file has a grid and an origin that contain them.
 - Not compiled and not run when it was written (there was no Unity editor); `VoxelObjectModel.cs` does not use the engine, so its logic can be read and tested on its own.
 

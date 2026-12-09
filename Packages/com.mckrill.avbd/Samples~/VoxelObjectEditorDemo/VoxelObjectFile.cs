@@ -12,7 +12,7 @@ namespace McKrill.Avbd.Samples
     /// <see cref="VoxelObjectModel"/>. A file saved here is read by the JSON Mesh Import Demo as any other voxel file.
     ///
     /// Loading ignores the optional chunk arrays of a file made with <c>--smooth</c> (the baked pieces of the smooth surface), and saving does not write them: they belong to
-    /// the voxels of the original mesh, and an edited object no longer matches them. A joint between two voxels that are not neighbors is dropped when a file is loaded.
+    /// the voxels of the original mesh, and an edited object no longer matches them. A joint can join any two voxels of the file, also two that are far apart.
     ///
     /// The file can have an optional <c>labels</c> array (an addition to version 1 that readers that do not know it ignore): <c>[{"name": "arm", "voxels": [3, 4, 5]}, ...]</c>, a name and
     /// the numbers of the voxels that have it. A voxel can be in any number of labels, and the order of the labels is kept.
@@ -145,7 +145,7 @@ namespace McKrill.Avbd.Samples
                 }
             }
 
-            int notNeighbors = 0, repeated = 0;
+            int repeated = 0;
             for (int m = 0; m < data.jointCount; m++)
             {
                 int a = data.joints[2 * m], b = data.joints[2 * m + 1];
@@ -159,9 +159,7 @@ namespace McKrill.Avbd.Samples
                     message = "joint " + m + " joins a voxel to itself";
                     return false;
                 }
-                if (!cells[a].IsNeighborOf(cells[b]))
-                    notNeighbors++;
-                else if (!result.AddLinkUnrecorded(cells[a], cells[b]))
+                if (!result.AddLinkUnrecorded(cells[a], cells[b]))
                     repeated++;
             }
 
@@ -199,8 +197,6 @@ namespace McKrill.Avbd.Samples
             model = result;
 
             var warnings = new List<string>();
-            if (notNeighbors > 0)
-                warnings.Add(notNeighbors + " joints between voxels that are not neighbors were dropped");
             if (repeated > 0)
                 warnings.Add(repeated + " repeated joints were merged");
             if (warnings.Count > 0)

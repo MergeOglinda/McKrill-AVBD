@@ -80,7 +80,7 @@ JSON, `"format": "mckrill-avbd-voxels"`, `"version": 1`. The arrays are flat arr
 | `origin` | Minimum corner of voxel `(0,0,0)`, in the output frame. |
 | `gridDimensions` | Number of cells along x, y, z. |
 | `voxels` | `3 * voxelCount` integers: the `(i, j, k)` index of each solid voxel, ordered by `i`, then `j`, then `k`. The position of a triple in this list (0, 1, 2, ...) is the **voxel number**. |
-| `joints` | `2 * jointCount` integers: pairs of voxel numbers. Each pair of neighbors appears once. |
+| `joints` | `2 * jointCount` integers: pairs of voxel numbers. The voxelizer writes each pair of neighbors once. A file may also join two voxels that are not neighbors (the Voxel Object Editor Demo makes them); a pair joins two different voxels. |
 
 Voxel `n` with index `(i, j, k)` is a box of size `voxelSize` on all three sides, centered at
 
@@ -89,7 +89,7 @@ origin + (i + 0.5, j + 0.5, k + 0.5) * voxelSize
 ```
 
 The anchor of a joint is the midpoint of the two voxel centers: for face neighbors the center of the shared face, for
-edge neighbors the middle of the shared edge, for corner neighbors the shared corner.
+edge neighbors the middle of the shared edge, for corner neighbors the shared corner, and for two voxels that are far apart the middle of the line between them.
 
 With `--smooth` the file also has the arrays of the chunks (see below). They are optional and only added, so the format stays version 1 and a reader that does not know them ignores them.
 

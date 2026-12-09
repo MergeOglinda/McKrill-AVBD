@@ -47,7 +47,7 @@ namespace McKrill.Avbd.Samples
         public override string ToString() => "(" + i + ", " + j + ", " + k + ")";
     }
 
-    /// <summary>A joint between two neighboring voxels. The pair is unordered: (a, b) and (b, a) are the same joint.</summary>
+    /// <summary>A joint between two voxels, neighbors or not. The pair is unordered: (a, b) and (b, a) are the same joint.</summary>
     public readonly struct VoxelLink : IEquatable<VoxelLink>
     {
         public readonly VoxelCell a, b;
@@ -96,7 +96,7 @@ namespace McKrill.Avbd.Samples
         Added,
         AlreadyLinked,
         MissingVoxel,
-        NotNeighbors,
+        SameVoxel, // a joint needs two different voxels
     }
 
     /// <summary>
@@ -104,8 +104,8 @@ namespace McKrill.Avbd.Samples
     /// rebuild all joints for a connectivity, a selection of voxels, and named labels on sets of voxels, with undo and redo (not for the selection). It does not use the Unity engine, so the code can be read (and tested) on its own.
     ///
     /// The object is a set of cells and a set of joints between cells. A joint is stored as the pair of its two cells, not as voxel numbers, so removing a voxel
-    /// removes its joints and nothing renumbers: numbers exist only in the file (see <see cref="VoxelObjectFile"/>). A joint always joins two voxels that share
-    /// a face, an edge or a corner. The world position of the center of a voxel is <c>origin + (i + 0.5, j + 0.5, k + 0.5) * voxelSize</c>, as in the file.
+    /// removes its joints and nothing renumbers: numbers exist only in the file (see <see cref="VoxelObjectFile"/>). A joint joins any two different voxels:
+    /// usually two that share a face, an edge or a corner, but also two that are far apart (a rod or a rope between parts of the object). The world position of the center of a voxel is <c>origin + (i + 0.5, j + 0.5, k + 0.5) * voxelSize</c>, as in the file.
     /// </summary>
     public sealed class VoxelObjectModel
     {
@@ -169,6 +169,8 @@ namespace McKrill.Avbd.Samples
 
         readonly HashSet<VoxelCell> voxels = new HashSet<VoxelCell>();
         readonly HashSet<VoxelLink> links = new HashSet<VoxelLink>();
+        // The voxels that each voxel is joined to, kept with the joints: a joint can reach any voxel, so the joints of a voxel cannot be found by looking at the cells around it.
+        readonly Dictionary<VoxelCell, HashSet<VoxelCell>> partners = new Dictionary<VoxelCell, HashSet<VoxelCell>>();
 
         public int VoxelCount => voxels.Count;
         public int LinkCount => links.Count;
@@ -177,6 +179,19 @@ namespace McKrill.Avbd.Samples
 
         public bool Contains(VoxelCell cell) => voxels.Contains(cell);
         public bool HasLink(VoxelCell a, VoxelCell b) => links.Contains(new VoxelLink(a, b));
+
+        /// <summary>The number of joints that end at the voxel (0 for a cell without a voxel).</summary>
+        public int LinkCountOf(VoxelCell cell) => partners.TryGetValue(cell, out HashSet<VoxelCell> set) ? set.Count : 0;
+
+        /// <summary>The number of joints between voxels that are not neighbors (they do not share a face, an edge or a corner). It walks over every joint.</summary>
+        public int CountLongLinks()
+        {
+            int count = 0;
+            foreach (VoxelLink link in links)
+                if (!link.a.IsNeighborOf(link.b))
+                    count++;
+            return count;
+        }
 
         /// <summary>Counts every change (also undo and redo), so that a view can tell that it must be rebuilt.</summary>
         public int Version { get; private set; }
@@ -247,6 +262,8 @@ namespace McKrill.Avbd.Samples
         {
             if (!links.Add(link))
                 return false;
+            Partners(link.a).Add(link.b);
+            Partners(link.b).Add(link.a);
             Version++;
             return true;
         }
@@ -255,15 +272,30 @@ namespace McKrill.Avbd.Samples
         {
             if (!links.Remove(link))
                 return false;
+            ForgetPartner(link.a, link.b);
+            ForgetPartner(link.b, link.a);
             Version++;
             return true;
+        }
+
+        HashSet<VoxelCell> Partners(VoxelCell cell)
+        {
+            if (!partners.TryGetValue(cell, out HashSet<VoxelCell> set))
+                partners[cell] = set = new HashSet<VoxelCell>();
+            return set;
+        }
+
+        void ForgetPartner(VoxelCell cell, VoxelCell other)
+        {
+            if (partners.TryGetValue(cell, out HashSet<VoxelCell> set) && set.Remove(other) && set.Count == 0)
+                partners.Remove(cell);
         }
 
         /// <summary>Adds a voxel without recording it in the history. For loading a file.</summary>
         public bool AddVoxelUnrecorded(VoxelCell cell) => AddVoxelRaw(cell);
 
-        /// <summary>Adds a joint between two voxels without recording it in the history and without any check but that both voxels exist and are neighbors. For loading a file.</summary>
-        public bool AddLinkUnrecorded(VoxelCell a, VoxelCell b) => voxels.Contains(a) && voxels.Contains(b) && a.IsNeighborOf(b) && AddLinkRaw(new VoxelLink(a, b));
+        /// <summary>Adds a joint between two voxels without recording it in the history and without any check but that both voxels exist and are different. For loading a file.</summary>
+        public bool AddLinkUnrecorded(VoxelCell a, VoxelCell b) => voxels.Contains(a) && voxels.Contains(b) && !a.Equals(b) && AddLinkRaw(new VoxelLink(a, b));
 
         /// <summary>Forgets undo and redo and takes the present state as the saved one. Called after loading.</summary>
         public void ResetHistory()
@@ -463,13 +495,18 @@ namespace McKrill.Avbd.Samples
                 return -1;
             BeginGroup();
             int removedLinks = 0;
-            foreach (VoxelCell offset in AllOffsets(26))
+            if (partners.TryGetValue(cell, out HashSet<VoxelCell> joined))
             {
-                var link = new VoxelLink(cell, cell + offset);
-                if (RemoveLinkRaw(link))
+                var others = new List<VoxelCell>(joined); // the set changes as the joints go
+                others.Sort();
+                foreach (VoxelCell other in others)
                 {
-                    Record(new Op { kind = OpKind.RemoveLink, a = link.a, b = link.b });
-                    removedLinks++;
+                    var link = new VoxelLink(cell, other);
+                    if (RemoveLinkRaw(link))
+                    {
+                        Record(new Op { kind = OpKind.RemoveLink, a = link.a, b = link.b });
+                        removedLinks++;
+                    }
                 }
             }
             foreach (string label in labelNames)
@@ -486,13 +523,13 @@ namespace McKrill.Avbd.Samples
             return removedLinks;
         }
 
-        /// <summary>Adds a joint between two voxels that share a face, an edge or a corner.</summary>
+        /// <summary>Adds a joint between two different voxels, whether or not they touch.</summary>
         public LinkResult AddLink(VoxelCell a, VoxelCell b)
         {
             if (!voxels.Contains(a) || !voxels.Contains(b))
                 return LinkResult.MissingVoxel;
-            if (!a.IsNeighborOf(b))
-                return LinkResult.NotNeighbors;
+            if (a.Equals(b))
+                return LinkResult.SameVoxel;
             var link = new VoxelLink(a, b);
             if (links.Contains(link))
                 return LinkResult.AlreadyLinked;
@@ -517,10 +554,11 @@ namespace McKrill.Avbd.Samples
         }
 
         /// <summary>
-        /// Replaces every joint by the joints of a connectivity: each voxel is joined to the voxels that share a face (6), a face or an edge (18) or a face, an edge or a corner (26).
+        /// Replaces the joints between neighbors by the joints of a connectivity: each voxel is joined to the voxels that share a face (6), a face or an edge (18) or a face, an edge or a corner (26).
+        /// With <paramref name="keepLongLinks"/> (the default) the joints between voxels that are not neighbors stay as they are; without it they go too, and every joint is the connectivity's.
         /// The connectivity becomes the one of the object. One edit for undo. Returns the number of joints added and removed.
         /// </summary>
-        public void RebuildLinks(int newConnectivity, out int added, out int removed)
+        public void RebuildLinks(int newConnectivity, out int added, out int removed, bool keepLongLinks = true)
         {
             added = removed = 0;
             if (!IsValidConnectivity(newConnectivity))
@@ -541,7 +579,7 @@ namespace McKrill.Avbd.Samples
                     toAdd.Add(link);
             var toRemove = new List<VoxelLink>();
             foreach (VoxelLink link in links)
-                if (!wanted.Contains(link))
+                if (!wanted.Contains(link) && !(keepLongLinks && !link.a.IsNeighborOf(link.b)))
                     toRemove.Add(link);
 
             ApplyBulk(toAdd.ToArray(), toRemove.ToArray(), newConnectivity);
@@ -660,14 +698,11 @@ namespace McKrill.Avbd.Samples
                 return 0;
             var part = new List<VoxelCell> { start };
             var seen = new HashSet<VoxelCell> { start };
-            VoxelCell[] offsets = AllOffsets(26);
             for (int n = 0; n < part.Count; n++)
-                foreach (VoxelCell offset in offsets)
-                {
-                    VoxelCell neighbor = part[n] + offset;
-                    if (links.Contains(new VoxelLink(part[n], neighbor)) && seen.Add(neighbor))
-                        part.Add(neighbor);
-                }
+                if (partners.TryGetValue(part[n], out HashSet<VoxelCell> joined))
+                    foreach (VoxelCell other in joined)
+                        if (seen.Add(other))
+                            part.Add(other);
             return ApplySelection(part, op);
         }
 
@@ -675,19 +710,9 @@ namespace McKrill.Avbd.Samples
         public int SelectLoose()
         {
             var loose = new List<VoxelCell>();
-            VoxelCell[] offsets = AllOffsets(26);
             foreach (VoxelCell cell in voxels)
-            {
-                bool joined = false;
-                foreach (VoxelCell offset in offsets)
-                    if (links.Contains(new VoxelLink(cell, cell + offset)))
-                    {
-                        joined = true;
-                        break;
-                    }
-                if (!joined)
+                if (!partners.ContainsKey(cell))
                     loose.Add(cell);
-            }
             return ApplySelection(loose, SelectionOp.Replace);
         }
 
@@ -900,7 +925,6 @@ namespace McKrill.Avbd.Samples
             parts = looseVoxels = largestPart = 0;
             var seen = new HashSet<VoxelCell>();
             var queue = new Queue<VoxelCell>();
-            VoxelCell[] offsets = AllOffsets(26);
             foreach (VoxelCell start in voxels)
             {
                 if (!seen.Add(start))
@@ -911,12 +935,10 @@ namespace McKrill.Avbd.Samples
                 {
                     VoxelCell cell = queue.Dequeue();
                     size++;
-                    foreach (VoxelCell offset in offsets)
-                    {
-                        VoxelCell neighbor = cell + offset;
-                        if (links.Contains(new VoxelLink(cell, neighbor)) && seen.Add(neighbor))
-                            queue.Enqueue(neighbor);
-                    }
+                    if (partners.TryGetValue(cell, out HashSet<VoxelCell> joined))
+                        foreach (VoxelCell other in joined)
+                            if (seen.Add(other))
+                                queue.Enqueue(other);
                 }
                 parts++;
                 if (size == 1)
