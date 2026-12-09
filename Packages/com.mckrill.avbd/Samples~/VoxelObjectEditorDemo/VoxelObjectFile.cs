@@ -11,8 +11,10 @@ namespace McKrill.Avbd.Samples
     /// Reads and writes the voxel JSON of <c>Tools/Voxelize/voxelize_stl.py</c> (format <c>mckrill-avbd-voxels</c>, version 1, described in <c>Tools/Voxelize/README.md</c>) for
     /// <see cref="VoxelObjectModel"/>. A file saved here is read by the JSON Mesh Import Demo as any other voxel file.
     ///
-    /// Loading ignores the optional chunk arrays of a file made with <c>--smooth</c> (the baked pieces of the smooth surface), and saving does not write them: they belong to
-    /// the voxels of the original mesh, and an edited object no longer matches them. A joint can join any two voxels of the file, also two that are far apart.
+    /// The optional chunk arrays of a file made with <c>--smooth</c> (the baked pieces of the smooth surface, one for each voxel on the surface) are kept for each voxel:
+    /// loading reads the chunk of a voxel, an edit leaves it alone, and saving writes the chunks of the voxels that are still there. A voxel that was removed loses its chunk, a
+    /// voxel that was added has none and is drawn as a box by the JSON Mesh Import Demo. The chunks of the voxels next to a removed one stay as they were baked, with their flat
+    /// face where the removed voxel touched them. If the chunk arrays of a file are inconsistent, they are left out and loading says so. A joint can join any two voxels of the file, also two that are far apart.
     ///
     /// The file can have an optional <c>labels</c> array (an addition to version 1 that readers that do not know it ignore): <c>[{"name": "arm", "voxels": [3, 4, 5]}, ...]</c>, a name and
     /// the numbers of the voxels that have it. A voxel can be in any number of labels, and the order of the labels is kept.
@@ -22,7 +24,7 @@ namespace McKrill.Avbd.Samples
         public const string FormatName = "mckrill-avbd-voxels";
         public const int FormatVersion = 1;
 
-        /// <summary>The keys of the file that the editor reads, as <see cref="JsonUtility"/> fills them (the other keys, the chunk arrays, are skipped).</summary>
+        /// <summary>The keys of the file that the editor reads, as <see cref="JsonUtility"/> fills them.</summary>
         [Serializable]
         public sealed class Data
         {
@@ -39,6 +41,17 @@ namespace McKrill.Avbd.Samples
             public int[] voxels;
             public int[] joints;
             public LabelData[] labels; // optional
+
+            // Optional (the voxelizer's --smooth), as in VoxelMeshData: chunk c belongs to voxel chunkVoxels[c], has the vertices chunkVertexStart[c] to chunkVertexStart[c + 1] - 1
+            // (three floats each in chunkPositions and chunkNormals) and the triangles chunkTriangleStart[c] to chunkTriangleStart[c + 1] - 1 (three vertex numbers each in
+            // chunkTriangles, counted from the chunk's first vertex).
+            public int chunkCount;
+            public int[] chunkVoxels;
+            public int[] chunkVertexStart;
+            public int[] chunkTriangleStart;
+            public float[] chunkPositions;
+            public float[] chunkNormals;
+            public int[] chunkTriangles;
         }
 
         /// <summary>A label of the optional <c>labels</c> array: a name and the numbers of the voxels that have it.</summary>
@@ -193,10 +206,19 @@ namespace McKrill.Avbd.Samples
                 }
             }
 
+            var warnings = new List<string>();
+            if (HasChunkArrays(data))
+            {
+                string chunkError = CheckChunks(data);
+                if (chunkError != null)
+                    warnings.Add("the smooth surface was left out: " + chunkError);
+                else
+                    ReadChunks(data, cells, result);
+            }
+
             result.ResetHistory();
             model = result;
 
-            var warnings = new List<string>();
             if (repeated > 0)
                 warnings.Add(repeated + " repeated joints were merged");
             if (warnings.Count > 0)
@@ -205,6 +227,69 @@ namespace McKrill.Avbd.Samples
         }
 
         static bool IsFinite(float x) => !float.IsNaN(x) && !float.IsInfinity(x);
+
+        static bool HasChunkArrays(Data d) =>
+            d.chunkCount != 0 || NotEmpty(d.chunkVoxels) || NotEmpty(d.chunkVertexStart) || NotEmpty(d.chunkTriangleStart) || NotEmpty(d.chunkPositions)
+            || NotEmpty(d.chunkNormals) || NotEmpty(d.chunkTriangles);
+
+        static bool NotEmpty(Array array) => array != null && array.Length > 0;
+
+        // The same checks as VoxelMeshData, for the chunk arrays of a file with data.voxelCount voxels; null if they are consistent, otherwise what is wrong.
+        static string CheckChunks(Data d)
+        {
+            int count = d.chunkCount;
+            if (count <= 0)
+                return "the chunk arrays are there but chunkCount is not positive";
+            if (d.chunkVoxels == null || d.chunkVoxels.Length != count)
+                return "chunkVoxels does not have chunkCount (" + count + ") integers";
+            if (d.chunkVertexStart == null || d.chunkVertexStart.Length != count + 1 || d.chunkTriangleStart == null || d.chunkTriangleStart.Length != count + 1)
+                return "chunkVertexStart and chunkTriangleStart do not have chunkCount + 1 (" + (count + 1) + ") integers";
+            if (d.chunkVertexStart[0] != 0 || d.chunkTriangleStart[0] != 0)
+                return "the chunk start arrays do not begin with 0";
+            for (int c = 0; c < count; c++)
+            {
+                if (d.chunkVoxels[c] < 0 || d.chunkVoxels[c] >= d.voxelCount)
+                    return "chunk " + c + " belongs to a voxel that does not exist";
+                if (c > 0 && d.chunkVoxels[c] <= d.chunkVoxels[c - 1])
+                    return "chunkVoxels is not increasing (a voxel has one chunk)";
+                if (d.chunkVertexStart[c + 1] <= d.chunkVertexStart[c] || d.chunkTriangleStart[c + 1] <= d.chunkTriangleStart[c])
+                    return "chunk " + c + " is empty or its start numbers decrease";
+            }
+            int vertices = d.chunkVertexStart[count];
+            int triangles = d.chunkTriangleStart[count];
+            if (d.chunkPositions == null || d.chunkPositions.Length != 3 * vertices || d.chunkNormals == null || d.chunkNormals.Length != 3 * vertices)
+                return "chunkPositions and chunkNormals do not have three floats for each of the " + vertices + " vertices";
+            if (d.chunkTriangles == null || d.chunkTriangles.Length != 3 * triangles)
+                return "chunkTriangles does not have three integers for each of the " + triangles + " triangles";
+            for (int c = 0; c < count; c++)
+            {
+                int vertexCount = d.chunkVertexStart[c + 1] - d.chunkVertexStart[c];
+                for (int m = 3 * d.chunkTriangleStart[c]; m < 3 * d.chunkTriangleStart[c + 1]; m++)
+                    if (d.chunkTriangles[m] < 0 || d.chunkTriangles[m] >= vertexCount)
+                        return "a triangle of chunk " + c + " refers to a vertex outside of the chunk";
+            }
+            for (int m = 0; m < d.chunkPositions.Length; m++)
+                if (!IsFinite(d.chunkPositions[m]) || !IsFinite(d.chunkNormals[m]))
+                    return "a chunk vertex has a position or a normal that is not a finite number";
+            return null;
+        }
+
+        // Gives each voxel with a chunk its piece of the arrays (checked by CheckChunks); cells[n] is voxel n.
+        static void ReadChunks(Data d, VoxelCell[] cells, VoxelObjectModel into)
+        {
+            for (int c = 0; c < d.chunkCount; c++)
+            {
+                int vertexStart = d.chunkVertexStart[c], vertexEnd = d.chunkVertexStart[c + 1];
+                int triangleStart = d.chunkTriangleStart[c], triangleEnd = d.chunkTriangleStart[c + 1];
+                var positions = new float[3 * (vertexEnd - vertexStart)];
+                var normals = new float[positions.Length];
+                var triangles = new int[3 * (triangleEnd - triangleStart)];
+                Array.Copy(d.chunkPositions, 3 * vertexStart, positions, 0, positions.Length);
+                Array.Copy(d.chunkNormals, 3 * vertexStart, normals, 0, normals.Length);
+                Array.Copy(d.chunkTriangles, 3 * triangleStart, triangles, 0, triangles.Length);
+                into.SetChunkUnrecorded(cells[d.chunkVoxels[c]], new VoxelChunk(positions, normals, triangles));
+            }
+        }
 
         /// <summary>
         /// The text of a voxel file for the object. The grid is moved so that the lowest voxel has index 0 and the highest index is the grid size minus 1 (the origin moves with it, so
@@ -313,8 +398,68 @@ namespace McKrill.Avbd.Samples
                 }
                 text.Append("\n  ]");
             }
+
+            AppendChunks(text, model, cells);
             text.Append("\n}\n");
             return text.ToString();
+        }
+
+        // The chunk arrays for the voxels that have a chunk (cells is in the order of the voxel numbers, so chunkVoxels increases); nothing for an object without chunks.
+        static void AppendChunks(StringBuilder text, VoxelObjectModel model, List<VoxelCell> cells)
+        {
+            var numbers = new List<int>();
+            var chunks = new List<VoxelChunk>();
+            for (int n = 0; n < cells.Count; n++)
+            {
+                VoxelChunk chunk = model.ChunkOf(cells[n]);
+                if (chunk == null)
+                    continue;
+                numbers.Add(n);
+                chunks.Add(chunk);
+            }
+            if (chunks.Count == 0)
+                return;
+
+            text.Append(",\n  \"chunkCount\": ").Append(chunks.Count).Append(",\n  \"chunkVoxels\": [");
+            for (int c = 0; c < numbers.Count; c++)
+            {
+                if (c > 0) text.Append(',');
+                text.Append(numbers[c]);
+            }
+            text.Append("],\n  \"chunkVertexStart\": [0");
+            int vertices = 0;
+            foreach (VoxelChunk chunk in chunks)
+                text.Append(',').Append(vertices += chunk.VertexCount);
+            text.Append("],\n  \"chunkTriangleStart\": [0");
+            int triangles = 0;
+            foreach (VoxelChunk chunk in chunks)
+                text.Append(',').Append(triangles += chunk.TriangleCount);
+            text.Append("],\n  \"chunkPositions\": [");
+            AppendFloats(text, chunks, false);
+            text.Append("],\n  \"chunkNormals\": [");
+            AppendFloats(text, chunks, true);
+            text.Append("],\n  \"chunkTriangles\": [");
+            bool first = true;
+            foreach (VoxelChunk chunk in chunks)
+                foreach (int index in chunk.triangles)
+                {
+                    if (!first) text.Append(',');
+                    first = false;
+                    text.Append(index);
+                }
+            text.Append(']');
+        }
+
+        static void AppendFloats(StringBuilder text, List<VoxelChunk> chunks, bool normals)
+        {
+            bool first = true;
+            foreach (VoxelChunk chunk in chunks)
+                foreach (float x in normals ? chunk.normals : chunk.positions)
+                {
+                    if (!first) text.Append(',');
+                    first = false;
+                    text.Append(Number(x));
+                }
         }
 
         // A float as JSON text that reads back as the same float, whatever the language of the system.

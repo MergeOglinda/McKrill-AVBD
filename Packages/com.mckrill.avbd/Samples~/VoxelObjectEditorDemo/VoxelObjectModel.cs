@@ -47,6 +47,27 @@ namespace McKrill.Avbd.Samples
         public override string ToString() => "(" + i + ", " + j + ", " + k + ")";
     }
 
+    /// <summary>
+    /// The smooth surface of one voxel, a chunk of the optional arrays of a file made with <c>--smooth</c>: <see cref="positions"/> and <see cref="normals"/> are three floats
+    /// for each vertex, relative to the center of the voxel in the units of the file, and <see cref="triangles"/> three vertex numbers (counted from the chunk's first vertex) for
+    /// each triangle. The editor does not draw or change it, it only carries it from the file it loaded to the file it saves.
+    /// </summary>
+    public sealed class VoxelChunk
+    {
+        public readonly float[] positions, normals;
+        public readonly int[] triangles;
+
+        public VoxelChunk(float[] positions, float[] normals, int[] triangles)
+        {
+            this.positions = positions;
+            this.normals = normals;
+            this.triangles = triangles;
+        }
+
+        public int VertexCount => positions.Length / 3;
+        public int TriangleCount => triangles.Length / 3;
+    }
+
     /// <summary>A joint between two voxels, neighbors or not. The pair is unordered: (a, b) and (b, a) are the same joint.</summary>
     public readonly struct VoxelLink : IEquatable<VoxelLink>
     {
@@ -172,6 +193,10 @@ namespace McKrill.Avbd.Samples
         // The voxels that each voxel is joined to, kept with the joints: a joint can reach any voxel, so the joints of a voxel cannot be found by looking at the cells around it.
         readonly Dictionary<VoxelCell, HashSet<VoxelCell>> partners = new Dictionary<VoxelCell, HashSet<VoxelCell>>();
 
+        // The chunks of the loaded file, by the cell of their voxel. An edit does not touch them: a chunk is saved with the voxel at its cell if there is one when the file is
+        // written, so a voxel that was removed loses its chunk (and gets it back if the removal is undone, or if a voxel is added again at the cell: it is the same piece of the mesh).
+        readonly Dictionary<VoxelCell, VoxelChunk> chunks = new Dictionary<VoxelCell, VoxelChunk>();
+
         public int VoxelCount => voxels.Count;
         public int LinkCount => links.Count;
         public IReadOnlyCollection<VoxelCell> Voxels => voxels;
@@ -296,6 +321,28 @@ namespace McKrill.Avbd.Samples
 
         /// <summary>Adds a joint between two voxels without recording it in the history and without any check but that both voxels exist and are different. For loading a file.</summary>
         public bool AddLinkUnrecorded(VoxelCell a, VoxelCell b) => voxels.Contains(a) && voxels.Contains(b) && !a.Equals(b) && AddLinkRaw(new VoxelLink(a, b));
+
+        /// <summary>Gives the voxel at the cell the chunk of the file. For loading a file; false if there is no voxel at the cell.</summary>
+        public bool SetChunkUnrecorded(VoxelCell cell, VoxelChunk chunk)
+        {
+            if (!voxels.Contains(cell) || chunk == null)
+                return false;
+            chunks[cell] = chunk;
+            return true;
+        }
+
+        /// <summary>The chunk that the voxel at the cell would be saved with: null if there is none or if there is no voxel at the cell.</summary>
+        public VoxelChunk ChunkOf(VoxelCell cell) => voxels.Contains(cell) && chunks.TryGetValue(cell, out VoxelChunk chunk) ? chunk : null;
+
+        /// <summary>The number of voxels that have a chunk now (those of the file that were not removed). It walks over every chunk.</summary>
+        public int CountChunks()
+        {
+            int count = 0;
+            foreach (VoxelCell cell in chunks.Keys)
+                if (voxels.Contains(cell))
+                    count++;
+            return count;
+        }
 
         /// <summary>Forgets undo and redo and takes the present state as the saved one. Called after loading.</summary>
         public void ResetHistory()

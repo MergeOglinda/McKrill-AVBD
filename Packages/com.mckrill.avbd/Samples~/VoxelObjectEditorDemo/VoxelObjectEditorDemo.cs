@@ -117,7 +117,7 @@ namespace McKrill.Avbd.Samples
         readonly List<VoxelCell> brushScratch = new List<VoxelCell>();
         int layer;                    // the layer (j) of the grid that clicks in empty space add voxels on
         VoxelObjectModel longLinkModel;
-        int longLinkVersion, longLinkCount;
+        int longLinkVersion, longLinkCount, chunkVoxelCount;
         bool keepLongJoints = true;   // Rebuild all joints leaves the joints between voxels that are not neighbors alone
         VoxelCell anchor;             // the first voxel of a joint
         bool anchorSet;
@@ -1280,10 +1280,11 @@ namespace McKrill.Avbd.Samples
             if (longLinkModel != model || longLinkVersion != model.Version)
             {
                 longLinkCount = model.CountLongLinks(); // the joints between voxels that are not neighbors; counted again after a change only
+                chunkVoxelCount = model.CountChunks();  // the voxels that still have the smooth surface of the file
                 longLinkModel = model;
                 longLinkVersion = model.Version;
             }
-            GUILayout.Label(model.VoxelCount + " voxels, " + model.LinkCount + " joints" + (longLinkCount > 0 ? " (" + longLinkCount + " between voxels that are not neighbors)" : "") + ", voxel " + model.voxelSize.ToString("0.###") + " m, connectivity " + model.connectivity);
+            GUILayout.Label(model.VoxelCount + " voxels, " + model.LinkCount + " joints" + (longLinkCount > 0 ? " (" + longLinkCount + " between voxels that are not neighbors)" : "") + (chunkVoxelCount > 0 ? ", smooth surface on " + chunkVoxelCount + " voxels" : "") + ", voxel " + model.voxelSize.ToString("0.###") + " m, connectivity " + model.connectivity);
             if (model.TryGetBounds(out VoxelCell min, out VoxelCell max))
                 GUILayout.Label("size " + (max.i - min.i + 1) + " x " + (max.j - min.j + 1) + " x " + (max.k - min.k + 1) + " cells");
             else
