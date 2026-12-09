@@ -237,7 +237,6 @@ namespace McKrill.Avbd.Samples
         readonly HashSet<KeyCode> held = new HashSet<KeyCode>();
 
         float accumulator;
-        int stepsDue; // steps that Update has decided on and the render callback has still to run (asyncPhysics)
         bool paused;
         bool behindRealTime;
         bool tunnelRisk; // set in Update, not in OnGUI: a control that appears or disappears between Layout and Repaint is an IMGUI error
@@ -344,13 +343,10 @@ namespace McKrill.Avbd.Samples
             SetUpCameraAndLight();
             BuildSimulation();
             PlaceCameraInFrontOfObjects();
-
-            RenderPipelineManager.beginContextRendering += OnBeginContextRendering;
         }
 
         void OnDisable()
         {
-            RenderPipelineManager.beginContextRendering -= OnBeginContextRendering;
             DestroySimulation();
             if (meshSource != null) Destroy(meshSource);
             meshSource = null;
@@ -468,54 +464,28 @@ namespace McKrill.Avbd.Samples
             // Make spawns and removals visible to the readback below, also while paused.
             bodies.ApplyEdits();
 
-            // With asyncPhysics the steps are not run here but at the start of the frame's rendering (OnBeginContextRendering), so that the async submit and the shadow pass
-            // are issued back to back and the GPU does not sit through the rest of Update, LateUpdate and the scene's own work between them. That needs a scriptable render
-            // pipeline (the callback does not exist without one) and the copy of the poses to be in use already (otherwise this frame would draw the live poses while the
-            // step, which has not run yet, is about to write them): until then the steps run here, as without the option.
-            bool stepsInRender = asyncPhysics && SolverSupportsAsync && GraphicsSettings.currentRenderPipeline != null && bodies.RenderStateIsCopy;
-            int due = 0;
             if (requestStep)
             {
-                due = 1;
+                StepOnce();
                 requestStep = false;
             }
             else if (!paused)
             {
                 float dt = solver.Settings.dt;
                 accumulator += Time.deltaTime;
-                while (accumulator >= dt && due < maxStepsPerFrame)
+                int steps = 0;
+                while (accumulator >= dt && steps < maxStepsPerFrame)
                 {
-                    due++;
+                    StepOnce();
                     accumulator -= dt;
+                    steps++;
                 }
                 behindRealTime = accumulator >= dt;
                 if (behindRealTime)
                     accumulator = 0f;
             }
 
-            if (stepsInRender)
-                stepsDue = Mathf.Min(stepsDue + due, maxStepsPerFrame); // if no frame is rendered, the steps wait, up to the same limit as in Update
-            else
-            {
-                due += stepsDue; // the option was just switched off: what was waiting for the render runs now
-                stepsDue = 0;
-                for (int i = 0; i < due; i++)
-                    StepOnce();
-            }
-
             DrawBodies();
-        }
-
-        // The start of the rendering of a frame, before culling and the shadow pass: runs the steps that Update has asked for (stepsInRender in Update). The step's first
-        // dispatches (the copy of the poses) and its async submit are issued here, right in front of the frame's drawing.
-        void OnBeginContextRendering(ScriptableRenderContext context, List<Camera> cameras)
-        {
-            if (solver == null || stepsDue <= 0)
-                return;
-            int due = stepsDue;
-            stepsDue = 0;
-            for (int i = 0; i < due; i++)
-                StepOnce();
         }
 
         void LateUpdate()
@@ -745,7 +715,6 @@ namespace McKrill.Avbd.Samples
             CreateInstanceBuffer();
 
             accumulator = 0f;
-            stepsDue = 0;
             stepMs = 0f;
         }
 
