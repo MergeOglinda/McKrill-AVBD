@@ -142,7 +142,7 @@ namespace McKrill.Avbd.Samples
         bool strokeOpen;
         readonly HashSet<VoxelCell> strokeCells = new HashSet<VoxelCell>();
         int strokeAdded, strokeRemoved, strokeLabeled, strokeUnlabeled;
-        bool strokeShift, strokeControl; // the modifier keys when the stroke began: Shift adds to the selection (and takes a label away), Ctrl takes from it
+        bool strokeShift, strokeControl; // the modifier keys when the stroke began: Ctrl takes voxels from the selection; with Label paint, either takes the label away
         bool boxActive;                  // a rectangle of the Select tool is being dragged
         Vector2 boxStart;
         bool boxClickValid;              // a click without a drag in Box mode selects the voxel that was under the mouse at the press
@@ -517,11 +517,9 @@ namespace McKrill.Avbd.Samples
         // The tools whose drag goes on working as the mouse moves.
         bool IsDragTool() => tool == Tool.AddVoxel || tool == Tool.RemoveVoxel || tool == Tool.PaintLabel || (tool == Tool.Select && selectMode == SelectMode.Paint);
 
-        // A click with the Select tool: without Shift or Ctrl it starts a new selection.
+        // A click with the Select tool. The selection stays until it is cleared (the Clear button or Esc): a click or a drag adds to it, with Ctrl it takes from it.
         void BeginSelect()
         {
-            if (!strokeShift && !strokeControl)
-                model.ClearSelection();
             if (selectMode == SelectMode.Box)
             {
                 boxActive = true;
@@ -1384,7 +1382,7 @@ namespace McKrill.Avbd.Samples
                     : selectMode == SelectMode.Box
                         ? "Drag a rectangle: every voxel whose center is inside it is selected, also those behind others. A click selects one voxel."
                         : "Click a voxel to select its part: every voxel joined to it, directly or through others.", wrapLabel);
-                GUILayout.Label("A click or a new drag starts a new selection. Hold Shift to add to the selection and Ctrl to take from it.", wrapLabel);
+                GUILayout.Label("The selection stays until you press Clear (Selection group) or Esc: every click or drag adds to it. Hold Ctrl to take voxels from it.", wrapLabel);
             }
             else if (tool == Tool.PaintLabel)
             {
@@ -1415,7 +1413,7 @@ namespace McKrill.Avbd.Samples
             if (GUILayout.Button("Shrink")) Request(() => model.ShrinkSelection());
             GUI.enabled = true;
             if (GUILayout.Button("Select loose"))
-                Request(() => status = model.SelectLoose() + " voxels without a joint selected");
+                Request(() => status = "added " + model.SelectLoose() + " voxels without a joint (" + model.SelectedCount + " selected)");
             GUILayout.EndHorizontal();
 
             GUI.enabled = model.SelectedCount > 0;
@@ -1454,7 +1452,7 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("Active label: " + activeLabel, boldLabel);
                 GUILayout.BeginHorizontal();
                 if (GUILayout.Button("Select its voxels"))
-                    Request(() => status = model.SelectLabel(activeLabel, SelectionOp.Replace) + " voxels of \"" + activeLabel + "\" selected");
+                    Request(() => status = "added " + model.SelectLabel(activeLabel, SelectionOp.Add) + " voxels of \"" + activeLabel + "\" (" + model.SelectedCount + " selected)");
                 if (GUILayout.Button("Delete label"))
                     Request(() =>
                     {

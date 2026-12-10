@@ -753,14 +753,14 @@ namespace McKrill.Avbd.Samples
             return ApplySelection(part, op);
         }
 
-        /// <summary>Selects the voxels that have no joint.</summary>
+        /// <summary>Adds the voxels that have no joint to the selection. Returns how many were not selected before.</summary>
         public int SelectLoose()
         {
             var loose = new List<VoxelCell>();
             foreach (VoxelCell cell in voxels)
                 if (!partners.ContainsKey(cell))
                     loose.Add(cell);
-            return ApplySelection(loose, SelectionOp.Replace);
+            return ApplySelection(loose, SelectionOp.Add);
         }
 
         /// <summary>Removes the selected voxels and their joints and labels, as one edit. Returns how many voxels were removed.</summary>
