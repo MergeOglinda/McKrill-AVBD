@@ -1715,7 +1715,6 @@ namespace McKrill.Avbd.Samples
 
             GUILayout.Space(4f);
             GUILayout.Label("bodies " + (staticCount + chunkBlockCount + shots.Count) + "   shots " + shots.Count + "/" + maxShots);
-            GUILayout.Label("joints broken " + (constraints != null ? constraints.BrokenCount : 0) + " / " + jointCount);
 
             GUILayout.Space(4f);
             if (Foldout(Fold.Help, "Controls"))
