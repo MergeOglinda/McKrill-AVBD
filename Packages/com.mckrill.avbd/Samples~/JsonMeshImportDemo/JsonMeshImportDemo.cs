@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Collections.Generic;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.Mathematics;
@@ -237,6 +238,8 @@ namespace McKrill.Avbd.Samples
         readonly HashSet<KeyCode> held = new HashSet<KeyCode>();
 
         float accumulator;
+        int deferredSteps;          // steps that Update asked for and that run at the end of the frame (asyncPhysics)
+        Coroutine deferredStepLoop;
         bool paused;
         bool behindRealTime;
         bool tunnelRisk; // set in Update, not in OnGUI: a control that appears or disappears between Layout and Repaint is an IMGUI error
@@ -343,10 +346,14 @@ namespace McKrill.Avbd.Samples
             SetUpCameraAndLight();
             BuildSimulation();
             PlaceCameraInFrontOfObjects();
+            deferredStepLoop = StartCoroutine(RunDeferredSteps());
         }
 
         void OnDisable()
         {
+            if (deferredStepLoop != null) StopCoroutine(deferredStepLoop);
+            deferredStepLoop = null;
+            deferredSteps = 0;
             DestroySimulation();
             if (meshSource != null) Destroy(meshSource);
             meshSource = null;
@@ -461,12 +468,14 @@ namespace McKrill.Avbd.Samples
 
             UpdateAirDrag();
 
-            // Make spawns and removals visible to the readback below, also while paused.
-            bodies.ApplyEdits();
+            // Make spawns and removals visible to the readback below, also while paused. Only when there are some: ApplyEdits makes the graphics queue wait for
+            // the step on the compute queue, which would hold this frame's rendering back until that step is done.
+            if (bodies.HasPendingEdits)
+                bodies.ApplyEdits();
 
             if (requestStep)
             {
-                StepOnce();
+                ScheduleStep();
                 requestStep = false;
             }
             else if (!paused)
@@ -476,7 +485,7 @@ namespace McKrill.Avbd.Samples
                 int steps = 0;
                 while (accumulator >= dt && steps < maxStepsPerFrame)
                 {
-                    StepOnce();
+                    ScheduleStep();
                     accumulator -= dt;
                     steps++;
                 }
@@ -715,6 +724,7 @@ namespace McKrill.Avbd.Samples
             CreateInstanceBuffer();
 
             accumulator = 0f;
+            deferredSteps = 0;
             stepMs = 0f;
         }
 
@@ -1497,6 +1507,31 @@ namespace McKrill.Avbd.Samples
         }
 
         static bool SolverSupportsAsync => AvbdSolver.AsyncComputeSupported;
+
+        // With asyncPhysics the step waits for the end of the frame (RunDeferredSteps); otherwise it runs now, before the rendering that shows it.
+        void ScheduleStep()
+        {
+            if (asyncPhysics && SolverSupportsAsync)
+                deferredSteps = Mathf.Min(deferredSteps + 1, maxStepsPerFrame); // bounded if the end of the frame is not reached for a while
+            else
+                StepOnce();
+        }
+
+        // Submits the steps after the frame's rendering. The compute queue then has the physics to run while the CPU prepares the next frame, and the CPU records
+        // the step while the GPU draws. The picture stays a copy made before the step, so the next frame can draw it without waiting for the step.
+        IEnumerator RunDeferredSteps()
+        {
+            var endOfFrame = new WaitForEndOfFrame();
+            while (true)
+            {
+                yield return endOfFrame;
+                if (deferredSteps == 0 || solver == null)
+                    continue;
+                GL.Flush(); // hand the frame's draws to the GPU before spending CPU time on recording
+                for (; deferredSteps > 0; deferredSteps--)
+                    StepOnce();
+            }
+        }
 
         void StepOnce()
         {
