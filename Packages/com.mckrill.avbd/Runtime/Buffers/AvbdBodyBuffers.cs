@@ -361,37 +361,13 @@ namespace McKrill.Avbd
         /// </summary>
         public void WaitForAsyncWork()
         {
-            if (pendingStepFlush != null)
-            {
-                // A step was queued for the URP render graph and no camera has run it: it has to run now, before whatever called this touches the buffers.
-                Action flush = pendingStepFlush;
-                pendingStepFlush = null;
-                flush();
-            }
             if (!asyncPending)
                 return;
             asyncPending = false;
-            if (!asyncInRenderGraph)
-                Graphics.WaitOnAsyncGraphicsFence(asyncFence);
-            asyncInRenderGraph = false;
+            Graphics.WaitOnAsyncGraphicsFence(asyncFence);
             Action done = asyncDone;
             asyncDone = null;
             done?.Invoke();
-        }
-
-        Action pendingStepFlush;
-        bool asyncInRenderGraph; // the async work was run by the render graph, which made the graphics queue wait for it in the same frame: there is no fence to wait for
-
-        // The solver has queued a step for the render graph; `flush` runs it by other means if something needs the buffers before a camera has run it. Null clears it.
-        internal void SetPendingStepFlush(Action flush) => pendingStepFlush = flush;
-
-        // The render graph ran the step on the async compute queue and joins it with the graphics queue within the frame (the join pass of the renderer feature), so the next
-        // WaitForAsyncWork has no fence to wait for; it only runs `done` (the statistics request of the coloring), which is ordered after the frame's commands.
-        internal void SetAsyncWorkInRenderGraph(Action done)
-        {
-            asyncPending = true;
-            asyncInRenderGraph = true;
-            asyncDone = done;
         }
 
         // The solver hands over the fence that the async work signals when it is done, and what to do on the graphics queue right after waiting for it
@@ -400,7 +376,6 @@ namespace McKrill.Avbd
         {
             asyncFence = fence;
             asyncPending = true;
-            asyncInRenderGraph = false;
             asyncDone = done;
         }
 
@@ -440,11 +415,10 @@ namespace McKrill.Avbd
             int count = HighWaterMark;
             if (count <= 0)
                 return;
-            Cs cs = shader; // through Cs, so that the copy is recorded when the render graph feature does it
-            cs.SetBuffer(copyStateKernel, BodyStateId, state);
-            cs.SetBuffer(copyStateKernel, RenderStateId, renderState);
-            cs.SetInt(CapacityId, Capacity);
-            AvbdDispatch.Linear(cs, copyStateKernel, count);
+            shader.SetBuffer(copyStateKernel, BodyStateId, state);
+            shader.SetBuffer(copyStateKernel, RenderStateId, renderState);
+            shader.SetInt(CapacityId, Capacity);
+            AvbdDispatch.Linear(shader, copyStateKernel, count);
         }
 
         /// <summary>
