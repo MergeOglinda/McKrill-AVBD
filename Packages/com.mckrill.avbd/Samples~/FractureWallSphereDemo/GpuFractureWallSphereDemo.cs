@@ -112,7 +112,7 @@ namespace McKrill.Avbd.Samples
         [Header("View")]
         [Tooltip("Fly camera: right drag to look, W A S D to move, Q and E for down and up, Shift for faster, mouse wheel to dolly.")]
         [SerializeField] bool controlCamera = true;
-        [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade.")]
+        [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade. With shadows on, the last two dispatches of a step (the final dual update and the velocity update) run on the async compute queue, overlapping the shadow pass, where the GPU supports it (AvbdSolver.OverlapTailWithRendering).")]
         [SerializeField] bool shadows = true;
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
@@ -648,6 +648,7 @@ namespace McKrill.Avbd.Samples
         void StepOnce()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
+            solver.OverlapTailWithRendering = shadows; // the tail of the step overlaps the shadow pass
             solver.Step();
             watch.Stop();
             float ms = (float)watch.Elapsed.TotalMilliseconds;

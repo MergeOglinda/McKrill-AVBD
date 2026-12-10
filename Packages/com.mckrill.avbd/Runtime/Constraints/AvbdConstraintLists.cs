@@ -46,7 +46,7 @@ namespace McKrill.Avbd
         /// <summary>Mirrors AVBD_LIST_SORT_LANES: threads that sort the list of one body.</summary>
         public const int SortLanes = 8;
 
-        readonly ComputeShader shader;
+        readonly Cs shader;
         readonly int clearKernel, countRecordsKernel, countContactsKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, fillRecordsKernel, fillContactsKernel, sortKernel;
         readonly int[] allKernels;
         readonly int bodyCapacity;

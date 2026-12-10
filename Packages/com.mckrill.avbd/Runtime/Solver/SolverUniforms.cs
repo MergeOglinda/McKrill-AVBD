@@ -12,7 +12,7 @@ namespace McKrill.Avbd
         static readonly int Params1Id = Shader.PropertyToID("_SolverParams1");
         static readonly int GravityId = Shader.PropertyToID("_Gravity");
 
-        public static void Bind(ComputeShader shader, in AvbdSolverSettings s)
+        public static void Bind(Cs shader, in AvbdSolverSettings s)
         {
             shader.SetVector(Params0Id, new Vector4(s.dt, s.alpha, s.betaLin, s.betaAng));
             shader.SetVector(Params1Id, new Vector4(s.gamma, s.penaltyMin, s.penaltyMax, s.sphereContactAngularDamping));

@@ -264,6 +264,7 @@ namespace McKrill.Avbd
         /// <summary>The plastic records as the GPU holds them (the two halves joined), in the order the plastic joints were added. Waits for the GPU.</summary>
         internal PlasticRecord[] ReadPlastic()
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             var used = new PlasticRecord[plasticCount];
             if (plasticHotBuffer == null || plasticCount == 0)
@@ -304,6 +305,7 @@ namespace McKrill.Avbd
         /// <remarks>With the slots of the bodies a caller can walk the joint graph on the CPU, for example to find every body that is held to another one.</remarks>
         public int ReadIntactJointLinks(List<int2> links)
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             if (links == null)
                 throw new ArgumentNullException(nameof(links));
@@ -429,6 +431,7 @@ namespace McKrill.Avbd
         /// </summary>
         internal void ReadRecords(ConstraintRecord[] destination, int first, int count)
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             const int Chunk = 1 << 16;
             for (int done = 0; done < count; done += Chunk)
@@ -456,6 +459,7 @@ namespace McKrill.Avbd
         /// </summary>
         internal void WriteRecords(ConstraintRecord[] source, int first, int count)
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             Array.Copy(source, first, records, first, count);
             UploadRecords(first, count);
@@ -748,6 +752,7 @@ namespace McKrill.Avbd
         /// </summary>
         public void Rebuild()
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             bodies.ApplyEdits();
 
@@ -811,6 +816,7 @@ namespace McKrill.Avbd
         /// </summary>
         internal void PrepareContacts()
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             if (contactSlots == 0)
                 return;
@@ -845,10 +851,28 @@ namespace McKrill.Avbd
             ColorStep(bodyCount);
         }
 
+        // Whether the coloring of the next step is the persistent one (see ColorStep), which dispatches and reads nothing back.
+        bool ColorsPersistently(int bodyCount) =>
+            PersistentColoring && coloringOrder == GraphColoringOrder.Hashed && coloring.HasBaseline && bodyCount <= AvbdGraphColoring.MaxPersistentBodies;
+
+        /// <summary>
+        /// True if everything the next step does with these buffers can be recorded into a command buffer: it needs no readback and no upload in the middle. A step without
+        /// contacts only runs the stored schedule; with contacts the coloring must be the persistent one (<see cref="PersistentColoring"/>, hashed order, a baseline from the
+        /// last rebuild, not too many bodies), because coloring from scratch waits for the GPU.
+        /// </summary>
+        internal bool CanColorWithoutWaiting()
+        {
+            ThrowIfDisposed();
+            return contactSlots == 0 || ColorsPersistently(bodies.HighWaterMark);
+        }
+
+        /// <summary>Makes the statistics request of the coloring that its last step could not make because it was recorded (see <see cref="AvbdGraphColoring.IssueDeferredStatistics"/>).</summary>
+        internal void IssueDeferredColoringStatistics() => coloring.IssueDeferredStatistics();
+
         // Stage C of a step with contacts: persistent when it may be, from scratch (and waiting) otherwise.
         void ColorStep(int bodyCount)
         {
-            if (PersistentColoring && coloringOrder == GraphColoringOrder.Hashed && coloring.HasBaseline && bodyCount <= AvbdGraphColoring.MaxPersistentBodies)
+            if (ColorsPersistently(bodyCount))
             {
                 colorCount = coloring.RunPersistent(bodies, bodyCount, recordBuffer, listBuffer, lists.Other, colorBuffer, coloringOrder);
                 scheduleValid = false;
@@ -887,6 +911,7 @@ namespace McKrill.Avbd
         /// <summary>Reads the manifold pool back from the GPU (this waits for the GPU): the pairs, their slots and contact counts, the free slots and the overflow count.</summary>
         internal ContactSnapshot ReadContacts()
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             var pairs = new ContactPairRecord[contactPairBuffer.count];
             var control = new uint[ContactLayout.PoolControlWords];
@@ -909,6 +934,7 @@ namespace McKrill.Avbd
         /// </summary>
         internal ConstraintRecord[] ReadContactRecords()
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             var pairs = new ContactPairRecord[contactPairBuffer.count];
             var points = new ContactPointRecord[contactPointBuffer.count];
@@ -930,6 +956,7 @@ namespace McKrill.Avbd
         /// <summary>The pair records of the pool, one per manifold slot (a free slot has both bodies <c>AvbdConst.Invalid</c>). Waits for the GPU. For tests.</summary>
         internal ContactPairRecord[] ReadContactPairs()
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             var pairs = new ContactPairRecord[contactPairBuffer.count];
             contactPairBuffer.GetData(pairs);
@@ -939,6 +966,7 @@ namespace McKrill.Avbd
         /// <summary>One contact of <see cref="ReadContactRecords"/>. Waits for the GPU. For tests.</summary>
         internal ConstraintRecord ReadContactRecord(int slot, int k)
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             var pair = new ContactPairRecord[1];
             var point = new ContactPointRecord[1];
@@ -953,6 +981,7 @@ namespace McKrill.Avbd
         /// </summary>
         internal void WriteContactRecord(int slot, int k, in ConstraintRecord record)
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             var pair = new ContactPairRecord[1];
             contactPairBuffer.GetData(pair, 0, slot, 1);
@@ -995,6 +1024,7 @@ namespace McKrill.Avbd
         /// <summary>Primal solves skipped since the last <see cref="ClearStatus"/> because the 6x6 system was not positive definite.</summary>
         public int ReadSolveFailures()
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             var data = new uint[StatusWords];
             statusBuffer.GetData(data);
@@ -1003,6 +1033,7 @@ namespace McKrill.Avbd
 
         public void ClearStatus()
         {
+            bodies.WaitForAsyncWork(); // the async tail of the last step may still be writing these buffers
             ThrowIfDisposed();
             statusBuffer.SetData(new uint[StatusWords]);
         }
@@ -1031,6 +1062,7 @@ namespace McKrill.Avbd
         {
             if (disposed)
                 return;
+            bodies.WaitForAsyncWork();
             disposed = true;
 
             Release(ref recordBuffer);

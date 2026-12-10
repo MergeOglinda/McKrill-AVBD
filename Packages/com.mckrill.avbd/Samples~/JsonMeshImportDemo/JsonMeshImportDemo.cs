@@ -172,8 +172,10 @@ namespace McKrill.Avbd.Samples
         [Header("View")]
         [Tooltip("Fly camera: right drag to look, W A S D to move, Q and E for down and up, Shift for faster, mouse wheel to dolly.")]
         [SerializeField] bool controlCamera = true;
-        [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade.")]
+        [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade. With shadows on, the last two dispatches of a step (the final dual update and the velocity update) run on the async compute queue, overlapping the shadow pass, where the GPU supports it (AvbdSolver.OverlapTailWithRendering).")]
         [SerializeField] bool shadows = true;
+        [Tooltip("Runs the whole physics step on the GPU's async compute queue while the graphics queue draws the previous step: the picture is one frame behind the physics (AvbdSolver.OverlapStepWithRendering, drawing from AvbdBodyBuffers.RenderState). Only where the GPU and graphics API have an async compute queue and graphics fences (DX12, Vulkan, Metal; not in every editor setup); elsewhere the step runs as usual. Whether it is faster depends on how much of the frame the rendering takes: compare in a GPU trace.")]
+        [SerializeField] bool asyncPhysics = false;
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
@@ -359,7 +361,11 @@ namespace McKrill.Avbd.Samples
             if (cam != null)
             {
                 if (createdCamera) Destroy(cam.gameObject);
-                else if (controlCamera) cam.transform.SetPositionAndRotation(savedCameraPosition, savedCameraRotation);
+                else
+                {
+                    cam.enabled = true; // it may have been left to the step to render (RenderFrameNow)
+                    if (controlCamera) cam.transform.SetPositionAndRotation(savedCameraPosition, savedCameraRotation);
+                }
             }
             cam = null;
             createdCamera = false;
@@ -462,6 +468,11 @@ namespace McKrill.Avbd.Samples
             // Make spawns and removals visible to the readback below, also while paused.
             bodies.ApplyEdits();
 
+            // With asyncPhysics the camera is rendered by hand, from inside the step (RenderFrameNow), so it must not render by itself as well.
+            bool renderFromStep = RenderFromStep;
+            if (cam != null)
+                cam.enabled = !renderFromStep;
+
             if (requestStep)
             {
                 StepOnce();
@@ -483,7 +494,10 @@ namespace McKrill.Avbd.Samples
                     accumulator = 0f;
             }
 
-            DrawBodies();
+            if (renderFromStep)
+                RenderFrameNow(); // a frame without a step (paused), or a step that did not get as far as the hook, still has to be drawn
+            else
+                DrawBodies();
         }
 
         void LateUpdate()
@@ -1058,6 +1072,7 @@ namespace McKrill.Avbd.Samples
         void SelectAt(float3 point)
         {
             var state = new BodyStateRecord[bodies.Capacity];
+            bodies.WaitForAsyncWork(); // the step may be running on the compute queue
             bodies.State.GetData(state); // the poses of the last step; waits for the GPU once
 
             const float tolerance = 0.1f;
@@ -1237,6 +1252,7 @@ namespace McKrill.Avbd.Samples
             }
 
             var state = new BodyStateRecord[bodies.Capacity];
+            bodies.WaitForAsyncWork(); // the step may be running on the compute queue
             bodies.State.GetData(state);
             float3 centroid = float3.zero;
             foreach (BodyHandle h in handles)
@@ -1492,9 +1508,28 @@ namespace McKrill.Avbd.Samples
             dragFieldShielded = shieldBuriedVoxels;
         }
 
+        static bool SolverSupportsAsync => AvbdSolver.AsyncComputeSupported;
+
+        // The frame is rendered from inside the step (AvbdSolver.RenderStateReady), right after the copy of the poses and before the step's commands are recorded, so the GPU
+        // starts on the shadow pass and the drawing while the CPU records the step, which runs on the compute queue beside them. The camera does not render by itself then.
+        bool RenderFromStep => asyncPhysics && SolverSupportsAsync && cam != null;
+        int renderedFrame = -1;
+
+        void RenderFrameNow()
+        {
+            if (renderedFrame == Time.frameCount)
+                return; // more than one step in a frame: the first one has rendered it
+            renderedFrame = Time.frameCount;
+            DrawBodies();
+            cam.Render();
+        }
+
         void StepOnce()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
+            solver.OverlapTailWithRendering = shadows; // the tail of the step overlaps the shadow pass
+            solver.OverlapStepWithRendering = asyncPhysics; // or the whole step overlaps the drawing of the step before
+            solver.RenderStateReady = RenderFromStep ? RenderFrameNow : null;
             solver.Step();
             watch.Stop();
             float ms = (float)watch.Elapsed.TotalMilliseconds;
@@ -1505,6 +1540,11 @@ namespace McKrill.Avbd.Samples
         // when a shot was fired or removed.
         void DrawBodies()
         {
+            // The poses to draw: the solver's copy from before the last step when the physics runs on the compute queue (one frame behind), else the live ones.
+            boxMaterial.SetBuffer("_Poses", bodies.RenderState);
+            if (chunkMaterial != null)
+                chunkMaterial.SetBuffer("_Poses", bodies.RenderState);
+
             if (shotsChanged)
             {
                 for (int i = 0; i < shots.Count; i++)
@@ -1702,7 +1742,6 @@ namespace McKrill.Avbd.Samples
 
             GUILayout.Space(4f);
             GUILayout.Label("bodies " + (staticCount + chunkBlockCount + shots.Count) + "   shots " + shots.Count + "/" + maxShots);
-            GUILayout.Label("joints broken " + (constraints != null ? constraints.BrokenCount : 0) + " / " + jointCount);
 
             GUILayout.Space(4f);
             if (Foldout(Fold.Help, "Controls"))
@@ -1853,6 +1892,9 @@ namespace McKrill.Avbd.Samples
         {
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
             shadows = GUILayout.Toggle(shadows, "Shadows (URP)");
+            asyncPhysics = GUILayout.Toggle(asyncPhysics, "Physics on the async compute queue, drawing one frame behind" + (SolverSupportsAsync ? "" : "   (not supported here)"));
+            if (asyncPhysics && SolverSupportsAsync)
+                GUILayout.Label("   the frame is rendered from inside the step, right after the copy of the poses");
             sphereVoxels = GUILayout.Toggle(sphereVoxels, "Spheres instead of boxes   (applied on Reset)");
 
             GUILayout.Label("Voxel mass: " + voxelMass.ToString(voxelMass < 1f ? "0.000" : "0.0") + " kg");

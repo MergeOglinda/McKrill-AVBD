@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Unity.Mathematics;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace McKrill.Avbd
 {
@@ -29,6 +30,7 @@ namespace McKrill.Avbd
         static readonly int CommandCountId = Shader.PropertyToID("_CommandCount");
         static readonly int CommandsId = Shader.PropertyToID("_Commands");
         static readonly int BodyStateId = Shader.PropertyToID("_BodyState");
+        static readonly int RenderStateId = Shader.PropertyToID("_RenderState");
         static readonly int BodyPoseId = Shader.PropertyToID("_BodyPose");
         static readonly int BodyInertialId = Shader.PropertyToID("_BodyInertial");
         static readonly int BodyMassId = Shader.PropertyToID("_BodyMass");
@@ -44,6 +46,7 @@ namespace McKrill.Avbd
         readonly ComputeShader shader;
         readonly int clearKernel;
         readonly int applyKernel;
+        readonly int copyStateKernel;
         readonly int commandBatchSize;
         readonly List<EditCommand> drained = new List<EditCommand>();
         readonly HashSet<int> structuralSlots = new HashSet<int>();
@@ -80,6 +83,7 @@ namespace McKrill.Avbd
             this.commandBatchSize = commandBatchSize;
             clearKernel = shader.FindKernel("ClearBodies");
             applyKernel = shader.FindKernel("ApplyEdits");
+            copyStateKernel = shader.FindKernel("CopyState");
             queue = new BodyEditQueue(capacity);
 
             try
@@ -274,6 +278,9 @@ namespace McKrill.Avbd
         internal int ApplyEdits(List<EditCommand> applied)
         {
             ThrowIfDisposed();
+            WaitForAsyncWork(); // the edit kernel, and the group movers and labelers that call this first, write what the async work reads
+            if (AvbdRecording.Current != null && queue.PendingSlotCount > 0)
+                throw new InvalidOperationException("Body edits cannot be applied while the solver records a step for the async compute queue: apply them before it (Step does).");
 
             drained.Clear();
             int total = queue.Drain(drained);
@@ -336,11 +343,115 @@ namespace McKrill.Avbd
 
         void BindBodyBuffers(int kernel) => BindTo(shader, kernel);
 
+        // ---- work on the async compute queue ------------------------------------------------------------
+
+        GraphicsFence asyncFence;
+        bool asyncPending;
+        Action asyncDone; // runs on the CPU once the graphics queue has been made to wait for the async work: what has to follow it on the graphics queue
+
+        /// <summary>True while the solver has work on the async compute queue that reads these buffers (see <see cref="AvbdSolver.OverlapTailWithRendering"/>) and nobody has made the graphics queue wait for it.</summary>
+        public bool HasAsyncWork => asyncPending;
+
+        /// <summary>
+        /// Makes the GPU's graphics queue wait for the work that the solver put on the async compute queue (the final dual update and the velocity update of the last
+        /// <see cref="AvbdSolver.Step"/>), if there is any. It returns at once on the CPU and does nothing when there is no such work. Everything that is dispatched or
+        /// copied afterwards sees the finished results. The solver calls it at the start of every step and <see cref="ApplyEdits()"/>, <see cref="AvbdGroupMover"/> and
+        /// <see cref="AvbdGroupLabeler"/> call it before they write the body buffers; call it yourself before any other GPU work that writes them or reads the velocities,
+        /// and before reading a buffer back. Drawing the poses needs no wait: the async work does not write them.
+        /// </summary>
+        public void WaitForAsyncWork()
+        {
+            if (pendingStepFlush != null)
+            {
+                // A step was queued for the URP render graph and no camera has run it: it has to run now, before whatever called this touches the buffers.
+                Action flush = pendingStepFlush;
+                pendingStepFlush = null;
+                flush();
+            }
+            if (!asyncPending)
+                return;
+            asyncPending = false;
+            if (!asyncInRenderGraph)
+                Graphics.WaitOnAsyncGraphicsFence(asyncFence);
+            asyncInRenderGraph = false;
+            Action done = asyncDone;
+            asyncDone = null;
+            done?.Invoke();
+        }
+
+        Action pendingStepFlush;
+        bool asyncInRenderGraph; // the async work was run by the render graph, which made the graphics queue wait for it in the same frame: there is no fence to wait for
+
+        // The solver has queued a step for the render graph; `flush` runs it by other means if something needs the buffers before a camera has run it. Null clears it.
+        internal void SetPendingStepFlush(Action flush) => pendingStepFlush = flush;
+
+        // The render graph ran the step on the async compute queue and joins it with the graphics queue within the frame (the join pass of the renderer feature), so the next
+        // WaitForAsyncWork has no fence to wait for; it only runs `done` (the statistics request of the coloring), which is ordered after the frame's commands.
+        internal void SetAsyncWorkInRenderGraph(Action done)
+        {
+            asyncPending = true;
+            asyncInRenderGraph = true;
+            asyncDone = done;
+        }
+
+        // The solver hands over the fence that the async work signals when it is done, and what to do on the graphics queue right after waiting for it
+        // (the statistics readback of the coloring, which has to read what the async work wrote).
+        internal void SetAsyncWork(GraphicsFence fence, Action done = null)
+        {
+            asyncFence = fence;
+            asyncPending = true;
+            asyncInRenderGraph = false;
+            asyncDone = done;
+        }
+
+        // ---- the poses for rendering, one frame behind --------------------------------------------------
+
+        GraphicsBuffer renderState;
+        bool renderStateInUse;
+
+        /// <summary>
+        /// The buffer that rendering should read the poses from (<see cref="BodyStateRecord"/>, same layout as <see cref="State"/>). With
+        /// <see cref="AvbdSolver.OverlapStepWithRendering"/> it is a copy of <see cref="State"/> that every <see cref="AvbdSolver.Step"/> makes before the physics of that step
+        /// starts, so it holds the poses of the end of the step before and the GPU can draw it while the physics of the step runs on the compute queue (one frame behind).
+        /// Otherwise it is <see cref="State"/> itself. The buffer changes when the option is switched, so bind it to the materials every frame (or when
+        /// <see cref="RenderStateIsCopy"/> changes), not once.
+        /// </summary>
+        public GraphicsBuffer RenderState => renderStateInUse ? renderState : state;
+
+        /// <summary>True if <see cref="RenderState"/> is the copy made by the solver, not <see cref="State"/>.</summary>
+        public bool RenderStateIsCopy => renderStateInUse;
+
+        // The solver switches the copy on and off with OverlapStepWithRendering. Switching on makes the buffer; it is filled by the first UpdateRenderState.
+        internal void SetRenderStateCopy(bool enabled)
+        {
+            ThrowIfDisposed();
+            if (enabled && renderState == null)
+                renderState = Create(Capacity, BodyRecordStrides.State);
+            renderStateInUse = enabled;
+        }
+
+        // Copies the poses of every slot in use into the render copy, in order with the graphics queue's work: call it after WaitForAsyncWork and before the
+        // fence that the next async work waits for, so the copy sees the finished step and the next step starts after the copy.
+        internal void UpdateRenderState()
+        {
+            ThrowIfDisposed();
+            if (!renderStateInUse)
+                return;
+            int count = HighWaterMark;
+            if (count <= 0)
+                return;
+            Cs cs = shader; // through Cs, so that the copy is recorded when the render graph feature does it
+            cs.SetBuffer(copyStateKernel, BodyStateId, state);
+            cs.SetBuffer(copyStateKernel, RenderStateId, renderState);
+            cs.SetInt(CapacityId, Capacity);
+            AvbdDispatch.Linear(cs, copyStateKernel, count);
+        }
+
         /// <summary>
         /// Binds all eleven body arrays to a kernel under the standard names (_BodyState, _BodyPose, _BodyInertial, _BodyMass,
         /// _BodyMotion, _BodyShape, _BodyMeta, _BodyRange, _BodyFlags, _BodyColor, _BodySolve). A kernel that does not declare one of them ignores it.
         /// </summary>
-        internal void BindTo(ComputeShader target, int kernel)
+        internal void BindTo(Cs target, int kernel)
         {
             target.SetBuffer(kernel, BodyStateId, state);
             target.SetBuffer(kernel, BodyPoseId, pose);
@@ -365,7 +476,10 @@ namespace McKrill.Avbd
         {
             if (disposed)
                 return;
+            WaitForAsyncWork();
             disposed = true;
+            Release(ref renderState);
+            renderStateInUse = false;
 
             Release(ref state);
             Release(ref pose);

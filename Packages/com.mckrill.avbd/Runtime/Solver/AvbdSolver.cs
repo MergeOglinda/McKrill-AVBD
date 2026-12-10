@@ -1,5 +1,6 @@
 using Unity.Mathematics;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace McKrill.Avbd
 {
@@ -55,6 +56,64 @@ namespace McKrill.Avbd
         /// <c>ident.w</c> (above the stick bits); <c>DualContact</c> runs once after the last sweep instead of after every one.
         /// </summary>
         public bool FuseDualUpdate { get; set; } = true;
+
+        /// <summary>
+        /// Run the last two dispatches of a step, the final dual update and the velocity update (the "tail"), on the GPU's async compute queue, so that they can
+        /// overlap the work that the graphics queue does next: with shadows on, that is the URP shadow pass, which draws the bodies from the poses of this step
+        /// while the tail only reads those poses (it writes the velocities, the joint records and the contact pairs, which the renderer does not read). Set it from
+        /// whether the shadows are on; it is false by default and takes effect at the next <see cref="Step"/>.
+        ///
+        /// How it works: after the last primal sweep the graphics queue signals a fence, the tail is recorded into a command buffer that waits for it and runs on
+        /// the compute queue, and <see cref="AvbdBodyBuffers.WaitForAsyncWork"/> makes the graphics queue wait for the tail's own fence. The next
+        /// <see cref="Step"/> and everything that writes the body buffers through this package (<see cref="AvbdBodyBuffers.ApplyEdits()"/>, the group mover and
+        /// labeler) call it first. The CPU never waits. Nothing is changed for a platform without async compute and graphics fences
+        /// (<see cref="AsyncComputeSupported"/>), where the tail runs inline as usual. If you read the velocities, the constraints or the contacts back, or write
+        /// the body buffers yourself, call <see cref="AvbdBodyBuffers.WaitForAsyncWork"/> first. The poses can be drawn at once.
+        /// Whether it is faster depends on the GPU and the scene: an async queue shares the shader cores with the graphics queue. Compare in a GPU trace.
+        /// </summary>
+        public bool OverlapTailWithRendering { get; set; }
+
+        /// <summary>
+        /// Run the whole of every step on the GPU's async compute queue, while the graphics queue draws the previous step: rendering runs one frame behind the physics.
+        /// Set it from a toggle; it is false by default and takes effect at the next <see cref="Step"/>. It replaces <see cref="OverlapTailWithRendering"/> when both are set.
+        ///
+        /// How it works: <see cref="Step"/> first does what must be done on the CPU or on the graphics queue (the edits, a rebuild of the constraints, the uploads of the
+        /// contacts, force fields and explosions), copies the poses into <see cref="AvbdBodyBuffers.RenderState"/> (the poses of the end of the step before: what
+        /// rendering has to read, not <see cref="AvbdBodyBuffers.State"/>), signals a graphics fence, and records every dispatch of the step (the broadphase, predict,
+        /// narrow phase, constraint lists, coloring, the sweeps, the dual updates and the velocity update) into one command buffer that waits for that fence and runs
+        /// on the compute queue. The graphics queue draws the copy meanwhile, and waits for the step's own fence at the next <see cref="AvbdBodyBuffers.WaitForAsyncWork"/>,
+        /// which the next <see cref="Step"/>, <see cref="AvbdBodyBuffers.ApplyEdits()"/> (so the group mover, labeler and raycaster) and the reads and writes of the constraint
+        /// buffers call first. The CPU never waits for the step.
+        ///
+        /// A step that needs the CPU to wait runs as before, on the graphics queue, before the rendering of its frame: the step after a rebuild of the constraints (they are
+        /// colored from scratch and read back), a step with contacts that has to color from scratch (the first one, every <see cref="AvbdConstraintBuffers.PersistentColoring"/> off,
+        /// a coloring order other than hashed, or more bodies than the persistent coloring takes), and every step on a platform without async compute and graphics fences
+        /// (<see cref="AsyncComputeSupported"/>), which also keeps the copy of the poses from being made. <see cref="LastStepUsedAsyncStep"/> says what the last step did.
+        /// If you read anything back, or write a body buffer yourself, call <see cref="AvbdBodyBuffers.WaitForAsyncWork"/> first; draw from
+        /// <see cref="AvbdBodyBuffers.RenderState"/>, bound to the materials every frame. The picture is one frame behind the physics, and so is what you see of anything you
+        /// do to the bodies (the physics acts on it in the next step, the picture shows it one frame after that).
+        /// Whether it is faster depends on the GPU and the scene, and how much of the frame the rendering takes: the two queues share the shader cores and the memory
+        /// bandwidth. Compare in a GPU trace.
+        ///
+        /// With the URP renderer feature (<c>AvbdRenderGraphFeature</c>, Add Renderer Feature > AVBD Step) the copy of the poses and the step are not issued from <see cref="Step"/> but
+        /// from the render graph of the next camera that renders, right in front of the shadow pass: the copy on the graphics queue, the step on the compute queue, and a join
+        /// pass at the end of the frame that makes the graphics queue wait for the step in the frame (no fence is kept across frames). <see cref="Step"/> only does the CPU work
+        /// then (edits, rebuild, uploads) and queues the step. If no camera renders before the next <see cref="Step"/> or the next call that needs the buffers
+        /// (<see cref="AvbdBodyBuffers.WaitForAsyncWork"/>), the step runs from there as described above. <see cref="LastStepUsedRenderGraph"/> says whether a camera ran it.
+        /// </summary>
+        public bool OverlapStepWithRendering { get; set; }
+
+        /// <summary>True if the GPU and graphics API support an async compute queue and graphics fences, which <see cref="OverlapTailWithRendering"/> and <see cref="OverlapStepWithRendering"/> need.</summary>
+        public static bool AsyncComputeSupported => SystemInfo.supportsAsyncCompute && SystemInfo.supportsGraphicsFence;
+
+        /// <summary>True if the last <see cref="Step"/> ran its tail on the async compute queue (which a step that ran entirely on it did too).</summary>
+        public bool LastStepUsedAsyncTail { get; private set; }
+
+        /// <summary>True if the last <see cref="Step"/> ran entirely on the async compute queue (<see cref="OverlapStepWithRendering"/>).</summary>
+        public bool LastStepUsedAsyncStep { get; private set; }
+
+        CommandBuffer asyncCommands;
+        readonly CommandBufferRecorder cmdRecorder = new CommandBufferRecorder();
 
         // Keyword of the variants of the primal and dual shaders that read the plastic array (AvbdPlasticRecords.hlsl).
         const string PlasticKeyword = "AVBD_PLASTIC_JOINTS";
@@ -195,6 +254,7 @@ namespace McKrill.Avbd
         /// </summary>
         public void Step()
         {
+            bodies.WaitForAsyncWork(); // the step (or the tail of the step) before may still be running on the compute queue
             bodies.ApplyEdits();
             if (constraints == null)
             {
@@ -204,13 +264,135 @@ namespace McKrill.Avbd
             if (constraints.NeedsRebuild)
                 constraints.Rebuild();
 
+            // The renderer reads a copy of the poses made here, before this step moves anything: one frame behind, and free of the step's writes.
+            bool delayedRendering = OverlapStepWithRendering && AsyncComputeSupported;
+            bodies.SetRenderStateCopy(delayedRendering);
+
+            LastStepUsedAsyncStep = delayedRendering && constraints.CanColorWithoutWaiting();
+            LastStepUsedRenderGraph = false;
+            if (LastStepUsedAsyncStep && AvbdRenderGraphStep.FeatureCount > 0 && RenderStateReady == null)
+            {
+                // The URP renderer feature does the copy of the poses and the step itself, from the render graph, right in front of the shadow pass (QueueGraphStep).
+                // Until it does, or if no camera renders before the next call that needs the buffers, FlushGraphStep runs the step as below.
+                QueueGraphStep();
+                LastStepUsedAsyncTail = true;
+                return;
+            }
+            bodies.UpdateRenderState();
+            if (LastStepUsedAsyncStep)
+            {
+                StepOnComputeQueue(); // calls RenderStateReady when the graphics queue has done its part
+                LastStepUsedAsyncTail = true; // the tail is part of what ran there
+                return;
+            }
+            if (delayedRendering)
+                RenderStateReady?.Invoke(); // a step that runs inline: the copy is made, the stages are still to be issued
+            RunStages(false, OverlapTailWithRendering && AsyncComputeSupported);
+        }
+
+        /// <summary>
+        /// Called by <see cref="Step"/> at the point where the rendering of the frame can be issued: with <see cref="OverlapStepWithRendering"/>, after the copy of the poses
+        /// (<see cref="AvbdBodyBuffers.RenderState"/>) and the uploads of the step have been issued and the fence that the step's commands wait for has been created, and before the
+        /// step's dispatches are recorded, which takes CPU time. Whatever the handler issues, typically the draw calls and <c>Camera.Render()</c> of the camera that shows the bodies,
+        /// goes to the graphics queue right behind the copy, so the GPU starts on the rendering while the CPU is still recording the step, and the step runs on the compute queue
+        /// beside it. The poses it draws are the copy, not the poses that the step writes. The handler must not call anything that waits for, writes or reads back the body or
+        /// constraint buffers (<see cref="AvbdBodyBuffers.ApplyEdits()"/>, <see cref="AvbdBodyBuffers.WaitForAsyncWork"/>, readbacks): the step is not issued yet. It is called once per
+        /// <see cref="Step"/>, so a handler that renders a frame has to render once per frame itself. Only called when the option is in effect (supported and on). While it is set,
+        /// the URP renderer feature does not take the step.
+        /// </summary>
+        public System.Action RenderStateReady { get; set; }
+
+        // ---- the step inside the URP render graph (AvbdRenderGraphFeature) ----------------------------------------------------------------------------------------------------
+
+        /// <summary>True if the last <see cref="Step"/> was left to the URP renderer feature, which has run it in the render graph of a camera (it is false again while the step is only queued).</summary>
+        public bool LastStepUsedRenderGraph { get; private set; }
+
+        bool graphStepQueued;
+
+        // What the CPU has to do before the step's dispatches goes first (the uploads), then the step is put on the list that the renderer feature takes from.
+        void QueueGraphStep()
+        {
+            if (constraints.HasContacts)
+                constraints.PrepareContacts();
+            PreparePredictInputs();
+            graphStepQueued = true;
+            AvbdRenderGraphStep.Queue(this);
+            bodies.SetPendingStepFlush(FlushGraphStep);
+        }
+
+        // The step was queued for the render graph and nothing ran it: does what Step does without the feature (the copy of the poses, then the step on the compute queue).
+        // Called by the body buffers when something needs the buffers (WaitForAsyncWork), and so at the start of the next Step.
+        void FlushGraphStep()
+        {
+            if (!graphStepQueued)
+                return;
+            graphStepQueued = false;
+            AvbdRenderGraphStep.Unqueue(this);
+            bodies.UpdateRenderState();
+            StepOnComputeQueue(true);
+        }
+
+        /// <summary>For the URP renderer feature: takes the queued step, if there is one. Returns false if none is queued (or it was flushed already).</summary>
+        internal bool TakeQueuedGraphStep()
+        {
+            if (!graphStepQueued)
+                return false;
+            graphStepQueued = false;
+            bodies.SetPendingStepFlush(null);
+            LastStepUsedRenderGraph = true;
+            return true;
+        }
+
+        /// <summary>For the URP renderer feature, graphics queue pass: the copy of the poses for rendering, recorded into <paramref name="recorder"/>.</summary>
+        internal void RecordRenderStateCopy(AvbdRecorder recorder)
+        {
+            AvbdRecording.Current = recorder;
+            try
+            {
+                bodies.UpdateRenderState();
+            }
+            finally
+            {
+                AvbdRecording.Current = null;
+            }
+        }
+
+        /// <summary>
+        /// For the URP renderer feature, async compute pass: every dispatch of the step, recorded into <paramref name="recorder"/>. The render graph makes the pass wait for the
+        /// copy of the poses and the graphics queue wait for the pass at the join pass, so no fence of ours is involved: the body buffers only have to run the statistics request
+        /// of the coloring when they are next asked to wait.
+        /// </summary>
+        internal void RecordStepInRenderGraph(AvbdRecorder recorder)
+        {
+            AvbdRecording.Current = recorder;
+            try
+            {
+                RunStages(true, false);
+            }
+            finally
+            {
+                AvbdRecording.Current = null;
+            }
+            LastStepUsedAsyncTail = true;
+            bodies.SetAsyncWorkInRenderGraph(constraints.IssueDeferredColoringStatistics);
+        }
+
+        /// <summary>For the URP renderer feature: the buffer that the copy of the poses writes, for the render graph's dependency tracking.</summary>
+        internal GraphicsBuffer RenderStateBuffer => bodies.RenderState;
+
+        // The stages of a step, from the broadphase to the velocity update, as dispatches or, while AvbdRecording.Current is set, as commands in a buffer.
+        // `uploadsDone`: the CPU-side inputs of the contacts and of predict have been uploaded already (StepOnComputeQueue does it before its fence).
+        // `asyncTail`: the last two dispatches go to the compute queue (OverlapTailWithRendering).
+        void RunStages(bool uploadsDone, bool asyncTail)
+        {
             // Stage B, on the poses of the end of the previous step, like the reference solver's broadphase.
             DispatchBroadphase();
 
             DispatchPredict();
             if (constraints.HasContacts)
             {
-                constraints.PrepareContacts();
+                if (!uploadsDone)
+                    constraints.PrepareContacts();
                 DispatchNarrowphase();
                 constraints.RefreshContactTopology();
             }
@@ -227,9 +409,66 @@ namespace McKrill.Avbd
                     DispatchDualContacts(false);
                 }
             }
-            if (fused && settings.iterations > 0)
+            bool finalDual = fused && settings.iterations > 0;
+            LastStepUsedAsyncTail = asyncTail;
+            if (asyncTail)
+            {
+                DispatchTailAsync(finalDual);
+                return;
+            }
+            if (finalDual)
                 DispatchFinalDual(); // the update of the last sweep, which no sweep follows, and the marks of the sweeps
             DispatchVelocity();
+        }
+
+        // The whole step on the async compute queue (OverlapStepWithRendering). What has to be done on the CPU, or by commands on the graphics queue, comes first; a fence
+        // made after it is what the compute queue waits for, so the dispatches that follow see it all. Nothing in the recorded part reads back or uploads (see
+        // AvbdConstraintBuffers.CanColorWithoutWaiting), and the statistics request of the coloring, which needs the finished step, is made when the graphics queue has waited for it.
+        void StepOnComputeQueue(bool uploadsDone = false)
+        {
+            if (!uploadsDone)
+            {
+                if (constraints.HasContacts)
+                    constraints.PrepareContacts();
+                PreparePredictInputs();
+            }
+            GraphicsFence ready = Graphics.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
+
+            // The graphics queue has done everything the step's commands wait for (the copy of the poses, the uploads). What is issued from here on is queued behind it, and
+            // the commands below do not wait for it: the rendering can start on the graphics queue while the step is recorded and runs on the compute queue.
+            RenderStateReady?.Invoke();
+
+            CommandBuffer cmd = BeginAsyncCommands(ready);
+            AvbdRecording.Current = cmdRecorder;
+            try
+            {
+                RunStages(true, false);
+            }
+            finally
+            {
+                AvbdRecording.Current = null;
+            }
+            EndAsyncCommands(cmd, constraints.IssueDeferredColoringStatistics);
+        }
+
+        // An empty command buffer for the compute queue that starts by waiting for `ready`.
+        CommandBuffer BeginAsyncCommands(GraphicsFence ready)
+        {
+            asyncCommands ??= new CommandBuffer { name = "AVBD step (async)" };
+            CommandBuffer cmd = asyncCommands;
+            cmdRecorder.Cmd = cmd;
+            cmd.Clear();
+            cmd.SetExecutionFlags(CommandBufferExecutionFlags.AsyncCompute); // on an empty buffer, after every Clear, in case Clear resets the flags
+            cmd.WaitOnAsyncGraphicsFence(ready);
+            return cmd;
+        }
+
+        // Signals a fence at the end of the commands, runs them on the compute queue and hands the fence to the body buffers, which make the graphics queue wait for it.
+        void EndAsyncCommands(CommandBuffer cmd, System.Action afterWait)
+        {
+            GraphicsFence done = cmd.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
+            Graphics.ExecuteCommandBufferAsync(cmd, ComputeQueueType.Default);
+            bodies.SetAsyncWork(done, afterWait);
         }
 
         /// <summary>
@@ -406,6 +645,16 @@ namespace McKrill.Avbd
         /// <summary>Releases the constraint buffers the solver created for itself, if any, and the broadphase. Safe to call more than once.</summary>
         public void Dispose()
         {
+            if (graphStepQueued)
+            {
+                // A step that was queued for the render graph is dropped, not run: the solver is going away.
+                graphStepQueued = false;
+                AvbdRenderGraphStep.Unqueue(this);
+                bodies.SetPendingStepFlush(null);
+            }
+            bodies.WaitForAsyncWork(); // the tail may still use the buffers that are released below
+            asyncCommands?.Release();
+            asyncCommands = null;
             broadphase?.Dispose();
             broadphase = null;
             explosionBuffer?.Release();
@@ -426,7 +675,9 @@ namespace McKrill.Avbd
         // force fields it runs the variant that adds their acceleration.
         internal void DispatchPredict()
         {
-            ComputeShader shader = shaders.Predict;
+            PreparePredictInputs();
+
+            Cs shader = shaders.Predict;
             SolverUniforms.Bind(shader, settings);
 
             bool forces = forceFieldCount > 0;
@@ -435,22 +686,10 @@ namespace McKrill.Avbd
 
             if (forces)
             {
-                if (forceFieldBuffer == null)
-                {
-                    forceFieldBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxForceFields, Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<ForceFieldRecord>());
-                    forceFieldsDirty = true;
-                }
-                if (forceFieldsDirty)
-                {
-                    forceFieldBuffer.SetData(forceFieldRecords);
-                    forceFieldsDirty = false;
-                }
                 shader.SetBuffer(kernel, ForceFieldsId, forceFieldBuffer);
                 shader.SetInt(ForceFieldCountId, forceFieldSlots);
 
                 // The kernel declares the sums of the springs even when no spring exists, so the buffer is always bound (256 bytes).
-                if (forceFieldAccumBuffer == null)
-                    forceFieldAccumBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxForceFields * 4, sizeof(uint));
                 shader.SetBuffer(kernel, ForceFieldAccumId, forceFieldAccumBuffer);
 
                 if (springCount > 0)
@@ -469,9 +708,6 @@ namespace McKrill.Avbd
 
             if (blasts)
             {
-                if (explosionBuffer == null)
-                    explosionBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxExplosionsPerStep, Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<ExplosionRecord>());
-                explosionBuffer.SetData(pendingExplosions, 0, 0, pendingExplosionCount);
                 shader.SetInt(ExplosionCountId, pendingExplosionCount);
                 if (pendingAnchoredCount > 0)
                 {
@@ -483,10 +719,42 @@ namespace McKrill.Avbd
                 shader.SetBuffer(kernel, ExplosionsId, explosionBuffer);
                 pendingExplosionCount = 0;
                 pendingAnchoredCount = 0;
+                explosionsUploaded = false;
             }
 
             bodies.BindTo(shader, kernel);
             AvbdDispatch.Linear(shader, kernel, bodies.HighWaterMark);
+        }
+
+        // The part of stage P that is done on the CPU: makes the buffers of the force fields and the explosions and uploads what changed. Idempotent, so
+        // DispatchPredict can call it again; StepOnComputeQueue calls it before the fence that the recorded dispatches wait for (an upload cannot be recorded).
+        bool explosionsUploaded;
+
+        void PreparePredictInputs()
+        {
+            if (forceFieldCount > 0)
+            {
+                if (forceFieldBuffer == null)
+                {
+                    forceFieldBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxForceFields, Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<ForceFieldRecord>());
+                    forceFieldsDirty = true;
+                }
+                if (forceFieldsDirty)
+                {
+                    forceFieldBuffer.SetData(forceFieldRecords);
+                    forceFieldsDirty = false;
+                }
+                if (forceFieldAccumBuffer == null)
+                    forceFieldAccumBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxForceFields * 4, sizeof(uint));
+            }
+
+            if (pendingExplosionCount > 0 && !explosionsUploaded)
+            {
+                if (explosionBuffer == null)
+                    explosionBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxExplosionsPerStep, Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<ExplosionRecord>());
+                explosionBuffer.SetData(pendingExplosions, 0, 0, pendingExplosionCount);
+                explosionsUploaded = true;
+            }
         }
 
         // Stage U over every slot that has ever been used. Reads the pose and the start-of-step pose, writes the Motion record.
@@ -494,7 +762,7 @@ namespace McKrill.Avbd
         // constraint lists and the pairs, which the plain kernel does not need, so the plain one stays the one that every other scene runs).
         internal void DispatchVelocity()
         {
-            ComputeShader shader = shaders.Velocity;
+            Cs shader = shaders.Velocity;
             SolverUniforms.Bind(shader, settings);
             bool damping = settings.sphereContactAngularDamping > 0f && constraints != null && constraints.HasContacts;
             int kernel = damping ? velocityContactKernel : velocityKernel;
@@ -505,6 +773,28 @@ namespace McKrill.Avbd
                 shader.SetBuffer(kernel, ContactPairsId, constraints.ContactPairsBuffer);
             }
             AvbdDispatch.Linear(shader, kernel, bodies.HighWaterMark);
+        }
+
+        // The tail of a step (the final dual update, if the step fused it, and the velocity update) on the async compute queue. The graphics queue has just
+        // issued the last sweep, so a fence created now is reached when the sweep is done; the commands wait for it on the compute queue, run, and signal a fence
+        // of their own, which the body buffers hand to the graphics queue at the next WaitForAsyncWork. Uniforms and buffer bindings are recorded into the
+        // commands (AvbdRecording), so the shaders' immediate state is not touched. The poses are not written by anything in here: the renderer can draw them meanwhile.
+        void DispatchTailAsync(bool finalDual)
+        {
+            GraphicsFence sweepsDone = Graphics.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
+            CommandBuffer cmd = BeginAsyncCommands(sweepsDone);
+            AvbdRecording.Current = cmdRecorder;
+            try
+            {
+                if (finalDual)
+                    DispatchFinalDual();
+                DispatchVelocity();
+            }
+            finally
+            {
+                AvbdRecording.Current = null;
+            }
+            EndAsyncCommands(cmd, null);
         }
 
         // Stage V: one primal sweep. One dispatch per color; the dispatches of one sweep run in order, because a body reads the
@@ -519,7 +809,7 @@ namespace McKrill.Avbd
             if (constraints == null)
                 return;
 
-            ComputeShader shader = shaders.Primal;
+            Cs shader = shaders.Primal;
             if (fusedDual)
                 shader.EnableKeyword(FusedDualKeyword);
             else
@@ -561,7 +851,7 @@ namespace McKrill.Avbd
             if (constraints == null)
                 return;
 
-            ComputeShader shader = shaders.Predict;
+            Cs shader = shaders.Predict;
             bodies.BindTo(shader, solveHeaderKernel);
             AvbdDispatch.Linear(shader, solveHeaderKernel, bodies.HighWaterMark);
         }
@@ -581,7 +871,7 @@ namespace McKrill.Avbd
         // The words that make a dispatch of the Dual or DualContact kernel the last one of a step that fused the dual update (or not): see DispatchFinalDual.
         void SetFinalDualUniforms(bool final)
         {
-            ComputeShader shader = shaders.Dual;
+            Cs shader = shaders.Dual;
             shader.SetInt(ClearMarksId, final ? 1 : 0);
             shader.SetInt(LastSweepId, final ? (int)lastDualSweep : 0);
             shader.SetInt(FinalUpdatesId, final ? settings.iterations : 0);
@@ -617,7 +907,7 @@ namespace McKrill.Avbd
             if (broadphase == null)
                 throw new System.InvalidOperationException("The narrow phase needs the pairs of the broadphase: run DispatchBroadphase first.");
 
-            ComputeShader shader = shaders.Narrowphase;
+            Cs shader = shaders.Narrowphase;
             int slots = constraints.ContactCapacity;
 
             foreach (int kernel in new[] { npClearKernel, npPlanKernel, npRetireKernel, npAllocateKernel, narrowphaseKernel })
@@ -662,7 +952,7 @@ namespace McKrill.Avbd
             if (constraints == null || !constraints.HasContacts)
                 return;
 
-            ComputeShader shader = shaders.Dual;
+            Cs shader = shaders.Dual;
             SetFinalDualUniforms(final);
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, dualContactKernel);
@@ -679,7 +969,7 @@ namespace McKrill.Avbd
             if (constraints == null || constraints.RecordCount == 0)
                 return;
 
-            ComputeShader shader = shaders.Dual;
+            Cs shader = shaders.Dual;
             if (kernel == dualKernel)
                 SetFinalDualUniforms(final);
             SolverUniforms.Bind(shader, settings);
@@ -691,7 +981,7 @@ namespace McKrill.Avbd
 
         // Picks the variant of the shader the constraint buffers need: with a plastic array the kernels that read it, otherwise the kernels without any
         // plastic code (and no extra buffer). The keyword belongs to the shader asset, so it is set before every dispatch, not once.
-        void BindPlastic(ComputeShader shader, int kernel)
+        void BindPlastic(Cs shader, int kernel)
         {
             if (constraints.HasPlasticJoints)
             {

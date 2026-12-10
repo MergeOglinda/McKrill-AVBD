@@ -3,6 +3,7 @@
 
 #pragma kernel ClearBodies
 #pragma kernel ApplyEdits
+#pragma kernel CopyState
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdEditCommand.hlsl"
@@ -18,10 +19,12 @@ RWStructuredBuffer<BodyRangeRecord>    _BodyRange;
 RWStructuredBuffer<uint>               _BodyFlags;    // flags | kind << 24 of every body (not in _BodyMeta)
 RWStructuredBuffer<uint>               _BodyColor;    // graph color of every body (not in _BodyMeta); AVBD_INVALID until stage C colors the body
 StructuredBuffer<EditCommand>          _Commands;
+RWStructuredBuffer<BodyStateRecord>    _RenderState;  // CopyState: the copy of _BodyState that the renderer draws
 
 uint _Capacity;     // number of body slots
 uint _Base;         // first slot (ClearBodies) of this dispatch, so more than 65535 groups can be covered
 uint _CommandCount; // commands in _Commands (ApplyEdits)
+uint _Count;        // CopyState: the end of the range of slots to copy
 
 // The compact copy of a slot's pose (see BodyPoseRecord): every write of the pose in _BodyState is followed by one of these.
 void WritePose(uint slot, float4 position, float4 rotation)
@@ -219,4 +222,14 @@ void ApplyEdits(uint3 id : SV_DispatchThreadID)
         ApplyRemove(slot);
     else if (kind == AVBD_EDIT_SET)
         ApplySet(slot, c);
+}
+
+// The poses for rendering, one frame behind the physics (AvbdBodyBuffers.UpdateRenderState): every slot below _Count is copied as it is, including the step-start pose.
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void CopyState(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+    _RenderState[slot] = _BodyState[slot];
 }
