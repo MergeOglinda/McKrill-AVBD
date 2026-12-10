@@ -279,25 +279,21 @@ namespace McKrill.Avbd
                 return;
             }
             bodies.UpdateRenderState();
-
-            // The copy of the poses is all that the step has on the graphics queue: its CPU-side uploads are recorded into its own commands (AvbdUpload) and run on the compute
-            // queue. The fence that the commands wait for is made here, right behind the copy and before the rendering is issued, so the step does not wait for the rendering.
-            GraphicsFence ready = LastStepUsedAsyncStep ? CreateReadyFence() : default;
-            if (delayedRendering)
-                RenderStateReady?.Invoke();
             if (LastStepUsedAsyncStep)
             {
-                StepOnComputeQueue(ready);
+                StepOnComputeQueue(); // calls RenderStateReady when the graphics queue has done its part
                 LastStepUsedAsyncTail = true; // the tail is part of what ran there
                 return;
             }
-            RunStages(false, OverlapTailWithRendering && AsyncComputeSupported); // a step that runs inline: its uploads and dispatches come after the rendering
+            if (delayedRendering)
+                RenderStateReady?.Invoke(); // a step that runs inline: the copy is made, the stages are still to be issued
+            RunStages(false, OverlapTailWithRendering && AsyncComputeSupported);
         }
 
         /// <summary>
-        /// Called by <see cref="Step"/> at the point where the rendering of the frame can be issued: with <see cref="OverlapStepWithRendering"/>, right after the copy of the poses
-        /// (<see cref="AvbdBodyBuffers.RenderState"/>), which is all that the step has on the graphics queue (its uploads are recorded into its own commands), and the creation of the
-        /// fence that the step's commands wait for, and before the step's commands are recorded, which takes CPU time. Whatever the handler issues, typically the draw calls and <c>Camera.Render()</c> of the camera that shows the bodies,
+        /// Called by <see cref="Step"/> at the point where the rendering of the frame can be issued: with <see cref="OverlapStepWithRendering"/>, after the copy of the poses
+        /// (<see cref="AvbdBodyBuffers.RenderState"/>) and the uploads of the step have been issued and the fence that the step's commands wait for has been created, and before the
+        /// step's dispatches are recorded, which takes CPU time. Whatever the handler issues, typically the draw calls and <c>Camera.Render()</c> of the camera that shows the bodies,
         /// goes to the graphics queue right behind the copy, so the GPU starts on the rendering while the CPU is still recording the step, and the step runs on the compute queue
         /// beside it. The poses it draws are the copy, not the poses that the step writes. The handler must not call anything that waits for, writes or reads back the body or
         /// constraint buffers (<see cref="AvbdBodyBuffers.ApplyEdits()"/>, <see cref="AvbdBodyBuffers.WaitForAsyncWork"/>, readbacks): the step is not issued yet. It is called once per
@@ -333,12 +329,8 @@ namespace McKrill.Avbd
             graphStepQueued = false;
             AvbdRenderGraphStep.Unqueue(this);
             bodies.UpdateRenderState();
-            StepOnComputeQueue(CreateReadyFence(), true);
+            StepOnComputeQueue(true);
         }
-
-        // Reached by the compute queue when everything issued on the graphics queue so far is done.
-        static GraphicsFence CreateReadyFence() =>
-            Graphics.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
 
         /// <summary>For the URP renderer feature: takes the queued step, if there is one. Returns false if none is queued (or it was flushed already).</summary>
         internal bool TakeQueuedGraphStep()
@@ -388,9 +380,8 @@ namespace McKrill.Avbd
         /// <summary>For the URP renderer feature: the buffer that the copy of the poses writes, for the render graph's dependency tracking.</summary>
         internal GraphicsBuffer RenderStateBuffer => bodies.RenderState;
 
-        // The stages of a step, from the broadphase to the velocity update, as dispatches or, while AvbdRecording.Current is set, as commands in a buffer (with the uploads
-        // of the contacts and of predict as commands too, in the order of the stages).
-        // `uploadsDone`: the contacts' upload has been made already (QueueGraphStep; the upload of predict is idempotent).
+        // The stages of a step, from the broadphase to the velocity update, as dispatches or, while AvbdRecording.Current is set, as commands in a buffer.
+        // `uploadsDone`: the CPU-side inputs of the contacts and of predict have been uploaded already (StepOnComputeQueue does it before its fence).
         // `asyncTail`: the last two dispatches go to the compute queue (OverlapTailWithRendering).
         void RunStages(bool uploadsDone, bool asyncTail)
         {
@@ -430,18 +421,28 @@ namespace McKrill.Avbd
             DispatchVelocity();
         }
 
-        // The whole step on the async compute queue (OverlapStepWithRendering): the commands wait for `ready` (made behind the copy of the poses), then run every stage. The
-        // CPU-side uploads of the step (the contacts' dirty bits, the force fields, the explosions) are recorded in the commands too (AvbdUpload), ahead of the dispatches that read
-        // them, so nothing of the step is queued on the graphics queue behind the rendering. `uploadsDone`: they were made already (the step that was queued for the render graph).
-        // Nothing in the recorded part reads back (see AvbdConstraintBuffers.CanColorWithoutWaiting), and the statistics request of the coloring, which needs the finished step, is
-        // made when the graphics queue has waited for it.
-        void StepOnComputeQueue(GraphicsFence ready, bool uploadsDone = false)
+        // The whole step on the async compute queue (OverlapStepWithRendering). What has to be done on the CPU, or by commands on the graphics queue, comes first; a fence
+        // made after it is what the compute queue waits for, so the dispatches that follow see it all. Nothing in the recorded part reads back or uploads (see
+        // AvbdConstraintBuffers.CanColorWithoutWaiting), and the statistics request of the coloring, which needs the finished step, is made when the graphics queue has waited for it.
+        void StepOnComputeQueue(bool uploadsDone = false)
         {
+            if (!uploadsDone)
+            {
+                if (constraints.HasContacts)
+                    constraints.PrepareContacts();
+                PreparePredictInputs();
+            }
+            GraphicsFence ready = Graphics.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
+
+            // The graphics queue has done everything the step's commands wait for (the copy of the poses, the uploads). What is issued from here on is queued behind it, and
+            // the commands below do not wait for it: the rendering can start on the graphics queue while the step is recorded and runs on the compute queue.
+            RenderStateReady?.Invoke();
+
             CommandBuffer cmd = BeginAsyncCommands(ready);
             AvbdRecording.Current = cmdRecorder;
             try
             {
-                RunStages(uploadsDone, false);
+                RunStages(true, false);
             }
             finally
             {
@@ -725,8 +726,8 @@ namespace McKrill.Avbd
             AvbdDispatch.Linear(shader, kernel, bodies.HighWaterMark);
         }
 
-        // The part of stage P that is done on the CPU: makes the buffers of the force fields and the explosions and uploads what changed (recorded, while a step is recorded).
-        // Idempotent, so DispatchPredict calls it every time and QueueGraphStep can call it earlier.
+        // The part of stage P that is done on the CPU: makes the buffers of the force fields and the explosions and uploads what changed. Idempotent, so
+        // DispatchPredict can call it again; StepOnComputeQueue calls it before the fence that the recorded dispatches wait for (an upload cannot be recorded).
         bool explosionsUploaded;
 
         void PreparePredictInputs()
@@ -740,7 +741,7 @@ namespace McKrill.Avbd
                 }
                 if (forceFieldsDirty)
                 {
-                    AvbdUpload.Set(forceFieldBuffer, forceFieldRecords, 0, 0, forceFieldRecords.Length);
+                    forceFieldBuffer.SetData(forceFieldRecords);
                     forceFieldsDirty = false;
                 }
                 if (forceFieldAccumBuffer == null)
@@ -751,7 +752,7 @@ namespace McKrill.Avbd
             {
                 if (explosionBuffer == null)
                     explosionBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, MaxExplosionsPerStep, Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<ExplosionRecord>());
-                AvbdUpload.Set(explosionBuffer, pendingExplosions, 0, 0, pendingExplosionCount);
+                explosionBuffer.SetData(pendingExplosions, 0, 0, pendingExplosionCount);
                 explosionsUploaded = true;
             }
         }

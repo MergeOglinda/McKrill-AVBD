@@ -830,7 +830,7 @@ namespace McKrill.Avbd
             foreach (int slot in dirtySlots)
                 if ((uint)slot < (uint)bodies.Capacity)
                     dirtyBits[slot >> 5] |= 1u << (slot & 31);
-            AvbdUpload.Set(dirtyBuffer, dirtyBits, 0, 0, dirtyBits.Length); // recorded, while a step is recorded
+            dirtyBuffer.SetData(dirtyBits);
             dirtyUploaded = dirtySlots.Count > 0;
         }
 
