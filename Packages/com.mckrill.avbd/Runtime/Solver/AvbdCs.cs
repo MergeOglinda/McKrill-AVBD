@@ -28,6 +28,12 @@ namespace McKrill.Avbd
         public abstract void DispatchIndirect(ComputeShader shader, int kernel, GraphicsBuffer arguments, uint offset);
         public abstract void EnableKeyword(ComputeShader shader, LocalKeyword keyword);
         public abstract void DisableKeyword(ComputeShader shader, LocalKeyword keyword);
+
+        /// <summary>True if the commands can include an upload of CPU data into a buffer (<see cref="SetBufferData"/>).</summary>
+        public virtual bool CanUpload => false;
+
+        public virtual void SetBufferData(GraphicsBuffer buffer, System.Array data, int sourceStart, int bufferStart, int count) =>
+            throw new System.NotSupportedException("This recorder cannot upload data.");
     }
 
     /// <summary>Records into a plain <see cref="CommandBuffer"/>.</summary>
@@ -42,6 +48,32 @@ namespace McKrill.Avbd
         public override void DispatchIndirect(ComputeShader shader, int kernel, GraphicsBuffer arguments, uint offset) => Cmd.DispatchCompute(shader, kernel, arguments, offset);
         public override void EnableKeyword(ComputeShader shader, LocalKeyword keyword) => Cmd.EnableKeyword(shader, keyword);
         public override void DisableKeyword(ComputeShader shader, LocalKeyword keyword) => Cmd.DisableKeyword(shader, keyword);
+
+        public override bool CanUpload => true;
+        public override void SetBufferData(GraphicsBuffer buffer, System.Array data, int sourceStart, int bufferStart, int count) => Cmd.SetBufferData(buffer, data, sourceStart, bufferStart, count);
+    }
+
+    /// <summary>
+    /// A CPU-to-GPU upload that goes into the commands of the step while one is being recorded, and is made at once otherwise. A recorded upload runs where the commands run (the
+    /// compute queue), ahead of the dispatches recorded after it, so the graphics queue is not asked to copy anything that the rendering would then be queued in front of or behind.
+    /// While recording, the range is copied into an array of its own first: the caller reuses its arrays, and the commands run later.
+    /// </summary>
+    internal static class AvbdUpload
+    {
+        public static void Set<T>(GraphicsBuffer buffer, T[] data, int sourceStart, int bufferStart, int count) where T : struct
+        {
+            if (count <= 0)
+                return;
+            AvbdRecorder recorder = AvbdRecording.Current;
+            if (recorder != null && recorder.CanUpload)
+            {
+                var copy = new T[count];
+                System.Array.Copy(data, sourceStart, copy, 0, count);
+                recorder.SetBufferData(buffer, copy, 0, bufferStart, count);
+            }
+            else
+                buffer.SetData(data, sourceStart, bufferStart, count);
+        }
     }
 
     /// <summary>
