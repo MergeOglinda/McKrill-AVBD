@@ -402,7 +402,9 @@ namespace McKrill.Avbd
             lastDualSweep = 0u;
             for (int it = 0; it < settings.iterations; it++)
             {
-                DispatchPrimalSweep(fused, fused && it > 0); // the first sweep has no dual update before it
+                if (it == 0)
+                    BindPrimalSweep(fused); // once for all the sweeps of the step
+                DispatchBoundPrimalSweep(fused && it > 0); // the first sweep has no dual update before it
                 if (!fused)
                 {
                     DispatchDual();
@@ -804,7 +806,17 @@ namespace McKrill.Avbd
         // `fusedDual` picks the variant of the shader that can run the dual update of the joints itself (AVBD_FUSED_DUAL), and `dualOfPreviousSweep` makes this
         // sweep do it: the sweep then updates every joint that a solved body touches, with the poses of the end of the sweep before, so the first sweep of a
         // step does not, and every step that fuses ends with DispatchDual(true). Without fusedDual it is the plain sweep.
+        //
+        // This binds and dispatches, for a sweep on its own. A step calls the two halves itself: BindPrimalSweep once, then DispatchBoundPrimalSweep per iteration.
         internal void DispatchPrimalSweep(bool fusedDual = false, bool dualOfPreviousSweep = false)
+        {
+            BindPrimalSweep(fusedDual);
+            DispatchBoundPrimalSweep(fusedDual && dualOfPreviousSweep);
+        }
+
+        // What every sweep of a step shares: the keywords, the solver uniforms and the buffers. They stay set on the primal shader (or in the commands being
+        // recorded) until something sets them again, and nothing between the sweeps of a step uses that shader.
+        void BindPrimalSweep(bool fusedDual)
         {
             if (constraints == null)
                 return;
@@ -814,17 +826,6 @@ namespace McKrill.Avbd
                 shader.EnableKeyword(FusedDualKeyword);
             else
                 shader.DisableKeyword(FusedDualKeyword);
-            uint sweepId = 0u;
-            if (fusedDual && dualOfPreviousSweep)
-            {
-                // A joint that a sweep has updated holds this id, so the next sweep does not take it for updated. The marks are cleared at the end of every
-                // step, so a wrap-around cannot meet an old one. The ids fit the 24 bits of the mark of a contact pair (and a joint's mark is a float word, so they
-                // keep clear of the exponent bits that make a NaN).
-                dualSweepCounter = dualSweepCounter >= MaxSweepId ? 1u : dualSweepCounter + 1u;
-                sweepId = dualSweepCounter;
-                lastDualSweep = sweepId;
-            }
-            shader.SetInt(DualSweepId, (int)sweepId);
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, primalKernel);
             shader.SetBuffer(primalKernel, RecordsId, constraints.Records);
@@ -835,7 +836,26 @@ namespace McKrill.Avbd
             shader.SetBuffer(primalKernel, ColorBodiesId, constraints.ColorBodies);
             shader.SetBuffer(primalKernel, ColorWorkId, constraints.ColorWork);
             shader.SetBuffer(primalKernel, StatusId, constraints.Status);
+        }
 
+        // One sweep with what BindPrimalSweep set: only the id of the sweep and the color change. `runsDual` is only for the fused variant.
+        void DispatchBoundPrimalSweep(bool runsDual)
+        {
+            if (constraints == null)
+                return;
+
+            Cs shader = shaders.Primal;
+            uint sweepId = 0u;
+            if (runsDual)
+            {
+                // A joint that a sweep has updated holds this id, so the next sweep does not take it for updated. The marks are cleared at the end of every
+                // step, so a wrap-around cannot meet an old one. The ids fit the 24 bits of the mark of a contact pair (and a joint's mark is a float word, so they
+                // keep clear of the exponent bits that make a NaN).
+                dualSweepCounter = dualSweepCounter >= MaxSweepId ? 1u : dualSweepCounter + 1u;
+                sweepId = dualSweepCounter;
+                lastDualSweep = sweepId;
+            }
+            shader.SetInt(DualSweepId, (int)sweepId);
             for (int color = 0; color < constraints.ColorCount; color++)
             {
                 shader.SetInt(ColorId, color);
@@ -980,7 +1000,7 @@ namespace McKrill.Avbd
         }
 
         // Picks the variant of the shader the constraint buffers need: with a plastic array the kernels that read it, otherwise the kernels without any
-        // plastic code (and no extra buffer). The keyword belongs to the shader asset, so it is set before every dispatch, not once.
+        // plastic code (and no extra buffer). The keyword belongs to the shader asset, so every stage sets it for its shader before it dispatches.
         void BindPlastic(Cs shader, int kernel)
         {
             if (constraints.HasPlasticJoints)
