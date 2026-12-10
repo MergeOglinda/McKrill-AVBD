@@ -282,6 +282,16 @@ namespace McKrill.Avbd
             if (AvbdRecording.Current != null && queue.PendingSlotCount > 0)
                 throw new InvalidOperationException("Body edits cannot be applied while the solver records a step for the async compute queue: apply them before it (Step does).");
 
+            int total = DrainEdits(applied);
+            ApplyDrainedEdits();
+            return total;
+        }
+
+        // The CPU half of ApplyEdits: takes the recorded edits out of the queue (into `drained`) and does the bookkeeping that the constraint buffers look at (the solved set,
+        // the structural slots), so it can be done before the decision whether the step can be recorded. Returns the number of commands.
+        internal int DrainEdits(List<EditCommand> applied = null)
+        {
+            ThrowIfDisposed();
             drained.Clear();
             int total = queue.Drain(drained);
             if (applied != null)
@@ -297,19 +307,33 @@ namespace McKrill.Avbd
                 if (kind == (uint)EditKind.Spawn || kind == (uint)EditKind.Remove)
                     structuralSlots.Add(drained[i].Slot);
             }
+            return total;
+        }
 
-            BindBodyBuffers(applyKernel);
-            shader.SetBuffer(applyKernel, CommandsId, commands);
-            shader.SetInt(CapacityId, Capacity);
+        // The GPU half of ApplyEdits, for what DrainEdits took: the uploads and the edit kernel, at once, or recorded into the step's commands while the solver records one
+        // (then the commands are copied, and run on the compute queue ahead of the dispatches recorded after them). The caller has made the async work wait where it has to.
+        internal void ApplyDrainedEdits()
+        {
+            int total = drained.Count;
+            if (total == 0)
+                return;
 
+            Cs cs = shader;
+            BindTo(cs, applyKernel);
+            cs.SetBuffer(applyKernel, CommandsId, commands);
+            cs.SetInt(CapacityId, Capacity);
+
+            EditCommand[] recorded = AvbdRecording.Current != null ? drained.ToArray() : null;
             for (int offset = 0; offset < total; offset += commandBatchSize)
             {
                 int count = Math.Min(commandBatchSize, total - offset);
-                commands.SetData(drained, offset, 0, count);
-                shader.SetInt(CommandCountId, count);
-                shader.Dispatch(applyKernel, (count + AvbdConst.GroupSize - 1) / AvbdConst.GroupSize, 1, 1);
+                if (recorded != null)
+                    AvbdUpload.Set(commands, recorded, offset, 0, count);
+                else
+                    commands.SetData(drained, offset, 0, count);
+                cs.SetInt(CommandCountId, count);
+                cs.Dispatch(applyKernel, (count + AvbdConst.GroupSize - 1) / AvbdConst.GroupSize, 1, 1);
             }
-            return total;
         }
 
         static bool ChangesSolvedSet(List<EditCommand> commands)
@@ -359,8 +383,17 @@ namespace McKrill.Avbd
         /// <see cref="AvbdGroupLabeler"/> call it before they write the body buffers; call it yourself before any other GPU work that writes them or reads the velocities,
         /// and before reading a buffer back. Drawing the poses needs no wait: the async work does not write them.
         /// </summary>
-        public void WaitForAsyncWork()
+        public void WaitForAsyncWork() => WaitForAsyncWork(true);
+
+        // `touchesBuffers`: what the caller does next is work on the graphics queue that writes or reads the body or constraint buffers, so a step on the compute queue
+        // that starts after this one (SnapshotAtEndOfStep) has to start after that work (TryTakeStartFence). The render path, which only draws the copy, passes false.
+        // While a step is being recorded there is nothing to wait for: its commands run on the compute queue, in order.
+        internal void WaitForAsyncWork(bool touchesBuffers)
         {
+            if (AvbdRecording.Current != null)
+                return;
+            if (touchesBuffers)
+                graphicsTouched = true;
             if (pendingStepFlush != null)
             {
                 // A step was queued for the URP render graph and no camera has run it: it has to run now, before whatever called this touches the buffers.
@@ -376,7 +409,37 @@ namespace McKrill.Avbd
             asyncInRenderGraph = false;
             Action done = asyncDone;
             asyncDone = null;
-            done?.Invoke();
+            if (done == null)
+                return;
+            done(); // the statistics request of the coloring: a copy on the graphics queue of buffers that the next step writes
+            if (!touchesBuffers)
+            {
+                // The next step has to start after that copy, not after the rendering that comes next: a fence right behind it.
+                startFence = Graphics.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
+                hasStartFence = true;
+            }
+        }
+
+        bool graphicsTouched;   // work was issued on the graphics queue that may read or write the buffers of the next step
+        GraphicsFence startFence;
+        bool hasStartFence;
+
+        // For a step recorded to start without waiting for the graphics queue (AvbdSolver.SnapshotAtEndOfStep): the fence that its commands must wait for before they start,
+        // if there is anything on the graphics queue that they must not overtake (the work of a caller that called WaitForAsyncWork(), a statistics copy).
+        internal bool TryTakeStartFence(out GraphicsFence fence)
+        {
+            bool touched = graphicsTouched;
+            graphicsTouched = false;
+            if (touched)
+            {
+                fence = Graphics.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
+                hasStartFence = false;
+                return true;
+            }
+            fence = startFence;
+            bool has = hasStartFence;
+            hasStartFence = false;
+            return has;
         }
 
         Action pendingStepFlush;
@@ -406,28 +469,61 @@ namespace McKrill.Avbd
 
         // ---- the poses for rendering, one frame behind --------------------------------------------------
 
-        GraphicsBuffer renderState;
+        GraphicsBuffer renderState;   // the copy, and the first of the two of the decoupled mode
+        GraphicsBuffer renderStateB;  // the second of the two (decoupled mode)
         bool renderStateInUse;
+        bool renderDecoupled;         // the copy is made at the end of the step, on the compute queue, into the buffer that is not being drawn (AvbdSolver.SnapshotAtEndOfStep)
+        bool renderPrimed;            // the buffer that is drawn holds a copy
+        int renderRead;               // which of the two RenderState returns (decoupled mode; 0 otherwise)
+
+        GraphicsBuffer RenderBuffer(int index) => index == 0 ? renderState : renderStateB;
 
         /// <summary>
         /// The buffer that rendering should read the poses from (<see cref="BodyStateRecord"/>, same layout as <see cref="State"/>). With
         /// <see cref="AvbdSolver.OverlapStepWithRendering"/> it is a copy of <see cref="State"/> that every <see cref="AvbdSolver.Step"/> makes before the physics of that step
         /// starts, so it holds the poses of the end of the step before and the GPU can draw it while the physics of the step runs on the compute queue (one frame behind).
-        /// Otherwise it is <see cref="State"/> itself. The buffer changes when the option is switched, so bind it to the materials every frame (or when
-        /// <see cref="RenderStateIsCopy"/> changes), not once.
+        /// With <see cref="AvbdSolver.SnapshotAtEndOfStep"/> there are two copies, the step makes the copy as its last dispatch on the compute queue, and reading this property
+        /// makes the graphics queue wait (once per step) until that copy is made, so read it, and bind the result, in the frame before the draws that use it.
+        /// Otherwise it is <see cref="State"/> itself. The buffer changes when the option is switched or the step has made a new copy, so bind it to the materials every frame, not once.
         /// </summary>
-        public GraphicsBuffer RenderState => renderStateInUse ? renderState : state;
+        public GraphicsBuffer RenderState
+        {
+            get
+            {
+                if (!renderStateInUse)
+                    return state;
+                if (renderDecoupled)
+                    WaitForAsyncWork(false); // the copy is made by the step on the compute queue: the draws that follow wait for it
+                return RenderBuffer(renderRead);
+            }
+        }
 
         /// <summary>True if <see cref="RenderState"/> is the copy made by the solver, not <see cref="State"/>.</summary>
         public bool RenderStateIsCopy => renderStateInUse;
 
-        // The solver switches the copy on and off with OverlapStepWithRendering. Switching on makes the buffer; it is filled by the first UpdateRenderState.
-        internal void SetRenderStateCopy(bool enabled)
+        // The solver switches the copy on and off with OverlapStepWithRendering. Switching on makes the buffer; it is filled by the first UpdateRenderState (the first
+        // PublishRenderState when `decoupled`, and at once, so that what is drawn before the first step is the poses of now).
+        internal void SetRenderStateCopy(bool enabled, bool decoupled = false)
         {
             ThrowIfDisposed();
+            decoupled &= enabled;
             if (enabled && renderState == null)
                 renderState = Create(Capacity, BodyRecordStrides.State);
+            if (decoupled && renderStateB == null)
+                renderStateB = Create(Capacity, BodyRecordStrides.State);
             renderStateInUse = enabled;
+            if (renderDecoupled != decoupled)
+            {
+                renderDecoupled = decoupled;
+                renderRead = 0;
+                renderPrimed = false;
+            }
+            if (renderDecoupled && !renderPrimed)
+            {
+                WaitForAsyncWork(); // the step before may still be moving the poses
+                CopyStateInto(renderState);
+                renderPrimed = true;
+            }
         }
 
         // Copies the poses of every slot in use into the render copy, in order with the graphics queue's work: call it after WaitForAsyncWork and before the
@@ -435,14 +531,33 @@ namespace McKrill.Avbd
         internal void UpdateRenderState()
         {
             ThrowIfDisposed();
-            if (!renderStateInUse)
+            if (!renderStateInUse || renderDecoupled)
                 return;
+            CopyStateInto(renderState);
+        }
+
+        // The decoupled mode: copies the poses into the buffer that is not drawn and makes it the one that RenderState returns from now on. Recorded into the step's commands
+        // (the last thing in them), or at once for a step that ran on the graphics queue. The copy that was drawn until now is the one the next copy overwrites, which is
+        // why the solver makes the step's commands wait for the draws that were issued before them.
+        internal void PublishRenderState()
+        {
+            ThrowIfDisposed();
+            if (!renderDecoupled)
+                return;
+            int write = 1 - renderRead;
+            CopyStateInto(RenderBuffer(write));
+            renderRead = write;
+            renderPrimed = true;
+        }
+
+        void CopyStateInto(GraphicsBuffer target)
+        {
             int count = HighWaterMark;
             if (count <= 0)
                 return;
-            Cs cs = shader; // through Cs, so that the copy is recorded when the render graph feature does it
+            Cs cs = shader; // through Cs, so that the copy is recorded when a step is being recorded
             cs.SetBuffer(copyStateKernel, BodyStateId, state);
-            cs.SetBuffer(copyStateKernel, RenderStateId, renderState);
+            cs.SetBuffer(copyStateKernel, RenderStateId, target);
             cs.SetInt(CapacityId, Capacity);
             AvbdDispatch.Linear(cs, copyStateKernel, count);
         }
@@ -479,7 +594,9 @@ namespace McKrill.Avbd
             WaitForAsyncWork();
             disposed = true;
             Release(ref renderState);
+            Release(ref renderStateB);
             renderStateInUse = false;
+            renderDecoupled = false;
 
             Release(ref state);
             Release(ref pose);

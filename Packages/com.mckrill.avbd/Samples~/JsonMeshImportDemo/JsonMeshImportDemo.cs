@@ -1,3 +1,4 @@
+using System.Collections;
 using System.Collections.Generic;
 using Unity.Collections.LowLevel.Unsafe;
 using Unity.Mathematics;
@@ -174,7 +175,7 @@ namespace McKrill.Avbd.Samples
         [SerializeField] bool controlCamera = true;
         [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade. With shadows on, the last two dispatches of a step (the final dual update and the velocity update) run on the async compute queue, overlapping the shadow pass, where the GPU supports it (AvbdSolver.OverlapTailWithRendering).")]
         [SerializeField] bool shadows = true;
-        [Tooltip("Runs the whole physics step on the GPU's async compute queue while the graphics queue draws the previous step: the picture is one frame behind the physics (AvbdSolver.OverlapStepWithRendering, drawing from AvbdBodyBuffers.RenderState). Only where the GPU and graphics API have an async compute queue and graphics fences (DX12, Vulkan, Metal; not in every editor setup); elsewhere the step runs as usual. Whether it is faster depends on how much of the frame the rendering takes: compare in a GPU trace.")]
+        [Tooltip("Runs the whole physics step on the GPU's async compute queue while the graphics queue draws the previous step: the picture is one step behind the physics (AvbdSolver.OverlapStepWithRendering, drawing from AvbdBodyBuffers.RenderState). The steps are issued after the frame's rendering (AvbdSolver.SnapshotAtEndOfStep), so the compute queue has the next step queued and the next frame draws at once. Only where the GPU and graphics API have an async compute queue and graphics fences (DX12, Vulkan, Metal; not in every editor setup); elsewhere the step runs as usual. Whether it is faster depends on how much of the frame the rendering takes: compare in a GPU trace.")]
         [SerializeField] bool asyncPhysics = false;
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
@@ -237,6 +238,10 @@ namespace McKrill.Avbd.Samples
         readonly HashSet<KeyCode> held = new HashSet<KeyCode>();
 
         float accumulator;
+        int deferredSteps;          // steps that Update asked for and that run at the end of the frame (asyncPhysics)
+        Coroutine deferredStepLoop;
+        float brokenShown;          // the broken-joint count of the panel, read back now and then (see DrawPanel)
+        float nextBrokenRead;
         bool paused;
         bool behindRealTime;
         bool tunnelRisk; // set in Update, not in OnGUI: a control that appears or disappears between Layout and Repaint is an IMGUI error
@@ -343,10 +348,14 @@ namespace McKrill.Avbd.Samples
             SetUpCameraAndLight();
             BuildSimulation();
             PlaceCameraInFrontOfObjects();
+            deferredStepLoop = StartCoroutine(RunDeferredSteps());
         }
 
         void OnDisable()
         {
+            if (deferredStepLoop != null) StopCoroutine(deferredStepLoop);
+            deferredStepLoop = null;
+            deferredSteps = 0;
             DestroySimulation();
             if (meshSource != null) Destroy(meshSource);
             meshSource = null;
@@ -363,7 +372,6 @@ namespace McKrill.Avbd.Samples
                 if (createdCamera) Destroy(cam.gameObject);
                 else
                 {
-                    cam.enabled = true; // it may have been left to the step to render (RenderFrameNow)
                     if (controlCamera) cam.transform.SetPositionAndRotation(savedCameraPosition, savedCameraRotation);
                 }
             }
@@ -465,39 +473,44 @@ namespace McKrill.Avbd.Samples
 
             UpdateAirDrag();
 
-            // Make spawns and removals visible to the readback below, also while paused.
-            bodies.ApplyEdits();
-
-            // With asyncPhysics the camera is rendered by hand, from inside the step (RenderFrameNow), so it must not render by itself as well.
-            bool renderFromStep = RenderFromStep;
-            if (cam != null)
-                cam.enabled = !renderFromStep;
-
+            // How many steps are due this frame (no GPU work yet).
+            int dueSteps = 0;
             if (requestStep)
             {
-                StepOnce();
+                dueSteps = 1;
                 requestStep = false;
             }
             else if (!paused)
             {
                 float dt = solver.Settings.dt;
                 accumulator += Time.deltaTime;
-                int steps = 0;
-                while (accumulator >= dt && steps < maxStepsPerFrame)
+                while (accumulator >= dt && dueSteps < maxStepsPerFrame)
                 {
-                    StepOnce();
+                    dueSteps++;
                     accumulator -= dt;
-                    steps++;
                 }
                 behindRealTime = accumulator >= dt;
                 if (behindRealTime)
                     accumulator = 0f;
             }
 
-            if (renderFromStep)
-                RenderFrameNow(); // a frame without a step (paused), or a step that did not get as far as the hook, still has to be drawn
+            if (AsyncStepsAfterRendering)
+            {
+                // The steps run after the frame's rendering (RunDeferredSteps) and apply the edits themselves, on the compute queue. Applying them here would make the graphics
+                // queue wait for the step before, and so the rendering of this frame: only a frame without a step, which has nothing to wait for it, does it (also while paused).
+                deferredSteps = Mathf.Min(deferredSteps + dueSteps, maxStepsPerFrame); // bounded if the end of the frame is not reached for a while
+                if (deferredSteps == 0 && bodies.HasPendingEdits)
+                    bodies.ApplyEdits();
+            }
             else
-                DrawBodies();
+            {
+                // Make spawns and removals visible to the readback below, also while paused.
+                bodies.ApplyEdits();
+                for (int i = 0; i < dueSteps; i++)
+                    StepOnce();
+            }
+
+            DrawBodies();
         }
 
         void LateUpdate()
@@ -727,6 +740,7 @@ namespace McKrill.Avbd.Samples
             CreateInstanceBuffer();
 
             accumulator = 0f;
+            deferredSteps = 0;
             stepMs = 0f;
         }
 
@@ -1510,18 +1524,24 @@ namespace McKrill.Avbd.Samples
 
         static bool SolverSupportsAsync => AvbdSolver.AsyncComputeSupported;
 
-        // The frame is rendered from inside the step (AvbdSolver.RenderStateReady), right after the copy of the poses and before the step's commands are recorded, so the GPU
-        // starts on the shadow pass and the drawing while the CPU records the step, which runs on the compute queue beside them. The camera does not render by itself then.
-        bool RenderFromStep => asyncPhysics && SolverSupportsAsync && cam != null;
-        int renderedFrame = -1;
+        // With asyncPhysics the steps are issued after the frame's rendering: Update only counts them (deferredSteps), and this runs them after WaitForEndOfFrame, when the
+        // frame's draws (and the wait for the step before, which reading RenderState queued in front of them) have been issued. The compute queue then runs the step beside the
+        // GPU's drawing of that frame and has the next step queued behind it, and the CPU records the step while the GPU draws. The picture is the copy that the step before
+        // made at its end, so it is one step behind the physics (AvbdSolver.SnapshotAtEndOfStep).
+        bool AsyncStepsAfterRendering => asyncPhysics && SolverSupportsAsync;
 
-        void RenderFrameNow()
+        IEnumerator RunDeferredSteps()
         {
-            if (renderedFrame == Time.frameCount)
-                return; // more than one step in a frame: the first one has rendered it
-            renderedFrame = Time.frameCount;
-            DrawBodies();
-            cam.Render();
+            var endOfFrame = new WaitForEndOfFrame();
+            while (true)
+            {
+                yield return endOfFrame;
+                if (deferredSteps == 0 || solver == null)
+                    continue;
+                GL.Flush(); // hand the frame's draws to the GPU before spending CPU time on recording
+                for (; deferredSteps > 0; deferredSteps--)
+                    StepOnce();
+            }
         }
 
         void StepOnce()
@@ -1529,7 +1549,8 @@ namespace McKrill.Avbd.Samples
             var watch = System.Diagnostics.Stopwatch.StartNew();
             solver.OverlapTailWithRendering = shadows; // the tail of the step overlaps the shadow pass
             solver.OverlapStepWithRendering = asyncPhysics; // or the whole step overlaps the drawing of the step before
-            solver.RenderStateReady = RenderFromStep ? RenderFrameNow : null;
+            solver.SnapshotAtEndOfStep = asyncPhysics;      // and is issued after the frame's rendering, with the copy of the poses as its last command
+            solver.RenderStateReady = null;
             solver.Step();
             watch.Stop();
             float ms = (float)watch.Elapsed.TotalMilliseconds;
@@ -1742,7 +1763,14 @@ namespace McKrill.Avbd.Samples
 
             GUILayout.Space(4f);
             GUILayout.Label("bodies " + (staticCount + chunkBlockCount + shots.Count) + "   shots " + shots.Count + "/" + maxShots);
-            GUILayout.Label("joints broken " + (constraints != null ? constraints.BrokenCount : 0) + " / " + jointCount);
+            // BrokenCount reads the GPU back and waits for it, which would make the CPU wait for the end of every frame's rendering (and, with asyncPhysics, for the step): so
+            // twice a second, from the last step that has run.
+            if (constraints != null && Time.unscaledTime >= nextBrokenRead)
+            {
+                brokenShown = constraints.BrokenCount;
+                nextBrokenRead = Time.unscaledTime + 0.5f;
+            }
+            GUILayout.Label("joints broken " + (constraints != null ? (int)brokenShown : 0) + " / " + jointCount);
 
             GUILayout.Space(4f);
             if (Foldout(Fold.Help, "Controls"))
@@ -1893,9 +1921,9 @@ namespace McKrill.Avbd.Samples
         {
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
             shadows = GUILayout.Toggle(shadows, "Shadows (URP)");
-            asyncPhysics = GUILayout.Toggle(asyncPhysics, "Physics on the async compute queue, drawing one frame behind" + (SolverSupportsAsync ? "" : "   (not supported here)"));
+            asyncPhysics = GUILayout.Toggle(asyncPhysics, "Physics on the async compute queue, drawing one step behind" + (SolverSupportsAsync ? "" : "   (not supported here)"));
             if (asyncPhysics && SolverSupportsAsync)
-                GUILayout.Label("   the frame is rendered from inside the step, right after the copy of the poses");
+                GUILayout.Label("   the steps are issued after the frame's rendering; the last command of a step copies the poses that the next frame draws");
             sphereVoxels = GUILayout.Toggle(sphereVoxels, "Spheres instead of boxes   (applied on Reset)");
 
             GUILayout.Label("Voxel mass: " + voxelMass.ToString(voxelMass < 1f ? "0.000" : "0.0") + " kg");

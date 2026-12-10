@@ -103,6 +103,26 @@ namespace McKrill.Avbd
         /// </summary>
         public bool OverlapStepWithRendering { get; set; }
 
+        /// <summary>
+        /// With <see cref="OverlapStepWithRendering"/>: the step has nothing to do with the graphics queue and can be issued at any time, typically right after the frame's
+        /// rendering has been issued (a coroutine after <c>WaitForEndOfFrame</c>), so the compute queue always has the next step queued behind the one it is running and the
+        /// rendering of the next frame can start at once. Default off.
+        ///
+        /// How it works: <see cref="Step"/> records the whole step into one command buffer for the compute queue, including the application of the body edits
+        /// (<see cref="AvbdBodyBuffers.ApplyEdits()"/>) and the uploads of the contacts, force fields and explosions, and as the last thing in it the copy of the poses
+        /// (<see cref="AvbdBodyBuffers.RenderState"/>, one of two buffers: the one that is not being drawn). The commands start at once, behind the step before on the same
+        /// queue, and wait for the graphics queue only before that last copy (for the draws issued so far, which may be reading the buffer that it overwrites). Nothing of the step is
+        /// issued on the graphics queue, and no copy of the poses stands between the wait for the step and the shadow pass: the graphics queue waits for the step's fence when
+        /// <see cref="AvbdBodyBuffers.RenderState"/> is read (once per step), and draws what the step copied. The picture is one step behind the physics.
+        ///
+        /// What it needs from the caller: read <see cref="AvbdBodyBuffers.RenderState"/> (and bind it) in the frame before issuing the draws that use it, call <see cref="Step"/>
+        /// after them if you want the step to overlap with them (called before them it is correct, but the draws then wait for that step), and do not call
+        /// <see cref="AvbdBodyBuffers.ApplyEdits()"/> or anything else that waits for the async work every frame: it makes the graphics queue wait for the step (so rendering
+        /// waits) and makes the next step wait for the graphics queue's work. Edits that are pending when <see cref="Step"/> is called are applied by the step itself. A step that
+        /// needs the CPU to wait (the first, one after a rebuild of the constraints, a coloring from scratch) runs on the graphics queue and publishes the copy the same way.
+        /// </summary>
+        public bool SnapshotAtEndOfStep { get; set; }
+
         /// <summary>True if the GPU and graphics API support an async compute queue and graphics fences, which <see cref="OverlapTailWithRendering"/> and <see cref="OverlapStepWithRendering"/> need.</summary>
         public static bool AsyncComputeSupported => SystemInfo.supportsAsyncCompute && SystemInfo.supportsGraphicsFence;
 
@@ -254,6 +274,11 @@ namespace McKrill.Avbd
         /// </summary>
         public void Step()
         {
+            if (SnapshotAtEndOfStep && OverlapStepWithRendering && AsyncComputeSupported)
+            {
+                StepAtEndOfFrame();
+                return;
+            }
             bodies.WaitForAsyncWork(); // the step (or the tail of the step) before may still be running on the compute queue
             bodies.ApplyEdits();
             if (constraints == null)
@@ -430,6 +455,54 @@ namespace McKrill.Avbd
             DispatchVelocity();
         }
 
+        // SnapshotAtEndOfStep: the step, recorded as one command buffer for the compute queue that has no wait at its start (besides what TryTakeStartFence says), applies the
+        // edits and the uploads, runs the stages, and makes the copy of the poses for rendering as its last command, after a wait for the draws that were issued before the step.
+        void StepAtEndOfFrame()
+        {
+            bodies.SetRenderStateCopy(true, true);
+            bodies.DrainEdits(); // the CPU side first: whether the constraints need a rebuild depends on the spawns and removals among them
+            LastStepUsedRenderGraph = false;
+
+            bool recordable = constraints != null && !constraints.NeedsRebuild && constraints.CanColorWithoutWaiting();
+            if (!recordable)
+            {
+                // Like a step without the option: on the graphics queue, after the step before, because the edits' application, a rebuild and a coloring from scratch wait for the GPU.
+                bodies.WaitForAsyncWork();
+                bodies.ApplyDrainedEdits();
+                if (constraints == null)
+                {
+                    constraints = new AvbdConstraintBuffers(bodies, 1, shaders);
+                    ownsConstraints = true;
+                }
+                if (constraints.NeedsRebuild)
+                    constraints.Rebuild();
+                RunStages(false, false);
+                bodies.PublishRenderState();
+                LastStepUsedAsyncStep = false;
+                return;
+            }
+
+            // Everything issued on the graphics queue so far, the frame's draws if this is called after them: the step's last copy overwrites the buffer that the frame before drew.
+            GraphicsFence rendered = CreateReadyFence();
+            bool waitAtStart = bodies.TryTakeStartFence(out GraphicsFence start);
+            CommandBuffer cmd = BeginAsyncCommands(start, waitAtStart);
+            AvbdRecording.Current = cmdRecorder;
+            try
+            {
+                bodies.ApplyDrainedEdits();
+                RunStages(false, false);
+                cmd.WaitOnAsyncGraphicsFence(rendered);
+                bodies.PublishRenderState();
+            }
+            finally
+            {
+                AvbdRecording.Current = null;
+            }
+            EndAsyncCommands(cmd, constraints.IssueDeferredColoringStatistics);
+            LastStepUsedAsyncStep = true;
+            LastStepUsedAsyncTail = true;
+        }
+
         // The whole step on the async compute queue (OverlapStepWithRendering): the commands wait for `ready` (made behind the copy of the poses), then run every stage. The
         // CPU-side uploads of the step (the contacts' dirty bits, the force fields, the explosions) are recorded in the commands too (AvbdUpload), ahead of the dispatches that read
         // them, so nothing of the step is queued on the graphics queue behind the rendering. `uploadsDone`: they were made already (the step that was queued for the render graph).
@@ -451,14 +524,15 @@ namespace McKrill.Avbd
         }
 
         // An empty command buffer for the compute queue that starts by waiting for `ready`.
-        CommandBuffer BeginAsyncCommands(GraphicsFence ready)
+        CommandBuffer BeginAsyncCommands(GraphicsFence ready, bool waitForReady = true)
         {
             asyncCommands ??= new CommandBuffer { name = "AVBD step (async)" };
             CommandBuffer cmd = asyncCommands;
             cmdRecorder.Cmd = cmd;
             cmd.Clear();
             cmd.SetExecutionFlags(CommandBufferExecutionFlags.AsyncCompute); // on an empty buffer, after every Clear, in case Clear resets the flags
-            cmd.WaitOnAsyncGraphicsFence(ready);
+            if (waitForReady)
+                cmd.WaitOnAsyncGraphicsFence(ready);
             return cmd;
         }
 
