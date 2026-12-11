@@ -1,13 +1,14 @@
 // Rotates a group of bodies about a point, on the GPU, and rotates the joints that cross the border of the group with them. Used by AvbdGroupRotator.
 // The axis of the rotation is either given in world space (a quaternion) or fixed to the pivot body (AVBD_ROTATE_AXIS_LOCAL: an axis in that body's frame and an angle; ResolvePivot turns it
 // into world space with the pose the body has now, so a plate that is hinged to a rotated body turns about the hinge). ResolvePivot writes the rotation to _RotatePivot[1] for the kernels after it.
-// Connected mode (AVBD_ROTATE_CONNECTED, AvbdGroupRotator.RotateConnectedAboutLocalAxis): the group is not given as a bitmap but found on the GPU, as the bodies that are joined to the pivot body
-// through intact joints of a list the caller gives (the joints inside a plate). One more kernel runs before Select, as a single thread group:
-//   FloodConnected  first the joints the pivot body was built with are checked: if one is broken (AVBD_CONSTRAINT_FLAG_BROKEN) the call is blocked (_RotateFlood[1] = 1) and nothing rotates.
-//                   Then the group loops: each round the threads share the listed joints, an intact joint with exactly one body in the reached set (the bitmap, which starts as the pivot body
-//                   alone) adds the other one (an atomic OR), and the group synchronizes; it stops after a round that added nothing. Every round that goes on added a body, so there are at most as
-//                   many rounds as bodies; _RotateFlood[2] is set only if the safety limit of rounds (_RotateFloodControl.y) was reached first, which blocks the call too.
-// After it Select turns the reached set into the mask bit, as for a bitmap given by the caller.
+// Marked mode (AVBD_ROTATE_MARKED, AvbdGroupRotator.RotateConnectedAboutLocalAxis): the group is the bitmap the caller gives (the candidates, such as the voxels of a plate) AND the marks of an
+// AvbdConnectivity: the bodies that the last MarkConnected found joined to the object's master body. A candidate that is not marked (a plate that has broken off) stays where it is, and if the
+// pivot body is not marked nothing rotates. The rotation does no walk of its own: Select just reads the marks.
+// MarkConnected (AvbdConnectivity.Refresh, one dispatch of one thread group, not part of a rotation) is the walk, from the master body over the intact joints of the object's list:
+//   First it counts the links that are not intact (broken, not a joint, or to a body that is free) and looks at whether the master is alive. That is the signature of the state the marks were made
+//   for; if the marks are valid and the signature is the same as then, nothing has broken since and the kernel leaves at once. Otherwise it clears the marks, marks the master, and loops: each
+//   round the threads share the links, an intact link with exactly one body marked marks the other one (an atomic OR), and the group synchronizes; it stops after a round that added nothing.
+//   Every round that goes on added a body, so there are at most as many rounds as bodies; _RotateFlood[2] is set only if the safety limit of rounds (_RotateFloodControl.y) was reached first.
 // Five kernels, dispatched in this order by one call (the semantics are mirrored by Reference/Stages/CpuGroupRotate.cs):
 //
 //   Select        bitmap -> group mask bit. Every body that is not free gets the bit if its bit in the bitmap is set and loses it otherwise, so the bit means exactly "in the
@@ -35,7 +36,7 @@
 #pragma kernel PatchJoints
 #pragma kernel RotateBodies
 #pragma kernel ClearBit
-#pragma kernel FloodConnected
+#pragma kernel MarkConnected
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSolverParams.hlsl"
@@ -44,7 +45,7 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdPlasticRecords.hlsl"
 
 #define AVBD_ROTATE_VELOCITIES 1u // _RotateControl.y: rotate the velocities too
-#define AVBD_ROTATE_CONNECTED 4u  // _RotateControl.y: the group was found by the flood (see above); a blocked or unfinished flood rotates nothing
+#define AVBD_ROTATE_MARKED 4u     // _RotateControl.y: only the bodies marked in _RotateMarks are in the group, and nothing rotates if the pivot body is not marked (see above)
 #define AVBD_ROTATE_AXIS_LOCAL 2u // _RotateControl.y: _RotateQuat is (axis in the frame of the pivot body, angle) instead of a rotation in world space
 
 RWStructuredBuffer<BodyStateRecord>  _BodyState;
@@ -56,10 +57,10 @@ RWStructuredBuffer<BodyMetaRecord>   _BodyMeta;       // the group mask (ident.y
 
 StructuredBuffer<uint>               _RotateBitmap;   // bit (slot & 31) of word (slot >> 5): the slot is in the group
 StructuredBuffer<uint>               _RotateJoints;   // constraint indices of the joints to patch
-RWStructuredBuffer<uint>             _RotateReached;  // the same buffer as _RotateBitmap, written by the flood: the bodies reached so far
-StructuredBuffer<uint>               _RotateLinks;    // constraint indices of the joints the flood walks (the joints inside the plate)
-StructuredBuffer<uint>               _RotatePivotJoints; // constraint indices of the joints of the pivot body: none of them may be broken
-RWStructuredBuffer<uint>             _RotateFlood;    // [1]: 1 if a joint of the pivot body is broken, [2]: 1 if the flood hit its limit of rounds ([0] is not used)
+StructuredBuffer<uint>               _RotateMarks;    // the marks of an AvbdConnectivity (same layout as the bitmap), read by Select and ResolvePivot in marked mode
+RWStructuredBuffer<uint>             _RotateMarksRW;  // the same buffer, written by MarkConnected
+StructuredBuffer<uint>               _RotateLinks;    // constraint indices of the joints MarkConnected walks (the joints of the object)
+RWStructuredBuffer<uint>             _RotateFlood;    // [0]: 1 once the marks are valid, [1]: the signature of the state they were made for, [2]: 1 if the walk hit its limit of rounds
 RWStructuredBuffer<float4>           _RotatePivot;    // [0]: xyz = the center of rotation in world space, w = 1 if it was found (0: the pivot body is free, nothing rotates); [1]: the rotation R in world space (unit quaternion)
 
 RWStructuredBuffer<ConstraintRecord> _Constraints;
@@ -70,9 +71,9 @@ float4 _RotateQuat;        // the rotation R, a unit quaternion (x, y, z, w), in
 float4 _RotateLocal;       // xyz: the center of rotation in the frame of the pivot body
 uint4  _RotateControl;     // x: the scratch bit (a mask with one bit), y: options (AVBD_ROTATE_*), z: slot of the pivot body, w: capacity of the body arrays
 uint4  _RotateJointControl; // x: number of joints in _RotateJoints, y: 1 if the plastic arrays are bound, z: number of constraint records
-uint4  _RotateFloodControl; // x: number of joints in _RotateLinks, y: the limit of rounds, z: number of joints in _RotatePivotJoints
+uint4  _RotateFloodControl; // x: number of joints in _RotateLinks, y: the limit of rounds, z: slot of the master body (the capacity if there is none), w: capacity of the body arrays
 
-#define AVBD_FLOOD_THREADS 512 // the one thread group of FloodConnected
+#define AVBD_FLOOD_THREADS 1024 // the one thread group of MarkConnected
 
 uint _Base;
 uint _Count; // items to process: [0, _Count)
@@ -114,6 +115,8 @@ void Select(uint3 id : SV_DispatchThreadID)
         return;
 
     uint inGroup = (_RotateBitmap[slot >> 5] >> (slot & 31u)) & 1u;
+    if (_RotateControl.y & AVBD_ROTATE_MARKED)
+        inGroup &= (_RotateMarks[slot >> 5] >> (slot & 31u)) & 1u; // a candidate that is not joined to the master stays where it is
     uint mask = _BodyMeta[slot].ident.y;
     _BodyMeta[slot].ident.y = inGroup != 0u ? (mask | _RotateControl.x) : (mask & ~_RotateControl.x);
 }
@@ -124,7 +127,8 @@ void ResolvePivot(uint3 id : SV_DispatchThreadID)
     uint slot = _RotateControl.z;
     float4 pivot = float4(0.0, 0.0, 0.0, 0.0);
     float4 r = _RotateQuat;
-    bool blocked = (_RotateControl.y & AVBD_ROTATE_CONNECTED) != 0u && (_RotateFlood[1] != 0u || _RotateFlood[2] != 0u);
+    // In marked mode a pivot body that is not joined to the master is not part of the object any more: its frame is no hinge to turn about, so nothing rotates.
+    bool blocked = (_RotateControl.y & AVBD_ROTATE_MARKED) != 0u && slot < _RotateControl.w && ((_RotateMarks[slot >> 5] >> (slot & 31u)) & 1u) == 0u;
     if (!blocked && slot < _RotateControl.w && !(_BodyFlags[slot] & AVBD_BODY_FLAG_FREE))
     {
         BodyPoseRecord pose = _BodyPose[slot];
@@ -267,90 +271,124 @@ void ClearBit(uint3 id : SV_DispatchThreadID)
     _BodyMeta[slot].ident.y &= ~_RotateControl.x;
 }
 
-groupshared uint gFloodBlocked;
-groupshared uint gFloodChanged;
+// A link of the object's list that holds two live bodies together: an intact joint between two slots that are not free. Returns its bodies. (A joint to the world, a spring, a broken joint
+// and a joint to a free slot are not links.)
+bool LiveLink(uint item, out uint a, out uint b)
+{
+    a = 0u;
+    b = 0u;
+    uint j = _RotateLinks[item];
+    if (j >= _RotateJointControl.z)
+        return false;
+
+    uint4 ident = _Constraints[j].ident;
+    if ((ident.z >> AVBD_CONSTRAINT_KIND_SHIFT) != AVBD_CONSTRAINT_KIND_JOINT || ((ident.z & AVBD_CONSTRAINT_FLAGS_MASK) & AVBD_CONSTRAINT_FLAG_BROKEN))
+        return false;
+
+    a = ident.x;
+    b = ident.y;
+    uint capacity = _RotateFloodControl.w;
+    if (a >= capacity || b >= capacity)
+        return false;
+    return !((_BodyFlags[a] | _BodyFlags[b]) & AVBD_BODY_FLAG_FREE);
+}
+
+groupshared uint gDead;
+groupshared uint gChanged;
 
 [numthreads(AVBD_FLOOD_THREADS, 1, 1)]
-void FloodConnected(uint3 tid : SV_GroupThreadID)
+void MarkConnected(uint3 tid : SV_GroupThreadID)
 {
     uint t = tid.x;
     uint linkCount = _RotateFloodControl.x;
-    uint pivotCount = _RotateFloodControl.z;
+    uint master = _RotateFloodControl.z;
+    uint capacity = _RotateFloodControl.w;
 
     if (t == 0u)
     {
-        gFloodBlocked = 0u;
-        gFloodChanged = 0u;
+        gDead = 0u;
+        gChanged = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    // The joints of the pivot body: a broken one (or one that is not a constraint of the buffers) blocks the call.
-    for (uint p = t; p < pivotCount; p += AVBD_FLOOD_THREADS)
+    // The signature of what the marks depend on: how many links are not intact, and whether the master is alive. A link only ever stops being intact (a joint breaks, a body is removed), so the
+    // number rises whenever anything changed; a state that is repaired (tests) changes it the other way, which is a change too.
+    uint dead = 0u;
+    for (uint counted = t; counted < linkCount; counted += AVBD_FLOOD_THREADS)
     {
-        uint j = _RotatePivotJoints[p];
-        if (j >= _RotateJointControl.z || (_Constraints[j].ident.z & AVBD_CONSTRAINT_FLAG_BROKEN))
-            gFloodBlocked = 1u;
+        uint a, b;
+        if (!LiveLink(counted, a, b))
+            dead++;
     }
+    InterlockedAdd(gDead, dead);
     GroupMemoryBarrierWithGroupSync();
-    if (gFloodBlocked != 0u)
+
+    bool masterAlive = master < capacity && !(_BodyFlags[master] & AVBD_BODY_FLAG_FREE);
+    uint signature = gDead * 2u + (masterAlive ? 1u : 0u) + 1u; // never 0
+    if (_RotateFlood[0] != 0u && _RotateFlood[1] == signature)
+        return; // the marks are as they were: every thread sees the same words, the whole group leaves
+
+    // Start again: nothing marked but the master.
+    uint words = (capacity + 31u) >> 5;
+    for (uint w = t; w < words; w += AVBD_FLOOD_THREADS)
+        _RotateMarksRW[w] = 0u;
+    AllMemoryBarrierWithGroupSync();
+    if (t == 0u && masterAlive)
     {
-        if (t == 0u)
-            _RotateFlood[1] = 1u;
-        return; // every thread sees the same value: the whole group leaves
+        uint first;
+        InterlockedOr(_RotateMarksRW[master >> 5], 1u << (master & 31u), first);
     }
+    AllMemoryBarrierWithGroupSync();
 
     uint round = 0u;
+    bool limit = false;
     [loop]
-    while (true)
+    while (masterAlive)
     {
         if (t == 0u)
-            gFloodChanged = 0u;
+            gChanged = 0u;
         AllMemoryBarrierWithGroupSync();
 
         for (uint item = t; item < linkCount; item += AVBD_FLOOD_THREADS)
         {
-            uint j = _RotateLinks[item];
-            if (j >= _RotateJointControl.z)
+            uint a, b;
+            if (!LiveLink(item, a, b))
                 continue;
-
-            uint4 ident = _Constraints[j].ident;
-            uint kind = ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
-            if (kind != AVBD_CONSTRAINT_KIND_JOINT || (ident.z & AVBD_CONSTRAINT_FLAG_BROKEN))
-                continue;
-
-            uint a = ident.x;
-            uint b = ident.y;
-            if (a >= _RotateControl.w || b >= _RotateControl.w)
-                continue; // a joint to the world, or a slot that does not exist
 
             // Read with an atomic: the other threads of the group write these words in the same round.
             uint wordA, wordB;
-            InterlockedOr(_RotateReached[a >> 5], 0u, wordA);
-            InterlockedOr(_RotateReached[b >> 5], 0u, wordB);
-            bool reachedA = ((wordA >> (a & 31u)) & 1u) != 0u;
-            bool reachedB = ((wordB >> (b & 31u)) & 1u) != 0u;
-            if (reachedA == reachedB)
+            InterlockedOr(_RotateMarksRW[a >> 5], 0u, wordA);
+            InterlockedOr(_RotateMarksRW[b >> 5], 0u, wordB);
+            bool markedA = ((wordA >> (a & 31u)) & 1u) != 0u;
+            bool markedB = ((wordB >> (b & 31u)) & 1u) != 0u;
+            if (markedA == markedB)
                 continue;
 
-            uint other = reachedA ? b : a;
+            uint other = markedA ? b : a;
             uint bit = 1u << (other & 31u);
             uint before;
-            InterlockedOr(_RotateReached[other >> 5], bit, before);
+            InterlockedOr(_RotateMarksRW[other >> 5], bit, before);
             if ((before & bit) == 0u)
-                gFloodChanged = 1u;
+                gChanged = 1u;
         }
         AllMemoryBarrierWithGroupSync();
 
-        uint changed = gFloodChanged;
+        uint changed = gChanged;
         AllMemoryBarrierWithGroupSync(); // everyone has read it before thread 0 clears it for the next round
         if (changed == 0u)
             break;
         round++;
         if (round >= _RotateFloodControl.y)
         {
-            if (t == 0u)
-                _RotateFlood[2] = 1u; // the limit: the set may be incomplete, the call does nothing
+            limit = true; // the marks may be incomplete
             break;
         }
+    }
+
+    if (t == 0u)
+    {
+        _RotateFlood[2] = limit ? 1u : 0u;
+        _RotateFlood[1] = signature;
+        _RotateFlood[0] = 1u;
     }
 }

@@ -17,15 +17,8 @@ namespace McKrill.Avbd
         /// <summary>Set by <see cref="AvbdGroupRotator.RotateAboutLocalAxis"/>, not to be passed by callers: the rotation is an axis in the frame of the pivot body and an angle. Mirrors AVBD_ROTATE_AXIS_LOCAL.</summary>
         AxisInPivotFrame = 1u << 1,
 
-        /// <summary>Set by <see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/>, not to be passed by callers: the group is found on the GPU. Mirrors AVBD_ROTATE_CONNECTED.</summary>
-        ConnectedToPivot = 1u << 2,
-    }
-
-    // The lists of a call that finds its group on the GPU (AvbdGroupRotator.RotateConnectedAboutLocalAxis).
-    internal sealed class FloodRequest
-    {
-        public IReadOnlyList<int> links;
-        public IReadOnlyList<int> pivotJoints;
+        /// <summary>Set by <see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/>, not to be passed by callers: only the bodies that an <see cref="AvbdConnectivity"/> marked as connected to its master are in the group. Mirrors AVBD_ROTATE_MARKED.</summary>
+        OnlyConnected = 1u << 2,
     }
 
     /// <summary>One rotation of a group, for <see cref="AvbdGroupRotator.RotateAll"/>. See <see cref="AvbdGroupRotator.Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/> for the fields.</summary>
@@ -72,6 +65,9 @@ namespace McKrill.Avbd
     /// from) is rotated to match. A joint that is not plastic has no rest rotation to change; if it has an angular row it keeps pulling the bodies back to the relative rotation they had, and a warning
     /// says so once. Make such joints plastic (a large yield) to rotate them. Multipliers and penalties are warm start values and are kept.
     ///
+    /// <b>Connected to a master</b> (<see cref="RotateConnectedAboutLocalAxis"/>): the group can be limited to the bodies that are still joined to the master body of their object, as an
+    /// <see cref="AvbdConnectivity"/> last marked them, so that a plate that has broken off the aircraft stays where it is.
+    ///
     /// No readback: nothing of the bodies or the joints is read by the CPU. Calls are submitted in order with the steps and edits before and after them.
     /// </summary>
     public sealed class AvbdGroupRotator : IDisposable
@@ -85,17 +81,11 @@ namespace McKrill.Avbd
         readonly int patchKernel;
         readonly int rotateKernel;
         readonly int clearKernel;
-        readonly int floodKernel;
         readonly HashSet<int> listed = new HashSet<int>();
         GraphicsBuffer bitmap;     // the selection, one bit per body slot
         GraphicsBuffer pivot;      // two float4: the center of rotation in world space (w = 1 if it was found), then the rotation in world space
         GraphicsBuffer jointList;  // the joints to patch, grown when a call needs more
-        GraphicsBuffer linkList;   // the joints the flood walks (connected mode)
-        GraphicsBuffer pivotJointList; // the joints of the pivot body (connected mode)
-        GraphicsBuffer floodState; // four words: [1] a joint of the pivot body is broken, [2] the flood hit its limit of rounds
-        BodySelection pivotOnly;   // the start of the flood: the pivot body alone
-        uint[] linkStaging = new uint[0];
-        uint[] pivotJointStaging = new uint[0];
+        GraphicsBuffer noMarks;    // placeholder for the marks of calls that use none
         GraphicsBuffer noHot;      // placeholders for the plastic arrays of buffers made without a plastic capacity
         GraphicsBuffer noCold;
         uint[] jointStaging = new uint[0];
@@ -105,11 +95,7 @@ namespace McKrill.Avbd
         static readonly int BitmapId = Shader.PropertyToID("_RotateBitmap");
         static readonly int JointsId = Shader.PropertyToID("_RotateJoints");
         static readonly int PivotId = Shader.PropertyToID("_RotatePivot");
-        static readonly int ReachedId = Shader.PropertyToID("_RotateReached");
-        static readonly int LinksId = Shader.PropertyToID("_RotateLinks");
-        static readonly int PivotJointsId = Shader.PropertyToID("_RotatePivotJoints");
-        static readonly int FloodId = Shader.PropertyToID("_RotateFlood");
-        static readonly int FloodControlId = Shader.PropertyToID("_RotateFloodControl");
+        static readonly int MarksId = Shader.PropertyToID("_RotateMarks");
         static readonly int ConstraintsId = Shader.PropertyToID("_Constraints");
         static readonly int PlasticHotId = Shader.PropertyToID("_PlasticHot");
         static readonly int PlasticColdId = Shader.PropertyToID("_PlasticCold");
@@ -135,7 +121,6 @@ namespace McKrill.Avbd
             patchKernel = shader.FindKernel("PatchJoints");
             rotateKernel = shader.FindKernel("RotateBodies");
             clearKernel = shader.FindKernel("ClearBit");
-            floodKernel = shader.FindKernel("FloodConnected");
         }
 
         /// <summary>
@@ -169,7 +154,7 @@ namespace McKrill.Avbd
             float4 q = rotation.value;
             if (!math.all(math.isfinite(q)) || !(math.lengthsq(q) > 0f))
                 throw new ArgumentException("The rotation must be finite and not zero.", nameof(rotation));
-            RotateCore(group, pivotBody, pivotLocal, math.normalize(q), joints, options & ~(GroupRotateOptions.AxisInPivotFrame | GroupRotateOptions.ConnectedToPivot), null);
+            RotateCore(group, pivotBody, pivotLocal, math.normalize(q), joints, options & ~(GroupRotateOptions.AxisInPivotFrame | GroupRotateOptions.OnlyConnected), null);
         }
 
         /// <summary>
@@ -184,80 +169,52 @@ namespace McKrill.Avbd
             if (!math.isfinite(angle))
                 throw new ArgumentException("The angle must be finite.", nameof(angle));
             float3 axis = math.normalize(axisLocal);
-            RotateCore(group, pivotBody, pivotLocal, new float4(axis, angle), joints, (options & ~GroupRotateOptions.ConnectedToPivot) | GroupRotateOptions.AxisInPivotFrame, null);
+            RotateCore(group, pivotBody, pivotLocal, new float4(axis, angle), joints, (options & ~GroupRotateOptions.OnlyConnected) | GroupRotateOptions.AxisInPivotFrame, null);
         }
 
         /// <summary>
-        /// Like <see cref="RotateAboutLocalAxis"/>, but the group is found on the GPU instead of being given: it is the pivot body and every body that is joined to it through intact joints of
-        /// <paramref name="connectingJoints"/>. A piece that has broken off the pivot body stays where it is, and if one of the joints in <paramref name="pivotJoints"/> is broken nothing rotates.
-        /// There is no readback and no wait: the walk runs on the GPU, in order with the steps before it, and the rotation of the same call follows it.
+        /// Like <see cref="RotateAboutLocalAxis"/>, but only the bodies of <paramref name="group"/> that are <b>connected to the master</b> of an object turn: the group is the candidates (the voxels
+        /// of a plate), and the connectivity says which bodies are still joined to the object's master body through intact joints (<see cref="AvbdConnectivity.Refresh"/>). A candidate that is not
+        /// marked, such as a plate voxel that has broken off, stays where it is, and if the pivot body is not marked nothing rotates. The call does no walk of its own: it reads the marks that the
+        /// last <see cref="AvbdConnectivity.Refresh"/> left, so call that first (once per frame is enough for any number of rotations).
         /// </summary>
-        /// <remarks>
-        /// The walk is one dispatch of one thread group: it loops over the listed joints, adding the far body of every intact joint that has one body in the set, and synchronizes after each
-        /// round until a round adds nothing. It needs no number of passes, however long the longest path is. The cost is one compute unit's worth of work, which is plenty for a plate of a few
-        /// hundred joints, and the walk is not parallel across plates (each call is its own dispatch).
-        /// </remarks>
-        /// <param name="pivotBody">The body whose frame the center and the axis are given in. It is where the walk starts, so it is in the group.</param>
-        /// <param name="connectingJoints">Constraint indices of the joints the walk may follow: the joints inside the object to rotate, such as the joints between the voxels of a plate (not the ones to the rest). Springs and joints to the world are ignored.</param>
-        /// <param name="pivotJoints">Constraint indices of every joint the pivot body was built with, to the plate and to the rest: if any is broken the call is blocked. May be empty.</param>
-        /// <param name="joints">The joints to patch, as for <see cref="Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/>: the ones between the group and the rest.</param>
-        public void RotateConnectedAboutLocalAxis(BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float angle, IReadOnlyList<int> connectingJoints, IReadOnlyList<int> pivotJoints,
+        /// <param name="connectivity">The object's connectivity, made with the same body buffers, with its object set.</param>
+        /// <param name="group">The candidates: a bitmap over the slots of the body buffers. The group that turns is the candidates that are marked.</param>
+        /// <param name="pivotBody">The body whose frame the center and the axis are given in. It need not be in the group, but it must be marked, or nothing turns.</param>
+        /// <param name="joints">The joints to patch, as for <see cref="Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/>: the ones between the plate and the rest. Joints that have broken are skipped, and a joint whose bodies are both turning, or both staying, is left alone.</param>
+        public void RotateConnectedAboutLocalAxis(AvbdConnectivity connectivity, BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float angle,
             IReadOnlyList<int> joints = null, GroupRotateOptions options = GroupRotateOptions.None)
         {
             if (!math.all(math.isfinite(axisLocal)) || !(math.lengthsq(axisLocal) > 0f))
                 throw new ArgumentException("The axis must be finite and not zero.", nameof(axisLocal));
             if (!math.isfinite(angle))
                 throw new ArgumentException("The angle must be finite.", nameof(angle));
-            if (connectingJoints == null)
-                throw new ArgumentNullException(nameof(connectingJoints));
-            if (pivotJoints == null)
-                throw new ArgumentNullException(nameof(pivotJoints));
+            if (connectivity == null)
+                throw new ArgumentNullException(nameof(connectivity));
+            if (!connectivity.HasObject)
+                throw new InvalidOperationException("The connectivity has no object: call SetObject (and Refresh) first.");
+            if (!ReferenceEquals(connectivity.Bodies, bodies))
+                throw new ArgumentException("The connectivity is for other body buffers.", nameof(connectivity));
             float3 axis = math.normalize(axisLocal);
-            var flood = new FloodRequest { links = connectingJoints, pivotJoints = pivotJoints };
-            RotateCore(null, pivotBody, pivotLocal, new float4(axis, angle), joints, options | GroupRotateOptions.AxisInPivotFrame | GroupRotateOptions.ConnectedToPivot, flood);
-        }
-
-        /// <summary>
-        /// What the last <see cref="RotateConnectedAboutLocalAxis"/> found: whether a joint of the pivot body was broken, and whether the walk hit its safety limit of rounds (not expected: every round
-        /// that goes on adds a body, so there are never more rounds than listed joints). Either one means that nothing was rotated. Reads the GPU, so it waits: for tests and diagnostics, not for every frame.
-        /// </summary>
-        public (bool blocked, bool unfinished) ReadFloodStatus()
-        {
-            if (disposed)
-                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
-            if (floodState == null)
-                return (false, false);
-            var words = new uint[4];
-            floodState.GetData(words);
-            return (words[1] != 0u, words[2] != 0u);
+            RotateCore(group, pivotBody, pivotLocal, new float4(axis, angle), joints, options | GroupRotateOptions.AxisInPivotFrame | GroupRotateOptions.OnlyConnected, connectivity);
         }
 
         // quatOrAxisAngle: a unit quaternion in world space, or with AxisInPivotFrame the unit axis in the pivot body's frame (xyz) and the angle (w).
-        void RotateCore(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float4 quatOrAxisAngle, IReadOnlyList<int> joints, GroupRotateOptions options, FloodRequest flood)
+        void RotateCore(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float4 quatOrAxisAngle, IReadOnlyList<int> joints, GroupRotateOptions options, AvbdConnectivity connectivity)
         {
             if (disposed)
                 throw new ObjectDisposedException(nameof(AvbdGroupRotator));
-            if (flood == null && group == null)
+            if (group == null)
                 throw new ArgumentNullException(nameof(group));
-            if (flood == null && group.Capacity != bodies.Capacity)
+            if (group.Capacity != bodies.Capacity)
                 throw new ArgumentException("The selection is for " + group.Capacity + " slots, the body buffers have " + bodies.Capacity + ".", nameof(group));
             if (!math.all(math.isfinite(pivotLocal)))
                 throw new ArgumentException("The pivot point must be finite.", nameof(pivotLocal));
             if (!pivotBody.IsValid || !bodies.IsAlive(pivotBody))
                 throw new ArgumentException("The pivot body is invalid or stale.", nameof(pivotBody));
-            if (flood != null)
-            {
-                ValidateFlood(flood);
-                // The walk starts from the pivot body alone: the bitmap that Select reads is the set the walk adds to.
-                if (pivotOnly == null || pivotOnly.Capacity != bodies.Capacity)
-                    pivotOnly = new BodySelection(bodies.Capacity);
-                pivotOnly.Clear();
-                pivotOnly.Set(pivotBody.Slot);
-                group = pivotOnly;
-            }
             int jointCount = joints != null ? joints.Count : 0;
             if (jointCount > 0)
-                ValidateJoints(flood != null ? null : group, joints);
+                ValidateJoints(connectivity != null ? null : group, joints);
 
             if (group.IsEmpty)
                 return;
@@ -271,7 +228,7 @@ namespace McKrill.Avbd
             uint bit = bits.Acquire();
             try
             {
-                Submit(group, pivotBody, pivotLocal, q, joints, jointCount, options, bit, count, flood);
+                Submit(group, pivotBody, pivotLocal, q, joints, jointCount, options, bit, count, connectivity);
             }
             finally
             {
@@ -306,9 +263,9 @@ namespace McKrill.Avbd
             }
         }
 
-        void Submit(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float4 q, IReadOnlyList<int> joints, int jointCount, GroupRotateOptions options, uint bit, int count, FloodRequest flood)
+        void Submit(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float4 q, IReadOnlyList<int> joints, int jointCount, GroupRotateOptions options, uint bit, int count, AvbdConnectivity connectivity)
         {
-            EnsureBuffers(jointCount, flood);
+            EnsureBuffers(jointCount);
             bitmap.SetData(group.Words);
             if (jointCount > 0)
             {
@@ -325,14 +282,14 @@ namespace McKrill.Avbd
             bool plastic = constraints != null && constraints.PlasticHotBuffer != null;
             shader.SetInts(JointControlId, jointCount, plastic ? 1 : 0, constraints != null ? constraints.RecordCount : 0, 0);
 
-            if (flood != null)
-                SubmitFlood(flood);
-
+            // The marks are read by Select and ResolvePivot in marked mode only, but a kernel needs the buffer bound either way.
+            GraphicsBuffer marks = connectivity != null ? connectivity.Marks : noMarks;
             bodies.BindTo(shader, selectKernel);
             shader.SetBuffer(selectKernel, BitmapId, bitmap);
+            shader.SetBuffer(selectKernel, MarksId, marks);
             bodies.BindTo(shader, resolveKernel);
             shader.SetBuffer(resolveKernel, PivotId, pivot);
-            shader.SetBuffer(resolveKernel, FloodId, floodState); // read when the group was found by the walk
+            shader.SetBuffer(resolveKernel, MarksId, marks);
             bodies.BindTo(shader, rotateKernel);
             shader.SetBuffer(rotateKernel, PivotId, pivot);
             bodies.BindTo(shader, clearKernel);
@@ -351,60 +308,6 @@ namespace McKrill.Avbd
             }
             AvbdDispatch.Linear(shader, rotateKernel, count);
             AvbdDispatch.Linear(shader, clearKernel, count);
-        }
-
-        // The walk that finds the group: the pivot body is the only body of the bitmap (uploaded by Submit), the one dispatch adds to it. The state starts at zero.
-        void SubmitFlood(FloodRequest flood)
-        {
-            int linkCount = flood.links.Count;
-            int pivotCount = flood.pivotJoints.Count;
-            if (linkStaging.Length < linkCount)
-                linkStaging = new uint[linkCount];
-            for (int i = 0; i < linkCount; i++)
-                linkStaging[i] = (uint)flood.links[i];
-            if (linkCount > 0)
-                linkList.SetData(linkStaging, 0, 0, linkCount);
-            if (pivotJointStaging.Length < pivotCount)
-                pivotJointStaging = new uint[pivotCount];
-            for (int i = 0; i < pivotCount; i++)
-                pivotJointStaging[i] = (uint)flood.pivotJoints[i];
-            if (pivotCount > 0)
-                pivotJointList.SetData(pivotJointStaging, 0, 0, pivotCount);
-            floodState.SetData(new uint[4]);
-
-            // The limit of rounds: every round that goes on adds a body, so a walk over linkCount joints needs at most linkCount + 1 rounds.
-            shader.SetInts(FloodControlId, linkCount, linkCount + 2, pivotCount, 0);
-            shader.SetBuffer(floodKernel, ConstraintsId, constraints.Records);
-            shader.SetBuffer(floodKernel, LinksId, linkList);
-            shader.SetBuffer(floodKernel, PivotJointsId, pivotJointList);
-            shader.SetBuffer(floodKernel, ReachedId, bitmap);
-            shader.SetBuffer(floodKernel, FloodId, floodState);
-            shader.Dispatch(floodKernel, 1, 1, 1);
-        }
-
-        // The joints of a walk must exist on the GPU; the connecting ones must be joints.
-        void ValidateFlood(FloodRequest flood)
-        {
-            if (constraints == null)
-                throw new InvalidOperationException("The rotator was made without constraint buffers, so no joint can be listed.");
-            if (constraints.HasPendingChanges)
-                throw new InvalidOperationException("Rebuild the constraint buffers first: the joints that were added since are not on the GPU yet.");
-            if (!ValidateInput)
-                return;
-            for (int i = 0; i < flood.links.Count; i++)
-            {
-                int joint = flood.links[i];
-                if ((uint)joint >= (uint)constraints.RecordCount)
-                    throw new ArgumentOutOfRangeException("connectingJoints", "Joint " + joint + " is not a constraint of the buffers (" + constraints.RecordCount + " are built).");
-                if (ConstraintFlagLayout.KindOf(constraints.CpuRecord(joint).ident.z) != ConstraintKind.Joint)
-                    throw new ArgumentException("Constraint " + joint + " is not a joint.", "connectingJoints");
-            }
-            for (int i = 0; i < flood.pivotJoints.Count; i++)
-            {
-                int joint = flood.pivotJoints[i];
-                if ((uint)joint >= (uint)constraints.RecordCount)
-                    throw new ArgumentOutOfRangeException("pivotJoints", "Joint " + joint + " is not a constraint of the buffers (" + constraints.RecordCount + " are built).");
-            }
         }
 
         // The joints must exist on the GPU, be joints or springs, and not repeat (a joint patched twice would be moved twice). A joint that crosses the border and has an angular row without a rest
@@ -436,7 +339,7 @@ namespace McKrill.Avbd
                     continue;
                 ConstraintFlags flags = ConstraintFlagLayout.FlagsOf(r.ident.z);
                 bool angularRow = (flags & ConstraintFlags.HardAngular) != 0 || r.anchorB.w > 0f;
-                // Without a group (the group is found on the GPU) a listed joint is taken to cross its border: that is what it is listed for.
+                // Without a group (marked mode: the bodies that turn are only known on the GPU) a listed joint is taken to cross its border: that is what it is listed for.
                 bool crosses = group == null || (r.ident.x != AvbdConst.Invalid && group.Contains((int)r.ident.x)) != group.Contains((int)r.ident.y);
                 if (angularRow && crosses && (flags & ConstraintFlags.Plastic) == 0)
                 {
@@ -446,34 +349,10 @@ namespace McKrill.Avbd
             }
         }
 
-        // Makes a buffer of uint words that holds at least `count` of them (more than 64, doubled when it grows).
-        static void Grow(ref GraphicsBuffer buffer, int count)
+        void EnsureBuffers(int jointCount)
         {
-            if (count <= 0 || (buffer != null && buffer.count >= count))
-                return;
-            int size = Math.Max(Math.Max(64, buffer != null ? buffer.count * 2 : 0), count);
-            buffer?.Release();
-            buffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, size, sizeof(uint));
-        }
-
-        void EnsureBuffers(int jointCount, FloodRequest flood)
-        {
-            if (floodState == null)
-            {
-                floodState = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4, sizeof(uint));
-                floodState.SetData(new uint[4]);
-            }
-            if (flood != null)
-            {
-                Grow(ref linkList, flood.links.Count);
-                Grow(ref pivotJointList, flood.pivotJoints.Count);
-                // A kernel needs its buffers bound even if the list is empty.
-                if (linkList == null)
-                    linkList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 64, sizeof(uint));
-                if (pivotJointList == null)
-                    pivotJointList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 64, sizeof(uint));
-            }
-
+            if (noMarks == null)
+                noMarks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint));
             int words = (bodies.Capacity + 31) / 32;
             if (bitmap == null || bitmap.count != words)
             {
@@ -509,12 +388,8 @@ namespace McKrill.Avbd
             noHot = null;
             noCold?.Release();
             noCold = null;
-            linkList?.Release();
-            linkList = null;
-            pivotJointList?.Release();
-            pivotJointList = null;
-            floodState?.Release();
-            floodState = null;
+            noMarks?.Release();
+            noMarks = null;
         }
     }
 }

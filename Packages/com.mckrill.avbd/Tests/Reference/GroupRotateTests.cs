@@ -533,69 +533,78 @@ namespace McKrill.Avbd.Tests
             }
         }
 
-        // ---- the group found on the GPU -----------------------------------------------------------------------
+        // ---- the group limited to the bodies connected to a master -------------------------------------------
 
         [Test]
         public void RotateConnected_WholeChain_MovesEveryBodyOfIt_LikeTheOracle()
         {
             RequireCompute();
-            var r = RunChain(6, 0, new int[0]);
-            Assert.IsFalse(r.blocked);
-            Assert.IsFalse(r.unfinished);
-            Assert.AreEqual(6, r.moved, "every body joined to the pivot body moves, and the one outside the chain does not");
+            var r = RunChain(6, 0, 0, 0, new int[0]);
+            Assert.IsFalse(r.limitHit);
+            Assert.AreEqual(7, r.marked, "the six bodies of the chain and the one that is joined to body 2");
+            Assert.AreEqual(6, r.moved, "every candidate that is connected to the master moves, and the one outside the chain is not a candidate");
         }
 
         [Test]
-        public void RotateConnected_PivotInTheMiddle_FindsBothSides()
+        public void RotateConnected_MasterInTheMiddle_MarksBothSides()
         {
             RequireCompute();
-            var r = RunChain(6, 3, new int[0]);
-            Assert.IsFalse(r.unfinished);
+            var r = RunChain(6, 3, 0, 0, new int[0]);
+            Assert.IsFalse(r.limitHit);
+            Assert.AreEqual(7, r.marked);
             Assert.AreEqual(6, r.moved);
         }
 
         [Test]
-        public void RotateConnected_StopsAtABrokenJoint_AndLeavesTheFarSideWhereItIs()
+        public void RotateConnected_BrokenJoint_LeavesTheCandidatesBeyondItWhereTheyAre()
         {
             RequireCompute();
-            // Joint 2 joins bodies 2 and 3. The pivot body is 0, and none of its joints is broken.
-            var r = RunChain(6, 0, new[] { 2 });
-            Assert.IsFalse(r.blocked);
-            Assert.IsFalse(r.unfinished);
-            Assert.AreEqual(3, r.moved, "bodies 0, 1 and 2 are still joined to the pivot body, 3, 4 and 5 are not");
+            // Joint 2 joins bodies 2 and 3. The master is body 0 and the pivot is body 0: bodies 3, 4 and 5 are candidates, but no intact path leads to them.
+            var r = RunChain(6, 0, 0, 0, new[] { 2 });
+            Assert.IsFalse(r.limitHit);
+            Assert.AreEqual(4, r.marked, "bodies 0, 1, 2 and the one joined to 2");
+            Assert.AreEqual(3, r.moved, "bodies 0, 1 and 2 turn, 3, 4 and 5 do not");
         }
 
         [Test]
-        public void RotateConnected_BrokenJointOfThePivotBody_RotatesNothing()
+        public void RotateConnected_PivotNotConnectedToTheMaster_RotatesNothing()
         {
             RequireCompute();
-            var r = RunChain(6, 0, new[] { 0 });
-            Assert.IsTrue(r.blocked);
-            Assert.AreEqual(0, r.moved, "a broken joint of the pivot body blocks the whole rotation, the bodies it still holds do not move either");
+            // The pivot is body 4 (the hinge of a plate that has broken off): the plate is not connected to the master, so none of it turns.
+            var r = RunChain(6, 0, 4, 3, new[] { 2 });
+            Assert.AreEqual(0, r.moved, "the candidates 3, 4 and 5 are cut off, and the pivot body is one of them");
 
-            r = RunChain(6, 3, new[] { 3 });
-            Assert.IsTrue(r.blocked, "it does not matter which side of the pivot body the broken joint is on");
+            // The pivot is connected but every candidate is cut off: nothing turns either, and nothing was needed to find that out.
+            r = RunChain(6, 0, 0, 3, new[] { 2 });
             Assert.AreEqual(0, r.moved);
+        }
+
+        [Test]
+        public void RotateConnected_OnlyCandidatesTurn_EvenIfMoreBodiesAreConnected()
+        {
+            RequireCompute();
+            // The whole chain is connected, the candidates are bodies 2 .. 5, the pivot body (1) is connected and not a candidate.
+            var r = RunChain(6, 0, 1, 2, new int[0]);
+            Assert.AreEqual(4, r.moved);
         }
 
         [Test]
         public void RotateConnected_LongPath_NeedsNoPassCount()
         {
             RequireCompute();
-            // A chain of 25 bodies: the farthest is 24 joints from the pivot body, and one dispatch finds all of it.
-            var r = RunChain(25, 0, new int[0]);
-            Assert.IsFalse(r.unfinished);
+            // A chain of 25 bodies: the farthest is 24 joints from the master, and one dispatch finds all of it.
+            var r = RunChain(25, 0, 0, 0, new int[0]);
+            Assert.IsFalse(r.limitHit);
             Assert.AreEqual(25, r.moved);
         }
 
         [Test]
-        public void RotateConnected_CanBeCalledAgain_AfterABlockedCall()
+        public void Connectivity_Refresh_FollowsABreakAndARepair()
         {
             RequireCompute();
-            const int Capacity = 16;
-            using (var buffers = new AvbdBodyBuffers(Capacity))
+            using (var buffers = new AvbdBodyBuffers(16))
             using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
-            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 var h = new BodyHandle[3];
                 for (int i = 0; i < 3; i++)
@@ -605,23 +614,71 @@ namespace McKrill.Avbd.Tests
                 int j1 = constraints.AddJoint(h[1], h[2], half, -half);
                 buffers.ApplyEdits();
                 constraints.Rebuild();
-                var links = new[] { j0, j1 };
                 var records = new ConstraintRecord[constraints.Count];
                 constraints.ReadRecords(records);
 
-                records[j0].ident.z |= (uint)ConstraintFlags.Broken;
-                constraints.WriteRecords(records);
-                rotator.RotateConnectedAboutLocalAxis(h[0], float3.zero, new float3(0f, 0f, 1f), 1f, links, new[] { j0 });
-                Assert.IsTrue(rotator.ReadFloodStatus().blocked);
-                var blocked = Read(buffers);
-                Assert.AreEqual(new float4(2f, 0f, 0f, blocked.State[h[2].Slot].position.w), blocked.State[h[2].Slot].position, "nothing moved");
+                Assert.IsFalse(connectivity.HasObject);
+                connectivity.SetObject(h[0], new[] { j0, j1 });
+                Assert.IsFalse(connectivity.ReadStatus().valid, "nothing is marked before the first Refresh");
+                Assert.AreEqual(0, connectivity.ReadMarks().Count);
 
-                records[j0].ident.z &= ~(uint)ConstraintFlags.Broken;
+                connectivity.Refresh();
+                Assert.IsTrue(connectivity.ReadStatus().valid);
+                Assert.AreEqual(3, connectivity.ReadMarks().Count);
+
+                records[j1].ident.z |= (uint)ConstraintFlags.Broken;
                 constraints.WriteRecords(records);
-                rotator.RotateConnectedAboutLocalAxis(h[0], float3.zero, new float3(0f, 0f, 1f), 1f, links, new[] { j0 });
-                Assert.IsFalse(rotator.ReadFloodStatus().blocked, "the state of the walk starts clean");
-                var moved = Read(buffers);
-                Assert.AreNotEqual(blocked.State[h[2].Slot].position, moved.State[h[2].Slot].position, "the joint is whole again: the chain turns");
+                Assert.AreEqual(3, connectivity.ReadMarks().Count, "the marks are a snapshot: they change at the next Refresh");
+                connectivity.Refresh();
+                var marks = connectivity.ReadMarks();
+                Assert.IsTrue(marks.Contains(h[0]));
+                Assert.IsTrue(marks.Contains(h[1]));
+                Assert.IsFalse(marks.Contains(h[2]), "the joint to body 2 broke");
+
+                connectivity.Refresh();
+                Assert.AreEqual(2, connectivity.ReadMarks().Count, "a second Refresh of the same state gives the same marks");
+
+                records[j1].ident.z &= ~(uint)ConstraintFlags.Broken;
+                constraints.WriteRecords(records);
+                connectivity.Refresh();
+                Assert.AreEqual(3, connectivity.ReadMarks().Count, "the joint is whole again");
+                Assert.IsFalse(connectivity.ReadStatus().limitHit);
+            }
+        }
+
+        [Test]
+        public void Connectivity_MasterRemoved_MarksNothing_AndNothingTurns()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                var h = new BodyHandle[3];
+                for (int i = 0; i < 3; i++)
+                    h[i] = Spawn(buffers, new float3(i, 0f, 0f), 1f, 1u, float3.zero);
+                var half = new float3(0.5f, 0f, 0f);
+                int j0 = constraints.AddJoint(h[0], h[1], half, -half);
+                int j1 = constraints.AddJoint(h[1], h[2], half, -half);
+                buffers.ApplyEdits();
+                constraints.Rebuild();
+                connectivity.SetObject(h[0], new[] { j0, j1 });
+                connectivity.Refresh();
+                Assert.AreEqual(3, connectivity.ReadMarks().Count);
+
+                var candidates = new BodySelection(buffers.Capacity);
+                candidates.Set(h[1]);
+                candidates.Set(h[2]);
+                Snapshot before = Read(buffers);
+
+                buffers.Remove(h[0]);
+                connectivity.Refresh();
+                Assert.AreEqual(0, connectivity.ReadMarks().Count, "without its master the object has no connected bodies");
+                rotator.RotateConnectedAboutLocalAxis(connectivity, candidates, h[1], float3.zero, new float3(0f, 0f, 1f), 1f);
+                Snapshot after = Read(buffers);
+                Assert.AreEqual(0f, MaxDiff(before.State[h[1].Slot], after.State[h[1].Slot]));
+                Assert.AreEqual(0f, MaxDiff(before.State[h[2].Slot], after.State[h[2].Slot]));
             }
         }
 
@@ -630,44 +687,63 @@ namespace McKrill.Avbd.Tests
         {
             RequireCompute();
             using (var buffers = new AvbdBodyBuffers(16))
+            using (var other = new AvbdBodyBuffers(16))
             using (var constraints = new AvbdConstraintBuffers(buffers, 8))
+            using (var otherConstraints = new AvbdConstraintBuffers(other, 8))
             using (var rotator = new AvbdGroupRotator(buffers, constraints) { ValidateInput = true })
-            using (var withoutJoints = new AvbdGroupRotator(buffers) { ValidateInput = true })
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            using (var otherConnectivity = new AvbdConnectivity(other, otherConstraints))
             {
                 BodyHandle a = Spawn(buffers, float3.zero, 1f, 1u, float3.zero);
                 BodyHandle b = Spawn(buffers, new float3(1f, 0f, 0f), 1f, 1u, float3.zero);
+                BodyHandle otherBody = Spawn(other, float3.zero, 1f, 1u, float3.zero);
                 buffers.ApplyEdits();
+                other.ApplyEdits();
                 var half = new float3(0.5f, 0f, 0f);
                 int joint = constraints.AddJoint(a, b, half, -half);
                 int spring = constraints.AddSpring(a, b, half, -half, 100f);
                 var up = new float3(0f, 0f, 1f);
-                var none = new int[0];
+                var group = new BodySelection(buffers.Capacity);
+                group.Set(b);
 
-                Assert.Throws<InvalidOperationException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, new[] { joint }, none), "not rebuilt yet");
+                Assert.Throws<InvalidOperationException>(() => connectivity.SetObject(a, new[] { joint }), "not rebuilt yet");
                 constraints.Rebuild();
-                Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, null, none));
-                Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, none, null));
-                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, float3.zero, 1f, none, none), "no axis");
-                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, float.NaN, none, none));
-                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(BodyHandle.Invalid, float3.zero, up, 1f, none, none));
-                Assert.Throws<ArgumentOutOfRangeException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, new[] { 9 }, none), "no such joint");
-                Assert.Throws<ArgumentOutOfRangeException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, none, new[] { -1 }), "no such joint");
-                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, new[] { spring }, none), "a spring does not hold a body to the plate");
-                Assert.Throws<InvalidOperationException>(() => withoutJoints.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, new[] { joint }, none), "no constraint buffers");
-                Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, new[] { joint }, new[] { joint }, new[] { spring }));
-                Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(a, float3.zero, up, 1f, none, none), "a pivot body with no joints turns alone");
+                Assert.Throws<InvalidOperationException>(() => connectivity.Refresh(), "no object yet");
+                Assert.Throws<ArgumentNullException>(() => connectivity.SetObject(a, null));
+                Assert.Throws<ArgumentException>(() => connectivity.SetObject(BodyHandle.Invalid, new[] { joint }));
+                Assert.Throws<ArgumentOutOfRangeException>(() => connectivity.SetObject(a, new[] { 9 }), "no such joint");
+                Assert.Throws<ArgumentNullException>(() => new AvbdConnectivity(null, constraints));
+                Assert.Throws<ArgumentNullException>(() => new AvbdConnectivity(buffers, null));
+
+                Assert.Throws<InvalidOperationException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, group, a, float3.zero, up, 1f), "the connectivity has no object");
+                connectivity.SetObject(a, new[] { joint, spring });
+                connectivity.Refresh();
+                Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(null, group, a, float3.zero, up, 1f));
+                Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, null, a, float3.zero, up, 1f));
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, group, a, float3.zero, float3.zero, 1f), "no axis");
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, group, a, float3.zero, up, float.NaN));
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, group, BodyHandle.Invalid, float3.zero, up, 1f));
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, new BodySelection(8), a, float3.zero, up, 1f), "wrong capacity");
+                Assert.Throws<ArgumentOutOfRangeException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, group, a, float3.zero, up, 1f, new[] { 9 }), "no such joint to patch");
+                Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(connectivity, group, a, float3.zero, up, 1f, new[] { joint }));
+                Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(connectivity, group, a, float3.zero, up, 1f), "no joints to patch");
+
+                otherConnectivity.SetObject(otherBody, new int[0]);
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(otherConnectivity, group, a, float3.zero, up, 1f), "the marks are for other bodies");
             }
         }
 
-        // A chain of `length` bodies (0 .. length-1) joined in a row along x, and a body outside it that is joined to body 2 by a joint to patch. Some links are broken first. The group is
-        // found on the GPU and rotated about the z axis of the pivot body, through its center, by the call and by the oracle, and the two must agree on every body and every joint.
-        // Returns what the call reported and how many bodies of the chain moved.
-        static (bool blocked, bool unfinished, int moved) RunChain(int length, int pivotIndex, int[] broken)
+        // A chain of `length` bodies (0 .. length-1) joined in a row along x, and a body outside it that is joined to body 2 by a joint to patch. Some links are broken first. The master of the
+        // object is body `masterIndex`, the candidates are the bodies of the chain from `firstCandidate` on, and the pivot is body `pivotIndex`. The call and the oracle rotate the marked candidates
+        // about the z axis of the pivot body, through a point near its center, and the two must agree on every body and every joint, and on the marks.
+        // Returns how many bodies of the chain moved, how many bodies were marked, and whether the walk hit its limit.
+        static (int moved, int marked, bool limitHit) RunChain(int length, int masterIndex, int pivotIndex, int firstCandidate, int[] broken)
         {
             const int Capacity = 32;
             using (var buffers = new AvbdBodyBuffers(Capacity))
             using (var constraints = new AvbdConstraintBuffers(buffers, 32, null, 0, 32))
             using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 var h = new BodyHandle[length + 1];
                 for (int i = 0; i <= length; i++)
@@ -678,24 +754,25 @@ namespace McKrill.Avbd.Tests
                 oracle.Apply(applied);
 
                 var half = new float3(0.5f, 0f, 0f);
-                var links = new List<int>();
+                var chain = new List<int>();
                 for (int i = 0; i < length - 1; i++)
-                    links.Add(constraints.AddJoint(h[i], h[i + 1], half, -half));
+                    chain.Add(constraints.AddJoint(h[i], h[i + 1], half, -half));
                 int cross = constraints.AddJoint(h[2], h[length], new float3(0f, 0f, 0.5f), new float3(0f, 0f, -0.5f));
                 constraints.Rebuild();
 
-                var pivotJoints = new List<int>();
-                if (pivotIndex > 0)
-                    pivotJoints.Add(links[pivotIndex - 1]);
-                if (pivotIndex < length - 1)
-                    pivotJoints.Add(links[pivotIndex]);
+                // All the joints of the object, the cross joint too.
+                var links = new List<int>(chain) { cross };
 
                 var records = new ConstraintRecord[constraints.Count];
                 constraints.ReadRecords(records);
                 for (int i = 0; i < broken.Length; i++)
-                    records[links[broken[i]]].ident.z |= (uint)ConstraintFlags.Broken;
+                    records[chain[broken[i]]].ident.z |= (uint)ConstraintFlags.Broken;
                 constraints.WriteRecords(records);
                 PlasticRecord[] plastic = constraints.ReadPlastic();
+
+                var candidates = new BodySelection(Capacity);
+                for (int i = firstCandidate; i < length; i++)
+                    candidates.Set(h[i]);
 
                 Snapshot before = Read(buffers);
                 var recordsOracle = (ConstraintRecord[])records.Clone();
@@ -705,11 +782,24 @@ namespace McKrill.Avbd.Tests
                 float3 axis = new float3(0f, 0f, 1f);
                 const float Angle = 0.7f;
 
-                bool oracleRotated = CpuGroupRotate.RunConnectedAboutLocalAxis(oracle, buffers.HighWaterMark, h[pivotIndex].Slot, local, axis, Angle, GroupRotateOptions.None,
-                    recordsOracle, plasticOracle, links, pivotJoints, listed);
-                rotator.RotateConnectedAboutLocalAxis(h[pivotIndex], local, axis, Angle, links, pivotJoints, listed);
-                var status = rotator.ReadFloodStatus();
+                BodySelection marksOracle = CpuGroupRotate.MarkConnected(oracle, h[masterIndex].Slot, recordsOracle, links);
+                bool oracleRotated = CpuGroupRotate.RunMarkedAboutLocalAxis(oracle, buffers.HighWaterMark, candidates, marksOracle, h[pivotIndex].Slot, local, axis, Angle, GroupRotateOptions.None,
+                    recordsOracle, plasticOracle, listed);
+
+                connectivity.SetObject(h[masterIndex], links);
+                connectivity.Refresh();
+                rotator.RotateConnectedAboutLocalAxis(connectivity, candidates, h[pivotIndex], local, axis, Angle, listed);
+                var marksGpu = connectivity.ReadMarks();
+                var status = connectivity.ReadStatus();
                 Snapshot after = Read(buffers);
+
+                int marked = 0;
+                for (int slot = 0; slot < Capacity; slot++)
+                {
+                    Assert.AreEqual(marksOracle.Contains(slot), marksGpu.Contains(slot), "mark of slot " + slot);
+                    if (marksGpu.Contains(slot))
+                        marked++;
+                }
 
                 int moved = 0;
                 for (int i = 0; i < length; i++)
@@ -735,7 +825,7 @@ namespace McKrill.Avbd.Tests
                 }
                 Assert.AreEqual(oracleRotated, moved > 0, "the oracle and the call agree on whether anything turned");
                 PoseMirror.Assert(buffers, "after a connected rotation");
-                return (status.blocked, status.unfinished, moved);
+                return (moved, marked, status.limitHit);
             }
         }
 
