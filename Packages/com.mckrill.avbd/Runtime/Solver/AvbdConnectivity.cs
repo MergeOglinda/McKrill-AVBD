@@ -6,14 +6,13 @@ namespace McKrill.Avbd
 {
     /// <summary>
     /// Which bodies of an object are still joined to its <b>master</b> body. An object (the F-18 of the demo) has one master body, a voxel in its core (the cockpit), and a list of the joints that
-    /// hold the object together. <see cref="Refresh"/> finds the bodies that are connected to the master through the intact joints of the list and marks them; the rest of the object, such as a
-    /// plate that has broken off, is not marked. <see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/> then rotates only the marked bodies of the plate it is given, and does no walk of its own.
+    /// hold the object together. <see cref="Refresh"/> walks from the master over the intact joints of the list and marks every body it reaches as connected; the rest of the object, such as a plate
+    /// that has broken off, is not marked. <see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/> then rotates only the marked bodies of the plate it is given, and does no walk of its own.
     ///
-    /// <b>Refresh</b> is a series of compute dispatches over all the threads of the GPU, with no readback: a connected components computation (min-label hooking with pointer jumping, see
-    /// AvbdGroupRotate.compute) that does not depend on the shape of the object, in a number of iterations that is fixed on the CPU (<see cref="MaxIterations"/>); an iteration after the one that
-    /// finished does nothing. It first counts the links that are no longer intact (broken, to a free slot) and looks at whether the master is alive: if that is what the marks were made for, nothing
-    /// has broken since and the rest of the dispatches leave at once. Call it before the rotations of a frame, after the steps that may have broken joints (the GPU runs it in order with them). A body
-    /// that was removed since, or a joint that broke after the last <see cref="Refresh"/>, is not seen until the next one: the marks are a snapshot.
+    /// <b>Refresh</b> is one GPU dispatch of one thread group, with no readback. It first counts the links that are no longer intact (broken, to a free slot) and looks at whether the master is
+    /// alive: if that is what the marks were made for, nothing has broken since and the dispatch ends at once, after one pass over the list. Otherwise it clears the marks and walks again. Call it
+    /// before the rotations of a frame, after the steps that may have broken joints (the GPU runs it in order with them). A body that was removed since, or a joint that broke after the last
+    /// <see cref="Refresh"/>, is not seen until the next one: the marks are a snapshot.
     ///
     /// One instance per object. Several objects in one scene have their own instance, each with its own master and its own list.
     /// </summary>
@@ -22,11 +21,10 @@ namespace McKrill.Avbd
         readonly AvbdBodyBuffers bodies;
         readonly AvbdConstraintBuffers constraints;
         readonly ComputeShader shader;
-        readonly int beginKernel, countKernel, decideKernel, initKernel, hookKernel, compressKernel, checkKernel, finishKernel;
+        readonly int markKernel;
         GraphicsBuffer marks;   // one bit per body slot, same layout as BodySelection.Words
         GraphicsBuffer links;   // the joints of the object
-        GraphicsBuffer parent;  // the forest of the components computation, one word per body slot
-        GraphicsBuffer state;   // eight words, see _RotateFlood in AvbdGroupRotate.compute: [0] the marks are valid, [1] the signature of what they were made for, [2] the iterations ran out
+        GraphicsBuffer state;   // [0] the marks are valid, [1] the signature of what they were made for, [2] the walk hit its limit of rounds
         uint[] linkStaging = new uint[0];
         int linkCount;
         BodyHandle master;
@@ -34,7 +32,6 @@ namespace McKrill.Avbd
         bool disposed;
 
         static readonly int MarksId = Shader.PropertyToID("_RotateMarksRW");
-        static readonly int ParentId = Shader.PropertyToID("_RotateParent");
         static readonly int LinksId = Shader.PropertyToID("_RotateLinks");
         static readonly int FloodId = Shader.PropertyToID("_RotateFlood");
         static readonly int FloodControlId = Shader.PropertyToID("_RotateFloodControl");
@@ -51,26 +48,8 @@ namespace McKrill.Avbd
             if (shaders == null)
                 throw new InvalidOperationException("The AvbdShaderSet asset was not found.");
             shader = shaders.GroupRotate != null ? shaders.GroupRotate : throw new InvalidOperationException("The AvbdShaderSet has no group rotate shader.");
-            beginKernel = shader.FindKernel("MarkBegin");
-            countKernel = shader.FindKernel("MarkCountDead");
-            decideKernel = shader.FindKernel("MarkDecide");
-            initKernel = shader.FindKernel("MarkInit");
-            hookKernel = shader.FindKernel("MarkHook");
-            compressKernel = shader.FindKernel("MarkCompress");
-            checkKernel = shader.FindKernel("MarkCheck");
-            finishKernel = shader.FindKernel("MarkFinish");
+            markKernel = shader.FindKernel("MarkConnected");
         }
-
-        /// <summary>
-        /// How many iterations of hook, compress and check <see cref="Refresh"/> issues (4 dispatches each, no-ops once the work is done). Each iteration merges the parents of the neighbors, and an object is
-        /// done in a few of them in practice (not proven, not measured); if the iterations run out first the marks are a subset of the connected bodies and <see cref="ReadStatus"/> says so. Default 32.
-        /// </summary>
-        public int MaxIterations
-        {
-            get => maxIterations;
-            set => maxIterations = Math.Max(1, value);
-        }
-        int maxIterations = 32;
 
         /// <summary>The master body that the last <see cref="SetObject"/> was given.</summary>
         public BodyHandle Master => master;
@@ -112,7 +91,7 @@ namespace McKrill.Avbd
             EnsureBuffers(linkCount);
             if (linkCount > 0)
                 links.SetData(linkStaging, 0, 0, linkCount);
-            state.SetData(new uint[StateWords]);
+            state.SetData(new uint[4]);
             marks.SetData(new uint[marks.count]);
             this.master = master;
             hasObject = true;
@@ -135,32 +114,15 @@ namespace McKrill.Avbd
             int capacity = bodies.Capacity;
             int masterSlot = master.IsValid && bodies.IsAlive(master) ? master.Slot : capacity; // the capacity: no master, nothing is marked
 
-            shader.SetInts(FloodControlId, linkCount, 0, masterSlot, capacity);
+            // Every round that goes on adds a body, so a walk over linkCount joints needs at most linkCount + 1 rounds.
+            shader.SetInts(FloodControlId, linkCount, linkCount + 2, masterSlot, capacity);
             shader.SetInts(JointControlId, 0, 0, constraints.RecordCount, 0);
-            int wordCount = marks.count;
-            int[] kernels = { beginKernel, countKernel, decideKernel, initKernel, hookKernel, compressKernel, checkKernel, finishKernel };
-            foreach (int kernel in kernels)
-            {
-                bodies.BindTo(shader, kernel); // _BodyFlags
-                shader.SetBuffer(kernel, ConstraintsId, constraints.Records);
-                shader.SetBuffer(kernel, LinksId, links);
-                shader.SetBuffer(kernel, MarksId, marks);
-                shader.SetBuffer(kernel, ParentId, parent);
-                shader.SetBuffer(kernel, FloodId, state);
-            }
-
-            shader.Dispatch(beginKernel, 1, 1, 1);
-            AvbdDispatch.Linear(shader, countKernel, linkCount);
-            shader.Dispatch(decideKernel, 1, 1, 1);
-            AvbdDispatch.Linear(shader, initKernel, capacity);
-            for (int iteration = 0; iteration < maxIterations; iteration++)
-            {
-                AvbdDispatch.Linear(shader, hookKernel, linkCount);
-                AvbdDispatch.Linear(shader, compressKernel, capacity);
-                AvbdDispatch.Linear(shader, compressKernel, capacity);
-                shader.Dispatch(checkKernel, 1, 1, 1);
-            }
-            AvbdDispatch.Linear(shader, finishKernel, wordCount);
+            bodies.BindTo(shader, markKernel);
+            shader.SetBuffer(markKernel, ConstraintsId, constraints.Records);
+            shader.SetBuffer(markKernel, LinksId, links);
+            shader.SetBuffer(markKernel, MarksId, marks);
+            shader.SetBuffer(markKernel, FloodId, state);
+            shader.Dispatch(markKernel, 1, 1, 1);
         }
 
         /// <summary>The bodies that the last <see cref="Refresh"/> marked as connected to the master. Reads the GPU, so it waits: for tests and diagnostics, not for every frame.</summary>
@@ -181,12 +143,10 @@ namespace McKrill.Avbd
                 throw new ObjectDisposedException(nameof(AvbdConnectivity));
             if (state == null)
                 return (false, false);
-            var words = new uint[StateWords];
+            var words = new uint[4];
             state.GetData(words);
             return (words[0] != 0u, words[2] != 0u);
         }
-
-        const int StateWords = 8;
 
         void EnsureBuffers(int count)
         {
@@ -197,12 +157,7 @@ namespace McKrill.Avbd
                 marks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, words, sizeof(uint));
             }
             if (state == null)
-                state = new GraphicsBuffer(GraphicsBuffer.Target.Structured, StateWords, sizeof(uint));
-            if (parent == null || parent.count != bodies.Capacity)
-            {
-                parent?.Release();
-                parent = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, bodies.Capacity), sizeof(uint));
-            }
+                state = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4, sizeof(uint));
             if (links == null || links.count < count)
             {
                 int size = Math.Max(Math.Max(64, links != null ? links.count * 2 : 0), count);
@@ -216,8 +171,6 @@ namespace McKrill.Avbd
             disposed = true;
             marks?.Release();
             marks = null;
-            parent?.Release();
-            parent = null;
             links?.Release();
             links = null;
             state?.Release();
