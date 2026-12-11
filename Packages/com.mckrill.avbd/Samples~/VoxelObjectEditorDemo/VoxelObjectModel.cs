@@ -1,0 +1,1825 @@
+using System;
+using System.Collections.Generic;
+
+namespace McKrill.Avbd.Samples
+{
+    /// <summary>The integer index (i, j, k) of a voxel in the grid of a voxel object. Indices are not limited to the grid of the file: a voxel may be added at a negative index.</summary>
+    public readonly struct VoxelCell : IEquatable<VoxelCell>, IComparable<VoxelCell>
+    {
+        public readonly int i, j, k;
+
+        public VoxelCell(int i, int j, int k)
+        {
+            this.i = i;
+            this.j = j;
+            this.k = k;
+        }
+
+        public bool Equals(VoxelCell other) => i == other.i && j == other.j && k == other.k;
+        public override bool Equals(object obj) => obj is VoxelCell other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                return (i * 73856093) ^ (j * 19349663) ^ (k * 83492791);
+            }
+        }
+
+        /// <summary>The order of the voxels in a file: by i, then j, then k.</summary>
+        public int CompareTo(VoxelCell other)
+        {
+            if (i != other.i) return i < other.i ? -1 : 1;
+            if (j != other.j) return j < other.j ? -1 : 1;
+            if (k != other.k) return k < other.k ? -1 : 1;
+            return 0;
+        }
+
+        public static VoxelCell operator +(VoxelCell a, VoxelCell b) => new VoxelCell(a.i + b.i, a.j + b.j, a.k + b.k);
+
+        /// <summary>True when the two cells share a face, an edge or a corner (they differ by at most 1 along every axis and are not the same cell).</summary>
+        public bool IsNeighborOf(VoxelCell other)
+        {
+            int di = Math.Abs(i - other.i), dj = Math.Abs(j - other.j), dk = Math.Abs(k - other.k);
+            return di <= 1 && dj <= 1 && dk <= 1 && (di + dj + dk) > 0;
+        }
+
+        public override string ToString() => "(" + i + ", " + j + ", " + k + ")";
+    }
+
+    /// <summary>
+    /// The smooth surface of one voxel, a chunk of the optional arrays of a file made with <c>--smooth</c>: <see cref="positions"/> and <see cref="normals"/> are three floats
+    /// for each vertex, relative to the center of the voxel in the units of the file, and <see cref="triangles"/> three vertex numbers (counted from the chunk's first vertex) for
+    /// each triangle. The editor does not draw or change it, it only carries it from the file it loaded to the file it saves.
+    /// </summary>
+    public sealed class VoxelChunk
+    {
+        public readonly float[] positions, normals;
+        public readonly int[] triangles;
+
+        public VoxelChunk(float[] positions, float[] normals, int[] triangles)
+        {
+            this.positions = positions;
+            this.normals = normals;
+            this.triangles = triangles;
+        }
+
+        public int VertexCount => positions.Length / 3;
+        public int TriangleCount => triangles.Length / 3;
+    }
+
+    /// <summary>A joint between two voxels, neighbors or not. The pair is unordered: (a, b) and (b, a) are the same joint.</summary>
+    public readonly struct VoxelLink : IEquatable<VoxelLink>
+    {
+        public readonly VoxelCell a, b;
+
+        public VoxelLink(VoxelCell x, VoxelCell y)
+        {
+            // The smaller cell is a, so that equal joints are equal values and the file order of a joint is the order of its voxels.
+            if (x.CompareTo(y) <= 0)
+            {
+                a = x;
+                b = y;
+            }
+            else
+            {
+                a = y;
+                b = x;
+            }
+        }
+
+        public bool Equals(VoxelLink other) => a.Equals(other.a) && b.Equals(other.b);
+        public override bool Equals(object obj) => obj is VoxelLink other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            unchecked
+            {
+                return a.GetHashCode() * 31 + b.GetHashCode();
+            }
+        }
+
+        public override string ToString() => a + " - " + b;
+    }
+
+    /// <summary>How <see cref="VoxelObjectModel.ApplySelection"/> combines cells with the selection.</summary>
+    public enum SelectionOp
+    {
+        Replace, // the cells are the new selection
+        Add,
+        Remove,
+        Toggle,
+    }
+
+    /// <summary>Which chain of joints <see cref="VoxelObjectModel.FindPath"/> looks for.</summary>
+    public enum PathRoute
+    {
+        /// <summary>The chain with the least total length (the sum of the distances between the voxels of its joints).</summary>
+        Shortest,
+        /// <summary>
+        /// The chain that stays deepest inside the object. The depth of a voxel is the number of layers of voxels between it and the outside (1 for a voxel with an empty cell around it,
+        /// 2 for one whose neighbors all have a voxel but that touches such a voxel, and so on). A joint costs its length divided by the square of the depth of its voxels (the mean of the two),
+        /// so the route keeps away from the surface and takes a longer way to do it when that is cheaper.
+        /// </summary>
+        MostProtected,
+    }
+
+    /// <summary>What <see cref="VoxelObjectModel.FindPath"/> found: the numbers of a chain of joints. Lengths are in cells (multiply by the voxel size for meters).</summary>
+    public struct PathInfo
+    {
+        public int voxels;
+        public int hops;          // the joints of the chain
+        public double length;
+        public int minDepth;      // the depth of the most exposed voxel of the chain (see PathRoute.MostProtected)
+        public double meanDepth;
+    }
+
+    /// <summary>What <see cref="VoxelObjectModel.AddLink"/> did.</summary>
+    public enum LinkResult
+    {
+        Added,
+        AlreadyLinked,
+        MissingVoxel,
+        SameVoxel, // a joint needs two different voxels
+    }
+
+    /// <summary>
+    /// The voxels and joints of an object, and the edits of the editor: add or remove a voxel (with or without joints to its neighbors), add or remove a joint,
+    /// rebuild all joints for a connectivity, a selection of voxels, and named labels on sets of voxels, with undo and redo (not for the selection). It does not use the Unity engine, so the code can be read (and tested) on its own.
+    ///
+    /// The object is a set of cells and a set of joints between cells. A joint is stored as the pair of its two cells, not as voxel numbers, so removing a voxel
+    /// removes its joints and nothing renumbers: numbers exist only in the file (see <see cref="VoxelObjectFile"/>). A joint joins any two different voxels:
+    /// usually two that share a face, an edge or a corner, but also two that are far apart (a rod or a rope between parts of the object). The world position of the center of a voxel is <c>origin + (i + 0.5, j + 0.5, k + 0.5) * voxelSize</c>, as in the file.
+    /// </summary>
+    public sealed class VoxelObjectModel
+    {
+        /// <summary>The most edits that undo remembers (an edit is one click, or one stroke of the mouse).</summary>
+        public const int MaxUndoGroups = 200;
+
+        // The offsets of the neighbors for the three connectivities of the file: faces (6), faces and edges (18), faces, edges and corners (26).
+        // "Half" lists have one of each pair of opposite offsets, so a pass over all voxels finds every pair once.
+        static readonly VoxelCell[] allOffsets6 = BuildOffsets(6, false);
+        static readonly VoxelCell[] allOffsets18 = BuildOffsets(18, false);
+        static readonly VoxelCell[] allOffsets26 = BuildOffsets(26, false);
+        static readonly VoxelCell[] halfOffsets6 = BuildOffsets(6, true);
+        static readonly VoxelCell[] halfOffsets18 = BuildOffsets(18, true);
+        static readonly VoxelCell[] halfOffsets26 = BuildOffsets(26, true);
+
+        public static bool IsValidConnectivity(int connectivity) => connectivity == 6 || connectivity == 18 || connectivity == 26;
+
+        /// <summary>All the offsets to the neighbors of a voxel for the connectivity 6, 18 or 26.</summary>
+        public static VoxelCell[] AllOffsets(int connectivity) => connectivity == 6 ? allOffsets6 : connectivity == 18 ? allOffsets18 : allOffsets26;
+
+        static VoxelCell[] HalfOffsets(int connectivity) => connectivity == 6 ? halfOffsets6 : connectivity == 18 ? halfOffsets18 : halfOffsets26;
+
+        static VoxelCell[] BuildOffsets(int connectivity, bool halfOnly)
+        {
+            int mostAxes = connectivity == 6 ? 1 : connectivity == 18 ? 2 : 3; // how many of the three offsets may be non-zero: face 1, edge 2, corner 3
+            var list = new List<VoxelCell>();
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dy = -1; dy <= 1; dy++)
+                    for (int dz = -1; dz <= 1; dz++)
+                    {
+                        int axes = (dx != 0 ? 1 : 0) + (dy != 0 ? 1 : 0) + (dz != 0 ? 1 : 0);
+                        if (axes == 0 || axes > mostAxes)
+                            continue;
+                        bool positiveHalf = dx > 0 || (dx == 0 && (dy > 0 || (dy == 0 && dz > 0)));
+                        if (halfOnly && !positiveHalf)
+                            continue;
+                        list.Add(new VoxelCell(dx, dy, dz));
+                    }
+            return list.ToArray();
+        }
+
+        // ---- the object ----------------------------------------------------------------------------------
+
+        /// <summary>The name shown in the editor (the file name).</summary>
+        public string name = "object";
+
+        /// <summary>The <c>source</c> of the file (the mesh it was made from), kept so that a saved file says where the object came from.</summary>
+        public string source = "";
+
+        /// <summary>The edge of a voxel in meters.</summary>
+        public float voxelSize = 0.25f;
+
+        /// <summary>The position of the corner of the cell (0, 0, 0).</summary>
+        public float originX, originY, originZ;
+
+        /// <summary>6, 18 or 26: which neighbors a new voxel is joined to, and which pairs <see cref="RebuildLinks"/> joins. Written to the file.</summary>
+        public int connectivity = 6;
+
+        /// <summary>The <c>surface</c> of the file (how the voxelizer decided that a cell is inside), kept as it was.</summary>
+        public string surface = "center";
+
+        readonly HashSet<VoxelCell> voxels = new HashSet<VoxelCell>();
+        readonly HashSet<VoxelLink> links = new HashSet<VoxelLink>();
+        // The voxels that each voxel is joined to, kept with the joints: a joint can reach any voxel, so the joints of a voxel cannot be found by looking at the cells around it.
+        readonly Dictionary<VoxelCell, HashSet<VoxelCell>> partners = new Dictionary<VoxelCell, HashSet<VoxelCell>>();
+
+        // The chunks of the loaded file, by the cell of their voxel. An edit does not touch them: a chunk is saved with the voxel at its cell if there is one when the file is
+        // written, so a voxel that was removed loses its chunk (and gets it back if the removal is undone, or if a voxel is added again at the cell: it is the same piece of the mesh).
+        readonly Dictionary<VoxelCell, VoxelChunk> chunks = new Dictionary<VoxelCell, VoxelChunk>();
+
+        public int VoxelCount => voxels.Count;
+        public int LinkCount => links.Count;
+        public IReadOnlyCollection<VoxelCell> Voxels => voxels;
+        public IReadOnlyCollection<VoxelLink> Links => links;
+
+        public bool Contains(VoxelCell cell) => voxels.Contains(cell);
+        public bool HasLink(VoxelCell a, VoxelCell b) => links.Contains(new VoxelLink(a, b));
+
+        /// <summary>The number of joints that end at the voxel (0 for a cell without a voxel).</summary>
+        public int LinkCountOf(VoxelCell cell) => partners.TryGetValue(cell, out HashSet<VoxelCell> set) ? set.Count : 0;
+
+        /// <summary>The number of joints between voxels that are not neighbors (they do not share a face, an edge or a corner). It walks over every joint.</summary>
+        public int CountLongLinks()
+        {
+            int count = 0;
+            foreach (VoxelLink link in links)
+                if (!link.a.IsNeighborOf(link.b))
+                    count++;
+            return count;
+        }
+
+        /// <summary>Counts every change (also undo and redo), so that a view can tell that it must be rebuilt.</summary>
+        public int Version { get; private set; }
+
+        int savedVersion;
+
+        /// <summary>True when the object differs from what was loaded or saved last.</summary>
+        public bool IsModified => Version != savedVersion;
+
+        public void MarkSaved() => savedVersion = Version;
+
+        // The bounding box of the cells, found when it is asked for after a change.
+        bool boundsDirty = true;
+        bool hasBounds;
+        VoxelCell boundsMin, boundsMax;
+
+        /// <summary>The lowest and highest index of the voxels along each axis. False when there are no voxels.</summary>
+        public bool TryGetBounds(out VoxelCell min, out VoxelCell max)
+        {
+            if (boundsDirty)
+            {
+                hasBounds = voxels.Count > 0;
+                if (hasBounds)
+                {
+                    int i0 = int.MaxValue, j0 = int.MaxValue, k0 = int.MaxValue, i1 = int.MinValue, j1 = int.MinValue, k1 = int.MinValue;
+                    foreach (VoxelCell c in voxels)
+                    {
+                        if (c.i < i0) i0 = c.i;
+                        if (c.j < j0) j0 = c.j;
+                        if (c.k < k0) k0 = c.k;
+                        if (c.i > i1) i1 = c.i;
+                        if (c.j > j1) j1 = c.j;
+                        if (c.k > k1) k1 = c.k;
+                    }
+                    boundsMin = new VoxelCell(i0, j0, k0);
+                    boundsMax = new VoxelCell(i1, j1, k1);
+                }
+                boundsDirty = false;
+            }
+            min = boundsMin;
+            max = boundsMax;
+            return hasBounds;
+        }
+
+        // ---- changes without history (loading, and what undo and redo replay) ---------------------------
+
+        bool AddVoxelRaw(VoxelCell cell)
+        {
+            if (!voxels.Add(cell))
+                return false;
+            boundsDirty = true;
+            Version++;
+            return true;
+        }
+
+        bool RemoveVoxelRaw(VoxelCell cell)
+        {
+            if (!voxels.Remove(cell))
+                return false;
+            if (selection.Remove(cell))
+                SelectionVersion++;
+            boundsDirty = true;
+            Version++;
+            return true;
+        }
+
+        bool AddLinkRaw(VoxelLink link)
+        {
+            if (!links.Add(link))
+                return false;
+            Partners(link.a).Add(link.b);
+            Partners(link.b).Add(link.a);
+            Version++;
+            return true;
+        }
+
+        bool RemoveLinkRaw(VoxelLink link)
+        {
+            if (!links.Remove(link))
+                return false;
+            ForgetPartner(link.a, link.b);
+            ForgetPartner(link.b, link.a);
+            Version++;
+            return true;
+        }
+
+        HashSet<VoxelCell> Partners(VoxelCell cell)
+        {
+            if (!partners.TryGetValue(cell, out HashSet<VoxelCell> set))
+                partners[cell] = set = new HashSet<VoxelCell>();
+            return set;
+        }
+
+        void ForgetPartner(VoxelCell cell, VoxelCell other)
+        {
+            if (partners.TryGetValue(cell, out HashSet<VoxelCell> set) && set.Remove(other) && set.Count == 0)
+                partners.Remove(cell);
+        }
+
+        /// <summary>Adds a voxel without recording it in the history. For loading a file.</summary>
+        public bool AddVoxelUnrecorded(VoxelCell cell) => AddVoxelRaw(cell);
+
+        /// <summary>Adds a joint between two voxels without recording it in the history and without any check but that both voxels exist and are different. For loading a file.</summary>
+        public bool AddLinkUnrecorded(VoxelCell a, VoxelCell b) => voxels.Contains(a) && voxels.Contains(b) && !a.Equals(b) && AddLinkRaw(new VoxelLink(a, b));
+
+        /// <summary>Gives the voxel at the cell the chunk of the file. For loading a file; false if there is no voxel at the cell.</summary>
+        public bool SetChunkUnrecorded(VoxelCell cell, VoxelChunk chunk)
+        {
+            if (!voxels.Contains(cell) || chunk == null)
+                return false;
+            chunks[cell] = chunk;
+            return true;
+        }
+
+        /// <summary>The chunk that the voxel at the cell would be saved with: null if there is none or if there is no voxel at the cell.</summary>
+        public VoxelChunk ChunkOf(VoxelCell cell) => voxels.Contains(cell) && chunks.TryGetValue(cell, out VoxelChunk chunk) ? chunk : null;
+
+        /// <summary>The number of voxels that have a chunk now (those of the file that were not removed). It walks over every chunk.</summary>
+        public int CountChunks()
+        {
+            int count = 0;
+            foreach (VoxelCell cell in chunks.Keys)
+                if (voxels.Contains(cell))
+                    count++;
+            return count;
+        }
+
+        /// <summary>Forgets undo and redo and takes the present state as the saved one. Called after loading.</summary>
+        public void ResetHistory()
+        {
+            undoStack.Clear();
+            redoStack.Clear();
+            open = null;
+            depth = 0;
+            savedVersion = Version;
+        }
+
+        // ---- history -------------------------------------------------------------------------------------
+
+        enum OpKind
+        {
+            AddVoxel,
+            RemoveVoxel,
+            AddLink,
+            RemoveLink,
+            Links, // many joints at once (rebuild, remove all), as the two lists of the joints that were added and removed
+            LabelCreate,
+            LabelDelete, // with the cells it had and its place in the list, so that undo brings it back as it was
+            LabelRename,
+            LabelCells,  // cells added to a label (flag true) or taken from it (flag false); only the cells that changed
+            Move,        // the voxels of cells moved by the offset a, with their joints, labels, chunks and selection
+            SetChunks,   // the chunks of a merge: chunkValues for cells; undo gives back what was there (move.stash) or removes the chunk
+        }
+
+        struct Op
+        {
+            public OpKind kind;
+            public VoxelCell a, b;
+            public VoxelLink[] added, removed;
+            public int connectivityBefore, connectivityAfter;
+            public string label, label2;
+            public VoxelCell[] cells;
+            public bool flag;
+            public int index;
+            public MoveRecord move; // Move and SetChunks: what undo needs to put the chunks back exactly
+            public VoxelChunk[] chunkValues;
+        }
+
+        // The chunks of a move: the cells (after the move) whose voxel took its chunk along, and the chunks of removed voxels that the moved ones replaced.
+        sealed class MoveRecord
+        {
+            public readonly HashSet<VoxelCell> carried = new HashSet<VoxelCell>();
+            public readonly Dictionary<VoxelCell, VoxelChunk> stash = new Dictionary<VoxelCell, VoxelChunk>();
+        }
+
+        sealed class Group
+        {
+            public readonly List<Op> ops = new List<Op>();
+        }
+
+        readonly List<Group> undoStack = new List<Group>();
+        readonly List<Group> redoStack = new List<Group>();
+        Group open;
+        int depth;
+
+        public bool CanUndo => depth == 0 && undoStack.Count > 0;
+        public bool CanRedo => depth == 0 && redoStack.Count > 0;
+
+        /// <summary>
+        /// Starts a group of edits that undo takes back together (a stroke of the mouse). Calls nest: only the outermost pair counts. Every edit method opens a group of its
+        /// own when none is open.
+        /// </summary>
+        public void BeginGroup()
+        {
+            if (depth++ == 0)
+                open = new Group();
+        }
+
+        /// <summary>Ends the group. A group in which nothing changed is not remembered.</summary>
+        public void EndGroup()
+        {
+            if (depth == 0)
+                return;
+            if (--depth > 0)
+                return;
+            if (open.ops.Count > 0)
+            {
+                undoStack.Add(open);
+                if (undoStack.Count > MaxUndoGroups)
+                    undoStack.RemoveAt(0);
+                redoStack.Clear();
+            }
+            open = null;
+        }
+
+        void Record(Op op) => open.ops.Add(op);
+
+        void Apply(Op op, bool forward)
+        {
+            switch (op.kind)
+            {
+                case OpKind.AddVoxel:
+                    if (forward) AddVoxelRaw(op.a); else RemoveVoxelRaw(op.a);
+                    break;
+                case OpKind.RemoveVoxel:
+                    if (forward) RemoveVoxelRaw(op.a); else AddVoxelRaw(op.a);
+                    break;
+                case OpKind.AddLink:
+                {
+                    var link = new VoxelLink(op.a, op.b);
+                    if (forward) AddLinkRaw(link); else RemoveLinkRaw(link);
+                    break;
+                }
+                case OpKind.RemoveLink:
+                {
+                    var link = new VoxelLink(op.a, op.b);
+                    if (forward) RemoveLinkRaw(link); else AddLinkRaw(link);
+                    break;
+                }
+                case OpKind.Links:
+                {
+                    VoxelLink[] toAdd = forward ? op.added : op.removed;
+                    VoxelLink[] toRemove = forward ? op.removed : op.added;
+                    foreach (VoxelLink link in toRemove)
+                        RemoveLinkRaw(link);
+                    foreach (VoxelLink link in toAdd)
+                        AddLinkRaw(link);
+                    connectivity = forward ? op.connectivityAfter : op.connectivityBefore;
+                    break;
+                }
+                case OpKind.LabelCreate:
+                    if (forward) LabelCreateRaw(op.label, -1); else LabelDeleteRaw(op.label);
+                    break;
+                case OpKind.LabelDelete:
+                    if (forward)
+                    {
+                        LabelDeleteRaw(op.label);
+                    }
+                    else
+                    {
+                        LabelCreateRaw(op.label, op.index);
+                        LabelCellsRaw(op.label, op.cells, true);
+                    }
+                    break;
+                case OpKind.LabelRename:
+                    if (forward) LabelRenameRaw(op.label, op.label2); else LabelRenameRaw(op.label2, op.label);
+                    break;
+                case OpKind.LabelCells:
+                    LabelCellsRaw(op.label, op.cells, forward ? op.flag : !op.flag);
+                    break;
+                case OpKind.SetChunks:
+                    if (forward)
+                    {
+                        op.move.stash.Clear();
+                        for (int n = 0; n < op.cells.Length; n++)
+                        {
+                            if (chunks.TryGetValue(op.cells[n], out VoxelChunk before))
+                                op.move.stash[op.cells[n]] = before;
+                            chunks[op.cells[n]] = op.chunkValues[n];
+                        }
+                    }
+                    else
+                    {
+                        foreach (VoxelCell cell in op.cells)
+                        {
+                            if (op.move.stash.TryGetValue(cell, out VoxelChunk before))
+                                chunks[cell] = before;
+                            else
+                                chunks.Remove(cell);
+                        }
+                    }
+                    break;
+                case OpKind.Move:
+                    if (forward)
+                    {
+                        MoveCellsRaw(op.cells, op.a, op.move, true);
+                    }
+                    else
+                    {
+                        var moved = new VoxelCell[op.cells.Length];
+                        for (int n = 0; n < moved.Length; n++)
+                            moved[n] = op.cells[n] + op.a;
+                        MoveCellsRaw(moved, new VoxelCell(-op.a.i, -op.a.j, -op.a.k), op.move, false);
+                    }
+                    break;
+            }
+        }
+
+        // Moves the voxels by the offset: their cells, the joints that end at them (an end that moves goes with it), their labels, their chunks and their place in the selection.
+        // The cells must be voxels and every target must be free or one of the cells. On the way forward the record notes which voxels had a chunk and the chunks of removed voxels that the moved chunks cover; on the way back it puts them back as they were.
+        void MoveCellsRaw(VoxelCell[] cells, VoxelCell offset, MoveRecord record, bool forward)
+        {
+            var moving = new HashSet<VoxelCell>(cells);
+
+            var affected = new List<VoxelLink>();
+            var seen = new HashSet<VoxelLink>();
+            foreach (VoxelCell cell in cells)
+                if (partners.TryGetValue(cell, out HashSet<VoxelCell> joined))
+                    foreach (VoxelCell other in joined)
+                    {
+                        var link = new VoxelLink(cell, other);
+                        if (seen.Add(link))
+                            affected.Add(link);
+                    }
+            foreach (VoxelLink link in affected)
+                RemoveLinkRaw(link);
+
+            foreach (VoxelCell cell in cells)
+                voxels.Remove(cell);
+            foreach (VoxelCell cell in cells)
+                voxels.Add(cell + offset);
+
+            foreach (string label in labelNames)
+            {
+                HashSet<VoxelCell> set = labelCells[label];
+                var had = new List<VoxelCell>();
+                foreach (VoxelCell cell in cells)
+                    if (set.Remove(cell))
+                        had.Add(cell);
+                foreach (VoxelCell cell in had)
+                    set.Add(cell + offset);
+            }
+
+            var carried = new List<KeyValuePair<VoxelCell, VoxelChunk>>();
+            foreach (VoxelCell cell in cells)
+                if ((forward || record.carried.Contains(cell)) && chunks.TryGetValue(cell, out VoxelChunk chunk))
+                {
+                    carried.Add(new KeyValuePair<VoxelCell, VoxelChunk>(cell + offset, chunk));
+                    chunks.Remove(cell);
+                }
+            if (forward)
+            {
+                record.carried.Clear();
+                record.stash.Clear();
+            }
+            foreach (KeyValuePair<VoxelCell, VoxelChunk> pair in carried)
+            {
+                if (forward)
+                {
+                    record.carried.Add(pair.Key);
+                    if (chunks.TryGetValue(pair.Key, out VoxelChunk covered))
+                        record.stash[pair.Key] = covered;
+                }
+                chunks[pair.Key] = pair.Value;
+            }
+            if (!forward)
+                foreach (KeyValuePair<VoxelCell, VoxelChunk> pair in record.stash)
+                    chunks[pair.Key] = pair.Value;
+
+            List<VoxelCell> selected = null;
+            foreach (VoxelCell cell in cells)
+                if (selection.Remove(cell))
+                {
+                    if (selected == null)
+                        selected = new List<VoxelCell>();
+                    selected.Add(cell);
+                }
+            if (selected != null)
+            {
+                foreach (VoxelCell cell in selected)
+                    selection.Add(cell + offset);
+                SelectionVersion++;
+            }
+
+            foreach (VoxelLink link in affected)
+            {
+                VoxelCell a = moving.Contains(link.a) ? link.a + offset : link.a;
+                VoxelCell b = moving.Contains(link.b) ? link.b + offset : link.b;
+                AddLinkRaw(new VoxelLink(a, b));
+            }
+            boundsDirty = true;
+            Version++;
+        }
+
+        /// <summary>Takes back the last edit. False when there is none.</summary>
+        public bool Undo()
+        {
+            if (!CanUndo)
+                return false;
+            Group group = undoStack[undoStack.Count - 1];
+            undoStack.RemoveAt(undoStack.Count - 1);
+            for (int n = group.ops.Count - 1; n >= 0; n--)
+                Apply(group.ops[n], false);
+            redoStack.Add(group);
+            return true;
+        }
+
+        /// <summary>Repeats the edit that was taken back last. False when there is none.</summary>
+        public bool Redo()
+        {
+            if (!CanRedo)
+                return false;
+            Group group = redoStack[redoStack.Count - 1];
+            redoStack.RemoveAt(redoStack.Count - 1);
+            for (int n = 0; n < group.ops.Count; n++)
+                Apply(group.ops[n], true);
+            undoStack.Add(group);
+            return true;
+        }
+
+        // ---- edits ---------------------------------------------------------------------------------------
+
+        /// <summary>
+        /// Adds a voxel. With <paramref name="joinNeighbors"/> it is also joined to the voxels next to it that the <see cref="connectivity"/> says (face neighbors for 6,
+        /// plus edge neighbors for 18, plus corner neighbors for 26). False when there already is a voxel at the cell.
+        /// </summary>
+        public bool AddVoxel(VoxelCell cell, bool joinNeighbors)
+        {
+            BeginGroup();
+            bool added = AddVoxelRaw(cell);
+            if (added)
+            {
+                Record(new Op { kind = OpKind.AddVoxel, a = cell });
+                if (joinNeighbors)
+                {
+                    foreach (VoxelCell offset in AllOffsets(connectivity))
+                    {
+                        VoxelCell neighbor = cell + offset;
+                        if (!voxels.Contains(neighbor))
+                            continue;
+                        var link = new VoxelLink(cell, neighbor);
+                        if (AddLinkRaw(link))
+                            Record(new Op { kind = OpKind.AddLink, a = link.a, b = link.b });
+                    }
+                }
+            }
+            EndGroup();
+            return added;
+        }
+
+        /// <summary>Removes a voxel and every joint that ends at it. Returns the number of joints removed, or -1 when there was no voxel at the cell.</summary>
+        public int RemoveVoxel(VoxelCell cell)
+        {
+            if (!voxels.Contains(cell))
+                return -1;
+            BeginGroup();
+            int removedLinks = 0;
+            if (partners.TryGetValue(cell, out HashSet<VoxelCell> joined))
+            {
+                var others = new List<VoxelCell>(joined); // the set changes as the joints go
+                others.Sort();
+                foreach (VoxelCell other in others)
+                {
+                    var link = new VoxelLink(cell, other);
+                    if (RemoveLinkRaw(link))
+                    {
+                        Record(new Op { kind = OpKind.RemoveLink, a = link.a, b = link.b });
+                        removedLinks++;
+                    }
+                }
+            }
+            foreach (string label in labelNames)
+            {
+                if (!labelCells[label].Contains(cell))
+                    continue;
+                var one = new[] { cell };
+                LabelCellsRaw(label, one, false);
+                Record(new Op { kind = OpKind.LabelCells, label = label, cells = one, flag = false });
+            }
+            RemoveVoxelRaw(cell);
+            Record(new Op { kind = OpKind.RemoveVoxel, a = cell });
+            EndGroup();
+            return removedLinks;
+        }
+
+        /// <summary>Adds a joint between two different voxels, whether or not they touch.</summary>
+        public LinkResult AddLink(VoxelCell a, VoxelCell b)
+        {
+            if (!voxels.Contains(a) || !voxels.Contains(b))
+                return LinkResult.MissingVoxel;
+            if (a.Equals(b))
+                return LinkResult.SameVoxel;
+            var link = new VoxelLink(a, b);
+            if (links.Contains(link))
+                return LinkResult.AlreadyLinked;
+            BeginGroup();
+            AddLinkRaw(link);
+            Record(new Op { kind = OpKind.AddLink, a = link.a, b = link.b });
+            EndGroup();
+            return LinkResult.Added;
+        }
+
+        /// <summary>Removes the joint between two voxels. False when there is none.</summary>
+        public bool RemoveLink(VoxelCell a, VoxelCell b)
+        {
+            var link = new VoxelLink(a, b);
+            if (!links.Contains(link))
+                return false;
+            BeginGroup();
+            RemoveLinkRaw(link);
+            Record(new Op { kind = OpKind.RemoveLink, a = link.a, b = link.b });
+            EndGroup();
+            return true;
+        }
+
+        /// <summary>
+        /// Replaces the joints between neighbors by the joints of a connectivity: each voxel is joined to the voxels that share a face (6), a face or an edge (18) or a face, an edge or a corner (26).
+        /// With <paramref name="keepLongLinks"/> (the default) the joints between voxels that are not neighbors stay as they are; without it they go too, and every joint is the connectivity's.
+        /// The connectivity becomes the one of the object. One edit for undo. Returns the number of joints added and removed.
+        /// </summary>
+        public void RebuildLinks(int newConnectivity, out int added, out int removed, bool keepLongLinks = true)
+        {
+            added = removed = 0;
+            if (!IsValidConnectivity(newConnectivity))
+                return;
+
+            var wanted = new HashSet<VoxelLink>();
+            foreach (VoxelCell cell in voxels)
+                foreach (VoxelCell offset in HalfOffsets(newConnectivity))
+                {
+                    VoxelCell neighbor = cell + offset;
+                    if (voxels.Contains(neighbor))
+                        wanted.Add(new VoxelLink(cell, neighbor));
+                }
+
+            var toAdd = new List<VoxelLink>();
+            foreach (VoxelLink link in wanted)
+                if (!links.Contains(link))
+                    toAdd.Add(link);
+            var toRemove = new List<VoxelLink>();
+            foreach (VoxelLink link in links)
+                if (!wanted.Contains(link) && !(keepLongLinks && !link.a.IsNeighborOf(link.b)))
+                    toRemove.Add(link);
+
+            ApplyBulk(toAdd.ToArray(), toRemove.ToArray(), newConnectivity);
+            added = toAdd.Count;
+            removed = toRemove.Count;
+        }
+
+        /// <summary>Removes every joint (the voxels become free bodies). One edit for undo. Returns the number removed.</summary>
+        public int RemoveAllLinks()
+        {
+            if (links.Count == 0)
+                return 0;
+            var all = new VoxelLink[links.Count];
+            links.CopyTo(all);
+            ApplyBulk(new VoxelLink[0], all, connectivity);
+            return all.Length;
+        }
+
+        void ApplyBulk(VoxelLink[] toAdd, VoxelLink[] toRemove, int newConnectivity)
+        {
+            if (toAdd.Length == 0 && toRemove.Length == 0 && newConnectivity == connectivity)
+                return;
+            BeginGroup();
+            var op = new Op { kind = OpKind.Links, added = toAdd, removed = toRemove, connectivityBefore = connectivity, connectivityAfter = newConnectivity };
+            Apply(op, true);
+            Record(op);
+            EndGroup();
+        }
+
+        // ---- selection -----------------------------------------------------------------------------------
+        // The selection is a set of voxels for the editor's tools. It is not part of the object: it is not saved and undo does not touch it
+        // (removing a voxel takes it out of the selection).
+
+        readonly HashSet<VoxelCell> selection = new HashSet<VoxelCell>();
+
+        public IReadOnlyCollection<VoxelCell> Selection => selection;
+        public int SelectedCount => selection.Count;
+        public bool IsSelected(VoxelCell cell) => selection.Contains(cell);
+
+        /// <summary>Counts every change of the selection, so that a view can tell that it must be redrawn.</summary>
+        public int SelectionVersion { get; private set; }
+
+        public void ClearSelection()
+        {
+            if (selection.Count == 0)
+                return;
+            selection.Clear();
+            SelectionVersion++;
+        }
+
+        /// <summary>Combines cells with the selection. Cells without a voxel are skipped. Returns how many cells changed their state (for <see cref="SelectionOp.Replace"/>, the cells selected).</summary>
+        public int ApplySelection(IEnumerable<VoxelCell> cells, SelectionOp op)
+        {
+            if (op == SelectionOp.Replace)
+            {
+                ClearSelection();
+                op = SelectionOp.Add;
+            }
+            int changed = 0;
+            foreach (VoxelCell cell in cells)
+            {
+                if (!voxels.Contains(cell))
+                    continue;
+                bool did = op == SelectionOp.Add ? selection.Add(cell) : op == SelectionOp.Remove ? selection.Remove(cell) : (selection.Remove(cell) || selection.Add(cell));
+                if (did)
+                    changed++;
+            }
+            if (changed > 0)
+                SelectionVersion++;
+            return changed;
+        }
+
+        public void SelectAll() => ApplySelection(voxels, SelectionOp.Replace);
+
+        public void InvertSelection()
+        {
+            var rest = new List<VoxelCell>();
+            foreach (VoxelCell cell in voxels)
+                if (!selection.Contains(cell))
+                    rest.Add(cell);
+            ApplySelection(rest, SelectionOp.Replace);
+        }
+
+        /// <summary>Adds the voxels that share a face with a selected voxel.</summary>
+        public int GrowSelection()
+        {
+            var added = new List<VoxelCell>();
+            foreach (VoxelCell cell in selection)
+                foreach (VoxelCell offset in allOffsets6)
+                {
+                    VoxelCell neighbor = cell + offset;
+                    if (voxels.Contains(neighbor) && !selection.Contains(neighbor))
+                        added.Add(neighbor);
+                }
+            return ApplySelection(added, SelectionOp.Add);
+        }
+
+        /// <summary>Takes out the selected voxels that have a face neighbor that is not selected (a cell without a voxel is not selected either).</summary>
+        public int ShrinkSelection()
+        {
+            var edge = new List<VoxelCell>();
+            foreach (VoxelCell cell in selection)
+                foreach (VoxelCell offset in allOffsets6)
+                    if (!selection.Contains(cell + offset))
+                    {
+                        edge.Add(cell);
+                        break;
+                    }
+            return ApplySelection(edge, SelectionOp.Remove);
+        }
+
+        /// <summary>Combines the voxel and every voxel that is joined to it, directly or through other voxels, with the selection: the part it belongs to.</summary>
+        public int SelectConnected(VoxelCell start, SelectionOp op)
+        {
+            if (!voxels.Contains(start))
+                return 0;
+            var part = new List<VoxelCell> { start };
+            var seen = new HashSet<VoxelCell> { start };
+            for (int n = 0; n < part.Count; n++)
+                if (partners.TryGetValue(part[n], out HashSet<VoxelCell> joined))
+                    foreach (VoxelCell other in joined)
+                        if (seen.Add(other))
+                            part.Add(other);
+            return ApplySelection(part, op);
+        }
+
+        /// <summary>Adds the voxels that have no joint to the selection. Returns how many were not selected before.</summary>
+        public int SelectLoose()
+        {
+            var loose = new List<VoxelCell>();
+            foreach (VoxelCell cell in voxels)
+                if (!partners.ContainsKey(cell))
+                    loose.Add(cell);
+            return ApplySelection(loose, SelectionOp.Add);
+        }
+
+        /// <summary>Removes the selected voxels and their joints and labels, as one edit. Returns how many voxels were removed.</summary>
+        public int RemoveSelectedVoxels()
+        {
+            var chosen = new List<VoxelCell>(selection);
+            BeginGroup();
+            int removed = 0;
+            foreach (VoxelCell cell in chosen)
+                if (RemoveVoxel(cell) >= 0)
+                    removed++;
+            EndGroup();
+            return removed;
+        }
+
+        // ---- volumes -------------------------------------------------------------------------------------
+        // A box or a sphere in cell units: the cell (i, j, k) spans i to i + 1 along each axis, so a voxel is inside when its center (i + 0.5, j + 0.5, k + 0.5) is.
+        // A box from 2 to 5 along an axis therefore holds the cells 2, 3 and 4.
+
+        const double VolumeEpsilon = 1e-4;
+
+        static int ClampCell(double value) => (int)Math.Max(-1e9, Math.Min(1e9, value));
+
+        /// <summary>Fills <paramref name="into"/> with the voxels whose centers are in the box (its corners in cell units, the borders count as inside).</summary>
+        public void CollectInBox(float minI, float minJ, float minK, float maxI, float maxJ, float maxK, List<VoxelCell> into)
+        {
+            CollectVolume(false, (minI + maxI) * 0.5, (minJ + maxJ) * 0.5, (minK + maxK) * 0.5, (maxI - minI) * 0.5, (maxJ - minJ) * 0.5, (maxK - minK) * 0.5, into);
+        }
+
+        /// <summary>Fills <paramref name="into"/> with the voxels whose centers are in the sphere (its center and radius in cell units, the surface counts as inside).</summary>
+        public void CollectInSphere(float centerI, float centerJ, float centerK, float radius, List<VoxelCell> into)
+        {
+            CollectVolume(true, centerI, centerJ, centerK, radius, radius, radius, into);
+        }
+
+        void CollectVolume(bool sphere, double ci, double cj, double ck, double hi, double hj, double hk, List<VoxelCell> into)
+        {
+            into.Clear();
+            if (hi < 0.0 || hj < 0.0 || hk < 0.0)
+                return;
+            int i0 = ClampCell(Math.Ceiling(ci - hi - 0.5 - VolumeEpsilon)), i1 = ClampCell(Math.Floor(ci + hi - 0.5 + VolumeEpsilon));
+            int j0 = ClampCell(Math.Ceiling(cj - hj - 0.5 - VolumeEpsilon)), j1 = ClampCell(Math.Floor(cj + hj - 0.5 + VolumeEpsilon));
+            int k0 = ClampCell(Math.Ceiling(ck - hk - 0.5 - VolumeEpsilon)), k1 = ClampCell(Math.Floor(ck + hk - 0.5 + VolumeEpsilon));
+            if (i1 < i0 || j1 < j0 || k1 < k0)
+                return;
+
+            double limit = hi * hi + VolumeEpsilon;
+            long candidates = (long)(i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1);
+            if (candidates <= voxels.Count)
+            {
+                // Fewer cells in the box than voxels in the object: look at the cells.
+                for (int i = i0; i <= i1; i++)
+                    for (int j = j0; j <= j1; j++)
+                        for (int k = k0; k <= k1; k++)
+                        {
+                            var cell = new VoxelCell(i, j, k);
+                            if (voxels.Contains(cell) && (!sphere || InsideSphere(cell, ci, cj, ck, limit)))
+                                into.Add(cell);
+                        }
+            }
+            else
+            {
+                foreach (VoxelCell cell in voxels)
+                    if (cell.i >= i0 && cell.i <= i1 && cell.j >= j0 && cell.j <= j1 && cell.k >= k0 && cell.k <= k1 && (!sphere || InsideSphere(cell, ci, cj, ck, limit)))
+                        into.Add(cell);
+            }
+        }
+
+        static bool InsideSphere(VoxelCell cell, double ci, double cj, double ck, double limitSquared)
+        {
+            double di = cell.i + 0.5 - ci, dj = cell.j + 0.5 - cj, dk = cell.k + 0.5 - ck;
+            return di * di + dj * dj + dk * dk <= limitSquared;
+        }
+
+        // ---- moving --------------------------------------------------------------------------------------
+
+        /// <summary>True when the voxels among <paramref name="cells"/> can move by the offset: there is at least one, and every cell they would go to is free or is one of them.</summary>
+        public bool CanMove(IEnumerable<VoxelCell> cells, VoxelCell offset)
+        {
+            var moving = new HashSet<VoxelCell>();
+            foreach (VoxelCell cell in cells)
+                if (voxels.Contains(cell))
+                    moving.Add(cell);
+            if (moving.Count == 0)
+                return false;
+            foreach (VoxelCell cell in moving)
+            {
+                VoxelCell target = cell + offset;
+                if (voxels.Contains(target) && !moving.Contains(target))
+                    return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Moves voxels by a whole number of cells, as one edit. Each voxel takes its joints (when both ends move, the joint keeps its length), its labels and its smooth surface chunk with it, and
+        /// stays selected if it was. The joints between a moving voxel and one that stays are cut, or with <paramref name="keepOuterJoints"/> kept and stretched or shortened.
+        /// With <paramref name="joinAtTarget"/> each moved voxel is then joined to the voxels that stayed and touch it at its new place, for the <see cref="connectivity"/>.
+        /// Returns the number of voxels moved, 0 when there was nothing to move, and -1 when a target cell has a voxel that does not move.
+        /// </summary>
+        public int MoveVoxels(IEnumerable<VoxelCell> cells, VoxelCell offset, bool keepOuterJoints, bool joinAtTarget)
+        {
+            var moving = new HashSet<VoxelCell>();
+            foreach (VoxelCell cell in cells)
+                if (voxels.Contains(cell))
+                    moving.Add(cell);
+            if (moving.Count == 0 || (offset.i == 0 && offset.j == 0 && offset.k == 0))
+                return 0;
+            if (!CanMove(moving, offset))
+                return -1;
+
+            var array = new VoxelCell[moving.Count];
+            moving.CopyTo(array);
+            Array.Sort(array);
+
+            BeginGroup();
+            if (!keepOuterJoints)
+            {
+                foreach (VoxelCell cell in array)
+                {
+                    if (!partners.TryGetValue(cell, out HashSet<VoxelCell> joined))
+                        continue;
+                    var outer = new List<VoxelCell>();
+                    foreach (VoxelCell other in joined)
+                        if (!moving.Contains(other))
+                            outer.Add(other);
+                    outer.Sort();
+                    foreach (VoxelCell other in outer)
+                    {
+                        var link = new VoxelLink(cell, other);
+                        if (RemoveLinkRaw(link))
+                            Record(new Op { kind = OpKind.RemoveLink, a = link.a, b = link.b });
+                    }
+                }
+            }
+
+            var moveOp = new Op { kind = OpKind.Move, a = offset, cells = array, move = new MoveRecord() };
+            Apply(moveOp, true);
+            Record(moveOp);
+
+            if (joinAtTarget)
+            {
+                var arrived = new HashSet<VoxelCell>();
+                foreach (VoxelCell cell in array)
+                    arrived.Add(cell + offset);
+                foreach (VoxelCell target in arrived)
+                    foreach (VoxelCell step in AllOffsets(connectivity))
+                    {
+                        VoxelCell neighbor = target + step;
+                        if (!voxels.Contains(neighbor) || arrived.Contains(neighbor))
+                            continue;
+                        var link = new VoxelLink(target, neighbor);
+                        if (AddLinkRaw(link))
+                            Record(new Op { kind = OpKind.AddLink, a = link.a, b = link.b });
+                    }
+            }
+            EndGroup();
+            return array.Length;
+        }
+
+        /// <summary>Moves the selected voxels, see <see cref="MoveVoxels"/>. They stay selected.</summary>
+        public int MoveSelection(VoxelCell offset, bool keepOuterJoints, bool joinAtTarget) => MoveVoxels(new List<VoxelCell>(selection), offset, keepOuterJoints, joinAtTarget);
+
+        // ---- merging -------------------------------------------------------------------------------------
+
+        /// <summary>Where <see cref="MergeIn"/> puts the other object.</summary>
+        public enum MergePlacement
+        {
+            /// <summary>Where it is in the world (its own origin and cells): two objects made from the same mesh land on each other.</summary>
+            AsSaved,
+            /// <summary>Next to this object along +x, touching it, at the height and depth it has in the world.</summary>
+            Beside,
+            /// <summary>On top of this object (along +y), touching it, at the place it has in the world along x and z.</summary>
+            OnTop,
+        }
+
+        /// <summary>
+        /// Adds the voxels, joints, labels and smooth-surface chunks of another object to this one, as one edit. The voxel sizes must be the same (false otherwise, with the reason in
+        /// <paramref name="message"/>). The other object's cells are placed by its origin, so that the voxels keep their place in the world, then moved by the <paramref name="placement"/>.
+        /// A cell that already has a voxel keeps it (the other object's voxel is skipped, with its joints and labels). Labels of the same name are merged. With <paramref name="joinTouching"/> each new
+        /// voxel is also joined to the voxels of this object around it, for the <see cref="connectivity"/>. <paramref name="added"/> gets the cells of the new voxels. Returns the number of voxels added, or -1.
+        /// </summary>
+        public int MergeIn(VoxelObjectModel other, MergePlacement placement, bool joinTouching, List<VoxelCell> added, out string message)
+        {
+            added.Clear();
+            message = null;
+            if (other == null || other.voxels.Count == 0)
+            {
+                message = "there is nothing to merge";
+                return -1;
+            }
+            if (Math.Abs(other.voxelSize - voxelSize) > 1e-4f * Math.Max(voxelSize, other.voxelSize))
+            {
+                message = "its voxels are " + other.voxelSize.ToString("0.###") + " m and this object's are " + voxelSize.ToString("0.###") + " m (only objects with the same voxel size can be merged)";
+                return -1;
+            }
+
+            // The cell of the other object that is at the cell (0, 0, 0) of this one's grid: the origins differ by whole cells when both come from one voxelization.
+            double fi = (other.originX - originX) / voxelSize, fj = (other.originY - originY) / voxelSize, fk = (other.originZ - originZ) / voxelSize;
+            int bi = (int)Math.Round(fi), bj = (int)Math.Round(fj), bk = (int)Math.Round(fk);
+            bool misaligned = Math.Abs(fi - bi) > 0.01 || Math.Abs(fj - bj) > 0.01 || Math.Abs(fk - bk) > 0.01;
+            int si = bi, sj = bj, sk = bk;
+            if (placement != MergePlacement.AsSaved && TryGetBounds(out VoxelCell mine0, out VoxelCell mine1) && other.TryGetBounds(out VoxelCell theirs0, out VoxelCell theirs1))
+            {
+                if (placement == MergePlacement.Beside)
+                    si = mine1.i + 1 - theirs0.i;
+                else
+                    sj = mine1.j + 1 - theirs0.j;
+            }
+            var shift = new VoxelCell(si, sj, sk);
+
+            var order = new List<VoxelCell>(other.voxels);
+            order.Sort();
+            var landed = new Dictionary<VoxelCell, VoxelCell>(order.Count); // the other object's cell -> the cell of its new voxel
+            int skipped = 0;
+            BeginGroup();
+            foreach (VoxelCell cell in order)
+            {
+                VoxelCell target = cell + shift;
+                if (voxels.Contains(target))
+                {
+                    skipped++;
+                    continue;
+                }
+                AddVoxelRaw(target);
+                Record(new Op { kind = OpKind.AddVoxel, a = target });
+                landed[cell] = target;
+                added.Add(target);
+            }
+
+            var newLinks = new List<VoxelLink>(other.links);
+            newLinks.Sort((x, y) => x.a.CompareTo(y.a) != 0 ? x.a.CompareTo(y.a) : x.b.CompareTo(y.b));
+            int droppedLinks = 0;
+            foreach (VoxelLink link in newLinks)
+            {
+                if (!landed.TryGetValue(link.a, out VoxelCell a) || !landed.TryGetValue(link.b, out VoxelCell b))
+                {
+                    droppedLinks++;
+                    continue;
+                }
+                var moved = new VoxelLink(a, b);
+                if (AddLinkRaw(moved))
+                    Record(new Op { kind = OpKind.AddLink, a = moved.a, b = moved.b });
+            }
+
+            if (joinTouching)
+            {
+                var addedSet = new HashSet<VoxelCell>(added);
+                foreach (VoxelCell target in added)
+                    foreach (VoxelCell step in AllOffsets(connectivity))
+                    {
+                        VoxelCell neighbor = target + step;
+                        if (!voxels.Contains(neighbor) || addedSet.Contains(neighbor))
+                            continue;
+                        var link = new VoxelLink(target, neighbor);
+                        if (AddLinkRaw(link))
+                            Record(new Op { kind = OpKind.AddLink, a = link.a, b = link.b });
+                    }
+            }
+
+            foreach (string label in other.labelNames)
+            {
+                var cells = new List<VoxelCell>();
+                foreach (VoxelCell cell in other.labelCells[label])
+                    if (landed.TryGetValue(cell, out VoxelCell target))
+                        cells.Add(target);
+                if (cells.Count == 0)
+                    continue;
+                cells.Sort();
+                if (!labelCells.ContainsKey(label))
+                {
+                    LabelCreateRaw(label, -1);
+                    Record(new Op { kind = OpKind.LabelCreate, label = label });
+                }
+                VoxelCell[] array = cells.ToArray();
+                LabelCellsRaw(label, array, true);
+                Record(new Op { kind = OpKind.LabelCells, label = label, cells = array, flag = true });
+            }
+
+            var chunkCells = new List<VoxelCell>();
+            var chunkValues = new List<VoxelChunk>();
+            foreach (VoxelCell cell in order)
+                if (landed.TryGetValue(cell, out VoxelCell target) && other.chunks.TryGetValue(cell, out VoxelChunk chunk))
+                {
+                    chunkCells.Add(target);
+                    chunkValues.Add(chunk);
+                }
+            if (chunkCells.Count > 0)
+            {
+                var chunkOp = new Op { kind = OpKind.SetChunks, cells = chunkCells.ToArray(), chunkValues = chunkValues.ToArray(), move = new MoveRecord() };
+                Apply(chunkOp, true);
+                Record(chunkOp);
+            }
+            EndGroup();
+
+            var notes = new List<string>();
+            if (skipped > 0)
+                notes.Add(skipped + " voxels were not added because their cells already had a voxel");
+            if (droppedLinks > 0)
+                notes.Add(droppedLinks + " joints were dropped with them");
+            if (misaligned)
+                notes.Add("the other object's grid was not a whole number of cells from this one's, so it was moved by up to half a cell");
+            if (added.Count == 0 && skipped > 0)
+                notes.Add("nothing was merged");
+            message = notes.Count > 0 ? string.Join("; ", notes) : null;
+            return added.Count;
+        }
+
+        // ---- labels --------------------------------------------------------------------------------------
+        // A label is a name and a set of voxels. A voxel can have any number of labels. The labels are in the file (see VoxelObjectFile), in the order of creation.
+
+        public const int MaxLabelNameLength = 64;
+
+        readonly List<string> labelNames = new List<string>();
+        readonly Dictionary<string, HashSet<VoxelCell>> labelCells = new Dictionary<string, HashSet<VoxelCell>>();
+
+        public IReadOnlyList<string> LabelNames => labelNames;
+        public bool HasLabel(string label) => label != null && labelCells.ContainsKey(label);
+        public int LabelVoxelCount(string label) => label != null && labelCells.TryGetValue(label, out HashSet<VoxelCell> set) ? set.Count : 0;
+        public bool CellHasLabel(VoxelCell cell, string label) => label != null && labelCells.TryGetValue(label, out HashSet<VoxelCell> set) && set.Contains(cell);
+
+        /// <summary>The voxels of a label (an empty collection for a label that does not exist).</summary>
+        public IReadOnlyCollection<VoxelCell> LabelVoxels(string label) => label != null && labelCells.TryGetValue(label, out HashSet<VoxelCell> set) ? set : (IReadOnlyCollection<VoxelCell>)Array.Empty<VoxelCell>();
+
+        /// <summary>Fills <paramref name="into"/> with the labels of a voxel, in the order of the list.</summary>
+        public void GetLabelsOf(VoxelCell cell, List<string> into)
+        {
+            into.Clear();
+            foreach (string label in labelNames)
+                if (labelCells[label].Contains(cell))
+                    into.Add(label);
+        }
+
+        /// <summary>A label name is 1 to 64 characters, with no space at either end and no control characters.</summary>
+        public static bool IsValidLabelName(string name, out string error)
+        {
+            error = null;
+            if (string.IsNullOrEmpty(name))
+                error = "the label name is empty";
+            else if (name.Length > MaxLabelNameLength)
+                error = "the label name is longer than " + MaxLabelNameLength + " characters";
+            else if (name != name.Trim())
+                error = "the label name starts or ends with a space";
+            else
+                foreach (char c in name)
+                    if (c < ' ')
+                    {
+                        error = "the label name has a control character";
+                        break;
+                    }
+            return error == null;
+        }
+
+        void LabelCreateRaw(string label, int index)
+        {
+            if (labelCells.ContainsKey(label))
+                return;
+            labelCells[label] = new HashSet<VoxelCell>();
+            if (index < 0 || index >= labelNames.Count)
+                labelNames.Add(label);
+            else
+                labelNames.Insert(index, label);
+            Version++;
+        }
+
+        void LabelDeleteRaw(string label)
+        {
+            if (!labelCells.Remove(label))
+                return;
+            labelNames.Remove(label);
+            Version++;
+        }
+
+        void LabelRenameRaw(string from, string to)
+        {
+            if (!labelCells.TryGetValue(from, out HashSet<VoxelCell> set) || labelCells.ContainsKey(to))
+                return;
+            labelNames[labelNames.IndexOf(from)] = to;
+            labelCells.Remove(from);
+            labelCells[to] = set;
+            Version++;
+        }
+
+        void LabelCellsRaw(string label, VoxelCell[] cells, bool add)
+        {
+            if (!labelCells.TryGetValue(label, out HashSet<VoxelCell> set))
+                return;
+            bool changed = false;
+            foreach (VoxelCell cell in cells)
+                changed |= add ? set.Add(cell) : set.Remove(cell);
+            if (changed)
+                Version++;
+        }
+
+        /// <summary>Adds a label with its voxels without recording it in the history. For loading a file. False for a name that is not valid or is taken.</summary>
+        public bool AddLabelUnrecorded(string label, IEnumerable<VoxelCell> cells)
+        {
+            if (!IsValidLabelName(label, out _) || labelCells.ContainsKey(label))
+                return false;
+            LabelCreateRaw(label, -1);
+            HashSet<VoxelCell> set = labelCells[label];
+            foreach (VoxelCell cell in cells)
+                if (voxels.Contains(cell))
+                    set.Add(cell);
+            return true;
+        }
+
+        /// <summary>Makes an empty label at the end of the list. False, with the reason, when the name is not valid or there is a label of that name.</summary>
+        public bool CreateLabel(string label, out string error)
+        {
+            if (!IsValidLabelName(label, out error))
+                return false;
+            if (labelCells.ContainsKey(label))
+            {
+                error = "there is a label \"" + label + "\" already";
+                return false;
+            }
+            BeginGroup();
+            LabelCreateRaw(label, -1);
+            Record(new Op { kind = OpKind.LabelCreate, label = label });
+            EndGroup();
+            return true;
+        }
+
+        /// <summary>Removes a label (the voxels stay). False when there is none.</summary>
+        public bool DeleteLabel(string label)
+        {
+            if (!HasLabel(label))
+                return false;
+            var cells = new VoxelCell[labelCells[label].Count];
+            labelCells[label].CopyTo(cells);
+            BeginGroup();
+            int index = labelNames.IndexOf(label);
+            LabelDeleteRaw(label);
+            Record(new Op { kind = OpKind.LabelDelete, label = label, cells = cells, index = index });
+            EndGroup();
+            return true;
+        }
+
+        /// <summary>Gives a label another name (it keeps its place in the list). False, with the reason, when there is no such label, the new name is not valid or is taken.</summary>
+        public bool RenameLabel(string from, string to, out string error)
+        {
+            error = null;
+            if (!HasLabel(from))
+            {
+                error = "there is no label \"" + from + "\"";
+                return false;
+            }
+            if (!IsValidLabelName(to, out error))
+                return false;
+            if (from == to)
+                return true;
+            if (labelCells.ContainsKey(to))
+            {
+                error = "there is a label \"" + to + "\" already";
+                return false;
+            }
+            BeginGroup();
+            LabelRenameRaw(from, to);
+            Record(new Op { kind = OpKind.LabelRename, label = from, label2 = to });
+            EndGroup();
+            return true;
+        }
+
+        /// <summary>Gives the voxels the label. Returns how many did not have it yet, or -1 when there is no such label.</summary>
+        public int AssignLabel(string label, IEnumerable<VoxelCell> cells) => ChangeLabelCells(label, cells, true);
+
+        /// <summary>Takes the label from the voxels. Returns how many had it, or -1 when there is no such label.</summary>
+        public int UnassignLabel(string label, IEnumerable<VoxelCell> cells) => ChangeLabelCells(label, cells, false);
+
+        int ChangeLabelCells(string label, IEnumerable<VoxelCell> cells, bool add)
+        {
+            if (!HasLabel(label))
+                return -1;
+            HashSet<VoxelCell> set = labelCells[label];
+            var changed = new List<VoxelCell>();
+            var seen = new HashSet<VoxelCell>();
+            foreach (VoxelCell cell in cells)
+                if (voxels.Contains(cell) && set.Contains(cell) != add && seen.Add(cell))
+                    changed.Add(cell);
+            if (changed.Count == 0)
+                return 0;
+            VoxelCell[] array = changed.ToArray();
+            BeginGroup();
+            LabelCellsRaw(label, array, add);
+            Record(new Op { kind = OpKind.LabelCells, label = label, cells = array, flag = add });
+            EndGroup();
+            return array.Length;
+        }
+
+        /// <summary>Combines the voxels of a label with the selection.</summary>
+        public int SelectLabel(string label, SelectionOp op) => ApplySelection(new List<VoxelCell>(LabelVoxels(label)), op);
+
+        // ---- queries -------------------------------------------------------------------------------------
+
+        /// <summary>
+        /// The parts of the object: groups of voxels that are joined to each other (through joints, not just by touching). A voxel without joints is a part of its own and is counted
+        /// as loose. It walks over every voxel, so it is run when asked for, not every frame.
+        /// </summary>
+        public void AnalyzeParts(out int parts, out int looseVoxels, out int largestPart)
+        {
+            parts = looseVoxels = largestPart = 0;
+            var seen = new HashSet<VoxelCell>();
+            var queue = new Queue<VoxelCell>();
+            foreach (VoxelCell start in voxels)
+            {
+                if (!seen.Add(start))
+                    continue;
+                int size = 0;
+                queue.Enqueue(start);
+                while (queue.Count > 0)
+                {
+                    VoxelCell cell = queue.Dequeue();
+                    size++;
+                    if (partners.TryGetValue(cell, out HashSet<VoxelCell> joined))
+                        foreach (VoxelCell other in joined)
+                            if (seen.Add(other))
+                                queue.Enqueue(other);
+                }
+                parts++;
+                if (size == 1)
+                    looseVoxels++;
+                if (size > largestPart)
+                    largestPart = size;
+            }
+        }
+
+        // The depth of each voxel (see PathRoute.MostProtected), found when it is asked for after a change.
+        Dictionary<VoxelCell, int> depthCache;
+        int depthVersion = -1;
+
+        Dictionary<VoxelCell, int> Depths()
+        {
+            if (depthCache != null && depthVersion == Version)
+                return depthCache;
+            var depth = new Dictionary<VoxelCell, int>(voxels.Count);
+            var queue = new Queue<VoxelCell>();
+            VoxelCell[] around = allOffsets26;
+            foreach (VoxelCell cell in voxels)
+                foreach (VoxelCell offset in around)
+                    if (!voxels.Contains(cell + offset))
+                    {
+                        depth[cell] = 1;
+                        queue.Enqueue(cell);
+                        break;
+                    }
+            while (queue.Count > 0)
+            {
+                VoxelCell cell = queue.Dequeue();
+                int next = depth[cell] + 1;
+                foreach (VoxelCell offset in around)
+                {
+                    VoxelCell neighbor = cell + offset;
+                    if (voxels.Contains(neighbor) && !depth.ContainsKey(neighbor))
+                    {
+                        depth[neighbor] = next;
+                        queue.Enqueue(neighbor);
+                    }
+                }
+            }
+            depthCache = depth;
+            depthVersion = Version;
+            return depth;
+        }
+
+        /// <summary>The depth of a voxel: 1 when one of the 26 cells around it is empty, else 1 more than its shallowest neighbor. 0 for a cell without a voxel.</summary>
+        public int DepthOf(VoxelCell cell) => voxels.Contains(cell) && Depths().TryGetValue(cell, out int depth) ? depth : 0;
+
+        static double Square(int value) => (double)value * value;
+
+        static double CellDistance(VoxelCell a, VoxelCell b)
+        {
+            double di = a.i - b.i, dj = a.j - b.j, dk = a.k - b.k;
+            return Math.Sqrt(di * di + dj * dj + dk * dk);
+        }
+
+        /// <summary>
+        /// Finds a chain of joints from one voxel to another (<paramref name="path"/> gets the voxels in order, both ends included). Only joints are followed, so the voxels must be in the same part.
+        /// <see cref="PathRoute.Shortest"/> minimizes the total length of the joints, <see cref="PathRoute.MostProtected"/> minimizes the length of each joint divided by the square of the depth of its voxels (the mean of the two; see <see cref="PathRoute.MostProtected"/>).
+        /// False when no chain joins them. It can look at every voxel, so it is run for a click, or for a hover on a small object, not for every frame of a big one.
+        /// </summary>
+        public bool FindPath(VoxelCell from, VoxelCell to, PathRoute route, List<VoxelCell> path, out PathInfo info)
+        {
+            path.Clear();
+            info = default;
+            if (!voxels.Contains(from) || !voxels.Contains(to))
+                return false;
+            Dictionary<VoxelCell, int> depth = Depths();
+
+            var best = new Dictionary<VoxelCell, double> { [from] = 0.0 };
+            var previous = new Dictionary<VoxelCell, VoxelCell>();
+            var heap = new PathHeap();
+            heap.Push(0.0, from);
+            bool found = from.Equals(to);
+            while (!found && heap.Count > 0)
+            {
+                VoxelCell cell = heap.Pop(out double cost);
+                if (cost > best[cell])
+                    continue; // an older, longer way to a cell that was reached again since
+                if (cell.Equals(to))
+                {
+                    found = true;
+                    break;
+                }
+                if (!partners.TryGetValue(cell, out HashSet<VoxelCell> joined))
+                    continue;
+                foreach (VoxelCell other in joined)
+                {
+                    double step = CellDistance(cell, other);
+                    if (route == PathRoute.MostProtected)
+                        step *= 0.5 * (1.0 / Square(Math.Max(1, depth[cell])) + 1.0 / Square(Math.Max(1, depth[other])));
+                    double next = cost + step;
+                    if (!best.TryGetValue(other, out double known) || next < known - 1e-12)
+                    {
+                        best[other] = next;
+                        previous[other] = cell;
+                        heap.Push(next, other);
+                    }
+                }
+            }
+            if (!found)
+                return false;
+
+            VoxelCell at = to;
+            path.Add(at);
+            while (!at.Equals(from))
+            {
+                at = previous[at];
+                path.Add(at);
+            }
+            path.Reverse();
+
+            info.voxels = path.Count;
+            info.hops = path.Count - 1;
+            info.minDepth = int.MaxValue;
+            double depthSum = 0.0;
+            for (int n = 0; n < path.Count; n++)
+            {
+                int d = depth[path[n]];
+                info.minDepth = Math.Min(info.minDepth, d);
+                depthSum += d;
+                if (n > 0)
+                    info.length += CellDistance(path[n - 1], path[n]);
+            }
+            info.meanDepth = depthSum / path.Count;
+            return true;
+        }
+
+        // A binary heap of cells ordered by cost, for the search of FindPath (there is no priority queue in the Unity runtime).
+        sealed class PathHeap
+        {
+            readonly List<double> costs = new List<double>();
+            readonly List<VoxelCell> cells = new List<VoxelCell>();
+
+            public int Count => costs.Count;
+
+            public void Push(double cost, VoxelCell cell)
+            {
+                costs.Add(cost);
+                cells.Add(cell);
+                int at = costs.Count - 1;
+                while (at > 0)
+                {
+                    int parent = (at - 1) / 2;
+                    if (costs[parent] <= costs[at])
+                        break;
+                    Swap(at, parent);
+                    at = parent;
+                }
+            }
+
+            public VoxelCell Pop(out double cost)
+            {
+                cost = costs[0];
+                VoxelCell top = cells[0];
+                int last = costs.Count - 1;
+                costs[0] = costs[last];
+                cells[0] = cells[last];
+                costs.RemoveAt(last);
+                cells.RemoveAt(last);
+                int at = 0, count = costs.Count;
+                while (true)
+                {
+                    int left = 2 * at + 1, right = left + 1, smallest = at;
+                    if (left < count && costs[left] < costs[smallest]) smallest = left;
+                    if (right < count && costs[right] < costs[smallest]) smallest = right;
+                    if (smallest == at)
+                        break;
+                    Swap(at, smallest);
+                    at = smallest;
+                }
+                return top;
+            }
+
+            void Swap(int a, int b)
+            {
+                double cost = costs[a];
+                costs[a] = costs[b];
+                costs[b] = cost;
+                VoxelCell cell = cells[a];
+                cells[a] = cells[b];
+                cells[b] = cell;
+            }
+        }
+
+        /// <summary>
+        /// The first voxel that the ray hits, and the empty cell the ray was in just before it (the cell where a new voxel goes when the face that was hit is clicked).
+        /// The ray is in world units: its origin and its direction (which need not be a unit vector). Cells in <paramref name="ignore"/> are skipped as if they were empty.
+        /// When the ray starts inside a voxel, that voxel is the hit and <paramref name="before"/> is the same cell.
+        /// With a <paramref name="fill"/> below 1 a voxel is only the box in the middle of its cell with that fraction of the cell's edge (the voxel as it is drawn when it is drawn smaller),
+        /// so a ray that passes between two such boxes goes on to the voxels behind them.
+        /// </summary>
+        public bool Raycast(float ox, float oy, float oz, float dx, float dy, float dz, float maxDistance, HashSet<VoxelCell> ignore, out VoxelCell hit, out VoxelCell before, float fill = 1f)
+        {
+            hit = default;
+            before = default;
+            if (!TryGetBounds(out VoxelCell min, out VoxelCell max))
+                return false;
+            double length = Math.Sqrt((double)dx * dx + (double)dy * dy + (double)dz * dz);
+            if (length < 1e-12)
+                return false;
+
+            // Everything in units of cells, with the direction a unit vector, so that t is a distance in cells.
+            double inverse = 1.0 / voxelSize;
+            double[] p = { (ox - originX) * inverse, (oy - originY) * inverse, (oz - originZ) * inverse };
+            double[] d = { dx / length, dy / length, dz / length };
+            int[] lowest = { min.i - 1, min.j - 1, min.k - 1 };    // the cells that the ray may be in: the bounding box and a cell all around it,
+            int[] highest = { max.i + 1, max.j + 1, max.k + 1 };   // so the first cell of a ray from outside is always empty
+
+            double tLimit = maxDistance * inverse;
+            double inner = Math.Max(0.01, Math.Min(1.0, (double)fill)); // the edge of a voxel's box in cells
+            double tEnter = 0.0, tExit = tLimit;
+            for (int axis = 0; axis < 3; axis++)
+            {
+                double low = lowest[axis], high = highest[axis] + 1.0;
+                if (Math.Abs(d[axis]) < 1e-12)
+                {
+                    if (p[axis] < low || p[axis] >= high)
+                        return false;
+                }
+                else
+                {
+                    double t1 = (low - p[axis]) / d[axis], t2 = (high - p[axis]) / d[axis];
+                    if (t1 > t2)
+                    {
+                        double swap = t1;
+                        t1 = t2;
+                        t2 = swap;
+                    }
+                    if (t1 > tEnter) tEnter = t1;
+                    if (t2 < tExit) tExit = t2;
+                    if (tEnter > tExit)
+                        return false;
+                }
+            }
+
+            int[] cell = new int[3];
+            int[] step = new int[3];
+            double[] tNext = new double[3];
+            double[] tDelta = new double[3];
+            for (int axis = 0; axis < 3; axis++)
+            {
+                double start = p[axis] + d[axis] * tEnter;
+                cell[axis] = (int)Math.Floor(start);
+                if (cell[axis] < lowest[axis]) cell[axis] = lowest[axis];
+                if (cell[axis] > highest[axis]) cell[axis] = highest[axis];
+                if (Math.Abs(d[axis]) < 1e-12)
+                {
+                    step[axis] = 0;
+                    tNext[axis] = double.PositiveInfinity;
+                    tDelta[axis] = double.PositiveInfinity;
+                }
+                else
+                {
+                    step[axis] = d[axis] > 0 ? 1 : -1;
+                    tNext[axis] = ((d[axis] > 0 ? cell[axis] + 1 : cell[axis]) - p[axis]) / d[axis];
+                    tDelta[axis] = Math.Abs(1.0 / d[axis]);
+                }
+            }
+
+            VoxelCell previous = new VoxelCell(cell[0], cell[1], cell[2]);
+            int mostSteps = (highest[0] - lowest[0] + 1) + (highest[1] - lowest[1] + 1) + (highest[2] - lowest[2] + 1) + 3;
+            for (int n = 0; n < mostSteps; n++)
+            {
+                var current = new VoxelCell(cell[0], cell[1], cell[2]);
+                bool solid = voxels.Contains(current) && (ignore == null || !ignore.Contains(current));
+                if (solid && (inner >= 0.9999 || RayHitsBox(p, d, cell, inner, tLimit)))
+                {
+                    hit = current;
+                    before = previous;
+                    return true;
+                }
+                if (!solid)
+                    previous = current; // a voxel that the ray passed beside is not the empty cell in front of the hit
+
+                int axis = tNext[0] <= tNext[1] && tNext[0] <= tNext[2] ? 0 : tNext[1] <= tNext[2] ? 1 : 2;
+                if (tNext[axis] > tExit)
+                    return false;
+                cell[axis] += step[axis];
+                tNext[axis] += tDelta[axis];
+                if (cell[axis] < lowest[axis] || cell[axis] > highest[axis])
+                    return false;
+            }
+            return false;
+        }
+
+        // True when the ray (in units of cells, d a unit vector) meets the box of the given edge in the middle of the cell, within tLimit.
+        static bool RayHitsBox(double[] p, double[] d, int[] cell, double edge, double tLimit)
+        {
+            double margin = (1.0 - edge) * 0.5;
+            double tEnter = 0.0, tExit = tLimit;
+            for (int axis = 0; axis < 3; axis++)
+            {
+                double low = cell[axis] + margin, high = cell[axis] + 1.0 - margin;
+                if (Math.Abs(d[axis]) < 1e-12)
+                {
+                    if (p[axis] < low || p[axis] > high)
+                        return false;
+                    continue;
+                }
+                double t1 = (low - p[axis]) / d[axis], t2 = (high - p[axis]) / d[axis];
+                if (t1 > t2)
+                {
+                    double swap = t1;
+                    t1 = t2;
+                    t2 = swap;
+                }
+                if (t1 > tEnter) tEnter = t1;
+                if (t2 < tExit) tExit = t2;
+                if (tEnter > tExit)
+                    return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// The joint whose line (from the center of one voxel to the center of the other) passes closest to the ray, if it is within <paramref name="maxDistance"/> (world units);
+        /// of several, the one that is nearest along the ray. It looks at every joint, so it is meant for a click, not for every frame of a big object.
+        /// </summary>
+        public bool PickLink(float ox, float oy, float oz, float dx, float dy, float dz, float maxDistance, out VoxelLink picked)
+        {
+            picked = default;
+            double length = Math.Sqrt((double)dx * dx + (double)dy * dy + (double)dz * dz);
+            if (length < 1e-12 || links.Count == 0)
+                return false;
+            double ux = dx / length, uy = dy / length, uz = dz / length;
+            double bestAlong = double.PositiveInfinity;
+            bool found = false;
+            double limit = (double)maxDistance * maxDistance;
+
+            foreach (VoxelLink link in links)
+            {
+                // The segment A + s * W for s in [0, 1], and the ray O + t * U for t >= 0, in world units.
+                double ax = originX + (link.a.i + 0.5) * voxelSize, ay = originY + (link.a.j + 0.5) * voxelSize, az = originZ + (link.a.k + 0.5) * voxelSize;
+                double wx = (link.b.i - link.a.i) * (double)voxelSize, wy = (link.b.j - link.a.j) * (double)voxelSize, wz = (link.b.k - link.a.k) * (double)voxelSize;
+                double rx = ox - ax, ry = oy - ay, rz = oz - az;
+                double b = ux * wx + uy * wy + uz * wz;
+                double c = wx * wx + wy * wy + wz * wz;
+                double d0 = ux * rx + uy * ry + uz * rz;
+                double e = wx * rx + wy * ry + wz * rz;
+
+                // The closest points have (P - Q) perpendicular to both lines: t = s * b - d0 and e + t * b - s * c = 0.
+                double denominator = c - b * b;
+                double s = denominator > 1e-12 * c ? (e - b * d0) / denominator : 0.0;
+                s = s < 0.0 ? 0.0 : s > 1.0 ? 1.0 : s;
+                double t = s * b - d0;
+                if (t < 0.0)
+                {
+                    t = 0.0;
+                    s = e / c;
+                    s = s < 0.0 ? 0.0 : s > 1.0 ? 1.0 : s;
+                }
+
+                double qx = ax + s * wx - (ox + t * ux), qy = ay + s * wy - (oy + t * uy), qz = az + s * wz - (oz + t * uz);
+                double distanceSquared = qx * qx + qy * qy + qz * qz;
+                if (distanceSquared <= limit && t < bestAlong)
+                {
+                    bestAlong = t;
+                    picked = link;
+                    found = true;
+                }
+            }
+            return found;
+        }
+
+        // ---- creating ------------------------------------------------------------------------------------
+
+        /// <summary>A box of nx * ny * nz voxels with the joints of the connectivity, without history. For the editor's "New".</summary>
+        public static VoxelObjectModel CreateBox(string name, int nx, int ny, int nz, float voxelSize, int connectivity)
+        {
+            var model = new VoxelObjectModel { name = name, source = "", voxelSize = voxelSize, connectivity = connectivity };
+            for (int i = 0; i < nx; i++)
+                for (int j = 0; j < ny; j++)
+                    for (int k = 0; k < nz; k++)
+                        model.AddVoxelRaw(new VoxelCell(i, j, k));
+            foreach (VoxelCell cell in model.voxels)
+                foreach (VoxelCell offset in HalfOffsets(connectivity))
+                {
+                    VoxelCell neighbor = cell + offset;
+                    if (model.voxels.Contains(neighbor))
+                        model.AddLinkRaw(new VoxelLink(cell, neighbor));
+                }
+            model.ResetHistory();
+            return model;
+        }
+    }
+}
