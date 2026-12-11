@@ -391,6 +391,7 @@ namespace McKrill.Avbd.Samples
             LabelRename,
             LabelCells,  // cells added to a label (flag true) or taken from it (flag false); only the cells that changed
             Move,        // the voxels of cells moved by the offset a, with their joints, labels, chunks and selection
+            SetChunks,   // the chunks of a merge: chunkValues for cells; undo gives back what was there (move.stash) or removes the chunk
         }
 
         struct Op
@@ -403,7 +404,8 @@ namespace McKrill.Avbd.Samples
             public VoxelCell[] cells;
             public bool flag;
             public int index;
-            public MoveRecord move; // Move: what undo needs to put the chunks back exactly
+            public MoveRecord move; // Move and SetChunks: what undo needs to put the chunks back exactly
+            public VoxelChunk[] chunkValues;
         }
 
         // The chunks of a move: the cells (after the move) whose voxel took its chunk along, and the chunks of removed voxels that the moved ones replaced.
@@ -507,6 +509,28 @@ namespace McKrill.Avbd.Samples
                     break;
                 case OpKind.LabelCells:
                     LabelCellsRaw(op.label, op.cells, forward ? op.flag : !op.flag);
+                    break;
+                case OpKind.SetChunks:
+                    if (forward)
+                    {
+                        op.move.stash.Clear();
+                        for (int n = 0; n < op.cells.Length; n++)
+                        {
+                            if (chunks.TryGetValue(op.cells[n], out VoxelChunk before))
+                                op.move.stash[op.cells[n]] = before;
+                            chunks[op.cells[n]] = op.chunkValues[n];
+                        }
+                    }
+                    else
+                    {
+                        foreach (VoxelCell cell in op.cells)
+                        {
+                            if (op.move.stash.TryGetValue(cell, out VoxelChunk before))
+                                chunks[cell] = before;
+                            else
+                                chunks.Remove(cell);
+                        }
+                    }
                     break;
                 case OpKind.Move:
                     if (forward)
@@ -1055,6 +1079,151 @@ namespace McKrill.Avbd.Samples
         /// <summary>Moves the selected voxels, see <see cref="MoveVoxels"/>. They stay selected.</summary>
         public int MoveSelection(VoxelCell offset, bool keepOuterJoints, bool joinAtTarget) => MoveVoxels(new List<VoxelCell>(selection), offset, keepOuterJoints, joinAtTarget);
 
+        // ---- merging -------------------------------------------------------------------------------------
+
+        /// <summary>Where <see cref="MergeIn"/> puts the other object.</summary>
+        public enum MergePlacement
+        {
+            /// <summary>Where it is in the world (its own origin and cells): two objects made from the same mesh land on each other.</summary>
+            AsSaved,
+            /// <summary>Next to this object along +x, touching it, at the height and depth it has in the world.</summary>
+            Beside,
+            /// <summary>On top of this object (along +y), touching it, at the place it has in the world along x and z.</summary>
+            OnTop,
+        }
+
+        /// <summary>
+        /// Adds the voxels, joints, labels and smooth-surface chunks of another object to this one, as one edit. The voxel sizes must be the same (false otherwise, with the reason in
+        /// <paramref name="message"/>). The other object's cells are placed by its origin, so that the voxels keep their place in the world, then moved by the <paramref name="placement"/>.
+        /// A cell that already has a voxel keeps it (the other object's voxel is skipped, with its joints and labels). Labels of the same name are merged. With <paramref name="joinTouching"/> each new
+        /// voxel is also joined to the voxels of this object around it, for the <see cref="connectivity"/>. <paramref name="added"/> gets the cells of the new voxels. Returns the number of voxels added, or -1.
+        /// </summary>
+        public int MergeIn(VoxelObjectModel other, MergePlacement placement, bool joinTouching, List<VoxelCell> added, out string message)
+        {
+            added.Clear();
+            message = null;
+            if (other == null || other.voxels.Count == 0)
+            {
+                message = "there is nothing to merge";
+                return -1;
+            }
+            if (Math.Abs(other.voxelSize - voxelSize) > 1e-4f * Math.Max(voxelSize, other.voxelSize))
+            {
+                message = "its voxels are " + other.voxelSize.ToString("0.###") + " m and this object's are " + voxelSize.ToString("0.###") + " m (only objects with the same voxel size can be merged)";
+                return -1;
+            }
+
+            // The cell of the other object that is at the cell (0, 0, 0) of this one's grid: the origins differ by whole cells when both come from one voxelization.
+            double fi = (other.originX - originX) / voxelSize, fj = (other.originY - originY) / voxelSize, fk = (other.originZ - originZ) / voxelSize;
+            int bi = (int)Math.Round(fi), bj = (int)Math.Round(fj), bk = (int)Math.Round(fk);
+            bool misaligned = Math.Abs(fi - bi) > 0.01 || Math.Abs(fj - bj) > 0.01 || Math.Abs(fk - bk) > 0.01;
+            int si = bi, sj = bj, sk = bk;
+            if (placement != MergePlacement.AsSaved && TryGetBounds(out VoxelCell mine0, out VoxelCell mine1) && other.TryGetBounds(out VoxelCell theirs0, out VoxelCell theirs1))
+            {
+                if (placement == MergePlacement.Beside)
+                    si = mine1.i + 1 - theirs0.i;
+                else
+                    sj = mine1.j + 1 - theirs0.j;
+            }
+            var shift = new VoxelCell(si, sj, sk);
+
+            var order = new List<VoxelCell>(other.voxels);
+            order.Sort();
+            var landed = new Dictionary<VoxelCell, VoxelCell>(order.Count); // the other object's cell -> the cell of its new voxel
+            int skipped = 0;
+            BeginGroup();
+            foreach (VoxelCell cell in order)
+            {
+                VoxelCell target = cell + shift;
+                if (voxels.Contains(target))
+                {
+                    skipped++;
+                    continue;
+                }
+                AddVoxelRaw(target);
+                Record(new Op { kind = OpKind.AddVoxel, a = target });
+                landed[cell] = target;
+                added.Add(target);
+            }
+
+            var newLinks = new List<VoxelLink>(other.links);
+            newLinks.Sort((x, y) => x.a.CompareTo(y.a) != 0 ? x.a.CompareTo(y.a) : x.b.CompareTo(y.b));
+            int droppedLinks = 0;
+            foreach (VoxelLink link in newLinks)
+            {
+                if (!landed.TryGetValue(link.a, out VoxelCell a) || !landed.TryGetValue(link.b, out VoxelCell b))
+                {
+                    droppedLinks++;
+                    continue;
+                }
+                var moved = new VoxelLink(a, b);
+                if (AddLinkRaw(moved))
+                    Record(new Op { kind = OpKind.AddLink, a = moved.a, b = moved.b });
+            }
+
+            if (joinTouching)
+            {
+                var addedSet = new HashSet<VoxelCell>(added);
+                foreach (VoxelCell target in added)
+                    foreach (VoxelCell step in AllOffsets(connectivity))
+                    {
+                        VoxelCell neighbor = target + step;
+                        if (!voxels.Contains(neighbor) || addedSet.Contains(neighbor))
+                            continue;
+                        var link = new VoxelLink(target, neighbor);
+                        if (AddLinkRaw(link))
+                            Record(new Op { kind = OpKind.AddLink, a = link.a, b = link.b });
+                    }
+            }
+
+            foreach (string label in other.labelNames)
+            {
+                var cells = new List<VoxelCell>();
+                foreach (VoxelCell cell in other.labelCells[label])
+                    if (landed.TryGetValue(cell, out VoxelCell target))
+                        cells.Add(target);
+                if (cells.Count == 0)
+                    continue;
+                cells.Sort();
+                if (!labelCells.ContainsKey(label))
+                {
+                    LabelCreateRaw(label, -1);
+                    Record(new Op { kind = OpKind.LabelCreate, label = label });
+                }
+                VoxelCell[] array = cells.ToArray();
+                LabelCellsRaw(label, array, true);
+                Record(new Op { kind = OpKind.LabelCells, label = label, cells = array, flag = true });
+            }
+
+            var chunkCells = new List<VoxelCell>();
+            var chunkValues = new List<VoxelChunk>();
+            foreach (VoxelCell cell in order)
+                if (landed.TryGetValue(cell, out VoxelCell target) && other.chunks.TryGetValue(cell, out VoxelChunk chunk))
+                {
+                    chunkCells.Add(target);
+                    chunkValues.Add(chunk);
+                }
+            if (chunkCells.Count > 0)
+            {
+                var chunkOp = new Op { kind = OpKind.SetChunks, cells = chunkCells.ToArray(), chunkValues = chunkValues.ToArray(), move = new MoveRecord() };
+                Apply(chunkOp, true);
+                Record(chunkOp);
+            }
+            EndGroup();
+
+            var notes = new List<string>();
+            if (skipped > 0)
+                notes.Add(skipped + " voxels were not added because their cells already had a voxel");
+            if (droppedLinks > 0)
+                notes.Add(droppedLinks + " joints were dropped with them");
+            if (misaligned)
+                notes.Add("the other object's grid was not a whole number of cells from this one's, so it was moved by up to half a cell");
+            if (added.Count == 0 && skipped > 0)
+                notes.Add("nothing was merged");
+            message = notes.Count > 0 ? string.Join("; ", notes) : null;
+            return added.Count;
+        }
+
         // ---- labels --------------------------------------------------------------------------------------
         // A label is a name and a set of voxels. A voxel can have any number of labels. The labels are in the file (see VoxelObjectFile), in the order of creation.
 
@@ -1456,8 +1625,10 @@ namespace McKrill.Avbd.Samples
         /// The first voxel that the ray hits, and the empty cell the ray was in just before it (the cell where a new voxel goes when the face that was hit is clicked).
         /// The ray is in world units: its origin and its direction (which need not be a unit vector). Cells in <paramref name="ignore"/> are skipped as if they were empty.
         /// When the ray starts inside a voxel, that voxel is the hit and <paramref name="before"/> is the same cell.
+        /// With a <paramref name="fill"/> below 1 a voxel is only the box in the middle of its cell with that fraction of the cell's edge (the voxel as it is drawn when it is drawn smaller),
+        /// so a ray that passes between two such boxes goes on to the voxels behind them.
         /// </summary>
-        public bool Raycast(float ox, float oy, float oz, float dx, float dy, float dz, float maxDistance, HashSet<VoxelCell> ignore, out VoxelCell hit, out VoxelCell before)
+        public bool Raycast(float ox, float oy, float oz, float dx, float dy, float dz, float maxDistance, HashSet<VoxelCell> ignore, out VoxelCell hit, out VoxelCell before, float fill = 1f)
         {
             hit = default;
             before = default;
@@ -1474,7 +1645,9 @@ namespace McKrill.Avbd.Samples
             int[] lowest = { min.i - 1, min.j - 1, min.k - 1 };    // the cells that the ray may be in: the bounding box and a cell all around it,
             int[] highest = { max.i + 1, max.j + 1, max.k + 1 };   // so the first cell of a ray from outside is always empty
 
-            double tEnter = 0.0, tExit = maxDistance * inverse;
+            double tLimit = maxDistance * inverse;
+            double inner = Math.Max(0.01, Math.Min(1.0, (double)fill)); // the edge of a voxel's box in cells
+            double tEnter = 0.0, tExit = tLimit;
             for (int axis = 0; axis < 3; axis++)
             {
                 double low = lowest[axis], high = highest[axis] + 1.0;
@@ -1528,13 +1701,15 @@ namespace McKrill.Avbd.Samples
             for (int n = 0; n < mostSteps; n++)
             {
                 var current = new VoxelCell(cell[0], cell[1], cell[2]);
-                if (voxels.Contains(current) && (ignore == null || !ignore.Contains(current)))
+                bool solid = voxels.Contains(current) && (ignore == null || !ignore.Contains(current));
+                if (solid && (inner >= 0.9999 || RayHitsBox(p, d, cell, inner, tLimit)))
                 {
                     hit = current;
                     before = previous;
                     return true;
                 }
-                previous = current;
+                if (!solid)
+                    previous = current; // a voxel that the ray passed beside is not the empty cell in front of the hit
 
                 int axis = tNext[0] <= tNext[1] && tNext[0] <= tNext[2] ? 0 : tNext[1] <= tNext[2] ? 1 : 2;
                 if (tNext[axis] > tExit)
@@ -1545,6 +1720,35 @@ namespace McKrill.Avbd.Samples
                     return false;
             }
             return false;
+        }
+
+        // True when the ray (in units of cells, d a unit vector) meets the box of the given edge in the middle of the cell, within tLimit.
+        static bool RayHitsBox(double[] p, double[] d, int[] cell, double edge, double tLimit)
+        {
+            double margin = (1.0 - edge) * 0.5;
+            double tEnter = 0.0, tExit = tLimit;
+            for (int axis = 0; axis < 3; axis++)
+            {
+                double low = cell[axis] + margin, high = cell[axis] + 1.0 - margin;
+                if (Math.Abs(d[axis]) < 1e-12)
+                {
+                    if (p[axis] < low || p[axis] > high)
+                        return false;
+                    continue;
+                }
+                double t1 = (low - p[axis]) / d[axis], t2 = (high - p[axis]) / d[axis];
+                if (t1 > t2)
+                {
+                    double swap = t1;
+                    t1 = t2;
+                    t2 = swap;
+                }
+                if (t1 > tEnter) tEnter = t1;
+                if (t2 < tExit) tExit = t2;
+                if (tEnter > tExit)
+                    return false;
+            }
+            return true;
         }
 
         /// <summary>

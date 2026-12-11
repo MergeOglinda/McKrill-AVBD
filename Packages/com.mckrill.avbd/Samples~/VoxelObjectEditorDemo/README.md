@@ -11,7 +11,7 @@ The project needs a render pipeline that draws the package's instanced box shade
 
 ## What is drawn
 
-Every voxel is a box and every joint is a thin orange bar between the centers of the two voxels it joins. The voxels are drawn at 80% of their cell so that the joints can be seen between them (**View > Voxel size on the screen**; 100% hides the joints inside the boxes). A joint between voxels that share an edge or a corner is a diagonal bar, and a joint between voxels that are not neighbors is a long bar drawn in **cyan** (it can run through other voxels: draw them smaller, or use the Cut joint tool to find it). Over 300 000 joints are not drawn (the panel says so); the editing still works.
+Every voxel is a box and every joint is a thin orange bar between the centers of the two voxels it joins. The voxels are drawn at 80% of their cell so that the joints can be seen between them (**View > Voxel size on the screen**; 100% hides the joints inside the boxes). The mouse picks what is drawn: with the voxels drawn smaller, a click, a hover or a brush goes through the gaps between the boxes to the voxels behind them, so deeper voxels of an object can be selected, removed or labeled without clearing the ones in front. A joint between voxels that share an edge or a corner is a diagonal bar, and a joint between voxels that are not neighbors is a long bar drawn in **cyan** (it can run through other voxels: draw them smaller, or use the Cut joint tool to find it). Over 300 000 joints are not drawn (the panel says so); the editing still works.
 
 ## The tools (left click)
 
@@ -62,7 +62,17 @@ The panel's **Files** group lists the objects of `Resources/VoxelObjectEditorDem
 - A file that was not loaded from that path and already exists is not overwritten by the first click on **Save**: the panel asks you to press it again.
 - Loading or **New block** with unsaved edits asks you to press the same button again.
 - A voxel file needs at least one voxel, so an empty object is not saved.
-- The file is written the way `voxelize_stl.py` writes it (see `Tools/Voxelize/README.md`): the grid is moved so that the lowest voxel has index 0 and the origin moves with it, so no voxel changes its place in the world; the voxels are in the order i, j, k; each joint is a pair of voxel numbers. The format version, the voxel size, the connectivity, `surface` and `source` are kept from the file that was loaded.
+- The file is written the way `voxelize_stl.py` writes it (see `Tools/Voxelize/README.md`): the grid is moved so that the lowest voxel has index 0 and the origin moves with it, so no voxel changes its place in the world; the voxels are in the order i, j, k; each joint is a pair of voxel numbers. The format version, the voxel size, the connectivity, `surface` and `source` are kept from the file that was loaded (after a merge, from the object that was there first).
+
+### Merging another object into the current one
+
+Turn on **Merge** in the Files group: the objects of the sample, the saved files and *Load this path* (which then says *Merge this path*) now **add** the object to the current one instead of replacing it, with no question about unsaved edits, and the merge is one undo step. The voxels, joints, labels and smooth-surface chunks of the other object are added; a label of the same name is merged into the existing one. The voxel size must be the same (a message says so otherwise); the grids are lined up by their origins, so each voxel keeps its place in the world. Where the other object goes:
+
+- **As saved**: at its place in the world. Cells that already have a voxel keep it and the other object's voxel is skipped (with its joints), which the status line reports; merging an object into itself skips everything.
+- **Beside**: touching the current object on its +x side, at the height and depth it has in the world.
+- **On top**: touching the current object from above, at the x and z it has in the world.
+
+*Join the new voxels to the voxels they touch* also adds joints between them and the current object's voxels at the seam, for the connectivity; off (the default), the two stay separate parts until you join them. The new voxels are **selected**, so press `G` and drag to put them where you want (or use the Volume mode and the Move mode together), then undo or join as needed. The merged object is unsaved until you press Save; its name and file are the current object's.
 
 ### Using the result in the JSON Mesh Import Demo
 

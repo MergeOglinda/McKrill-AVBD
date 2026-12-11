@@ -179,6 +179,12 @@ namespace McKrill.Avbd.Samples
         bool moveJoinAtTarget;        // the moved voxels are joined to the voxels they land next to
         bool volumeFollows = true;    // the volume moves with the selected voxels
 
+        // Merging: the object lists and Load this path add an object to the current one instead of replacing it.
+        bool mergeMode;
+        VoxelObjectModel.MergePlacement mergePlacement = VoxelObjectModel.MergePlacement.Beside;
+        bool mergeJoin;
+        readonly List<VoxelCell> mergedCells = new List<VoxelCell>();
+
         // The route of the Path mode.
         PathRoute pathRoute = PathRoute.Shortest;
         bool pathStartSet;
@@ -427,6 +433,11 @@ namespace McKrill.Avbd.Samples
                 status = "could not load " + label + ": " + message;
                 return;
             }
+            if (mergeMode && model != null)
+            {
+                MergeLoaded(loaded, label, message);
+                return;
+            }
             EndStroke();
             model = loaded;
             loadedPath = fromPath;
@@ -435,6 +446,25 @@ namespace McKrill.Avbd.Samples
             ResetViewOfModel();
             status = "loaded " + label + ": " + model.VoxelCount + " voxels, " + model.LinkCount + " joints" + (message != null ? " (" + message + ")" : "");
         }
+
+        // Adds the object that was loaded to the current one (one undo step) and selects its voxels, so that the Move mode can place them.
+        void MergeLoaded(VoxelObjectModel other, string label, string loadNote)
+        {
+            EndStroke();
+            int count = model.MergeIn(other, mergePlacement, mergeJoin, mergedCells, out string note);
+            if (count < 0)
+            {
+                status = "could not merge " + label + ": " + note;
+                return;
+            }
+            model.ApplySelection(mergedCells, SelectionOp.Replace);
+            partsText = "";
+            status = "merged " + label + ": " + count + " voxels added (" + model.VoxelCount + " voxels, " + model.LinkCount + " joints); they are selected: press G and drag to place them, Ctrl+Z undoes the merge"
+                + (note != null ? " (" + note + ")" : "") + (loadNote != null ? " (" + loadNote + ")" : "");
+        }
+
+        // True when it is fine to load: merging replaces nothing, so it needs no confirmation.
+        bool MayLoad(string key) => mergeMode || ConfirmDiscard(key);
 
         void NewBlock()
         {
@@ -673,7 +703,7 @@ namespace McKrill.Avbd.Samples
         void ComputeHover(Ray ray)
         {
             Vector3 o = ray.origin, d = ray.direction;
-            hoverVoxel = model.Raycast(o.x, o.y, o.z, d.x, d.y, d.z, 10000f, tool == Tool.AddVoxel ? strokeCells : null, out hoverHit, out hoverBefore);
+            hoverVoxel = model.Raycast(o.x, o.y, o.z, d.x, d.y, d.z, 10000f, tool == Tool.AddVoxel ? strokeCells : null, out hoverHit, out hoverBefore, voxelScale);
 
             if (tool == Tool.AddVoxel && !hoverVoxel && Mathf.Abs(d.y) > 1e-6f)
             {
@@ -2359,16 +2389,16 @@ namespace McKrill.Avbd.Samples
 
         void DrawFileOptions()
         {
-            GUILayout.Label("Path of the file to save to (and to load with Load):", wrapLabel);
+            GUILayout.Label("Path of the file to save to (and to load or merge with the button next to Save):", wrapLabel);
             GUI.SetNextControlName(PathControl);
             pathField = GUILayout.TextField(pathField);
             GUILayout.BeginHorizontal();
             if (GUILayout.Button("Save (Ctrl+S)")) Request(SaveRequested);
-            if (GUILayout.Button("Load this path"))
+            if (GUILayout.Button(mergeMode ? "Merge this path" : "Load this path"))
                 Request(() =>
                 {
                     string path = pathField.Trim();
-                    if (ConfirmDiscard("file:" + path))
+                    if (MayLoad("file:" + path))
                         LoadFile(path);
                 });
             GUILayout.EndHorizontal();
@@ -2378,6 +2408,26 @@ namespace McKrill.Avbd.Samples
                     if (ConfirmDiscard("new"))
                         NewBlock();
                 });
+
+            if (GUILayout.Toggle(mergeMode, "Merge: add the object you pick to this one instead of replacing it") != mergeMode)
+                Request(() => mergeMode = !mergeMode);
+            if (mergeMode)
+            {
+                GUILayout.BeginHorizontal();
+                foreach (VoxelObjectModel.MergePlacement placement in new[] { VoxelObjectModel.MergePlacement.AsSaved, VoxelObjectModel.MergePlacement.Beside, VoxelObjectModel.MergePlacement.OnTop })
+                {
+                    string title = placement == VoxelObjectModel.MergePlacement.AsSaved ? "As saved" : placement == VoxelObjectModel.MergePlacement.Beside ? "Beside" : "On top";
+                    if (GUILayout.Toggle(mergePlacement == placement, title, GUI.skin.button) && mergePlacement != placement)
+                    {
+                        VoxelObjectModel.MergePlacement chosen = placement;
+                        Request(() => mergePlacement = chosen);
+                    }
+                }
+                GUILayout.EndHorizontal();
+                if (GUILayout.Toggle(mergeJoin, "Join the new voxels to the voxels they touch (connectivity " + model.connectivity + ")") != mergeJoin)
+                    Request(() => mergeJoin = !mergeJoin);
+                GUILayout.Label("As saved: the object keeps its place in the world (cells that already have a voxel keep it). Beside: touching this object on the +x side. On top: touching it from above. The new voxels are selected: press G and drag to place them. Labels of the same name are merged. The voxel size must be the same.", wrapLabel);
+            }
 
             GUILayout.Space(4f);
             GUILayout.Label("Objects of the sample (Resources/" + resourceFolder + "):", boldLabel);
@@ -2389,7 +2439,7 @@ namespace McKrill.Avbd.Samples
                 if (GUILayout.Button(captured))
                     Request(() =>
                     {
-                        if (ConfirmDiscard("resource:" + captured))
+                        if (MayLoad("resource:" + captured))
                             LoadResource(captured);
                     });
             }
@@ -2404,7 +2454,7 @@ namespace McKrill.Avbd.Samples
                 if (GUILayout.Button(fileName))
                     Request(() =>
                     {
-                        if (ConfirmDiscard("file:" + path))
+                        if (MayLoad("file:" + path))
                             LoadFile(path);
                     });
             }
