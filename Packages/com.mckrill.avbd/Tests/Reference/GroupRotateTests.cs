@@ -592,7 +592,7 @@ namespace McKrill.Avbd.Tests
         public void RotateConnected_LongPath_NeedsNoPassCount()
         {
             RequireCompute();
-            // A chain of 25 bodies: the farthest is 24 joints from the master, and one dispatch finds all of it.
+            // A chain of 25 bodies: the farthest is 24 joints from the master. The rounds follow the depth measured by SetObject, so the length of the path needs no setting.
             var r = RunChain(25, 0, 0, 0, new int[0]);
             Assert.IsFalse(r.limitHit);
             Assert.AreEqual(25, r.moved);
@@ -643,6 +643,82 @@ namespace McKrill.Avbd.Tests
                 connectivity.Refresh();
                 Assert.AreEqual(3, connectivity.ReadMarks().Count, "the joint is whole again");
                 Assert.IsFalse(connectivity.ReadStatus().limitHit);
+            }
+        }
+
+        [Test]
+        public void Connectivity_Depth_IsMeasuredFromTheMaster_AndSetsTheRounds()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                var h = new BodyHandle[5];
+                for (int i = 0; i < 5; i++)
+                    h[i] = Spawn(buffers, new float3(i, 0f, 0f), 1f, 1u, float3.zero);
+                var half = new float3(0.5f, 0f, 0f);
+                var joints = new List<int>();
+                for (int i = 0; i < 4; i++)
+                    joints.Add(constraints.AddJoint(h[i], h[i + 1], half, -half));
+                buffers.ApplyEdits();
+                constraints.Rebuild();
+
+                connectivity.SetObject(h[2], joints);
+                Assert.AreEqual(2, connectivity.Depth, "two joints from the middle body to either end");
+                connectivity.SetObject(h[0], joints);
+                Assert.AreEqual(4, connectivity.Depth);
+                Assert.AreEqual((int)Math.Ceiling(5 * connectivity.RoundMargin) + connectivity.ExtraRounds, connectivity.Rounds);
+                connectivity.RoundMargin = 1f;
+                connectivity.ExtraRounds = 0;
+                Assert.AreEqual(5, connectivity.Rounds, "depth + 1");
+            }
+        }
+
+        [Test]
+        public void Connectivity_Detour_IsFoundWithTheDefaultMargin()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                // A ring of six bodies (and a seventh that is joined to nothing): the master (body 0) is at most 3 joints from every body. Breaking the joint between bodies 0 and 1 makes body 1 five
+                // joints away, the long way round: more than the depth + 1 rounds, but within the margin.
+                var h = new BodyHandle[7];
+                for (int i = 0; i < 7; i++)
+                    h[i] = Spawn(buffers, new float3(i, 0f, 0f), 1f, 1u, float3.zero);
+                var half = new float3(0.5f, 0f, 0f);
+                var joints = new List<int>();
+                for (int i = 0; i < 6; i++)
+                    joints.Add(constraints.AddJoint(h[i], h[(i + 1) % 6], half, -half));
+                buffers.ApplyEdits();
+                constraints.Rebuild();
+                var records = new ConstraintRecord[constraints.Count];
+                constraints.ReadRecords(records);
+                records[joints[0]].ident.z |= (uint)ConstraintFlags.Broken;
+                constraints.WriteRecords(records);
+
+                connectivity.SetObject(h[0], joints);
+                Assert.AreEqual(3, connectivity.Depth);
+
+                // Only the rounds of the depth: what the search finds in them is connected to the master, never more (how much of the detour it finds in them depends on the order of the threads).
+                connectivity.RoundMargin = 1f;
+                connectivity.ExtraRounds = 0;
+                connectivity.Refresh();
+                var partial = connectivity.ReadMarks();
+                Assert.IsTrue(partial.Contains(h[0]));
+                Assert.IsFalse(partial.Contains(h[6]), "a body that is joined to nothing is never marked");
+
+                connectivity.SetObject(h[0], joints); // the defaults: twice the depth and some more
+                connectivity.RoundMargin = 2f;
+                connectivity.ExtraRounds = 8;
+                connectivity.Refresh();
+                Assert.IsFalse(connectivity.ReadStatus().limitHit);
+                var marks = connectivity.ReadMarks();
+                Assert.AreEqual(6, marks.Count, "the ring is still one piece through the long way");
+                Assert.IsTrue(marks.Contains(h[1]));
+                Assert.IsFalse(marks.Contains(h[6]));
             }
         }
 

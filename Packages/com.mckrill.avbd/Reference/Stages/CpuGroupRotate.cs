@@ -56,7 +56,7 @@ namespace McKrill.Avbd.Reference
         }
 
         /// <summary>
-        /// Oracle of <c>MarkConnected</c>: the master body and every body joined to it through intact joints of <paramref name="links"/>. A link is intact if it is a joint that is not broken, between two
+        /// Oracle of the <c>Mark*</c> kernels (<see cref="AvbdConnectivity.Refresh"/>), with enough rounds: the master body and every body joined to it through intact joints of <paramref name="links"/>. A link is intact if it is a joint that is not broken, between two
         /// slots below the capacity that are not free. Nothing is marked if the master is not alive (not below the capacity, or free).
         /// </summary>
         /// <param name="records">The joints in the CPU form, by constraint index.</param>

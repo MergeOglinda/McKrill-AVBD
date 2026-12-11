@@ -9,10 +9,15 @@ namespace McKrill.Avbd
     /// hold the object together. <see cref="Refresh"/> walks from the master over the intact joints of the list and marks every body it reaches as connected; the rest of the object, such as a plate
     /// that has broken off, is not marked. <see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/> then rotates only the marked bodies of the plate it is given, and does no walk of its own.
     ///
-    /// <b>Refresh</b> is one GPU dispatch of one thread group, with no readback. It first counts the links that are no longer intact (broken, to a free slot) and looks at whether the master is
-    /// alive: if that is what the marks were made for, nothing has broken since and the dispatch ends at once, after one pass over the list. Otherwise it clears the marks and walks again. Call it
-    /// before the rotations of a frame, after the steps that may have broken joints (the GPU runs it in order with them). A body that was removed since, or a joint that broke after the last
-    /// <see cref="Refresh"/>, is not seen until the next one: the marks are a snapshot.
+    /// <b>Refresh</b> is a breadth-first search on the GPU, with no readback: one dispatch per round over all the links, so over all the thread groups of the GPU (the end of a dispatch is the
+    /// barrier between two rounds). It first counts the links that are no longer intact (broken, to a free slot) and looks at whether the master is alive: if that is what the marks were made for,
+    /// nothing has broken since and every later dispatch of the call leaves at once, after one parallel pass over the list. Otherwise it clears the marks and searches again.
+    /// The CPU never reads anything back, so it issues a fixed number of rounds: <see cref="SetObject"/> measures the depth of the object's own graph from the master (a breadth-first search on the
+    /// CPU, over the joints as they were built) and the rounds are <c>depth + 1</c> times <see cref="RoundMargin"/> plus <see cref="ExtraRounds"/>, because broken joints can make the paths
+    /// longer. The rounds after the search is done do nothing but launch. If the rounds run out first, <see cref="ReadStatus"/> says so, and the marks are the bodies within that many joints of
+    /// the master: some connected bodies missing, never a disconnected one marked.
+    /// Call it before the rotations of a frame, after the steps that may have broken joints (the GPU runs it in order with them). A body that was removed since, or a joint that broke after the
+    /// last <see cref="Refresh"/>, is not seen until the next one: the marks are a snapshot.
     ///
     /// One instance per object. Several objects in one scene have their own instance, each with its own master and its own list.
     /// </summary>
@@ -21,10 +26,11 @@ namespace McKrill.Avbd
         readonly AvbdBodyBuffers bodies;
         readonly AvbdConstraintBuffers constraints;
         readonly ComputeShader shader;
-        readonly int markKernel;
+        readonly int beginKernel, countKernel, decideKernel, initKernel, roundKernel, checkKernel, finishKernel;
+        int depth;              // the depth of the graph of the object from the master, measured by SetObject
         GraphicsBuffer marks;   // one bit per body slot, same layout as BodySelection.Words
         GraphicsBuffer links;   // the joints of the object
-        GraphicsBuffer state;   // [0] the marks are valid, [1] the signature of what they were made for, [2] the walk hit its limit of rounds
+        GraphicsBuffer state;   // eight words, see _RotateFlood in AvbdGroupRotate.compute: [0] the marks are valid, [1] the signature of what they were made for, [2] the rounds ran out
         uint[] linkStaging = new uint[0];
         int linkCount;
         BodyHandle master;
@@ -48,8 +54,36 @@ namespace McKrill.Avbd
             if (shaders == null)
                 throw new InvalidOperationException("The AvbdShaderSet asset was not found.");
             shader = shaders.GroupRotate != null ? shaders.GroupRotate : throw new InvalidOperationException("The AvbdShaderSet has no group rotate shader.");
-            markKernel = shader.FindKernel("MarkConnected");
+            beginKernel = shader.FindKernel("MarkBegin");
+            countKernel = shader.FindKernel("MarkCountDead");
+            decideKernel = shader.FindKernel("MarkDecide");
+            initKernel = shader.FindKernel("MarkInit");
+            roundKernel = shader.FindKernel("MarkRound");
+            checkKernel = shader.FindKernel("MarkCheck");
+            finishKernel = shader.FindKernel("MarkFinish");
         }
+
+        /// <summary>The rounds <see cref="Refresh"/> issues are <c>(depth + 1) * RoundMargin + ExtraRounds</c>, where the depth is the one <see cref="SetObject"/> measured. At least 1; default 2: a joint that breaks can lengthen the path to a body (a detour), and the margin is what that may add.</summary>
+        public float RoundMargin
+        {
+            get => roundMargin;
+            set => roundMargin = Math.Max(1f, value);
+        }
+        float roundMargin = 2f;
+
+        /// <summary>Rounds added to the margin: the paths of a small object can double many times over by a few broken joints. At least 0; default 8.</summary>
+        public int ExtraRounds
+        {
+            get => extraRounds;
+            set => extraRounds = Math.Max(0, value);
+        }
+        int extraRounds = 8;
+
+        /// <summary>The rounds that the next <see cref="Refresh"/> issues (see <see cref="RoundMargin"/>).</summary>
+        public int Rounds => Math.Max(1, (int)Math.Ceiling((depth + 1) * roundMargin) + extraRounds);
+
+        /// <summary>The depth of the graph of the object from the master (the most joints on a shortest path to a body), measured on the CPU by the last <see cref="SetObject"/> over the joints as they were built.</summary>
+        public int Depth => depth;
 
         /// <summary>The master body that the last <see cref="SetObject"/> was given.</summary>
         public BodyHandle Master => master;
@@ -91,15 +125,16 @@ namespace McKrill.Avbd
             EnsureBuffers(linkCount);
             if (linkCount > 0)
                 links.SetData(linkStaging, 0, 0, linkCount);
-            state.SetData(new uint[4]);
+            state.SetData(new uint[StateWords]);
             marks.SetData(new uint[marks.count]);
+            depth = MeasureDepth(master.Slot);
             this.master = master;
             hasObject = true;
         }
 
         /// <summary>
-        /// Walks from the master over the intact joints and marks the bodies it reaches (see the class remarks). One dispatch, in order with the work submitted before it; cheap if nothing broke
-        /// since the last call. Applies the pending body edits first, so a master that was removed is seen.
+        /// Finds the bodies joined to the master through the intact joints and marks them (see the class remarks). Two dispatches per round, in order with the work submitted before them; cheap if
+        /// nothing broke since the last call. Applies the pending body edits first, so a master that was removed is seen.
         /// </summary>
         public void Refresh()
         {
@@ -114,15 +149,90 @@ namespace McKrill.Avbd
             int capacity = bodies.Capacity;
             int masterSlot = master.IsValid && bodies.IsAlive(master) ? master.Slot : capacity; // the capacity: no master, nothing is marked
 
-            // Every round that goes on adds a body, so a walk over linkCount joints needs at most linkCount + 1 rounds.
-            shader.SetInts(FloodControlId, linkCount, linkCount + 2, masterSlot, capacity);
+            shader.SetInts(FloodControlId, linkCount, 0, masterSlot, capacity);
             shader.SetInts(JointControlId, 0, 0, constraints.RecordCount, 0);
-            bodies.BindTo(shader, markKernel);
-            shader.SetBuffer(markKernel, ConstraintsId, constraints.Records);
-            shader.SetBuffer(markKernel, LinksId, links);
-            shader.SetBuffer(markKernel, MarksId, marks);
-            shader.SetBuffer(markKernel, FloodId, state);
-            shader.Dispatch(markKernel, 1, 1, 1);
+            int[] kernels = { beginKernel, countKernel, decideKernel, initKernel, roundKernel, checkKernel, finishKernel };
+            foreach (int kernel in kernels)
+            {
+                bodies.BindTo(shader, kernel); // _BodyFlags
+                shader.SetBuffer(kernel, ConstraintsId, constraints.Records);
+                shader.SetBuffer(kernel, LinksId, links);
+                shader.SetBuffer(kernel, MarksId, marks);
+                shader.SetBuffer(kernel, FloodId, state);
+            }
+
+            shader.Dispatch(beginKernel, 1, 1, 1);
+            AvbdDispatch.Linear(shader, countKernel, linkCount);
+            shader.Dispatch(decideKernel, 1, 1, 1);
+            AvbdDispatch.Linear(shader, initKernel, marks.count);
+            int rounds = Rounds;
+            for (int round = 0; round < rounds; round++)
+            {
+                AvbdDispatch.Linear(shader, roundKernel, linkCount);
+                shader.Dispatch(checkKernel, 1, 1, 1);
+            }
+            shader.Dispatch(finishKernel, 1, 1, 1);
+        }
+
+        // The most joints on a shortest path from the master to a body, over the links as they were built (the CPU copy: the bodies and the kind, never the broken flag, which is the GPU's).
+        int MeasureDepth(int masterSlot)
+        {
+            int capacity = bodies.Capacity;
+            if ((uint)masterSlot >= (uint)capacity)
+                return 0;
+
+            // The adjacency of the bodies, in the compact form: start[b] .. start[b + 1] of the neighbor list.
+            var start = new int[capacity + 2];
+            var ends = new int[2 * linkCount];
+            int ends2 = 0;
+            for (int i = 0; i < linkCount; i++)
+            {
+                ConstraintRecord r = constraints.CpuRecord((int)linkStaging[i]);
+                if (ConstraintFlagLayout.KindOf(r.ident.z) != ConstraintKind.Joint || r.ident.x >= (uint)capacity || r.ident.y >= (uint)capacity)
+                {
+                    ends[2 * i] = ends[2 * i + 1] = -1;
+                    continue;
+                }
+                ends[2 * i] = (int)r.ident.x;
+                ends[2 * i + 1] = (int)r.ident.y;
+                start[r.ident.x + 1]++;
+                start[r.ident.y + 1]++;
+                ends2 += 2;
+            }
+            for (int b = 0; b < capacity; b++)
+                start[b + 1] += start[b];
+            var neighbors = new int[ends2];
+            var fill = new int[capacity];
+            for (int i = 0; i < linkCount; i++)
+            {
+                int a = ends[2 * i], b = ends[2 * i + 1];
+                if (a < 0)
+                    continue;
+                neighbors[start[a] + fill[a]++] = b;
+                neighbors[start[b] + fill[b]++] = a;
+            }
+
+            var distance = new int[capacity];
+            for (int b = 0; b < capacity; b++)
+                distance[b] = -1;
+            var queue = new int[capacity];
+            int head = 0, tail = 0, deepest = 0;
+            distance[masterSlot] = 0;
+            queue[tail++] = masterSlot;
+            while (head < tail)
+            {
+                int b = queue[head++];
+                deepest = distance[b];
+                for (int n = start[b]; n < start[b + 1]; n++)
+                {
+                    int other = neighbors[n];
+                    if (distance[other] >= 0)
+                        continue;
+                    distance[other] = distance[b] + 1;
+                    queue[tail++] = other;
+                }
+            }
+            return deepest; // the queue is in order of distance: the last body taken is the deepest
         }
 
         /// <summary>The bodies that the last <see cref="Refresh"/> marked as connected to the master. Reads the GPU, so it waits: for tests and diagnostics, not for every frame.</summary>
@@ -143,10 +253,12 @@ namespace McKrill.Avbd
                 throw new ObjectDisposedException(nameof(AvbdConnectivity));
             if (state == null)
                 return (false, false);
-            var words = new uint[4];
+            var words = new uint[StateWords];
             state.GetData(words);
             return (words[0] != 0u, words[2] != 0u);
         }
+
+        const int StateWords = 8;
 
         void EnsureBuffers(int count)
         {
@@ -157,7 +269,7 @@ namespace McKrill.Avbd
                 marks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, words, sizeof(uint));
             }
             if (state == null)
-                state = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 4, sizeof(uint));
+                state = new GraphicsBuffer(GraphicsBuffer.Target.Structured, StateWords, sizeof(uint));
             if (links == null || links.count < count)
             {
                 int size = Math.Max(Math.Max(64, links != null ? links.count * 2 : 0), count);
