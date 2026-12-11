@@ -592,7 +592,7 @@ namespace McKrill.Avbd.Tests
         public void RotateConnected_LongPath_NeedsNoPassCount()
         {
             RequireCompute();
-            // A chain of 25 bodies: the farthest is 24 joints from the master, and one dispatch finds all of it.
+            // A chain of 25 bodies: the farthest is 24 joints from the master. The number of iterations does not depend on the length of the path (the limit is not hit).
             var r = RunChain(25, 0, 0, 0, new int[0]);
             Assert.IsFalse(r.limitHit);
             Assert.AreEqual(25, r.moved);
