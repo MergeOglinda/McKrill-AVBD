@@ -295,6 +295,9 @@ bool LiveLink(uint item, out uint a, out uint b)
 
 groupshared uint gDead;
 groupshared uint gChanged;
+groupshared uint gMasterAlive;
+groupshared uint gSignature;
+groupshared uint gSkip;
 
 [numthreads(AVBD_FLOOD_THREADS, 1, 1)]
 void MarkConnected(uint3 tid : SV_GroupThreadID)
@@ -323,10 +326,22 @@ void MarkConnected(uint3 tid : SV_GroupThreadID)
     InterlockedAdd(gDead, dead);
     GroupMemoryBarrierWithGroupSync();
 
-    bool masterAlive = master < capacity && !(_BodyFlags[master] & AVBD_BODY_FLAG_FREE);
-    uint signature = gDead * 2u + (masterAlive ? 1u : 0u) + 1u; // never 0
-    if (_RotateFlood[0] != 0u && _RotateFlood[1] == signature)
-        return; // the marks are as they were: every thread sees the same words, the whole group leaves
+    // Thread 0 decides for the group, and everyone reads the decision after a barrier (so the compiler sees that the flow below is the same for all threads: it has barriers in it).
+    if (t == 0u)
+    {
+        bool alive = master < capacity && !(_BodyFlags[master] & AVBD_BODY_FLAG_FREE);
+        uint sig = gDead * 2u + (alive ? 1u : 0u) + 1u; // never 0
+        gMasterAlive = alive ? 1u : 0u;
+        gSignature = sig;
+        gSkip = (_RotateFlood[0] != 0u && _RotateFlood[1] == sig) ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    bool masterAlive = gMasterAlive != 0u;
+    uint signature = gSignature;
+    uint skip = gSkip;
+    GroupMemoryBarrierWithGroupSync(); // everyone has read them
+    if (skip != 0u)
+        return; // the marks are as they were (nothing broke since): the whole group leaves
 
     // Start again: nothing marked but the master.
     uint words = (capacity + 31u) >> 5;
