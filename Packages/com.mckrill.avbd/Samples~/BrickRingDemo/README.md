@@ -13,7 +13,7 @@ The demo uses only the package's public API: `AvbdBodyBuffers` holds the bodies,
 
 ## Controls
 
-The same as in the *GPU Fracture Wall Demo*: left click shoots, right drag looks, `W` `A` `S` `D` `Q` `E` move (`Shift` is three times faster), the mouse wheel moves forward and back, `Space` pauses, `N` steps once, `R` resets. The camera starts outside the stepped face, to the side of the ball's path, and moves faster than in the wall demo because the scene is 160 m across.
+The same as in the *GPU Fracture Wall Demo*: left click shoots, right drag looks, `W` `A` `S` `D` `Q` `E` move (`Shift` is three times faster; `Q` and `E` go down and up relative to the view), the mouse wheel sets the camera speed, `Space` pauses, `N` steps once, `R` resets. The camera starts outside the stepped face, to the side of the ball's path, and moves faster than in the wall demo because the scene is 160 m across.
 
 ## The panel
 

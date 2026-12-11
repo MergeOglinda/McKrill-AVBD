@@ -23,8 +23,8 @@ Input is read through IMGUI events, so it works with the Input Manager and with 
 | --- | --- |
 | Left click (outside the panel) | Shoot a box in the direction the camera looks. The crosshair marks that direction |
 | Right drag | Look around |
-| `W` `A` `S` `D`, `Q` `E` | Move, down and up. `Shift` is three times faster |
-| Mouse wheel | Move forward and back |
+| `W` `A` `S` `D`, `Q` `E` | Move, and down and up relative to the view (like `W` `A` `S` `D`, so when you look up, `E` also moves you forward). `Shift` is three times faster |
+| Mouse wheel | Camera speed: up is faster (the panel shows it) |
 | `Space`, `N` | Pause / play, single step |
 | `R` | Reset the pyramid and remove the shots |
 

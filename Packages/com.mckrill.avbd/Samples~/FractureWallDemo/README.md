@@ -19,8 +19,8 @@ The project needs a render pipeline that draws a `Universal Render Pipeline/Lit`
 | --- | --- |
 | Left click (outside the panel) | Shoot a box in the direction the camera looks; in explosion mode, set off an explosion where the camera ray hits; in grab mode, hold the button to grab the blocks around the point the ray hits and drag them (see Grab); in throw mode, click to select a block and the blocks joined to it, click again to throw them (see Throw) |
 | Right drag | Look around |
-| `W` `A` `S` `D`, `Q` `E` | Move, down and up. `Shift` is three times faster |
-| Mouse wheel | Move forward and back |
+| `W` `A` `S` `D`, `Q` `E` | Move, and down and up relative to the view (like `W` `A` `S` `D`, so when you look up, `E` also moves you forward). `Shift` is three times faster |
+| Mouse wheel | Camera speed: up is faster (the panel shows it) |
 | `Space`, `N` | Pause / play, single step |
 | `V` | Fire a volley: 15 shots at once at the first wall (the panel's **Fire volley** button) |
 | `R` | Rebuild the wall with the panel's settings and remove the shots |

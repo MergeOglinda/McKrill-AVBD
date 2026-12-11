@@ -246,9 +246,27 @@ namespace McKrill.Avbd.Samples
         float moveSpeed = 4f;
         bool speedChosen;             // the speed was set by the user: framing the object leaves it alone
 
+        // One vertex of the mesh of the smooth pieces (mirrors the vertex shader of AvbdBlockChunks.shader): position and normal relative to the center of the voxel, and the
+        // number of the voxel's record in the instance buffer (the shader takes the voxel's pose and color from it, as the boxes do).
+        struct ChunkVertex
+        {
+            public Vector3 position;
+            public Vector3 normal;
+            public uint block;
+        }
+
         // Drawing.
         Material boxMaterial;
         Mesh cubeMesh;
+        Material chunkMaterial;       // optional: without the chunk shader there is no smooth surface option
+        Mesh chunkMesh;
+        bool smoothSurface;           // the voxels that have a chunk are drawn as the chunk (the smooth surface of the file), not as a box
+        bool builtSmooth;
+        int chunkMeshVersion = -1, chunkIndexCount;
+        readonly List<ChunkVertex> chunkVertices = new List<ChunkVertex>();
+        readonly List<int> chunkIndices = new List<int>();
+        readonly List<int> chunkSlots = new List<int>();          // the number of the record of each voxel that is drawn as a chunk...
+        readonly List<VoxelCell> chunkCells = new List<VoxelCell>(); // ...and its cell
         GameObject meshSource;
         GraphicsBuffer poseBuffer, instanceBuffer;
         BoxPose[] poses;
@@ -274,6 +292,11 @@ namespace McKrill.Avbd.Samples
                 return;
             }
             boxMaterial = new Material(boxShader) { hideFlags = HideFlags.HideAndDontSave };
+
+            // Optional: without the chunk shader (or where it is not supported) the smooth surface cannot be drawn.
+            Shader chunkShader = AvbdShaderSet.Load()?.BlockChunks;
+            if (chunkShader != null && chunkShader.isSupported)
+                chunkMaterial = new Material(chunkShader) { hideFlags = HideFlags.HideAndDontSave };
 
             // The cube mesh comes from a primitive that is destroyed again: it keeps the demo free of mesh assets.
             meshSource = GameObject.CreatePrimitive(PrimitiveType.Cube);
@@ -302,6 +325,10 @@ namespace McKrill.Avbd.Samples
             cubeMesh = null;
             if (boxMaterial != null) Destroy(boxMaterial);
             boxMaterial = null;
+            if (chunkMaterial != null) Destroy(chunkMaterial);
+            chunkMaterial = null;
+            if (chunkMesh != null) Destroy(chunkMesh);
+            chunkMesh = null;
             if (createdLight != null) Destroy(createdLight);
             createdLight = null;
             if (cam != null)
@@ -337,6 +364,8 @@ namespace McKrill.Avbd.Samples
             instances = null;
             modelCount = 0;
             builtVersion = -1;
+            chunkMeshVersion = -1;
+            chunkIndexCount = 0;
         }
 
         void Update()
@@ -703,7 +732,7 @@ namespace McKrill.Avbd.Samples
         void ComputeHover(Ray ray)
         {
             Vector3 o = ray.origin, d = ray.direction;
-            hoverVoxel = model.Raycast(o.x, o.y, o.z, d.x, d.y, d.z, 10000f, tool == Tool.AddVoxel ? strokeCells : null, out hoverHit, out hoverBefore, voxelScale);
+            hoverVoxel = model.Raycast(o.x, o.y, o.z, d.x, d.y, d.z, 10000f, tool == Tool.AddVoxel ? strokeCells : null, out hoverHit, out hoverBefore, SmoothDrawn ? 1f : voxelScale);
 
             if (tool == Tool.AddVoxel && !hoverVoxel && Mathf.Abs(d.y) > 1e-6f)
             {
@@ -1505,8 +1534,8 @@ namespace McKrill.Avbd.Samples
             if (held.Contains(KeyCode.S)) move -= rotation * Vector3.forward;
             if (held.Contains(KeyCode.D)) move += rotation * Vector3.right;
             if (held.Contains(KeyCode.A)) move -= rotation * Vector3.right;
-            if (held.Contains(KeyCode.E)) move += Vector3.up;
-            if (held.Contains(KeyCode.Q)) move -= Vector3.up;
+            if (held.Contains(KeyCode.E)) move += rotation * Vector3.up;
+            if (held.Contains(KeyCode.Q)) move -= rotation * Vector3.up;
             float speed = moveSpeed * (held.Contains(KeyCode.LeftShift) || held.Contains(KeyCode.RightShift) ? 3f : 1f);
             camPosition += move * (speed * Time.unscaledDeltaTime);
         }
@@ -1547,6 +1576,12 @@ namespace McKrill.Avbd.Samples
             instanceBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, UnsafeUtility.SizeOf<BoxInstance>());
             boxMaterial.SetBuffer("_Poses", poseBuffer);
             boxMaterial.SetBuffer("_Instances", instanceBuffer);
+            if (chunkMaterial != null)
+            {
+                // The same buffers: the record of a voxel (its slot and color) is also the record of its chunk, and the pose is the voxel's.
+                chunkMaterial.SetBuffer("_Poses", poseBuffer);
+                chunkMaterial.SetBuffer("_Instances", instanceBuffer);
+            }
         }
 
         // Writes a box for every voxel and, if they are shown, for every joint. Runs when the object or the way it is shown changed.
@@ -1578,6 +1613,9 @@ namespace McKrill.Avbd.Samples
                 }
             }
 
+            bool smooth = SmoothDrawn;
+            chunkSlots.Clear();
+            chunkCells.Clear();
             int n = 0;
             foreach (VoxelCell cell in model.Voxels)
             {
@@ -1586,7 +1624,14 @@ namespace McKrill.Avbd.Samples
                     color = labelColor;
                 if (model.IsSelected(cell))
                     color = SelectedColor;
-                Put(n++, CellCenter(cell), Quaternion.identity, voxelBox, color);
+                // A voxel with a chunk is drawn as the chunk: its box has no size (as in the demos), and the chunk takes the same record.
+                bool asChunk = smooth && model.ChunkOf(cell) != null;
+                if (asChunk)
+                {
+                    chunkSlots.Add(n);
+                    chunkCells.Add(cell);
+                }
+                Put(n++, CellCenter(cell), Quaternion.identity, asChunk ? Vector3.zero : voxelBox, color);
             }
 
             if (linkCount > 0)
@@ -1607,12 +1652,67 @@ namespace McKrill.Avbd.Samples
                 poseBuffer.SetData(poses, 0, 0, n);
                 instanceBuffer.SetData(instances, 0, 0, n);
             }
+            // The mesh of the chunks holds the number of each voxel's record, which changes with the voxels: it is made again when they change (a selection or a color changes only the records).
+            if (!smooth)
+            {
+                chunkMeshVersion = -1;
+                chunkIndexCount = 0;
+            }
+            else if (chunkMeshVersion != model.Version)
+            {
+                BuildChunkMesh();
+            }
+            builtSmooth = smooth;
             builtVersion = model.Version;
             builtSelectionVersion = model.SelectionVersion;
             builtShowLabels = showLabels;
             builtScale = voxelScale;
             builtJoints = showJoints;
             forceRebuild = false;
+        }
+
+        // True when the voxels that have a chunk are drawn with it.
+        bool SmoothDrawn => smoothSurface && chunkMaterial != null;
+
+        // The mesh of the chunks of the voxels in chunkCells; the vertices of a voxel's chunk carry the number of its record (chunkSlots).
+        void BuildChunkMesh()
+        {
+            chunkVertices.Clear();
+            chunkIndices.Clear();
+            for (int i = 0; i < chunkCells.Count; i++)
+            {
+                VoxelChunk chunk = model.ChunkOf(chunkCells[i]);
+                if (chunk == null)
+                    continue;
+                uint block = (uint)chunkSlots[i];
+                int first = chunkVertices.Count;
+                for (int v = 0; v < chunk.VertexCount; v++)
+                    chunkVertices.Add(new ChunkVertex
+                    {
+                        position = new Vector3(chunk.positions[3 * v], chunk.positions[3 * v + 1], chunk.positions[3 * v + 2]),
+                        normal = new Vector3(chunk.normals[3 * v], chunk.normals[3 * v + 1], chunk.normals[3 * v + 2]),
+                        block = block,
+                    });
+                foreach (int corner in chunk.triangles)
+                    chunkIndices.Add(first + corner);
+            }
+            chunkMeshVersion = model.Version;
+            chunkIndexCount = chunkIndices.Count;
+            if (chunkIndexCount == 0)
+                return;
+
+            if (chunkMesh == null)
+                chunkMesh = new Mesh { name = "Voxel Object Editor chunks", indexFormat = UnityEngine.Rendering.IndexFormat.UInt32, hideFlags = HideFlags.HideAndDontSave };
+            chunkMesh.Clear();
+            chunkMesh.SetVertexBufferParams(chunkVertices.Count,
+                new UnityEngine.Rendering.VertexAttributeDescriptor(UnityEngine.Rendering.VertexAttribute.Position, UnityEngine.Rendering.VertexAttributeFormat.Float32, 3),
+                new UnityEngine.Rendering.VertexAttributeDescriptor(UnityEngine.Rendering.VertexAttribute.Normal, UnityEngine.Rendering.VertexAttributeFormat.Float32, 3),
+                new UnityEngine.Rendering.VertexAttributeDescriptor(UnityEngine.Rendering.VertexAttribute.TexCoord0, UnityEngine.Rendering.VertexAttributeFormat.UInt32, 1));
+            chunkMesh.SetVertexBufferData(chunkVertices, 0, 0, chunkVertices.Count, 0, UnityEngine.Rendering.MeshUpdateFlags.DontRecalculateBounds);
+            chunkMesh.SetIndexBufferParams(chunkIndices.Count, UnityEngine.Rendering.IndexFormat.UInt32);
+            chunkMesh.SetIndexBufferData(chunkIndices, 0, 0, chunkIndices.Count, UnityEngine.Rendering.MeshUpdateFlags.DontRecalculateBounds);
+            chunkMesh.SetSubMesh(0, new UnityEngine.Rendering.SubMeshDescriptor(0, chunkIndices.Count), UnityEngine.Rendering.MeshUpdateFlags.DontRecalculateBounds);
+            chunkMesh.bounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f)); // placed by the vertex shader
         }
 
         void AddOverlay(Vector3 position, Quaternion rotation, Vector3 size, Color color)
@@ -1754,7 +1854,7 @@ namespace McKrill.Avbd.Samples
             if (boxMaterial == null || cubeMesh == null)
                 return;
 
-            if (poseBuffer == null || forceRebuild || model.Version != builtVersion || model.SelectionVersion != builtSelectionVersion || builtShowLabels != showLabels || !Mathf.Approximately(builtScale, voxelScale) || builtJoints != showJoints)
+            if (poseBuffer == null || forceRebuild || model.Version != builtVersion || model.SelectionVersion != builtSelectionVersion || builtShowLabels != showLabels || !Mathf.Approximately(builtScale, voxelScale) || builtJoints != showJoints || builtSmooth != SmoothDrawn)
                 RebuildModelSection();
 
             overlayCount = 0;
@@ -1792,6 +1892,15 @@ namespace McKrill.Avbd.Samples
                 layer = gameObject.layer,
             };
             Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, total);
+
+            if (SmoothDrawn && chunkMesh != null && chunkIndexCount > 0)
+            {
+                chunkMaterial.SetVector("_LightDirection", toLight);
+                chunkMaterial.SetColor("_LightColor", lightColor);
+                chunkMaterial.SetColor("_AmbientColor", new Color(0.35f, 0.37f, 0.40f));
+                renderParams.material = chunkMaterial;
+                Graphics.RenderMeshPrimitives(renderParams, chunkMesh, 0, 1);
+            }
         }
 
         // ---- IMGUI -------------------------------------------------------------------------------------
@@ -1853,15 +1962,10 @@ namespace McKrill.Avbd.Samples
                 yaw += e.delta.x * 0.25f;
                 pitch = Mathf.Clamp(pitch + e.delta.y * 0.25f, -89f, 89f);
             }
-            else if (e.type == EventType.ScrollWheel && !overPanel && e.delta.y != 0f && looking)
-            {
-                // The wheel with the right button held (looking around) sets the speed of the camera, as in the scene view of the Unity editor: up is faster.
-                ChangeSpeed(e.delta.y < 0f ? 1.25f : 0.8f);
-            }
             else if (e.type == EventType.ScrollWheel && !overPanel && e.delta.y != 0f)
             {
-                // The wheel moves the camera forward and back. IMGUI gives the wheel as a delta of a few units per notch, positive when scrolled down.
-                camPosition -= Quaternion.Euler(pitch, yaw, 0f) * Vector3.forward * (Mathf.Sign(e.delta.y) * moveSpeed * 0.25f);
+                // The wheel sets the speed of the camera: up is faster. IMGUI gives it as a delta of a few units per notch, negative when scrolled up.
+                ChangeSpeed(e.delta.y < 0f ? 1.2f : 1f / 1.2f);
             }
             else if (e.type == EventType.KeyDown && !typingInText)
             {
@@ -2040,7 +2144,7 @@ namespace McKrill.Avbd.Samples
             if (Foldout(Fold.File, "Files: load, save, new"))
                 DrawFileOptions();
             if (Foldout(Fold.Help, "Controls"))
-                GUILayout.Label("Left click or drag: use the tool\nRight drag: look   W A S D Q E: move (Shift: faster)\nMouse wheel: forward and back; with the right button held: camera speed\n1 2 3 4: tools   Ctrl+Z / Ctrl+Y: undo, redo   Ctrl+S: save\n[ and ] (or Page Down, Page Up): the layer of the grid   F: frame the object\nCtrl+A: select all   Delete: remove the selected voxels   Esc: cancel a drag, clear the joint or path start, or the selection\nG: move the selected voxels   Enter (Volume mode): select the voxels inside the volume", wrapLabel);
+                GUILayout.Label("Left click or drag: use the tool\nRight drag: look   W A S D Q E: move relative to the view (Shift: faster)\nMouse wheel: camera speed\n1 2 3 4: tools   Ctrl+Z / Ctrl+Y: undo, redo   Ctrl+S: save\n[ and ] (or Page Down, Page Up): the layer of the grid   F: frame the object\nCtrl+A: select all   Delete: remove the selected voxels   Esc: cancel a drag, clear the joint or path start, or the selection\nG: move the selected voxels   Enter (Volume mode): select the voxels inside the volume", wrapLabel);
 
             GUILayout.EndScrollView();
             GUILayout.EndVertical();
@@ -2360,6 +2464,17 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Voxel size on the screen: " + (voxelScale * 100f).ToString("0") + "%");
             voxelScale = GUILayout.HorizontalSlider(voxelScale, 0.3f, 1f);
             showJoints = GUILayout.Toggle(showJoints, "Show joints");
+            if (chunkMaterial == null)
+            {
+                GUILayout.Label("Smooth surface: not available (the package's block chunk shader is missing or not supported on this device).", wrapLabel);
+            }
+            else
+            {
+                if (GUILayout.Toggle(smoothSurface, "Smooth surface (draw the voxels with their chunks)") != smoothSurface)
+                    Request(() => smoothSurface = !smoothSurface);
+                if (smoothSurface)
+                    GUILayout.Label(chunkVoxelCount + " of " + model.VoxelCount + " voxels have a chunk and are drawn with it, in the color of the voxel; the others (added here, or from a file without chunks) stay boxes of the size above. Picking with the mouse uses the whole cell.", wrapLabel);
+            }
             if (jointsHidden)
                 GUILayout.Label("There are more than " + MaxDrawnLinks + " joints: they are not drawn.", wrapLabel);
             showGrid = GUILayout.Toggle(showGrid, "Show the grid of the layer (add voxel tool)");
@@ -2383,7 +2498,7 @@ namespace McKrill.Avbd.Samples
                     FrameObject();
                 });
             GUILayout.EndHorizontal();
-            GUILayout.Label("The speed of W A S D Q E and of the wheel. The wheel with the right button held changes it too. Frame (F) keeps the speed you set; Fit the object sets it from the size of the object again.", wrapLabel);
+            GUILayout.Label("The speed of W A S D Q E (Shift: 3 times that). The mouse wheel changes it too: up is faster. Frame (F) keeps the speed you set; Fit the object sets it from the size of the object again.", wrapLabel);
             if (GUILayout.Button("Frame the object (F)")) Request(FrameObject);
         }
 

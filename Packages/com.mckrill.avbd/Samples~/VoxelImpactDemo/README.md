@@ -21,8 +21,8 @@ The project needs a render pipeline that draws a `Universal Render Pipeline/Lit`
 | --- | --- |
 | Left click (outside the panel) | Shoot a box in the direction the camera looks |
 | Right drag | Look around |
-| `W` `A` `S` `D`, `Q` `E` | Move, down and up. `Shift` is three times faster |
-| Mouse wheel | Move forward and back |
+| `W` `A` `S` `D`, `Q` `E` | Move, and down and up relative to the view (like `W` `A` `S` `D`, so when you look up, `E` also moves you forward). `Shift` is three times faster |
+| Mouse wheel | Camera speed: up is faster (the panel shows it) |
 | `Space`, `N` | Pause / play, single step |
 | `R` | Rebuild the scene with the panel's settings and remove the shots |
 
