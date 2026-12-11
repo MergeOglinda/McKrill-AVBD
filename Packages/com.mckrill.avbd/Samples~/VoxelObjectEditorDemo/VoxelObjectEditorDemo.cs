@@ -51,12 +51,31 @@ namespace McKrill.Avbd.Samples
             PaintLabel,
         }
 
-        // What a click or a drag does with the Select tool: paints the selection with a brush, selects what a rectangle on the screen covers, or selects the part under the mouse.
+        // What a click or a drag does with the Select tool: paints the selection with a brush, selects what a rectangle on the screen covers, selects the part under the mouse,
+        // selects what a box or a sphere that is drawn in the scene holds, selects a chain of joints between two voxels, or moves the selected voxels.
         enum SelectMode
         {
             Paint,
             Box,
             Part,
+            Volume,
+            Path,
+            Move,
+        }
+
+        enum VolumeShape
+        {
+            Box,
+            Sphere,
+        }
+
+        // What a drag of the mouse moves: the selected voxels, the volume (its center handle) or one of its faces.
+        enum Drag
+        {
+            None,
+            MoveSelection,
+            VolumeCenter,
+            VolumeHandle,
         }
 
         enum Fold
@@ -71,14 +90,21 @@ namespace McKrill.Avbd.Samples
         }
 
         static readonly string[] ToolNames = { "1 Add voxel", "2 Remove voxel", "3 Joint", "4 Cut joint", "5 Select", "6 Label paint" };
-        static readonly string[] SelectModeNames = { "Paint", "Box", "Part" };
+        static readonly string[] SelectModeNames = { "Paint", "Rectangle", "Part", "Volume", "Path", "Move" };
 
         const string PathControl = "VoxelObjectEditorPath";
         const string LabelControl = "VoxelObjectEditorLabel";
         const string SaveFolderName = "VoxelObjectEditorDemo";
 
         // The room in the buffers for what is drawn besides the model (the grid, the highlights), and the most joints that are drawn (a joint is a box).
-        const int OverlayMax = 4096;
+        const int OverlayMax = 16384;
+        // Of the voxels inside the volume and of the ghosts of a move, at most this many are drawn (the rest are selected or moved all the same).
+        const int PreviewMax = 6000;
+        // The most voxels of an object for which the route is previewed under the mouse every time the mouse moves to another voxel (a search can look at every voxel).
+        const int PathPreviewMaxVoxels = 20000;
+        // The distance on the screen, in IMGUI pixels, within which the mouse picks a handle of the volume.
+        const float HandlePickPixels = 13f;
+        const float MinMoveSpeed = 0.1f, MaxMoveSpeed = 1000f;
         const int MaxDrawnLinks = 300000;
         // With at most this many joints, the one under the mouse is looked for every frame in the cut joint tool; with more it is looked for at the click.
         const int HoverLinkMax = 20000;
@@ -94,6 +120,8 @@ namespace McKrill.Avbd.Samples
         static readonly Color AnchorColor = new Color(0.95f, 0.25f, 0.85f);
         static readonly Color HoverColor = new Color(1.0f, 0.92f, 0.25f);
         static readonly Color SelectedColor = new Color(0.25f, 0.85f, 0.95f);
+        static readonly Color VolumeColor = new Color(0.78f, 0.55f, 1.0f);
+        static readonly Color PathColor = new Color(1.0f, 0.45f, 0.62f);
 
         // ---- state -------------------------------------------------------------------------------------
 
@@ -123,6 +151,45 @@ namespace McKrill.Avbd.Samples
         bool anchorSet;
         string partsText = "";
         int partsVersion = -1;
+
+        // The volume of the Volume mode, in cell units (see VoxelObjectModel.CollectInBox): a box from volumeMin to volumeMax, or a sphere around volumeCenter. Made visible with lines and handles.
+        VolumeShape volumeShape = VolumeShape.Box;
+        bool volumeSet;
+        Vector3 volumeMin, volumeMax;
+        Vector3 volumeCenter;
+        float volumeRadius;
+        bool snapVolume = true;       // the faces and the radius move in whole cells (half cells for a radius), the volume moves by whole cells
+        int hoverHandle = -1;         // 0 to 5: the faces (-x, +x, -y, +y, -z, +z; for a sphere the points of the axes), 6: the center
+        readonly List<VoxelCell> volumeInside = new List<VoxelCell>();
+        int volumeStamp, insideStamp = -1, insideVersion = -1;
+
+        // A drag of the mouse that moves something (set at the press, used until the button goes up).
+        Drag drag;
+        bool dragVertical;            // Shift at the press: up and down instead of along the ground
+        Vector3 dragAnchor, dragGrab; // the point of the thing that was grabbed and the point of the drag plane (or axis) that the mouse ray met at the press
+        Vector3 dragAxis;
+        float dragS0;
+        Vector3 dragMin, dragMax, dragCenter;
+        float dragRadius;
+        int dragHandle;
+        VoxelCell moveOffset;         // where the selected voxels would go, in cells
+        bool moveBlocked;             // some target cell has a voxel that does not move
+        readonly List<VoxelCell> ghostCells = new List<VoxelCell>();
+        bool moveKeepJoints;          // the joints between a moved voxel and one left behind stay (stretched) instead of being cut
+        bool moveJoinAtTarget;        // the moved voxels are joined to the voxels they land next to
+        bool volumeFollows = true;    // the volume moves with the selected voxels
+
+        // The route of the Path mode.
+        PathRoute pathRoute = PathRoute.Shortest;
+        bool pathStartSet;
+        VoxelCell pathStart;
+        readonly List<VoxelCell> pathCells = new List<VoxelCell>();   // the route that was found at the last click, drawn until the object changes
+        int pathVersion = -1;
+        readonly List<VoxelCell> previewCells = new List<VoxelCell>(); // the route to the voxel under the mouse
+        bool previewValid;
+        VoxelCell previewFrom, previewTo;
+        PathRoute previewRoute;
+        int previewVersion = -1;
 
         float voxelScale = 0.8f;      // the drawn edge of a voxel as a fraction of its cell, so that the joints between them can be seen
         bool showJoints = true;
@@ -171,6 +238,7 @@ namespace McKrill.Avbd.Samples
         Vector3 camPosition;
         float yaw, pitch;
         float moveSpeed = 4f;
+        bool speedChosen;             // the speed was set by the user: framing the object leaves it alone
 
         // Drawing.
         Material boxMaterial;
@@ -446,8 +514,21 @@ namespace McKrill.Avbd.Samples
             if (tool == newTool)
                 return;
             EndStroke();
+            CancelDrag();
             tool = newTool;
             anchorSet = false;
+            pathStartSet = false;
+        }
+
+        void SetSelectMode(SelectMode mode)
+        {
+            if (selectMode == mode)
+                return;
+            EndStroke();
+            CancelDrag();
+            boxActive = false;
+            pathStartSet = false;
+            selectMode = mode;
         }
 
         void BeginStroke()
@@ -482,10 +563,17 @@ namespace McKrill.Avbd.Samples
             hoverText = "";
             bool usable = cam != null && !looking && !panelRect.Contains(mouse);
             Ray ray = default;
+            hoverHandle = -1;
             if (usable)
             {
                 ray = cam.ScreenPointToRay(new Vector3(mouse.x, Screen.height - mouse.y, 0f));
                 ComputeHover(ray);
+                if (drag == Drag.None && VolumeActive)
+                {
+                    hoverHandle = PickHandle();
+                    if (hoverHandle >= 0)
+                        hoverText = hoverHandle == 6 ? "volume: drag the center to move it (Shift: up and down)" : "volume: drag to resize";
+                }
             }
 
             bool pressed = leftPressed;
@@ -496,10 +584,15 @@ namespace McKrill.Avbd.Samples
                 strokeShift = pressShift;
                 strokeControl = pressControl;
                 if (tool == Tool.Select)
-                    BeginSelect();
+                    BeginSelect(ray);
                 else
                     ApplyTool(true, ray);
                 lastProcessedMouse = mouse;
+            }
+            else if (leftHeld && drag != Drag.None && cam != null)
+            {
+                // A drag goes on over the panel and outside the window too, so it uses the mouse whether or not it is "usable".
+                UpdateDrag(cam.ScreenPointToRay(new Vector3(mouse.x, Screen.height - mouse.y, 0f)));
             }
             else if (leftHeld && strokeOpen && usable && IsDragTool() && (mouse - lastProcessedMouse).sqrMagnitude >= 9f)
             {
@@ -510,26 +603,43 @@ namespace McKrill.Avbd.Samples
             {
                 if (boxActive)
                     FinishBox();
+                if (drag != Drag.None)
+                    FinishDrag();
                 EndStroke();
             }
+
+            if (VolumeActive)
+                EnsureInside();
         }
+
+        bool VolumeActive => tool == Tool.Select && selectMode == SelectMode.Volume && volumeSet;
 
         // The tools whose drag goes on working as the mouse moves.
         bool IsDragTool() => tool == Tool.AddVoxel || tool == Tool.RemoveVoxel || tool == Tool.PaintLabel || (tool == Tool.Select && selectMode == SelectMode.Paint);
 
         // A click with the Select tool. The selection stays until it is cleared (the Clear button or Esc): a click or a drag adds to it, with Ctrl it takes from it.
-        void BeginSelect()
+        void BeginSelect(Ray ray)
         {
-            if (selectMode == SelectMode.Box)
+            switch (selectMode)
             {
-                boxActive = true;
-                boxStart = mouse;
-                boxClickValid = hoverVoxel;
-                boxClickCell = hoverHit;
-            }
-            else
-            {
-                ApplyTool(true, default);
+                case SelectMode.Box:
+                    boxActive = true;
+                    boxStart = mouse;
+                    boxClickValid = hoverVoxel;
+                    boxClickCell = hoverHit;
+                    break;
+                case SelectMode.Volume:
+                    BeginVolume(ray);
+                    break;
+                case SelectMode.Path:
+                    ClickForPath();
+                    break;
+                case SelectMode.Move:
+                    BeginMoveSelection(ray);
+                    break;
+                default:
+                    ApplyTool(true, default);
+                    break;
             }
         }
 
@@ -661,7 +771,7 @@ namespace McKrill.Avbd.Samples
                     break;
                 case Tool.Select:
                 {
-                    if (selectMode == SelectMode.Box || !hoverVoxel)
+                    if (!hoverVoxel || (selectMode != SelectMode.Paint && selectMode != SelectMode.Part))
                         return;
                     SelectionOp op = strokeControl ? SelectionOp.Remove : SelectionOp.Add;
                     if (selectMode == SelectMode.Part)
@@ -775,6 +885,525 @@ namespace McKrill.Avbd.Samples
             status = "joint removed between " + link.a + " and " + link.b;
         }
 
+
+        // ---- volume: a box or a sphere that is drawn in the scene -------------------------------------------
+
+        Vector3 CellToWorld(Vector3 cells) => new Vector3(model.originX + cells.x * model.voxelSize, model.originY + cells.y * model.voxelSize, model.originZ + cells.z * model.voxelSize);
+
+        Vector3 VolumeMiddle() => volumeShape == VolumeShape.Box ? (volumeMin + volumeMax) * 0.5f : volumeCenter;
+
+        // The handles: 0 to 5 are the faces of the box (or the points of the sphere on the axes): -x, +x, -y, +y, -z, +z. 6 is the center.
+        Vector3 HandleCells(int handle)
+        {
+            Vector3 at = VolumeMiddle();
+            if (handle == 6)
+                return at;
+            int axis = handle / 2;
+            float sign = (handle & 1) == 0 ? -1f : 1f;
+            float reach = volumeShape == VolumeShape.Box ? (volumeMax[axis] - volumeMin[axis]) * 0.5f : volumeRadius;
+            at[axis] += sign * reach;
+            return at;
+        }
+
+        int PickHandle()
+        {
+            int best = -1;
+            float bestDistance = HandlePickPixels;
+            for (int h = 6; h >= 0; h--) // the center first, so it wins a tie with a handle of a small volume
+            {
+                if (!ToGui(CellToWorld(HandleCells(h)), out Vector2 at))
+                    continue;
+                float distance = Vector2.Distance(at, mouse);
+                if (distance < bestDistance)
+                {
+                    bestDistance = distance;
+                    best = h;
+                }
+            }
+            return best;
+        }
+
+        bool ToGui(Vector3 world, out Vector2 at)
+        {
+            Vector3 screen = cam.WorldToScreenPoint(world);
+            at = new Vector2(screen.x, Screen.height - screen.y);
+            return screen.z > 0.01f;
+        }
+
+        void CreateVolumeAt(Vector3 middle)
+        {
+            if (volumeShape == VolumeShape.Box)
+            {
+                volumeMin = middle - Vector3.one * 1.5f;
+                volumeMax = middle + Vector3.one * 1.5f;
+            }
+            else
+            {
+                volumeCenter = middle;
+                volumeRadius = 2f;
+            }
+            volumeSet = true;
+            volumeStamp++;
+        }
+
+        void ShiftVolume(Vector3 delta)
+        {
+            volumeMin += delta;
+            volumeMax += delta;
+            volumeCenter += delta;
+            volumeStamp++;
+        }
+
+        void SetVolumeShape(VolumeShape shape)
+        {
+            if (shape == volumeShape)
+                return;
+            if (volumeSet)
+            {
+                if (shape == VolumeShape.Sphere)
+                {
+                    volumeCenter = (volumeMin + volumeMax) * 0.5f;
+                    Vector3 half = (volumeMax - volumeMin) * 0.5f;
+                    volumeRadius = Mathf.Max(0.5f, Mathf.Max(half.x, Mathf.Max(half.y, half.z)));
+                }
+                else
+                {
+                    volumeMin = volumeCenter - Vector3.one * volumeRadius;
+                    volumeMax = volumeCenter + Vector3.one * volumeRadius;
+                }
+            }
+            volumeShape = shape;
+            volumeStamp++;
+        }
+
+        // The middle of the object, for a volume without a click on a voxel.
+        void CreateVolumeInMiddle()
+        {
+            Vector3 middle = new Vector3(0.5f, 0.5f, 0.5f);
+            if (model.TryGetBounds(out VoxelCell min, out VoxelCell max))
+                middle = new Vector3((min.i + max.i + 1) * 0.5f, (min.j + max.j + 1) * 0.5f, (min.k + max.k + 1) * 0.5f);
+            if (snapVolume)
+                middle = new Vector3(Mathf.Floor(middle.x) + 0.5f, Mathf.Floor(middle.y) + 0.5f, Mathf.Floor(middle.z) + 0.5f);
+            CreateVolumeAt(middle);
+            status = "volume made in the middle of the object: drag its handles, then Select inside";
+        }
+
+        void EnsureInside()
+        {
+            if (insideStamp == volumeStamp && insideVersion == model.Version)
+                return;
+            if (volumeShape == VolumeShape.Box)
+                model.CollectInBox(volumeMin.x, volumeMin.y, volumeMin.z, volumeMax.x, volumeMax.y, volumeMax.z, volumeInside);
+            else
+                model.CollectInSphere(volumeCenter.x, volumeCenter.y, volumeCenter.z, volumeRadius, volumeInside);
+            insideStamp = volumeStamp;
+            insideVersion = model.Version;
+        }
+
+        void SelectInsideVolume(SelectionOp op)
+        {
+            if (!volumeSet)
+            {
+                status = "volume: make one first (click a voxel in Volume mode)";
+                return;
+            }
+            EnsureInside();
+            int changed = model.ApplySelection(volumeInside, op);
+            status = (op == SelectionOp.Remove ? "took " + changed + " voxels out of the selection" : "selected " + changed + " voxels of the " + volumeInside.Count + " inside the volume") + " (" + model.SelectedCount + " selected)";
+        }
+
+        // A press with the Volume mode: on a handle it starts a drag; on a voxel it makes the volume there, or moves the one there to it.
+        void BeginVolume(Ray ray)
+        {
+            if (volumeSet && hoverHandle >= 0)
+            {
+                StartVolumeDrag(ray, hoverHandle);
+                return;
+            }
+            if (!hoverVoxel)
+            {
+                status = volumeSet ? "volume: drag a handle, or click a voxel to put the volume there" : "volume: click a voxel to make a " + (volumeShape == VolumeShape.Box ? "box" : "sphere") + " around it";
+                return;
+            }
+            var voxelCenter = new Vector3(hoverHit.i + 0.5f, hoverHit.j + 0.5f, hoverHit.k + 0.5f);
+            if (!volumeSet)
+                CreateVolumeAt(voxelCenter);
+            else
+                ShiftVolume(voxelCenter - VolumeMiddle());
+        }
+
+        void StartVolumeDrag(Ray ray, int handle)
+        {
+            dragHandle = handle;
+            dragMin = volumeMin;
+            dragMax = volumeMax;
+            dragCenter = volumeCenter;
+            dragRadius = volumeRadius;
+            dragAnchor = CellToWorld(HandleCells(handle));
+            if (handle == 6)
+            {
+                dragVertical = pressShift;
+                if (!DragPoint(ray, dragAnchor, dragVertical, out dragGrab))
+                {
+                    status = "volume: look down on the ground a little more to drag it along the ground, or hold Shift to drag it up and down";
+                    return;
+                }
+                drag = Drag.VolumeCenter;
+                return;
+            }
+            int axis = handle / 2;
+            Vector3 direction = Vector3.zero;
+            direction[axis] = (handle & 1) == 0 ? -1f : 1f; // outwards
+            dragAxis = direction;
+            if (!ClosestOnLine(ray, dragAnchor, dragAxis, out dragS0))
+                return;
+            drag = Drag.VolumeHandle;
+        }
+
+        // ---- moving the selected voxels with the mouse -----------------------------------------------------
+
+        void BeginMoveSelection(Ray ray)
+        {
+            if (model.SelectedCount == 0)
+            {
+                status = "move: there is no selection (select voxels first, for example with the Volume mode)";
+                return;
+            }
+            if (!hoverVoxel || !model.IsSelected(hoverHit))
+            {
+                status = "move: press on a selected voxel (shown in cyan) and drag";
+                return;
+            }
+            dragVertical = pressShift;
+            dragAnchor = CellCenter(hoverHit);
+            if (!DragPoint(ray, dragAnchor, dragVertical, out dragGrab))
+            {
+                status = "move: look down on the ground a little more to drag along the ground, or hold Shift to drag up and down";
+                return;
+            }
+            drag = Drag.MoveSelection;
+            moveOffset = default;
+            moveBlocked = false;
+
+            // The ghosts: the selected voxels that have an unselected neighbor (the skin of the selection), as many as can be drawn.
+            ghostCells.Clear();
+            VoxelCell[] faces = VoxelObjectModel.AllOffsets(6);
+            int skin = 0;
+            foreach (VoxelCell cell in model.Selection)
+                if (IsSkin(cell, faces))
+                    skin++;
+            int stride = Mathf.Max(1, (skin + PreviewMax - 1) / PreviewMax);
+            int n = 0;
+            foreach (VoxelCell cell in model.Selection)
+                if (IsSkin(cell, faces) && n++ % stride == 0)
+                    ghostCells.Add(cell);
+        }
+
+        bool IsSkin(VoxelCell cell, VoxelCell[] faces)
+        {
+            foreach (VoxelCell offset in faces)
+                if (!model.IsSelected(cell + offset))
+                    return true;
+            return false;
+        }
+
+        // ---- the drag ---------------------------------------------------------------------------------------
+
+        void CancelDrag()
+        {
+            drag = Drag.None;
+            moveOffset = default;
+            moveBlocked = false;
+            ghostCells.Clear();
+        }
+
+        // The point where the mouse ray meets the plane of the ground through the anchor, or with vertical the point of the vertical line through the anchor that is closest to the ray.
+        static bool DragPoint(Ray ray, Vector3 anchor, bool vertical, out Vector3 point)
+        {
+            point = anchor;
+            if (vertical)
+            {
+                if (!ClosestOnLine(ray, anchor, Vector3.up, out float along))
+                    return false;
+                point = anchor + Vector3.up * along;
+                return true;
+            }
+            Vector3 d = ray.direction;
+            if (Mathf.Abs(d.y) < 0.05f)
+                return false; // the ray is nearly parallel to the ground: the point would jump far away
+            float t = (anchor.y - ray.origin.y) / d.y;
+            if (t <= 0f)
+                return false;
+            point = ray.origin + d * t;
+            return true;
+        }
+
+        // The parameter s of the point origin + s * direction (direction is a unit vector) of the line that is closest to the ray. False when the two are nearly parallel.
+        static bool ClosestOnLine(Ray ray, Vector3 origin, Vector3 direction, out float s)
+        {
+            Vector3 v = ray.direction.normalized;
+            Vector3 w0 = origin - ray.origin;
+            float b = Vector3.Dot(direction, v), d = Vector3.Dot(direction, w0), e = Vector3.Dot(v, w0);
+            float denominator = 1f - b * b;
+            s = 0f;
+            if (denominator < 1e-3f)
+                return false;
+            s = (b * e - d) / denominator;
+            return true;
+        }
+
+        void UpdateDrag(Ray ray)
+        {
+            float size = model.voxelSize;
+            switch (drag)
+            {
+                case Drag.MoveSelection:
+                case Drag.VolumeCenter:
+                {
+                    if (!DragPoint(ray, dragAnchor, dragVertical, out Vector3 point))
+                        return;
+                    Vector3 delta = (point - dragGrab) / size;
+                    if (drag == Drag.MoveSelection)
+                    {
+                        var offset = new VoxelCell(Mathf.RoundToInt(delta.x), Mathf.RoundToInt(delta.y), Mathf.RoundToInt(delta.z));
+                        if (!offset.Equals(moveOffset))
+                        {
+                            moveOffset = offset;
+                            moveBlocked = !model.CanMove(model.Selection, offset);
+                        }
+                    }
+                    else
+                    {
+                        if (snapVolume)
+                            delta = new Vector3(Mathf.Round(delta.x), Mathf.Round(delta.y), Mathf.Round(delta.z));
+                        volumeMin = dragMin;
+                        volumeMax = dragMax;
+                        volumeCenter = dragCenter;
+                        ShiftVolume(delta);
+                    }
+                    break;
+                }
+                case Drag.VolumeHandle:
+                {
+                    if (!ClosestOnLine(ray, dragAnchor, dragAxis, out float s))
+                        return;
+                    float outward = (s - dragS0) / size; // in cells, positive away from the middle
+                    int axis = dragHandle / 2;
+                    bool upper = (dragHandle & 1) == 1;
+                    if (volumeShape == VolumeShape.Box)
+                    {
+                        float minExtent = snapVolume ? 1f : 0.25f;
+                        Vector3 mn = dragMin, mx = dragMax;
+                        float face = (upper ? dragMax[axis] : dragMin[axis]) + (upper ? outward : -outward);
+                        if (snapVolume)
+                            face = Mathf.Round(face);
+                        if (upper)
+                            mx[axis] = Mathf.Max(face, mn[axis] + minExtent);
+                        else
+                            mn[axis] = Mathf.Min(face, mx[axis] - minExtent);
+                        volumeMin = mn;
+                        volumeMax = mx;
+                    }
+                    else
+                    {
+                        float radius = dragRadius + outward;
+                        if (snapVolume)
+                            radius = Mathf.Round(radius * 2f) * 0.5f;
+                        volumeRadius = Mathf.Max(0.5f, radius);
+                    }
+                    volumeStamp++;
+                    break;
+                }
+            }
+        }
+
+        void FinishDrag()
+        {
+            Drag was = drag;
+            drag = Drag.None;
+            if (was != Drag.MoveSelection)
+                return;
+            VoxelCell offset = moveOffset;
+            bool blocked = moveBlocked;
+            ghostCells.Clear();
+            moveOffset = default;
+            moveBlocked = false;
+            if (offset.i == 0 && offset.j == 0 && offset.k == 0)
+                return;
+            if (blocked)
+            {
+                status = "move cancelled: a voxel that stays is in the way at " + offset;
+                return;
+            }
+            int moved = model.MoveSelection(offset, moveKeepJoints, moveJoinAtTarget);
+            if (moved > 0)
+            {
+                if (volumeFollows && volumeSet)
+                    ShiftVolume(new Vector3(offset.i, offset.j, offset.k));
+                status = "moved " + moved + " voxels by " + offset + " cells (" + model.LinkCount + " joints; Ctrl+Z undoes it)";
+            }
+        }
+
+        // ---- path: a chain of joints between two voxels ------------------------------------------------------
+
+        static string RouteName(PathRoute route) => route == PathRoute.Shortest ? "shortest" : "most protected";
+
+        string DescribePath(PathInfo info) =>
+            info.voxels + " voxels, " + info.hops + " joints, " + (info.length * model.voxelSize).ToString("0.##") + " m long, depth min " + info.minDepth + " mean " + info.meanDepth.ToString("0.0");
+
+        // The first click picks the start, the second the end: the voxels of the route between them are selected (added to the selection, with Ctrl taken out of it).
+        void ClickForPath()
+        {
+            if (!hoverVoxel)
+            {
+                pathStartSet = false;
+                status = "path: click a voxel";
+                return;
+            }
+            if (!pathStartSet)
+            {
+                pathStart = hoverHit;
+                pathStartSet = true;
+                pathCells.Clear();
+                status = "path: now click the voxel at the other end (" + RouteName(pathRoute) + " route)";
+                return;
+            }
+            VoxelCell end = hoverHit;
+            pathStartSet = false;
+            if (!model.FindPath(pathStart, end, pathRoute, pathCells, out PathInfo info))
+            {
+                pathCells.Clear();
+                status = "path: no chain of joints joins " + pathStart + " and " + end + " (they are in different parts)";
+                return;
+            }
+            pathVersion = model.Version;
+            int changed = model.ApplySelection(pathCells, strokeControl ? SelectionOp.Remove : SelectionOp.Add);
+            status = RouteName(pathRoute) + " route: " + DescribePath(info) + (strokeControl ? "; took " : "; selected ") + changed + " voxels " + (strokeControl ? "out of the selection" : "(" + model.SelectedCount + " selected)");
+        }
+
+        // The route from the start to the voxel under the mouse, found again only when the voxel, the route or the object changes. Not for a big object: a search can take long.
+        void UpdatePathPreview()
+        {
+            previewValid = false;
+            if (!pathStartSet || !hoverVoxel || model.VoxelCount > PathPreviewMaxVoxels)
+                return;
+            if (previewVersion == model.Version && previewRoute == pathRoute && previewFrom.Equals(pathStart) && previewTo.Equals(hoverHit))
+            {
+                previewValid = previewCells.Count > 0;
+                return;
+            }
+            previewVersion = model.Version;
+            previewRoute = pathRoute;
+            previewFrom = pathStart;
+            previewTo = hoverHit;
+            previewValid = model.FindPath(pathStart, hoverHit, pathRoute, previewCells, out _);
+        }
+
+        void AddPathOverlay(List<VoxelCell> cells, Color color)
+        {
+            float size = model.voxelSize;
+            float thickness = size * JointThickness * 2.4f;
+            for (int n = 1; n < cells.Count; n++)
+            {
+                Vector3 a = CellCenter(cells[n - 1]), b = CellCenter(cells[n]);
+                Vector3 delta = b - a;
+                AddOverlay((a + b) * 0.5f, Quaternion.FromToRotation(Vector3.right, delta), new Vector3(delta.magnitude, thickness, thickness), color);
+            }
+            Vector3 enlarged = Vector3.one * (size * voxelScale * 1.08f);
+            foreach (VoxelCell cell in cells)
+                AddOverlay(CellCenter(cell), Quaternion.identity, enlarged, color);
+        }
+
+        // ---- the volume and its handles, drawn with IMGUI so that they show through the voxels ---------------------
+
+        static void DrawGuiLine(Vector2 a, Vector2 b, float width, Color color)
+        {
+            Vector2 d = b - a;
+            float length = d.magnitude;
+            if (length < 0.5f)
+                return;
+            Matrix4x4 saved = GUI.matrix;
+            Color old = GUI.color;
+            GUI.color = color;
+            GUIUtility.RotateAroundPivot(Mathf.Atan2(d.y, d.x) * Mathf.Rad2Deg, a);
+            GUI.DrawTexture(new Rect(a.x, a.y - width * 0.5f, length, width), Texture2D.whiteTexture);
+            GUI.matrix = saved;
+            GUI.color = old;
+        }
+
+        // A line between two points of the world; the part behind the camera is cut off.
+        void DrawWorldLine(Vector3 a, Vector3 b, Color color, float width)
+        {
+            Transform t = cam.transform;
+            const float near = 0.05f;
+            float za = t.InverseTransformPoint(a).z, zb = t.InverseTransformPoint(b).z;
+            if (za < near && zb < near)
+                return;
+            if (za < near)
+                a = Vector3.Lerp(a, b, (near - za) / (zb - za));
+            else if (zb < near)
+                b = Vector3.Lerp(b, a, (near - zb) / (za - zb));
+            if (ToGui(a, out Vector2 pa) && ToGui(b, out Vector2 pb))
+                DrawGuiLine(pa, pb, width, color);
+        }
+
+        void DrawVolumeGizmo()
+        {
+            Color line = new Color(VolumeColor.r, VolumeColor.g, VolumeColor.b, 0.95f);
+            if (volumeShape == VolumeShape.Box)
+            {
+                Vector3[] corner = new Vector3[8];
+                for (int n = 0; n < 8; n++)
+                    corner[n] = CellToWorld(new Vector3((n & 1) == 0 ? volumeMin.x : volumeMax.x, (n & 2) == 0 ? volumeMin.y : volumeMax.y, (n & 4) == 0 ? volumeMin.z : volumeMax.z));
+                for (int n = 0; n < 8; n++)
+                    for (int bit = 1; bit <= 4; bit <<= 1)
+                        if ((n & bit) == 0)
+                            DrawWorldLine(corner[n], corner[n | bit], line, 2f);
+            }
+            else
+            {
+                const int segments = 48;
+                Vector3 middle = CellToWorld(volumeCenter);
+                float radius = volumeRadius * model.voxelSize;
+                for (int ring = 0; ring < 3; ring++)
+                {
+                    Vector3 previous = default;
+                    for (int n = 0; n <= segments; n++)
+                    {
+                        float angle = n * (Mathf.PI * 2f / segments);
+                        float c = Mathf.Cos(angle) * radius, sn = Mathf.Sin(angle) * radius;
+                        Vector3 point = middle + (ring == 0 ? new Vector3(c, sn, 0f) : ring == 1 ? new Vector3(0f, c, sn) : new Vector3(c, 0f, sn));
+                        if (n > 0)
+                            DrawWorldLine(previous, point, line, 2f);
+                        previous = point;
+                    }
+                }
+            }
+
+            for (int h = 0; h <= 6; h++)
+            {
+                if (!ToGui(CellToWorld(HandleCells(h)), out Vector2 at))
+                    continue;
+                bool active = h == hoverHandle || (drag != Drag.None && drag != Drag.MoveSelection && h == dragHandle);
+                float half = h == 6 ? 7f : 5f;
+                Color old = GUI.color;
+                GUI.color = Color.black;
+                GUI.DrawTexture(new Rect(at.x - half - 1f, at.y - half - 1f, 2f * half + 2f, 2f * half + 2f), Texture2D.whiteTexture);
+                GUI.color = active ? HoverColor : h == 6 ? AnchorColor : VolumeColor;
+                GUI.DrawTexture(new Rect(at.x - half, at.y - half, 2f * half, 2f * half), Texture2D.whiteTexture);
+                GUI.color = old;
+            }
+        }
+
+        // ---- camera speed ------------------------------------------------------------------------------------
+
+        void ChangeSpeed(float factor)
+        {
+            moveSpeed = Mathf.Clamp(moveSpeed * factor, MinMoveSpeed, MaxMoveSpeed);
+            speedChosen = true;
+            status = "camera speed " + moveSpeed.ToString("0.##") + " m/s";
+        }
+
         // ---- camera and light --------------------------------------------------------------------------
 
         void SetUpCameraAndLight()
@@ -824,7 +1453,8 @@ namespace McKrill.Avbd.Samples
             yaw = 30f;
             pitch = 25f;
             camPosition = center - Quaternion.Euler(pitch, yaw, 0f) * Vector3.forward * (radius * 2.4f);
-            moveSpeed = Mathf.Max(1f, radius * 1.5f);
+            if (!speedChosen)
+                moveSpeed = Mathf.Clamp(radius * 1.5f, 1f, MaxMoveSpeed);
             ApplyCamera();
         }
 
@@ -1036,6 +1666,38 @@ namespace McKrill.Avbd.Samples
                 {
                     AddOverlay(CellCenter(hoverHit), Quaternion.identity, enlarged, HoverColor);
                 }
+                else if (selectMode == SelectMode.Volume && volumeSet)
+                {
+                    // The voxels that Select inside would select.
+                    int shown = Mathf.Min(volumeInside.Count, PreviewMax);
+                    for (int n = 0; n < shown; n++)
+                        AddOverlay(CellCenter(volumeInside[n]), Quaternion.identity, enlarged, HoverColor);
+                }
+                else if (selectMode == SelectMode.Path)
+                {
+                    if (pathVersion == model.Version && pathCells.Count > 0)
+                        AddPathOverlay(pathCells, PathColor);
+                    UpdatePathPreview();
+                    if (previewValid)
+                        AddPathOverlay(previewCells, HoverColor);
+                    if (hoverVoxel)
+                        AddOverlay(CellCenter(hoverHit), Quaternion.identity, enlarged, HoverColor);
+                    if (pathStartSet && model.Contains(pathStart))
+                        AddOverlay(CellCenter(pathStart), Quaternion.identity, enlarged, AnchorColor);
+                }
+                else if (selectMode == SelectMode.Move)
+                {
+                    if (drag == Drag.MoveSelection)
+                    {
+                        Color ghost = moveBlocked ? RemoveColor : GhostColor;
+                        foreach (VoxelCell cell in ghostCells)
+                            AddOverlay(CellCenter(cell + moveOffset), Quaternion.identity, enlarged, ghost);
+                    }
+                    else if (hoverVoxel && model.IsSelected(hoverHit))
+                    {
+                        AddOverlay(CellCenter(hoverHit), Quaternion.identity, enlarged, HoverColor);
+                    }
+                }
             }
             else if (tool == Tool.PaintLabel)
             {
@@ -1127,6 +1789,8 @@ namespace McKrill.Avbd.Samples
             }
 
             bool overPanel = panelRect.Contains(e.mousePosition);
+            if (e.type == EventType.Repaint && cam != null && VolumeActive)
+                DrawVolumeGizmo(); // under the panel
             DrawPanel();
             string focused = GUI.GetNameOfFocusedControl();
             typingInText = focused == PathControl || focused == LabelControl;
@@ -1159,6 +1823,11 @@ namespace McKrill.Avbd.Samples
                 yaw += e.delta.x * 0.25f;
                 pitch = Mathf.Clamp(pitch + e.delta.y * 0.25f, -89f, 89f);
             }
+            else if (e.type == EventType.ScrollWheel && !overPanel && e.delta.y != 0f && looking)
+            {
+                // The wheel with the right button held (looking around) sets the speed of the camera, as in the scene view of the Unity editor: up is faster.
+                ChangeSpeed(e.delta.y < 0f ? 1.25f : 0.8f);
+            }
             else if (e.type == EventType.ScrollWheel && !overPanel && e.delta.y != 0f)
             {
                 // The wheel moves the camera forward and back. IMGUI gives the wheel as a delta of a few units per notch, positive when scrolled down.
@@ -1175,6 +1844,18 @@ namespace McKrill.Avbd.Samples
                     case KeyCode.Alpha4: Request(() => SetTool(Tool.CutJoint)); break;
                     case KeyCode.Alpha5: Request(() => SetTool(Tool.Select)); break;
                     case KeyCode.Alpha6: Request(() => SetTool(Tool.PaintLabel)); break;
+                    case KeyCode.G when !control:
+                        Request(() =>
+                        {
+                            SetTool(Tool.Select);
+                            SetSelectMode(SelectMode.Move);
+                        });
+                        break;
+                    case KeyCode.Return:
+                    case KeyCode.KeypadEnter:
+                        if (tool == Tool.Select && selectMode == SelectMode.Volume)
+                            Request(() => SelectInsideVolume(SelectionOp.Add));
+                        break;
                     case KeyCode.A when control: Request(() => model.SelectAll()); break;
                     case KeyCode.Delete:
                     case KeyCode.Backspace:
@@ -1197,7 +1878,9 @@ namespace McKrill.Avbd.Samples
                     case KeyCode.Escape:
                         Request(() =>
                         {
-                            if (anchorSet) anchorSet = false;
+                            if (drag != Drag.None) CancelDrag();
+                            else if (anchorSet) anchorSet = false;
+                            else if (pathStartSet) pathStartSet = false;
                             else model.ClearSelection();
                         });
                         break;
@@ -1327,7 +2010,7 @@ namespace McKrill.Avbd.Samples
             if (Foldout(Fold.File, "Files: load, save, new"))
                 DrawFileOptions();
             if (Foldout(Fold.Help, "Controls"))
-                GUILayout.Label("Left click or drag: use the tool\nRight drag: look   W A S D Q E: move (Shift: faster)\nMouse wheel: forward and back\n1 2 3 4: tools   Ctrl+Z / Ctrl+Y: undo, redo   Ctrl+S: save\n[ and ] (or Page Down, Page Up): the layer of the grid   F: frame the object\nCtrl+A: select all   Delete: remove the selected voxels   Esc: clear the joint start, or the selection", wrapLabel);
+                GUILayout.Label("Left click or drag: use the tool\nRight drag: look   W A S D Q E: move (Shift: faster)\nMouse wheel: forward and back; with the right button held: camera speed\n1 2 3 4: tools   Ctrl+Z / Ctrl+Y: undo, redo   Ctrl+S: save\n[ and ] (or Page Down, Page Up): the layer of the grid   F: frame the object\nCtrl+A: select all   Delete: remove the selected voxels   Esc: cancel a drag, clear the joint or path start, or the selection\nG: move the selected voxels   Enter (Volume mode): select the voxels inside the volume", wrapLabel);
 
             GUILayout.EndScrollView();
             GUILayout.EndVertical();
@@ -1367,21 +2050,40 @@ namespace McKrill.Avbd.Samples
             }
             else if (tool == Tool.Select)
             {
-                GUILayout.BeginHorizontal();
-                for (int i = 0; i < SelectModeNames.Length; i++)
+                for (int row = 0; row < 2; row++)
                 {
-                    if (GUILayout.Toggle(selectMode == (SelectMode)i, SelectModeNames[i], GUI.skin.button) && selectMode != (SelectMode)i)
+                    GUILayout.BeginHorizontal();
+                    for (int i = 3 * row; i < 3 * row + 3; i++)
                     {
-                        SelectMode chosen = (SelectMode)i;
-                        Request(() => selectMode = chosen);
+                        if (GUILayout.Toggle(selectMode == (SelectMode)i, SelectModeNames[i], GUI.skin.button) && selectMode != (SelectMode)i)
+                        {
+                            SelectMode chosen = (SelectMode)i;
+                            Request(() => SetSelectMode(chosen));
+                        }
                     }
+                    GUILayout.EndHorizontal();
                 }
-                GUILayout.EndHorizontal();
-                GUILayout.Label(selectMode == SelectMode.Paint
-                    ? "Click or drag over voxels to select them (the brush sets how many)."
-                    : selectMode == SelectMode.Box
-                        ? "Drag a rectangle: every voxel whose center is inside it is selected, also those behind others. A click selects one voxel."
-                        : "Click a voxel to select its part: every voxel joined to it, directly or through others.", wrapLabel);
+                switch (selectMode)
+                {
+                    case SelectMode.Paint:
+                        GUILayout.Label("Click or drag over voxels to select them (the brush sets how many).", wrapLabel);
+                        break;
+                    case SelectMode.Box:
+                        GUILayout.Label("Drag a rectangle on the screen: every voxel whose center is inside it is selected, also those behind others. A click selects one voxel.", wrapLabel);
+                        break;
+                    case SelectMode.Part:
+                        GUILayout.Label("Click a voxel to select its part: every voxel joined to it, directly or through others.", wrapLabel);
+                        break;
+                    case SelectMode.Volume:
+                        DrawVolumeOptions();
+                        break;
+                    case SelectMode.Path:
+                        DrawPathOptions();
+                        break;
+                    case SelectMode.Move:
+                        DrawMoveOptions();
+                        break;
+                }
                 GUILayout.Label("The selection stays until you press Clear (Selection group) or Esc: every click or drag adds to it. Hold Ctrl to take voxels from it.", wrapLabel);
             }
             else if (tool == Tool.PaintLabel)
@@ -1394,6 +2096,66 @@ namespace McKrill.Avbd.Samples
             {
                 GUILayout.Label("Click a joint to remove it. Joints are the orange bars between the voxels: draw the voxels smaller (View) to see them.", wrapLabel);
             }
+        }
+
+        void DrawVolumeOptions()
+        {
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Toggle(volumeShape == VolumeShape.Box, "Box", GUI.skin.button) && volumeShape != VolumeShape.Box)
+                Request(() => SetVolumeShape(VolumeShape.Box));
+            if (GUILayout.Toggle(volumeShape == VolumeShape.Sphere, "Sphere", GUI.skin.button) && volumeShape != VolumeShape.Sphere)
+                Request(() => SetVolumeShape(VolumeShape.Sphere));
+            GUILayout.EndHorizontal();
+            snapVolume = GUILayout.Toggle(snapVolume, "Snap to whole cells");
+
+            if (!volumeSet)
+            {
+                GUILayout.Label("Click a voxel to make a " + (volumeShape == VolumeShape.Box ? "box" : "sphere") + " around it, or:", wrapLabel);
+                if (GUILayout.Button("Make it in the middle of the object")) Request(CreateVolumeInMiddle);
+                return;
+            }
+
+            if (volumeShape == VolumeShape.Box)
+            {
+                Vector3 extent = volumeMax - volumeMin;
+                GUILayout.Label("Box " + extent.x.ToString("0.##") + " x " + extent.y.ToString("0.##") + " x " + extent.z.ToString("0.##") + " cells (" + (extent.x * model.voxelSize).ToString("0.##") + " x " + (extent.y * model.voxelSize).ToString("0.##") + " x " + (extent.z * model.voxelSize).ToString("0.##") + " m)");
+            }
+            else
+            {
+                GUILayout.Label("Sphere of radius " + volumeRadius.ToString("0.##") + " cells (" + (volumeRadius * model.voxelSize).ToString("0.##") + " m)");
+            }
+            GUILayout.Label(volumeInside.Count + " voxels inside (shown in yellow)", boldLabel);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Select inside (Enter)")) Request(() => SelectInsideVolume(SelectionOp.Add));
+            if (GUILayout.Button("Replace selection")) Request(() => SelectInsideVolume(SelectionOp.Replace));
+            if (GUILayout.Button("Take out")) Request(() => SelectInsideVolume(SelectionOp.Remove));
+            GUILayout.EndHorizontal();
+            if (GUILayout.Button("Forget the volume")) Request(() => { volumeSet = false; CancelDrag(); });
+            GUILayout.Label("The volume is drawn in violet. Drag a square handle to resize it, the large pink one in the middle to move it along the ground (hold Shift at the press to move it up and down). A click on a voxel puts the middle of the volume there. A voxel is inside when its center is. Then select inside, and use the Move mode to move the selected voxels.", wrapLabel);
+        }
+
+        void DrawMoveOptions()
+        {
+            GUILayout.Label(model.SelectedCount + " voxels selected. Press on a selected voxel and drag: the voxels move along the ground by whole cells, and a green ghost shows where they would land (red when a voxel that stays is in the way). Hold Shift at the press to move up and down. Release to move them (one undo step), Esc to cancel.", wrapLabel);
+            moveKeepJoints = GUILayout.Toggle(moveKeepJoints, "Keep the joints to the voxels left behind (they stretch)");
+            moveJoinAtTarget = GUILayout.Toggle(moveJoinAtTarget, "Join the moved voxels to the voxels they land next to (connectivity " + model.connectivity + ")");
+            volumeFollows = GUILayout.Toggle(volumeFollows, "The volume moves with the voxels");
+            GUILayout.Label("The voxels keep the joints between them, their labels and their smooth surface. Joints to the voxels left behind are cut unless kept.", wrapLabel);
+        }
+
+        void DrawPathOptions()
+        {
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Toggle(pathRoute == PathRoute.Shortest, "Shortest", GUI.skin.button) && pathRoute != PathRoute.Shortest)
+                Request(() => pathRoute = PathRoute.Shortest);
+            if (GUILayout.Toggle(pathRoute == PathRoute.MostProtected, "Most protected", GUI.skin.button) && pathRoute != PathRoute.MostProtected)
+                Request(() => pathRoute = PathRoute.MostProtected);
+            GUILayout.EndHorizontal();
+            GUILayout.Label(pathRoute == PathRoute.Shortest
+                ? "The chain of joints with the least total length."
+                : "The chain that stays deepest inside the object, away from the surface: the depth of a voxel is the number of layers of voxels between it and the outside, and a joint costs its length divided by the square of the depth of its voxels, so the route takes a longer way when that keeps it inside.", wrapLabel);
+            GUILayout.Label(pathStartSet ? "Click the voxel at the other end (Esc: start again)." : "Click a voxel for the start, then another one for the end. The voxels of the route are selected (Ctrl: taken out of the selection); the route is drawn in pink, and in yellow as you move the mouse (objects of up to " + PathPreviewMaxVoxels + " voxels).", wrapLabel);
+            GUILayout.Label("Only joints are followed, so both voxels must be in the same part (Joints group: Count parts).", wrapLabel);
         }
 
         void DrawSelectionOptions()
@@ -1572,6 +2334,26 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("There are more than " + MaxDrawnLinks + " joints: they are not drawn.", wrapLabel);
             showGrid = GUILayout.Toggle(showGrid, "Show the grid of the layer (add voxel tool)");
             shadows = GUILayout.Toggle(shadows, "Shadows");
+
+            GUILayout.Label("Camera speed: " + moveSpeed.ToString("0.##") + " m/s (Shift: 3 times faster)");
+            float logSpeed = Mathf.Log10(Mathf.Clamp(moveSpeed, MinMoveSpeed, MaxMoveSpeed));
+            float newLogSpeed = GUILayout.HorizontalSlider(logSpeed, Mathf.Log10(MinMoveSpeed), Mathf.Log10(MaxMoveSpeed));
+            if (newLogSpeed != logSpeed)
+            {
+                moveSpeed = Mathf.Clamp(Mathf.Pow(10f, newLogSpeed), MinMoveSpeed, MaxMoveSpeed);
+                speedChosen = true;
+            }
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Slower")) Request(() => ChangeSpeed(0.7f));
+            if (GUILayout.Button("Faster")) Request(() => ChangeSpeed(1f / 0.7f));
+            if (GUILayout.Button("Fit the object"))
+                Request(() =>
+                {
+                    speedChosen = false;
+                    FrameObject();
+                });
+            GUILayout.EndHorizontal();
+            GUILayout.Label("The speed of W A S D Q E and of the wheel. The wheel with the right button held changes it too. Frame (F) keeps the speed you set; Fit the object sets it from the size of the object again.", wrapLabel);
             if (GUILayout.Button("Frame the object (F)")) Request(FrameObject);
         }
 

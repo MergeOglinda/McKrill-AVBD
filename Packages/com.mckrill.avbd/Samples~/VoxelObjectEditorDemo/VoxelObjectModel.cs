@@ -111,6 +111,29 @@ namespace McKrill.Avbd.Samples
         Toggle,
     }
 
+    /// <summary>Which chain of joints <see cref="VoxelObjectModel.FindPath"/> looks for.</summary>
+    public enum PathRoute
+    {
+        /// <summary>The chain with the least total length (the sum of the distances between the voxels of its joints).</summary>
+        Shortest,
+        /// <summary>
+        /// The chain that stays deepest inside the object. The depth of a voxel is the number of layers of voxels between it and the outside (1 for a voxel with an empty cell around it,
+        /// 2 for one whose neighbors all have a voxel but that touches such a voxel, and so on). A joint costs its length divided by the square of the depth of its voxels (the mean of the two),
+        /// so the route keeps away from the surface and takes a longer way to do it when that is cheaper.
+        /// </summary>
+        MostProtected,
+    }
+
+    /// <summary>What <see cref="VoxelObjectModel.FindPath"/> found: the numbers of a chain of joints. Lengths are in cells (multiply by the voxel size for meters).</summary>
+    public struct PathInfo
+    {
+        public int voxels;
+        public int hops;          // the joints of the chain
+        public double length;
+        public int minDepth;      // the depth of the most exposed voxel of the chain (see PathRoute.MostProtected)
+        public double meanDepth;
+    }
+
     /// <summary>What <see cref="VoxelObjectModel.AddLink"/> did.</summary>
     public enum LinkResult
     {
@@ -367,6 +390,7 @@ namespace McKrill.Avbd.Samples
             LabelDelete, // with the cells it had and its place in the list, so that undo brings it back as it was
             LabelRename,
             LabelCells,  // cells added to a label (flag true) or taken from it (flag false); only the cells that changed
+            Move,        // the voxels of cells moved by the offset a, with their joints, labels, chunks and selection
         }
 
         struct Op
@@ -379,6 +403,14 @@ namespace McKrill.Avbd.Samples
             public VoxelCell[] cells;
             public bool flag;
             public int index;
+            public MoveRecord move; // Move: what undo needs to put the chunks back exactly
+        }
+
+        // The chunks of a move: the cells (after the move) whose voxel took its chunk along, and the chunks of removed voxels that the moved ones replaced.
+        sealed class MoveRecord
+        {
+            public readonly HashSet<VoxelCell> carried = new HashSet<VoxelCell>();
+            public readonly Dictionary<VoxelCell, VoxelChunk> stash = new Dictionary<VoxelCell, VoxelChunk>();
         }
 
         sealed class Group
@@ -476,7 +508,106 @@ namespace McKrill.Avbd.Samples
                 case OpKind.LabelCells:
                     LabelCellsRaw(op.label, op.cells, forward ? op.flag : !op.flag);
                     break;
+                case OpKind.Move:
+                    if (forward)
+                    {
+                        MoveCellsRaw(op.cells, op.a, op.move, true);
+                    }
+                    else
+                    {
+                        var moved = new VoxelCell[op.cells.Length];
+                        for (int n = 0; n < moved.Length; n++)
+                            moved[n] = op.cells[n] + op.a;
+                        MoveCellsRaw(moved, new VoxelCell(-op.a.i, -op.a.j, -op.a.k), op.move, false);
+                    }
+                    break;
             }
+        }
+
+        // Moves the voxels by the offset: their cells, the joints that end at them (an end that moves goes with it), their labels, their chunks and their place in the selection.
+        // The cells must be voxels and every target must be free or one of the cells. On the way forward the record notes which voxels had a chunk and the chunks of removed voxels that the moved chunks cover; on the way back it puts them back as they were.
+        void MoveCellsRaw(VoxelCell[] cells, VoxelCell offset, MoveRecord record, bool forward)
+        {
+            var moving = new HashSet<VoxelCell>(cells);
+
+            var affected = new List<VoxelLink>();
+            var seen = new HashSet<VoxelLink>();
+            foreach (VoxelCell cell in cells)
+                if (partners.TryGetValue(cell, out HashSet<VoxelCell> joined))
+                    foreach (VoxelCell other in joined)
+                    {
+                        var link = new VoxelLink(cell, other);
+                        if (seen.Add(link))
+                            affected.Add(link);
+                    }
+            foreach (VoxelLink link in affected)
+                RemoveLinkRaw(link);
+
+            foreach (VoxelCell cell in cells)
+                voxels.Remove(cell);
+            foreach (VoxelCell cell in cells)
+                voxels.Add(cell + offset);
+
+            foreach (string label in labelNames)
+            {
+                HashSet<VoxelCell> set = labelCells[label];
+                var had = new List<VoxelCell>();
+                foreach (VoxelCell cell in cells)
+                    if (set.Remove(cell))
+                        had.Add(cell);
+                foreach (VoxelCell cell in had)
+                    set.Add(cell + offset);
+            }
+
+            var carried = new List<KeyValuePair<VoxelCell, VoxelChunk>>();
+            foreach (VoxelCell cell in cells)
+                if ((forward || record.carried.Contains(cell)) && chunks.TryGetValue(cell, out VoxelChunk chunk))
+                {
+                    carried.Add(new KeyValuePair<VoxelCell, VoxelChunk>(cell + offset, chunk));
+                    chunks.Remove(cell);
+                }
+            if (forward)
+            {
+                record.carried.Clear();
+                record.stash.Clear();
+            }
+            foreach (KeyValuePair<VoxelCell, VoxelChunk> pair in carried)
+            {
+                if (forward)
+                {
+                    record.carried.Add(pair.Key);
+                    if (chunks.TryGetValue(pair.Key, out VoxelChunk covered))
+                        record.stash[pair.Key] = covered;
+                }
+                chunks[pair.Key] = pair.Value;
+            }
+            if (!forward)
+                foreach (KeyValuePair<VoxelCell, VoxelChunk> pair in record.stash)
+                    chunks[pair.Key] = pair.Value;
+
+            List<VoxelCell> selected = null;
+            foreach (VoxelCell cell in cells)
+                if (selection.Remove(cell))
+                {
+                    if (selected == null)
+                        selected = new List<VoxelCell>();
+                    selected.Add(cell);
+                }
+            if (selected != null)
+            {
+                foreach (VoxelCell cell in selected)
+                    selection.Add(cell + offset);
+                SelectionVersion++;
+            }
+
+            foreach (VoxelLink link in affected)
+            {
+                VoxelCell a = moving.Contains(link.a) ? link.a + offset : link.a;
+                VoxelCell b = moving.Contains(link.b) ? link.b + offset : link.b;
+                AddLinkRaw(new VoxelLink(a, b));
+            }
+            boundsDirty = true;
+            Version++;
         }
 
         /// <summary>Takes back the last edit. False when there is none.</summary>
@@ -776,6 +907,154 @@ namespace McKrill.Avbd.Samples
             return removed;
         }
 
+        // ---- volumes -------------------------------------------------------------------------------------
+        // A box or a sphere in cell units: the cell (i, j, k) spans i to i + 1 along each axis, so a voxel is inside when its center (i + 0.5, j + 0.5, k + 0.5) is.
+        // A box from 2 to 5 along an axis therefore holds the cells 2, 3 and 4.
+
+        const double VolumeEpsilon = 1e-4;
+
+        static int ClampCell(double value) => (int)Math.Max(-1e9, Math.Min(1e9, value));
+
+        /// <summary>Fills <paramref name="into"/> with the voxels whose centers are in the box (its corners in cell units, the borders count as inside).</summary>
+        public void CollectInBox(float minI, float minJ, float minK, float maxI, float maxJ, float maxK, List<VoxelCell> into)
+        {
+            CollectVolume(false, (minI + maxI) * 0.5, (minJ + maxJ) * 0.5, (minK + maxK) * 0.5, (maxI - minI) * 0.5, (maxJ - minJ) * 0.5, (maxK - minK) * 0.5, into);
+        }
+
+        /// <summary>Fills <paramref name="into"/> with the voxels whose centers are in the sphere (its center and radius in cell units, the surface counts as inside).</summary>
+        public void CollectInSphere(float centerI, float centerJ, float centerK, float radius, List<VoxelCell> into)
+        {
+            CollectVolume(true, centerI, centerJ, centerK, radius, radius, radius, into);
+        }
+
+        void CollectVolume(bool sphere, double ci, double cj, double ck, double hi, double hj, double hk, List<VoxelCell> into)
+        {
+            into.Clear();
+            if (hi < 0.0 || hj < 0.0 || hk < 0.0)
+                return;
+            int i0 = ClampCell(Math.Ceiling(ci - hi - 0.5 - VolumeEpsilon)), i1 = ClampCell(Math.Floor(ci + hi - 0.5 + VolumeEpsilon));
+            int j0 = ClampCell(Math.Ceiling(cj - hj - 0.5 - VolumeEpsilon)), j1 = ClampCell(Math.Floor(cj + hj - 0.5 + VolumeEpsilon));
+            int k0 = ClampCell(Math.Ceiling(ck - hk - 0.5 - VolumeEpsilon)), k1 = ClampCell(Math.Floor(ck + hk - 0.5 + VolumeEpsilon));
+            if (i1 < i0 || j1 < j0 || k1 < k0)
+                return;
+
+            double limit = hi * hi + VolumeEpsilon;
+            long candidates = (long)(i1 - i0 + 1) * (j1 - j0 + 1) * (k1 - k0 + 1);
+            if (candidates <= voxels.Count)
+            {
+                // Fewer cells in the box than voxels in the object: look at the cells.
+                for (int i = i0; i <= i1; i++)
+                    for (int j = j0; j <= j1; j++)
+                        for (int k = k0; k <= k1; k++)
+                        {
+                            var cell = new VoxelCell(i, j, k);
+                            if (voxels.Contains(cell) && (!sphere || InsideSphere(cell, ci, cj, ck, limit)))
+                                into.Add(cell);
+                        }
+            }
+            else
+            {
+                foreach (VoxelCell cell in voxels)
+                    if (cell.i >= i0 && cell.i <= i1 && cell.j >= j0 && cell.j <= j1 && cell.k >= k0 && cell.k <= k1 && (!sphere || InsideSphere(cell, ci, cj, ck, limit)))
+                        into.Add(cell);
+            }
+        }
+
+        static bool InsideSphere(VoxelCell cell, double ci, double cj, double ck, double limitSquared)
+        {
+            double di = cell.i + 0.5 - ci, dj = cell.j + 0.5 - cj, dk = cell.k + 0.5 - ck;
+            return di * di + dj * dj + dk * dk <= limitSquared;
+        }
+
+        // ---- moving --------------------------------------------------------------------------------------
+
+        /// <summary>True when the voxels among <paramref name="cells"/> can move by the offset: there is at least one, and every cell they would go to is free or is one of them.</summary>
+        public bool CanMove(IEnumerable<VoxelCell> cells, VoxelCell offset)
+        {
+            var moving = new HashSet<VoxelCell>();
+            foreach (VoxelCell cell in cells)
+                if (voxels.Contains(cell))
+                    moving.Add(cell);
+            if (moving.Count == 0)
+                return false;
+            foreach (VoxelCell cell in moving)
+            {
+                VoxelCell target = cell + offset;
+                if (voxels.Contains(target) && !moving.Contains(target))
+                    return false;
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Moves voxels by a whole number of cells, as one edit. Each voxel takes its joints (when both ends move, the joint keeps its length), its labels and its smooth surface chunk with it, and
+        /// stays selected if it was. The joints between a moving voxel and one that stays are cut, or with <paramref name="keepOuterJoints"/> kept and stretched or shortened.
+        /// With <paramref name="joinAtTarget"/> each moved voxel is then joined to the voxels that stayed and touch it at its new place, for the <see cref="connectivity"/>.
+        /// Returns the number of voxels moved, 0 when there was nothing to move, and -1 when a target cell has a voxel that does not move.
+        /// </summary>
+        public int MoveVoxels(IEnumerable<VoxelCell> cells, VoxelCell offset, bool keepOuterJoints, bool joinAtTarget)
+        {
+            var moving = new HashSet<VoxelCell>();
+            foreach (VoxelCell cell in cells)
+                if (voxels.Contains(cell))
+                    moving.Add(cell);
+            if (moving.Count == 0 || (offset.i == 0 && offset.j == 0 && offset.k == 0))
+                return 0;
+            if (!CanMove(moving, offset))
+                return -1;
+
+            var array = new VoxelCell[moving.Count];
+            moving.CopyTo(array);
+            Array.Sort(array);
+
+            BeginGroup();
+            if (!keepOuterJoints)
+            {
+                foreach (VoxelCell cell in array)
+                {
+                    if (!partners.TryGetValue(cell, out HashSet<VoxelCell> joined))
+                        continue;
+                    var outer = new List<VoxelCell>();
+                    foreach (VoxelCell other in joined)
+                        if (!moving.Contains(other))
+                            outer.Add(other);
+                    outer.Sort();
+                    foreach (VoxelCell other in outer)
+                    {
+                        var link = new VoxelLink(cell, other);
+                        if (RemoveLinkRaw(link))
+                            Record(new Op { kind = OpKind.RemoveLink, a = link.a, b = link.b });
+                    }
+                }
+            }
+
+            var moveOp = new Op { kind = OpKind.Move, a = offset, cells = array, move = new MoveRecord() };
+            Apply(moveOp, true);
+            Record(moveOp);
+
+            if (joinAtTarget)
+            {
+                var arrived = new HashSet<VoxelCell>();
+                foreach (VoxelCell cell in array)
+                    arrived.Add(cell + offset);
+                foreach (VoxelCell target in arrived)
+                    foreach (VoxelCell step in AllOffsets(connectivity))
+                    {
+                        VoxelCell neighbor = target + step;
+                        if (!voxels.Contains(neighbor) || arrived.Contains(neighbor))
+                            continue;
+                        var link = new VoxelLink(target, neighbor);
+                        if (AddLinkRaw(link))
+                            Record(new Op { kind = OpKind.AddLink, a = link.a, b = link.b });
+                    }
+            }
+            EndGroup();
+            return array.Length;
+        }
+
+        /// <summary>Moves the selected voxels, see <see cref="MoveVoxels"/>. They stay selected.</summary>
+        public int MoveSelection(VoxelCell offset, bool keepOuterJoints, bool joinAtTarget) => MoveVoxels(new List<VoxelCell>(selection), offset, keepOuterJoints, joinAtTarget);
+
         // ---- labels --------------------------------------------------------------------------------------
         // A label is a name and a set of voxels. A voxel can have any number of labels. The labels are in the file (see VoxelObjectFile), in the order of creation.
 
@@ -992,6 +1271,184 @@ namespace McKrill.Avbd.Samples
                     looseVoxels++;
                 if (size > largestPart)
                     largestPart = size;
+            }
+        }
+
+        // The depth of each voxel (see PathRoute.MostProtected), found when it is asked for after a change.
+        Dictionary<VoxelCell, int> depthCache;
+        int depthVersion = -1;
+
+        Dictionary<VoxelCell, int> Depths()
+        {
+            if (depthCache != null && depthVersion == Version)
+                return depthCache;
+            var depth = new Dictionary<VoxelCell, int>(voxels.Count);
+            var queue = new Queue<VoxelCell>();
+            VoxelCell[] around = allOffsets26;
+            foreach (VoxelCell cell in voxels)
+                foreach (VoxelCell offset in around)
+                    if (!voxels.Contains(cell + offset))
+                    {
+                        depth[cell] = 1;
+                        queue.Enqueue(cell);
+                        break;
+                    }
+            while (queue.Count > 0)
+            {
+                VoxelCell cell = queue.Dequeue();
+                int next = depth[cell] + 1;
+                foreach (VoxelCell offset in around)
+                {
+                    VoxelCell neighbor = cell + offset;
+                    if (voxels.Contains(neighbor) && !depth.ContainsKey(neighbor))
+                    {
+                        depth[neighbor] = next;
+                        queue.Enqueue(neighbor);
+                    }
+                }
+            }
+            depthCache = depth;
+            depthVersion = Version;
+            return depth;
+        }
+
+        /// <summary>The depth of a voxel: 1 when one of the 26 cells around it is empty, else 1 more than its shallowest neighbor. 0 for a cell without a voxel.</summary>
+        public int DepthOf(VoxelCell cell) => voxels.Contains(cell) && Depths().TryGetValue(cell, out int depth) ? depth : 0;
+
+        static double Square(int value) => (double)value * value;
+
+        static double CellDistance(VoxelCell a, VoxelCell b)
+        {
+            double di = a.i - b.i, dj = a.j - b.j, dk = a.k - b.k;
+            return Math.Sqrt(di * di + dj * dj + dk * dk);
+        }
+
+        /// <summary>
+        /// Finds a chain of joints from one voxel to another (<paramref name="path"/> gets the voxels in order, both ends included). Only joints are followed, so the voxels must be in the same part.
+        /// <see cref="PathRoute.Shortest"/> minimizes the total length of the joints, <see cref="PathRoute.MostProtected"/> minimizes the length of each joint divided by the square of the depth of its voxels (the mean of the two; see <see cref="PathRoute.MostProtected"/>).
+        /// False when no chain joins them. It can look at every voxel, so it is run for a click, or for a hover on a small object, not for every frame of a big one.
+        /// </summary>
+        public bool FindPath(VoxelCell from, VoxelCell to, PathRoute route, List<VoxelCell> path, out PathInfo info)
+        {
+            path.Clear();
+            info = default;
+            if (!voxels.Contains(from) || !voxels.Contains(to))
+                return false;
+            Dictionary<VoxelCell, int> depth = Depths();
+
+            var best = new Dictionary<VoxelCell, double> { [from] = 0.0 };
+            var previous = new Dictionary<VoxelCell, VoxelCell>();
+            var heap = new PathHeap();
+            heap.Push(0.0, from);
+            bool found = from.Equals(to);
+            while (!found && heap.Count > 0)
+            {
+                VoxelCell cell = heap.Pop(out double cost);
+                if (cost > best[cell])
+                    continue; // an older, longer way to a cell that was reached again since
+                if (cell.Equals(to))
+                {
+                    found = true;
+                    break;
+                }
+                if (!partners.TryGetValue(cell, out HashSet<VoxelCell> joined))
+                    continue;
+                foreach (VoxelCell other in joined)
+                {
+                    double step = CellDistance(cell, other);
+                    if (route == PathRoute.MostProtected)
+                        step *= 0.5 * (1.0 / Square(Math.Max(1, depth[cell])) + 1.0 / Square(Math.Max(1, depth[other])));
+                    double next = cost + step;
+                    if (!best.TryGetValue(other, out double known) || next < known - 1e-12)
+                    {
+                        best[other] = next;
+                        previous[other] = cell;
+                        heap.Push(next, other);
+                    }
+                }
+            }
+            if (!found)
+                return false;
+
+            VoxelCell at = to;
+            path.Add(at);
+            while (!at.Equals(from))
+            {
+                at = previous[at];
+                path.Add(at);
+            }
+            path.Reverse();
+
+            info.voxels = path.Count;
+            info.hops = path.Count - 1;
+            info.minDepth = int.MaxValue;
+            double depthSum = 0.0;
+            for (int n = 0; n < path.Count; n++)
+            {
+                int d = depth[path[n]];
+                info.minDepth = Math.Min(info.minDepth, d);
+                depthSum += d;
+                if (n > 0)
+                    info.length += CellDistance(path[n - 1], path[n]);
+            }
+            info.meanDepth = depthSum / path.Count;
+            return true;
+        }
+
+        // A binary heap of cells ordered by cost, for the search of FindPath (there is no priority queue in the Unity runtime).
+        sealed class PathHeap
+        {
+            readonly List<double> costs = new List<double>();
+            readonly List<VoxelCell> cells = new List<VoxelCell>();
+
+            public int Count => costs.Count;
+
+            public void Push(double cost, VoxelCell cell)
+            {
+                costs.Add(cost);
+                cells.Add(cell);
+                int at = costs.Count - 1;
+                while (at > 0)
+                {
+                    int parent = (at - 1) / 2;
+                    if (costs[parent] <= costs[at])
+                        break;
+                    Swap(at, parent);
+                    at = parent;
+                }
+            }
+
+            public VoxelCell Pop(out double cost)
+            {
+                cost = costs[0];
+                VoxelCell top = cells[0];
+                int last = costs.Count - 1;
+                costs[0] = costs[last];
+                cells[0] = cells[last];
+                costs.RemoveAt(last);
+                cells.RemoveAt(last);
+                int at = 0, count = costs.Count;
+                while (true)
+                {
+                    int left = 2 * at + 1, right = left + 1, smallest = at;
+                    if (left < count && costs[left] < costs[smallest]) smallest = left;
+                    if (right < count && costs[right] < costs[smallest]) smallest = right;
+                    if (smallest == at)
+                        break;
+                    Swap(at, smallest);
+                    at = smallest;
+                }
+                return top;
+            }
+
+            void Swap(int a, int b)
+            {
+                double cost = costs[a];
+                costs[a] = costs[b];
+                costs[b] = cost;
+                VoxelCell cell = cells[a];
+                cells[a] = cells[b];
+                cells[b] = cell;
             }
         }
 
