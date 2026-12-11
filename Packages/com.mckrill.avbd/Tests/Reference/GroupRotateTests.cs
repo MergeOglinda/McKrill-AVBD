@@ -702,12 +702,15 @@ namespace McKrill.Avbd.Tests
                 connectivity.SetObject(h[0], joints);
                 Assert.AreEqual(3, connectivity.Depth);
 
-                // Only the rounds of the depth: what the search finds in them is connected to the master, never more (how much of the detour it finds in them depends on the order of the threads).
+                // Only depth + 1 = 4 rounds: a round marks exactly the bodies one joint from the frontier, so the bodies within four joints are marked (5, 4, 3, 2) and body 1, five joints away
+                // the long way round, is not: the search reports that it ran out.
                 connectivity.RoundMargin = 1f;
                 connectivity.ExtraRounds = 0;
                 connectivity.Refresh();
+                Assert.IsTrue(connectivity.ReadStatus().limitHit, "the rounds ran out");
                 var partial = connectivity.ReadMarks();
-                Assert.IsTrue(partial.Contains(h[0]));
+                Assert.AreEqual(5, partial.Count);
+                Assert.IsFalse(partial.Contains(h[1]));
                 Assert.IsFalse(partial.Contains(h[6]), "a body that is joined to nothing is never marked");
 
                 connectivity.SetObject(h[0], joints); // the defaults: twice the depth and some more

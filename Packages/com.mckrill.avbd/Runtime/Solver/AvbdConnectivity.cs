@@ -9,13 +9,15 @@ namespace McKrill.Avbd
     /// hold the object together. <see cref="Refresh"/> walks from the master over the intact joints of the list and marks every body it reaches as connected; the rest of the object, such as a plate
     /// that has broken off, is not marked. <see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/> then rotates only the marked bodies of the plate it is given, and does no walk of its own.
     ///
-    /// <b>Refresh</b> is a breadth-first search on the GPU, with no readback: one dispatch per round over all the links, so over all the thread groups of the GPU (the end of a dispatch is the
-    /// barrier between two rounds). It first counts the links that are no longer intact (broken, to a free slot) and looks at whether the master is alive: if that is what the marks were made for,
-    /// nothing has broken since and every later dispatch of the call leaves at once, after one parallel pass over the list. Otherwise it clears the marks and searches again.
+    /// <b>Refresh</b> is a breadth-first search on the GPU with a frontier, with no readback: one indirect dispatch per round over the bodies that the last round marked, so over all the thread
+    /// groups of the GPU (the end of a dispatch is the barrier between two rounds). Each body is looked at once, from its list of links (made by <see cref="SetObject"/>), so the work of the whole
+    /// search is about two visits per link, not a scan of all the links per round. It first counts the links that are no longer intact (broken, to a free slot) and looks at whether the master is
+    /// alive: if that is what the marks were made for, nothing has broken since and every later dispatch of the call leaves at once, after one parallel pass over the list. Otherwise it clears the
+    /// marks and searches again.
     /// The CPU never reads anything back, so it issues a fixed number of rounds: <see cref="SetObject"/> measures the depth of the object's own graph from the master (a breadth-first search on the
     /// CPU, over the joints as they were built) and the rounds are <c>depth + 1</c> times <see cref="RoundMargin"/> plus <see cref="ExtraRounds"/>, because broken joints can make the paths
-    /// longer. The rounds after the search is done do nothing but launch. If the rounds run out first, <see cref="ReadStatus"/> says so, and the marks are the bodies within that many joints of
-    /// the master: some connected bodies missing, never a disconnected one marked.
+    /// longer. Once the frontier is empty the rounds that follow launch no thread group. If the rounds run out first, <see cref="ReadStatus"/> says so, and the marks are the bodies within that many
+    /// joints of the master: some connected bodies missing, never a disconnected one marked.
     /// Call it before the rotations of a frame, after the steps that may have broken joints (the GPU runs it in order with them). A body that was removed since, or a joint that broke after the
     /// last <see cref="Refresh"/>, is not seen until the next one: the marks are a snapshot.
     ///
@@ -26,11 +28,15 @@ namespace McKrill.Avbd
         readonly AvbdBodyBuffers bodies;
         readonly AvbdConstraintBuffers constraints;
         readonly ComputeShader shader;
-        readonly int beginKernel, countKernel, decideKernel, initKernel, roundKernel, checkKernel, finishKernel;
+        readonly int beginKernel, countKernel, decideKernel, initKernel, seedKernel, roundKernel, nextKernel, finishKernel;
         int depth;              // the depth of the graph of the object from the master, measured by SetObject
         GraphicsBuffer marks;   // one bit per body slot, same layout as BodySelection.Words
         GraphicsBuffer links;   // the joints of the object
         GraphicsBuffer state;   // eight words, see _RotateFlood in AvbdGroupRotate.compute: [0] the marks are valid, [1] the signature of what they were made for, [2] the rounds ran out
+        GraphicsBuffer adjStart; // by body slot: where the links of the body start in adj (capacity + 1 words)
+        GraphicsBuffer adj;      // the links of the object by body: items of the link list
+        GraphicsBuffer frontier; // two lists of at most capacity bodies
+        GraphicsBuffer args;     // the indirect arguments of a round
         uint[] linkStaging = new uint[0];
         int linkCount;
         BodyHandle master;
@@ -43,6 +49,11 @@ namespace McKrill.Avbd
         static readonly int FloodControlId = Shader.PropertyToID("_RotateFloodControl");
         static readonly int JointControlId = Shader.PropertyToID("_RotateJointControl");
         static readonly int ConstraintsId = Shader.PropertyToID("_Constraints");
+        static readonly int AdjStartId = Shader.PropertyToID("_RotateAdjStart");
+        static readonly int AdjId = Shader.PropertyToID("_RotateAdj");
+        static readonly int FrontierId = Shader.PropertyToID("_RotateFrontier");
+        static readonly int ArgsId = Shader.PropertyToID("_RotateArgs");
+        static readonly int RoundId = Shader.PropertyToID("_RotateRound");
 
         /// <param name="bodies">The bodies of the object (and the scene).</param>
         /// <param name="constraints">The joints of the object.</param>
@@ -58,8 +69,9 @@ namespace McKrill.Avbd
             countKernel = shader.FindKernel("MarkCountDead");
             decideKernel = shader.FindKernel("MarkDecide");
             initKernel = shader.FindKernel("MarkInit");
+            seedKernel = shader.FindKernel("MarkSeed");
             roundKernel = shader.FindKernel("MarkRound");
-            checkKernel = shader.FindKernel("MarkCheck");
+            nextKernel = shader.FindKernel("MarkNext");
             finishKernel = shader.FindKernel("MarkFinish");
         }
 
@@ -127,7 +139,7 @@ namespace McKrill.Avbd
                 links.SetData(linkStaging, 0, 0, linkCount);
             state.SetData(new uint[StateWords]);
             marks.SetData(new uint[marks.count]);
-            depth = MeasureDepth(master.Slot);
+            depth = BuildGraph(master.Slot);
             this.master = master;
             hasObject = true;
         }
@@ -151,7 +163,7 @@ namespace McKrill.Avbd
 
             shader.SetInts(FloodControlId, linkCount, 0, masterSlot, capacity);
             shader.SetInts(JointControlId, 0, 0, constraints.RecordCount, 0);
-            int[] kernels = { beginKernel, countKernel, decideKernel, initKernel, roundKernel, checkKernel, finishKernel };
+            int[] kernels = { beginKernel, countKernel, decideKernel, initKernel, seedKernel, roundKernel, nextKernel, finishKernel };
             foreach (int kernel in kernels)
             {
                 bodies.BindTo(shader, kernel); // _BodyFlags
@@ -159,36 +171,45 @@ namespace McKrill.Avbd
                 shader.SetBuffer(kernel, LinksId, links);
                 shader.SetBuffer(kernel, MarksId, marks);
                 shader.SetBuffer(kernel, FloodId, state);
+                shader.SetBuffer(kernel, AdjStartId, adjStart);
+                shader.SetBuffer(kernel, AdjId, adj);
+                shader.SetBuffer(kernel, FrontierId, frontier);
+                shader.SetBuffer(kernel, ArgsId, args);
             }
 
             shader.Dispatch(beginKernel, 1, 1, 1);
             AvbdDispatch.Linear(shader, countKernel, linkCount);
             shader.Dispatch(decideKernel, 1, 1, 1);
             AvbdDispatch.Linear(shader, initKernel, marks.count);
+            shader.Dispatch(seedKernel, 1, 1, 1);
             int rounds = Rounds;
+            int last = 0;
             for (int round = 0; round < rounds; round++)
             {
-                AvbdDispatch.Linear(shader, roundKernel, linkCount);
-                shader.Dispatch(checkKernel, 1, 1, 1);
+                // The lists take turns: the frontier of a round is the next list of the one before. Their counts are words 4 and 5 of the state.
+                int current = round & 1;
+                last = 1 - current;
+                shader.SetInts(RoundId, current * capacity, last * capacity, 4 + current, 4 + last);
+                shader.DispatchIndirect(roundKernel, args, 0);
+                shader.Dispatch(nextKernel, 1, 1, 1);
             }
-            shader.Dispatch(finishKernel, 1, 1, 1);
+            shader.Dispatch(finishKernel, 1, 1, 1); // _RotateRound is still the one of the last round
         }
 
-        // The most joints on a shortest path from the master to a body, over the links as they were built (the CPU copy: the bodies and the kind, never the broken flag, which is the GPU's).
-        int MeasureDepth(int masterSlot)
+        // Builds the links of the object by body (adjStart, adj: the items of the link list at each body) over the links as they were built (the CPU copy: the bodies and the kind, never the broken flag,
+        // which is the GPU's), uploads them, and returns the most joints on a shortest path from the master to a body.
+        int BuildGraph(int masterSlot)
         {
             int capacity = bodies.Capacity;
-            if ((uint)masterSlot >= (uint)capacity)
-                return 0;
 
-            // The adjacency of the bodies, in the compact form: start[b] .. start[b + 1] of the neighbor list.
-            var start = new int[capacity + 2];
+            // The adjacency of the bodies, in the compact form: start[b] .. start[b + 1] of the entries. A link that is not a joint, or has a body that is not a slot, is in no list.
+            var start = new uint[capacity + 1];
             var ends = new int[2 * linkCount];
-            int ends2 = 0;
+            int entries = 0;
             for (int i = 0; i < linkCount; i++)
             {
                 ConstraintRecord r = constraints.CpuRecord((int)linkStaging[i]);
-                if (ConstraintFlagLayout.KindOf(r.ident.z) != ConstraintKind.Joint || r.ident.x >= (uint)capacity || r.ident.y >= (uint)capacity)
+                if (ConstraintFlagLayout.KindOf(r.ident.z) != ConstraintKind.Joint || r.ident.x >= (uint)capacity || r.ident.y >= (uint)capacity || r.ident.x == r.ident.y)
                 {
                     ends[2 * i] = ends[2 * i + 1] = -1;
                     continue;
@@ -197,21 +218,36 @@ namespace McKrill.Avbd
                 ends[2 * i + 1] = (int)r.ident.y;
                 start[r.ident.x + 1]++;
                 start[r.ident.y + 1]++;
-                ends2 += 2;
+                entries += 2;
             }
             for (int b = 0; b < capacity; b++)
                 start[b + 1] += start[b];
-            var neighbors = new int[ends2];
-            var fill = new int[capacity];
+            var list = new uint[Math.Max(1, entries)];
+            var fill = new uint[capacity];
             for (int i = 0; i < linkCount; i++)
             {
                 int a = ends[2 * i], b = ends[2 * i + 1];
                 if (a < 0)
                     continue;
-                neighbors[start[a] + fill[a]++] = b;
-                neighbors[start[b] + fill[b]++] = a;
+                list[start[a] + fill[a]++] = (uint)i;
+                list[start[b] + fill[b]++] = (uint)i;
             }
 
+            if (adjStart == null || adjStart.count != capacity + 1)
+            {
+                adjStart?.Release();
+                adjStart = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity + 1, sizeof(uint));
+            }
+            if (adj == null || adj.count < list.Length)
+            {
+                adj?.Release();
+                adj = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(64, list.Length), sizeof(uint));
+            }
+            adjStart.SetData(start);
+            adj.SetData(list, 0, 0, list.Length);
+
+            if ((uint)masterSlot >= (uint)capacity)
+                return 0;
             var distance = new int[capacity];
             for (int b = 0; b < capacity; b++)
                 distance[b] = -1;
@@ -223,9 +259,10 @@ namespace McKrill.Avbd
             {
                 int b = queue[head++];
                 deepest = distance[b];
-                for (int n = start[b]; n < start[b + 1]; n++)
+                for (uint n = start[b]; n < start[b + 1]; n++)
                 {
-                    int other = neighbors[n];
+                    int item = (int)list[n];
+                    int other = ends[2 * item] == b ? ends[2 * item + 1] : ends[2 * item];
                     if (distance[other] >= 0)
                         continue;
                     distance[other] = distance[b] + 1;
@@ -270,6 +307,16 @@ namespace McKrill.Avbd
             }
             if (state == null)
                 state = new GraphicsBuffer(GraphicsBuffer.Target.Structured, StateWords, sizeof(uint));
+            if (frontier == null || frontier.count != 2 * bodies.Capacity)
+            {
+                frontier?.Release();
+                frontier = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(2, 2 * bodies.Capacity), sizeof(uint));
+            }
+            if (args == null)
+            {
+                args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 3, sizeof(uint));
+                args.SetData(new uint[] { 0u, 1u, 1u });
+            }
             if (links == null || links.count < count)
             {
                 int size = Math.Max(Math.Max(64, links != null ? links.count * 2 : 0), count);
@@ -287,6 +334,14 @@ namespace McKrill.Avbd
             links = null;
             state?.Release();
             state = null;
+            adjStart?.Release();
+            adjStart = null;
+            adj?.Release();
+            adj = null;
+            frontier?.Release();
+            frontier = null;
+            args?.Release();
+            args = null;
         }
     }
 }
