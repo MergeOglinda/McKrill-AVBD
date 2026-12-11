@@ -56,25 +56,17 @@ namespace McKrill.Avbd.Reference
         }
 
         /// <summary>
-        /// Oracle of the walk that finds the group (<c>FloodConnected</c>): the pivot body and every body joined to it through intact joints of <paramref name="links"/>, or null when the call
-        /// does nothing because a joint of <paramref name="pivotJoints"/> is broken (or is not a constraint).
+        /// Oracle of <c>MarkConnected</c>: the master body and every body joined to it through intact joints of <paramref name="links"/>. A link is intact if it is a joint that is not broken, between two
+        /// slots below the capacity that are not free. Nothing is marked if the master is not alive (not below the capacity, or free).
         /// </summary>
         /// <param name="records">The joints in the CPU form, by constraint index.</param>
-        /// <param name="blocked">A joint of <paramref name="pivotJoints"/> is broken (or not a constraint).</param>
-        public static BodySelection FindConnected(int capacity, int pivotSlot, ConstraintRecord[] records, IReadOnlyList<int> links, IReadOnlyList<int> pivotJoints, out bool blocked)
+        public static BodySelection MarkConnected(CpuBodyArrays bodies, int masterSlot, ConstraintRecord[] records, IReadOnlyList<int> links)
         {
-            blocked = false;
-            for (int i = 0; i < pivotJoints.Count; i++)
-            {
-                int j = pivotJoints[i];
-                if ((uint)j >= (uint)records.Length || (ConstraintFlagLayout.FlagsOf(records[j].ident.z) & ConstraintFlags.Broken) != 0)
-                    blocked = true;
-            }
-            if (blocked)
-                return null;
-
-            var reached = new BodySelection(capacity);
-            reached.Set(pivotSlot);
+            int capacity = bodies.Capacity;
+            var marked = new BodySelection(capacity);
+            if ((uint)masterSlot >= (uint)capacity || bodies.IsFree(masterSlot))
+                return marked;
+            marked.Set(masterSlot);
             bool changed = true;
             while (changed)
             {
@@ -87,26 +79,34 @@ namespace McKrill.Avbd.Reference
                     ConstraintRecord c = records[j];
                     if (ConstraintFlagLayout.KindOf(c.ident.z) != ConstraintKind.Joint || (ConstraintFlagLayout.FlagsOf(c.ident.z) & ConstraintFlags.Broken) != 0)
                         continue;
-                    if (c.ident.x >= (uint)capacity || c.ident.y >= (uint)capacity)
+                    if (c.ident.x >= (uint)capacity || c.ident.y >= (uint)capacity || bodies.IsFree((int)c.ident.x) || bodies.IsFree((int)c.ident.y))
                         continue;
-                    bool a = reached.Contains((int)c.ident.x);
-                    bool b = reached.Contains((int)c.ident.y);
+                    bool a = marked.Contains((int)c.ident.x);
+                    bool b = marked.Contains((int)c.ident.y);
                     if (a == b)
                         continue;
-                    reached.Set((int)(a ? c.ident.y : c.ident.x));
+                    marked.Set((int)(a ? c.ident.y : c.ident.x));
                     changed = true;
                 }
             }
-            return reached;
+            return marked;
         }
 
-        /// <summary>The call that finds its group by the walk (<see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/>): nothing happens if a joint of the pivot body is broken.</summary>
-        public static bool RunConnectedAboutLocalAxis(CpuBodyArrays bodies, int count, int pivotSlot, float3 pivotLocal, float3 axisLocal, float angle, GroupRotateOptions options,
-            ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> links, IReadOnlyList<int> pivotJoints, IReadOnlyList<int> joints)
+        /// <summary>
+        /// The call that rotates the marked bodies of the candidates (<see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/>): the group is the candidates that are in <paramref name="marks"/>, and
+        /// nothing happens (false) if the pivot body is not marked.
+        /// </summary>
+        public static bool RunMarkedAboutLocalAxis(CpuBodyArrays bodies, int count, BodySelection candidates, BodySelection marks, int pivotSlot, float3 pivotLocal, float3 axisLocal, float angle,
+            GroupRotateOptions options, ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> joints)
         {
-            BodySelection group = FindConnected(bodies.Capacity, pivotSlot, records, links, pivotJoints, out _);
-            if (group == null)
+            if (!marks.Contains(pivotSlot))
                 return false;
+            var group = new BodySelection(candidates.Capacity);
+            for (int slot = 0; slot < candidates.Capacity; slot++)
+            {
+                if (candidates.Contains(slot) && marks.Contains(slot))
+                    group.Set(slot);
+            }
             RunAboutLocalAxis(bodies, count, group, pivotSlot, pivotLocal, axisLocal, angle, options, records, plastic, joints);
             return true;
         }
