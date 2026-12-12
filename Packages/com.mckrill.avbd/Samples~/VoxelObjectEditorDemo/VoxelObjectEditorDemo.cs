@@ -233,6 +233,7 @@ namespace McKrill.Avbd.Samples
         bool leftHeld, leftPressed, looking;
         bool typingInText;            // a text field of the panel has the keyboard focus (set in OnGUI)
         bool pressShift, pressControl; // the modifier keys at the press of the left button
+        bool selectTake;              // the selection tools take voxels out of the selection instead of adding to it (Ctrl at the press does the opposite of this)
         readonly HashSet<KeyCode> held = new HashSet<KeyCode>();
         Rect panelRect;
         Vector2 panelScroll;
@@ -695,7 +696,13 @@ namespace McKrill.Avbd.Samples
         // The tools whose drag goes on working as the mouse moves.
         bool IsDragTool() => tool == Tool.AddVoxel || tool == Tool.RemoveVoxel || tool == Tool.PaintLabel || (tool == Tool.Select && selectMode == SelectMode.Paint);
 
-        // A click with the Select tool. The selection stays until it is cleared (the Clear button or Esc): a click or a drag adds to it, with Ctrl it takes from it.
+        // What a stroke of the selection tools does: add to the selection or take from it. The switch in the panel sets it, Ctrl at the press does the opposite.
+        SelectionOp StrokeSelectionOp() => selectTake != strokeControl ? SelectionOp.Remove : SelectionOp.Add;
+
+        // The same for the preview under the mouse, with the keys as they are held now.
+        bool TakingNow() => selectTake != (held.Contains(KeyCode.LeftControl) || held.Contains(KeyCode.RightControl) || held.Contains(KeyCode.LeftCommand) || held.Contains(KeyCode.RightCommand));
+
+        // A click with the Select tool. The selection stays until it is cleared (the Clear button or Esc): a click or a drag adds to it or takes from it (the Add / Remove switch of the tool; Ctrl does the opposite).
         void BeginSelect(Ray ray)
         {
             switch (selectMode)
@@ -725,7 +732,7 @@ namespace McKrill.Avbd.Samples
         void FinishBox()
         {
             boxActive = false;
-            SelectionOp op = strokeControl ? SelectionOp.Remove : SelectionOp.Add;
+            SelectionOp op = StrokeSelectionOp();
             if ((mouse - boxStart).magnitude < 4f)
             {
                 if (boxClickValid)
@@ -851,7 +858,7 @@ namespace McKrill.Avbd.Samples
                 {
                     if (!hoverVoxel || (selectMode != SelectMode.Paint && selectMode != SelectMode.Part))
                         return;
-                    SelectionOp op = strokeControl ? SelectionOp.Remove : SelectionOp.Add;
+                    SelectionOp op = StrokeSelectionOp();
                     if (selectMode == SelectMode.Part)
                     {
                         if (press)
@@ -1329,7 +1336,7 @@ namespace McKrill.Avbd.Samples
         string DescribePath(PathInfo info) =>
             info.voxels + " voxels, " + info.hops + " joints, " + (info.length * model.voxelSize).ToString("0.##") + " m long, depth min " + info.minDepth + " mean " + info.meanDepth.ToString("0.0");
 
-        // The first click picks the start, the second the end: the voxels of the route between them are selected (added to the selection, with Ctrl taken out of it).
+        // The first click picks the start, the second the end: the voxels of the route between them are selected (added to the selection, or taken out of it with the Remove switch; Ctrl does the opposite).
         void ClickForPath()
         {
             if (!hoverVoxel)
@@ -1355,8 +1362,9 @@ namespace McKrill.Avbd.Samples
                 return;
             }
             pathVersion = model.Version;
-            int changed = model.ApplySelection(pathCells, strokeControl ? SelectionOp.Remove : SelectionOp.Add);
-            status = RouteName(pathRoute) + " route: " + DescribePath(info) + (strokeControl ? "; took " : "; selected ") + changed + " voxels " + (strokeControl ? "out of the selection" : "(" + model.SelectedCount + " selected)");
+            bool takeRoute = StrokeSelectionOp() == SelectionOp.Remove;
+            int changed = model.ApplySelection(pathCells, takeRoute ? SelectionOp.Remove : SelectionOp.Add);
+            status = RouteName(pathRoute) + " route: " + DescribePath(info) + (takeRoute ? "; took " : "; selected ") + changed + " voxels " + (takeRoute ? "out of the selection" : "(" + model.SelectedCount + " selected)");
         }
 
         // The route from the start to the voxel under the mouse, found again only when the voxel, the route or the object changes. Not for a big object: a search can take long.
@@ -1808,19 +1816,21 @@ namespace McKrill.Avbd.Samples
                 if (hoverVoxel && selectMode == SelectMode.Paint)
                 {
                     CollectBrush(hoverHit, brushScratch);
+                    Color brushColor = TakingNow() ? RemoveColor : HoverColor;
                     foreach (VoxelCell cell in brushScratch)
-                        AddOverlay(CellCenter(cell), Quaternion.identity, enlarged, HoverColor);
+                        AddOverlay(CellCenter(cell), Quaternion.identity, enlarged, brushColor);
                 }
                 else if (hoverVoxel && selectMode == SelectMode.Part)
                 {
-                    AddOverlay(CellCenter(hoverHit), Quaternion.identity, enlarged, HoverColor);
+                    AddOverlay(CellCenter(hoverHit), Quaternion.identity, enlarged, TakingNow() ? RemoveColor : HoverColor);
                 }
                 else if (selectMode == SelectMode.Volume && volumeSet)
                 {
                     // The voxels that Select inside would select.
                     int shown = Mathf.Min(volumeInside.Count, PreviewMax);
+                    Color insideColor = selectTake ? RemoveColor : HoverColor;
                     for (int n = 0; n < shown; n++)
-                        AddOverlay(CellCenter(volumeInside[n]), Quaternion.identity, enlarged, HoverColor);
+                        AddOverlay(CellCenter(volumeInside[n]), Quaternion.identity, enlarged, insideColor);
                 }
                 else if (selectMode == SelectMode.Path)
                 {
@@ -2007,7 +2017,7 @@ namespace McKrill.Avbd.Samples
                     case KeyCode.Return:
                     case KeyCode.KeypadEnter:
                         if (tool == Tool.Select && selectMode == SelectMode.Volume)
-                            Request(() => SelectInsideVolume(SelectionOp.Add));
+                            Request(() => SelectInsideVolume(selectTake ? SelectionOp.Remove : SelectionOp.Add));
                         break;
                     case KeyCode.A when control: Request(() => model.SelectAll()); break;
                     case KeyCode.Delete:
@@ -2205,6 +2215,13 @@ namespace McKrill.Avbd.Samples
             }
             else if (tool == Tool.Select)
             {
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Toggle(!selectTake, "Add to selection", GUI.skin.button) && selectTake)
+                    Request(() => selectTake = false);
+                if (GUILayout.Toggle(selectTake, "Remove from selection", GUI.skin.button) && !selectTake)
+                    Request(() => selectTake = true);
+                GUILayout.EndHorizontal();
+                GUILayout.Label(selectTake ? "Removing: clicks and drags take voxels out of the selection (Ctrl: add instead)." : "Adding: clicks and drags add voxels to the selection (Ctrl: take out instead).", wrapLabel);
                 for (int row = 0; row < 2; row++)
                 {
                     GUILayout.BeginHorizontal();
@@ -2281,7 +2298,7 @@ namespace McKrill.Avbd.Samples
             }
             GUILayout.Label(volumeInside.Count + " voxels inside (shown in yellow)", boldLabel);
             GUILayout.BeginHorizontal();
-            if (GUILayout.Button("Select inside (Enter)")) Request(() => SelectInsideVolume(SelectionOp.Add));
+            if (GUILayout.Button(selectTake ? "Take inside out (Enter)" : "Select inside (Enter)")) Request(() => SelectInsideVolume(selectTake ? SelectionOp.Remove : SelectionOp.Add));
             if (GUILayout.Button("Replace selection")) Request(() => SelectInsideVolume(SelectionOp.Replace));
             if (GUILayout.Button("Take out")) Request(() => SelectInsideVolume(SelectionOp.Remove));
             GUILayout.EndHorizontal();
