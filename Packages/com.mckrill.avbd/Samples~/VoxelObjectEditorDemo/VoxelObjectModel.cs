@@ -367,6 +367,35 @@ namespace McKrill.Avbd.Samples
             return count;
         }
 
+        /// <summary>
+        /// Gives the voxels the chunks of a re-bake (see <see cref="SmoothChunkBaker"/>) as one edit that undo takes back. A voxel that the re-bake gave no chunk loses the one it had, unless
+        /// <paramref name="keepOthers"/> is true: then it keeps it (for the voxels of other meshes, merged or moved ones). Returns the number of voxels whose chunk changed.
+        /// </summary>
+        public int ReplaceChunks(IReadOnlyDictionary<VoxelCell, VoxelChunk> baked, bool keepOthers)
+        {
+            var cells = new List<VoxelCell>();
+            var values = new List<VoxelChunk>();
+            foreach (VoxelCell cell in voxels)
+            {
+                chunks.TryGetValue(cell, out VoxelChunk old);
+                baked.TryGetValue(cell, out VoxelChunk fresh);
+                if (fresh == null && keepOthers)
+                    continue;
+                if (ReferenceEquals(old, fresh))
+                    continue;
+                cells.Add(cell);
+                values.Add(fresh);
+            }
+            if (cells.Count == 0)
+                return 0;
+            BeginGroup();
+            var op = new Op { kind = OpKind.SetChunks, cells = cells.ToArray(), chunkValues = values.ToArray(), move = new MoveRecord() };
+            Apply(op, true);
+            Record(op);
+            EndGroup();
+            return cells.Count;
+        }
+
         /// <summary>Forgets undo and redo and takes the present state as the saved one. Called after loading.</summary>
         public void ResetHistory()
         {
@@ -518,8 +547,12 @@ namespace McKrill.Avbd.Samples
                         {
                             if (chunks.TryGetValue(op.cells[n], out VoxelChunk before))
                                 op.move.stash[op.cells[n]] = before;
-                            chunks[op.cells[n]] = op.chunkValues[n];
+                            if (op.chunkValues[n] == null)
+                                chunks.Remove(op.cells[n]);   // a re-bake that left the voxel without a chunk
+                            else
+                                chunks[op.cells[n]] = op.chunkValues[n];
                         }
+                        Version++;
                     }
                     else
                     {
@@ -530,6 +563,7 @@ namespace McKrill.Avbd.Samples
                             else
                                 chunks.Remove(cell);
                         }
+                        Version++;
                     }
                     break;
                 case OpKind.Move:

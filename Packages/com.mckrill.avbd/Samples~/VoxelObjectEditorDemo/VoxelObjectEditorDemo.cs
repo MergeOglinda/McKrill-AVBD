@@ -86,6 +86,7 @@ namespace McKrill.Avbd.Samples
             Joints,
             View,
             File,
+            Chunks,
             Help,
         }
 
@@ -94,6 +95,10 @@ namespace McKrill.Avbd.Samples
 
         const string PathControl = "VoxelObjectEditorPath";
         const string LabelControl = "VoxelObjectEditorLabel";
+        const string MeshPathControl = "VoxelObjectEditorMeshPath";
+        const string MeshScaleControl = "VoxelObjectEditorMeshScale";
+        const string CreaseControl = "VoxelObjectEditorCrease";
+        const string ReachControl = "VoxelObjectEditorReach";
         const string SaveFolderName = "VoxelObjectEditorDemo";
 
         // The room in the buffers for what is drawn besides the model (the grid, the highlights), and the most joints that are drawn (a joint is a box).
@@ -230,7 +235,7 @@ namespace McKrill.Avbd.Samples
         readonly HashSet<KeyCode> held = new HashSet<KeyCode>();
         Rect panelRect;
         Vector2 panelScroll;
-        readonly bool[] foldOpen = { true, true, true, false, false, true, false };
+        readonly bool[] foldOpen = { true, true, true, false, false, true, false, false };
         readonly Queue<Action> requests = new Queue<Action>(); // what the panel asks for; done in Update, so the controls never change between Layout and Repaint
         string discardKey, overwriteKey;
         GUIStyle boldLabel, foldoutStyle, wrapLabel;
@@ -260,6 +265,13 @@ namespace McKrill.Avbd.Samples
         Mesh cubeMesh;
         Material chunkMaterial;       // optional: without the chunk shader there is no smooth surface option
         Mesh chunkMesh;
+        // Re-baking the chunks (see SmoothChunkBaker).
+        string meshPathField = "";
+        string meshScaleField = "1";
+        bool meshZUp;
+        string creaseField = "50";
+        string reachField = "0";
+        bool keepOtherChunks;
         bool smoothSurface;           // the voxels that have a chunk are drawn as the chunk (the smooth surface of the file), not as a box
         bool builtSmooth;
         int chunkMeshVersion = -1, chunkIndexCount;
@@ -1932,7 +1944,7 @@ namespace McKrill.Avbd.Samples
                 DrawVolumeGizmo(); // under the panel
             DrawPanel();
             string focused = GUI.GetNameOfFocusedControl();
-            typingInText = focused == PathControl || focused == LabelControl;
+            typingInText = focused == PathControl || focused == LabelControl || focused == MeshPathControl || focused == MeshScaleControl || focused == CreaseControl || focused == ReachControl;
             if (e.type == EventType.Repaint && boxActive && leftHeld)
                 DrawBoxRectangle();
             if (typingInText)
@@ -2143,6 +2155,8 @@ namespace McKrill.Avbd.Samples
                 DrawViewOptions();
             if (Foldout(Fold.File, "Files: load, save, new"))
                 DrawFileOptions();
+            if (Foldout(Fold.Chunks, "Smooth chunks: re-bake from the mesh"))
+                DrawChunkOptions();
             if (Foldout(Fold.Help, "Controls"))
                 GUILayout.Label("Left click or drag: use the tool\nRight drag: look   W A S D Q E: move relative to the view (Shift: faster)\nMouse wheel: camera speed\n1 2 3 4: tools   Ctrl+Z / Ctrl+Y: undo, redo   Ctrl+S: save\n[ and ] (or Page Down, Page Up): the layer of the grid   F: frame the object\nCtrl+A: select all   Delete: remove the selected voxels   Esc: cancel a drag, clear the joint or path start, or the selection\nG: move the selected voxels   Enter (Volume mode): select the voxels inside the volume", wrapLabel);
 
@@ -2500,6 +2514,98 @@ namespace McKrill.Avbd.Samples
             GUILayout.EndHorizontal();
             GUILayout.Label("The speed of W A S D Q E (Shift: 3 times that). The mouse wheel changes it too: up is faster. Frame (F) keeps the speed you set; Fit the object sets it from the size of the object again.", wrapLabel);
             if (GUILayout.Button("Frame the object (F)")) Request(FrameObject);
+        }
+
+        void DrawChunkOptions()
+        {
+            GUILayout.Label("Bakes the smooth surface of the original mesh into the voxels that are here now, so that it fits the object after voxels were added or removed. The mesh that the object was made from: \"" + (string.IsNullOrEmpty(model.source) ? "unknown" : model.source) + "\" (the file stores its name only, not where it is, nor its scale and axes: give them as they were given to the voxelizer).", wrapLabel);
+            GUILayout.Label("Path of the mesh (.stl or .obj):");
+            GUI.SetNextControlName(MeshPathControl);
+            meshPathField = GUILayout.TextField(meshPathField);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Scale", GUILayout.Width(40f));
+            GUI.SetNextControlName(MeshScaleControl);
+            meshScaleField = GUILayout.TextField(meshScaleField, GUILayout.Width(70f));
+            GUILayout.Label("Crease", GUILayout.Width(44f));
+            GUI.SetNextControlName(CreaseControl);
+            creaseField = GUILayout.TextField(creaseField, GUILayout.Width(50f));
+            GUILayout.Label("Reach", GUILayout.Width(44f));
+            GUI.SetNextControlName(ReachControl);
+            reachField = GUILayout.TextField(reachField, GUILayout.Width(50f));
+            GUILayout.EndHorizontal();
+            meshZUp = GUILayout.Toggle(meshZUp, "The mesh is z-up (turn it to y-up, like the voxelizer's --zup-to-yup)");
+            keepOtherChunks = GUILayout.Toggle(keepOtherChunks, "Keep the chunks of voxels that the mesh does not reach (merged or moved objects)");
+            GUILayout.Label("Scale: the factor the mesh was scaled by (the voxelizer's --scale). Crease: the angle, in degrees, up to which edges are smoothed. Reach: the farthest, in cells, that the mesh of a removed voxel may be given away; 0 is no limit, so it always goes to the nearest voxel that is still present.", wrapLabel);
+            if (GUILayout.Button("Re-bake the chunks (can take a while; Ctrl+Z undoes it)"))
+                Request(RebakeChunks);
+        }
+
+        void RebakeChunks()
+        {
+            EndStroke();
+            string path = meshPathField.Trim();
+            if (path.Length == 0)
+            {
+                status = "re-bake: type the path of the mesh the object was made from";
+                return;
+            }
+            if (!File.Exists(path))
+            {
+                status = "re-bake: there is no file at " + path;
+                return;
+            }
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            if (!float.TryParse(meshScaleField.Trim(), System.Globalization.NumberStyles.Float, culture, out float scale) || !(scale > 0f))
+            {
+                status = "re-bake: the scale must be a number above 0";
+                return;
+            }
+            if (!float.TryParse(creaseField.Trim(), System.Globalization.NumberStyles.Float, culture, out float crease) || crease < 0f || crease > 180f)
+            {
+                status = "re-bake: the crease angle must be a number from 0 to 180";
+                return;
+            }
+            if (!int.TryParse(reachField.Trim(), System.Globalization.NumberStyles.Integer, culture, out int reach) || reach < 0)
+            {
+                status = "re-bake: the reach must be a whole number, 0 or more";
+                return;
+            }
+            if (model.VoxelCount == 0)
+            {
+                status = "re-bake: there are no voxels";
+                return;
+            }
+
+            float[] triangles;
+            try
+            {
+                triangles = MeshFileReader.Read(path, scale, meshZUp);
+            }
+            catch (Exception exception)
+            {
+                status = "re-bake: could not read the mesh: " + exception.Message;
+                return;
+            }
+
+            SmoothChunkResult result;
+            try
+            {
+                result = SmoothChunkBaker.Bake(triangles, model.originX, model.originY, model.originZ, model.voxelSize, model.Voxels, new SmoothChunkOptions { creaseDegrees = crease, maxReach = reach });
+            }
+            catch (Exception exception)
+            {
+                Debug.LogException(exception);
+                status = "re-bake failed: " + exception.Message;
+                return;
+            }
+            if (result.chunks.Count == 0)
+            {
+                status = "re-bake made no chunks (" + (triangles.Length / 9) + " triangles read); the mesh is probably not where the object is: check the scale and the z-up switch. Nothing was changed.";
+                return;
+            }
+
+            int changed = model.ReplaceChunks(result.chunks, keepOtherChunks);
+            status = "re-baked: " + result.Summary() + "; " + changed + " voxels got a different chunk" + (!smoothSurface && chunkMaterial != null ? " (View > Smooth surface shows them)" : "");
         }
 
         void DrawFileOptions()
