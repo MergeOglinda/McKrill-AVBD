@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace McKrill.Avbd.Samples
 {
@@ -14,6 +17,15 @@ namespace McKrill.Avbd.Samples
         /// nearest voxel that is present, but not to one farther than this. 0 or less: no limit, every piece goes to the nearest voxel wherever it is.
         /// </summary>
         public int maxReach;
+
+        /// <summary>How many threads the bake may use; 0 or less: one for each processor.</summary>
+        public int maxThreads;
+
+        /// <summary>Called, from the thread that bakes, with the name of every stage as it starts (for a progress line). May be null.</summary>
+        public Action<string> progress;
+
+        /// <summary>When cancelled, the bake stops soon and throws an <see cref="OperationCanceledException"/>.</summary>
+        public CancellationToken cancel;
     }
 
     /// <summary>The chunks that <see cref="SmoothChunkBaker.Bake"/> made, and what it did to make them.</summary>
@@ -32,6 +44,38 @@ namespace McKrill.Avbd.Samples
         /// <summary>Cells with surface that no voxel could take (none within the maximum reach).</summary>
         public int cellsLost;
         public int cavityTriangles, piecesInsideOtherShells;
+
+        /// <summary>The threads the bake was allowed to use.</summary>
+        public int threads;
+        /// <summary>The time of every stage in milliseconds, in the order they ran.</summary>
+        public readonly List<KeyValuePair<string, double>> stageMilliseconds = new List<KeyValuePair<string, double>>();
+
+        public double TotalMilliseconds
+        {
+            get
+            {
+                double total = 0.0;
+                foreach (KeyValuePair<string, double> stage in stageMilliseconds)
+                    total += stage.Value;
+                return total;
+            }
+        }
+
+        /// <summary>For example "3.2 s on 8 threads: orient 0.4, clip 0.9, caps 1.5 (seconds)": the stages that took at least a twentieth of the whole.</summary>
+        public string TimingText()
+        {
+            double total = TotalMilliseconds;
+            var text = new System.Text.StringBuilder();
+            text.Append((total / 1000.0).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture)).Append(" s on ").Append(threads).Append(threads == 1 ? " thread" : " threads");
+            string separator = ": ";
+            foreach (KeyValuePair<string, double> stage in stageMilliseconds)
+                if (stage.Value >= 0.05 * total)
+                {
+                    text.Append(separator).Append(stage.Key).Append(' ').Append((stage.Value / 1000.0).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture));
+                    separator = ", ";
+                }
+            return text.ToString();
+        }
 
         public string Summary()
         {
@@ -404,7 +448,7 @@ namespace McKrill.Avbd.Samples
         /// Turns the winding of the triangles that face into the mesh (a point just in front of the triangle is inside its shell) and drops the triangles that have no area.
         /// Returns the triangles that are kept, with their labels.
         /// </summary>
-        static double[] OrientOutward(double[] tris, int[] labels, out int[] keptLabels)
+        static double[] OrientOutward(double[] tris, int[] labels, ParallelOptions po, out int[] keptLabels)
         {
             int count = tris.Length / 9;
             var kept = new List<int>();
@@ -443,12 +487,14 @@ namespace McKrill.Avbd.Samples
                 for (int m = 0; m < pair.Value.Count; m++)
                     Array.Copy(result, 9 * pair.Value[m], part, 9 * m, 9);
                 var parity = new PointParity(part);
-                foreach (int m in pair.Value)
+                List<int> members = pair.Value;
+                Parallel.For(0, members.Count, po, n =>
                 {
+                    int m = members[n];
                     int o = 9 * m;
                     double cx = (result[o] + result[o + 3] + result[o + 6]) / 3.0, cy = (result[o + 1] + result[o + 4] + result[o + 7]) / 3.0, cz = (result[o + 2] + result[o + 5] + result[o + 8]) / 3.0;
                     flip[m] = parity.Inside(cx + unit[m][0] * OrientStep, cy + unit[m][1] * OrientStep, cz + unit[m][2] * OrientStep);
-                }
+                });
             }
             for (int m = 0; m < kept.Count; m++)
                 if (flip[m])
@@ -462,7 +508,7 @@ namespace McKrill.Avbd.Samples
         }
 
         /// <summary>Smooth normals for the three corners of every triangle (9 numbers per triangle): the angle-weighted mean of the normals of the triangles that share the corner and whose normals are within the crease angle of this one's.</summary>
-        static double[] CornerNormals(double[] tris, double creaseDegrees)
+        static double[] CornerNormals(double[] tris, double creaseDegrees, ParallelOptions po)
         {
             int count = tris.Length / 9;
             var face = new double[3 * count];
@@ -497,12 +543,14 @@ namespace McKrill.Avbd.Samples
             }
             var result = new double[9 * count];
             double cosineLimit = Math.Cos(creaseDegrees * Math.PI / 180.0);
-            foreach (List<int> corners in groups.Values)
-                foreach (int i in corners)
+            var groupList = new List<List<int>>(groups.Values);
+            Parallel.For(0, groupList.Count, po, g =>
+            {
+                foreach (int i in groupList[g])
                 {
                     double sx = 0, sy = 0, sz = 0;
                     int fi = i / 3;
-                    foreach (int j in corners)
+                    foreach (int j in groupList[g])
                     {
                         int fj = j / 3;
                         double dot = face[3 * fi] * face[3 * fj] + face[3 * fi + 1] * face[3 * fj + 1] + face[3 * fi + 2] * face[3 * fj + 2];
@@ -520,6 +568,7 @@ namespace McKrill.Avbd.Samples
                     result[3 * i + 1] = sy / length;
                     result[3 * i + 2] = sz / length;
                 }
+            });
             return result;
         }
 
@@ -1097,6 +1146,26 @@ namespace McKrill.Avbd.Samples
             var result = new SmoothChunkResult();
             if (triangles == null || triangles.Length < 9 || voxels.Count == 0)
                 return result;
+            int threads = options.maxThreads > 0 ? options.maxThreads : Math.Max(1, Environment.ProcessorCount);
+            result.threads = threads;
+            // The stages that fan out (the ray tests, the clipping, the caps and the welding) split their work over the threads: the work items are independent, read the same data and
+            // write each its own slot, and the results are joined in the order of the items, so the chunks do not depend on the number of threads or on their timing.
+            var po = new ParallelOptions { MaxDegreeOfParallelism = threads, CancellationToken = options.cancel };
+            var clock = Stopwatch.StartNew();
+            string stageName = null;
+            double stageStart = 0.0;
+            void Stage(string name)
+            {
+                options.cancel.ThrowIfCancellationRequested();
+                double now = clock.Elapsed.TotalMilliseconds;
+                if (stageName != null)
+                    result.stageMilliseconds.Add(new KeyValuePair<string, double>(stageName, now - stageStart));
+                stageName = name;
+                stageStart = now;
+                if (name != null && options.progress != null)
+                    options.progress(name);
+            }
+            Stage("prepare");
             double size = voxelSize;
             var solid = new HashSet<VoxelCell>(voxels);
             var voxelList = new VoxelCell[solid.Count];
@@ -1135,30 +1204,49 @@ namespace McKrill.Avbd.Samples
             }
 
             // 1. the shells, the winding turned outward, the smooth normals
+            Stage("shells");
             int[] allLabels = ShellLabels(cellTris, out int shellCount);
-            double[] tris = OrientOutward(cellTris, allLabels, out int[] labels);
+            Stage("orient");
+            double[] tris = OrientOutward(cellTris, allLabels, po, out int[] labels);
             int count = tris.Length / 9;
             if (count == 0)
+            {
+                Stage(null);
                 return result;
-            double[] normals = CornerNormals(tris, options.creaseDegrees);
+            }
+            Stage("normals");
+            double[] normals = CornerNormals(tris, options.creaseDegrees, po);
 
             // 2. clip every triangle against the cells it overlaps (all of them: the surface of a part whose voxels were removed passes through cells that are far from any voxel)
+            Stage("clip");
             var pieces = new Dictionary<VoxelCell, List<Piece>>();
-            for (int t = 0; t < count; t++)
+            const int ClipBlock = 256;
+            int blockCount = (count + ClipBlock - 1) / ClipBlock;
+            var blockPieces = new List<KeyValuePair<VoxelCell, Piece>>[blockCount];
+            Parallel.For(0, blockCount, po, block =>
             {
-                var corners = new List<double[]>(3);
-                for (int i = 0; i < 3; i++)
-                    corners.Add(new[] { tris[9 * t + 3 * i], tris[9 * t + 3 * i + 1], tris[9 * t + 3 * i + 2], normals[9 * t + 3 * i], normals[9 * t + 3 * i + 1], normals[9 * t + 3 * i + 2] });
-                int triangleNumber = t;
-                ClipToCells(corners, (cx, cy, cz, polygon) =>
+                var found = new List<KeyValuePair<VoxelCell, Piece>>();
+                int end = Math.Min(count, (block + 1) * ClipBlock);
+                for (int t = block * ClipBlock; t < end; t++)
                 {
-                    var cell = new VoxelCell(cx, cy, cz);
-                    if (!pieces.TryGetValue(cell, out List<Piece> list))
-                        pieces[cell] = list = new List<Piece>();
-                    list.Add(new Piece(triangleNumber, polygon));
-                });
-            }
+                    var corners = new List<double[]>(3);
+                    for (int i = 0; i < 3; i++)
+                        corners.Add(new[] { tris[9 * t + 3 * i], tris[9 * t + 3 * i + 1], tris[9 * t + 3 * i + 2], normals[9 * t + 3 * i], normals[9 * t + 3 * i + 1], normals[9 * t + 3 * i + 2] });
+                    int triangleNumber = t;
+                    ClipToCells(corners, (cx, cy, cz, polygon) => found.Add(new KeyValuePair<VoxelCell, Piece>(new VoxelCell(cx, cy, cz), new Piece(triangleNumber, polygon))));
+                }
+                blockPieces[block] = found;
+            });
+            foreach (List<KeyValuePair<VoxelCell, Piece>> found in blockPieces)   // in the order of the triangles
+                foreach (KeyValuePair<VoxelCell, Piece> pair in found)
+                {
+                    if (!pieces.TryGetValue(pair.Key, out List<Piece> list))
+                        pieces[pair.Key] = list = new List<Piece>();
+                    list.Add(pair.Value);
+                }
+            blockPieces = null;
 
+            Stage("cavities");
             // 2a. the triangles of closed cavities: a triangle is part of the outside if one of its pieces is in a cell that is not a voxel or that has an empty cell next to it
             var outsideCache = new Dictionary<VoxelCell, bool>();
             bool OnTheOutside(VoxelCell cell)
@@ -1200,43 +1288,54 @@ namespace McKrill.Avbd.Samples
                 }
             // a triangle that is inside another shell stays for the inside test of the caps: it is not the wall of a cavity of its own shell but, for example, the root of a wing buried in the fuselage
             if (shells != null)
-                for (int t = 0; t < count; t++)
-                    if (cavityWalls[t])
+                Parallel.For(0, count, po, t =>
+                {
+                    if (!cavityWalls[t])
+                        return;
+                    var middle = new[]
                     {
-                        var middle = new[]
-                        {
-                            (tris[9 * t] + tris[9 * t + 3] + tris[9 * t + 6]) / 3.0,
-                            (tris[9 * t + 1] + tris[9 * t + 4] + tris[9 * t + 7]) / 3.0,
-                            (tris[9 * t + 2] + tris[9 * t + 5] + tris[9 * t + 8]) / 3.0,
-                        };
-                        if (shells.Inside(middle, labels[t]))
-                            cavityWalls[t] = false;
-                    }
+                        (tris[9 * t] + tris[9 * t + 3] + tris[9 * t + 6]) / 3.0,
+                        (tris[9 * t + 1] + tris[9 * t + 4] + tris[9 * t + 7]) / 3.0,
+                        (tris[9 * t + 2] + tris[9 * t + 5] + tris[9 * t + 8]) / 3.0,
+                    };
+                    if (shells.Inside(middle, labels[t]))
+                        cavityWalls[t] = false;
+                });
             result.cavityTriangles = cavityCount;
 
             // 2b. a mesh of several shells is the union of them: the pieces of a shell that are inside another shell are inside the object
             if (shells != null)
             {
-                foreach (VoxelCell cell in new List<VoxelCell>(pieces.Keys))
+                Stage("other shells");
+                var shellCells = new List<VoxelCell>(pieces.Keys);
+                var keptPieces = new List<Piece>[shellCells.Count];
+                var leftOutOfCell = new int[shellCells.Count];
+                Parallel.For(0, shellCells.Count, po, n =>
                 {
                     var kept = new List<Piece>();
-                    foreach (Piece piece in pieces[cell])
+                    int cellLeftOut = 0;
+                    foreach (Piece piece in pieces[shellCells[n]])
                     {
                         var parts = new List<List<double[]>>();
-                        int leftOut = 0;
-                        OutsideOfOtherShells(piece.polygon, labels[piece.triangle], shells, SplitDepth, parts, ref leftOut);
-                        result.piecesInsideOtherShells += leftOut;
+                        OutsideOfOtherShells(piece.polygon, labels[piece.triangle], shells, SplitDepth, parts, ref cellLeftOut);
                         foreach (List<double[]> part in parts)
                             kept.Add(new Piece(piece.triangle, part));
                     }
-                    if (kept.Count > 0)
-                        pieces[cell] = kept;
+                    keptPieces[n] = kept;
+                    leftOutOfCell[n] = cellLeftOut;
+                });
+                for (int n = 0; n < shellCells.Count; n++)
+                {
+                    result.piecesInsideOtherShells += leftOutOfCell[n];
+                    if (keptPieces[n].Count > 0)
+                        pieces[shellCells[n]] = keptPieces[n];
                     else
-                        pieces.Remove(cell);
+                        pieces.Remove(shellCells[n]);
                 }
             }
 
             // 3. leave out the triangles of closed cavities
+            Stage("cavity walls");
             var outer = new bool[count];
             foreach (KeyValuePair<VoxelCell, List<Piece>> pair in pieces)
                 if (OnTheOutside(pair.Key))
@@ -1250,6 +1349,7 @@ namespace McKrill.Avbd.Samples
                     pieces.Remove(cell);
             }
 
+            Stage("owners");
             // 4. who owns what: a cell that is a voxel is its own chunk's; the pieces of a cell that is not a voxel go to the nearest voxel that is present
             var owner = new Dictionary<VoxelCell, VoxelCell>();
             var cellsWithPieces = new List<VoxelCell>(pieces.Keys);
@@ -1314,6 +1414,7 @@ namespace McKrill.Avbd.Samples
                 return false;
             }
 
+            Stage("caps");
             // 5. the geometry of every chunk: its pieces, and the caps of the cells' faces that border another solid
             ShellPointParity parity = null;
             {
@@ -1334,12 +1435,16 @@ namespace McKrill.Avbd.Samples
             }
             var chunks = new Dictionary<VoxelCell, ChunkBuild>();
             int capCount = 0;
-            foreach (VoxelCell cell in cellsWithPieces)
+            // every cell builds its own part of the chunk of its owner (the pieces of the cell and the caps of its faces), the parts are joined in the order of the cells
+            var fragments = new ChunkBuild[cellsWithPieces.Count];
+            var fragmentCaps = new int[cellsWithPieces.Count];
+            Parallel.For(0, cellsWithPieces.Count, po, cellNumber =>
             {
+                VoxelCell cell = cellsWithPieces[cellNumber];
                 if (!owner.TryGetValue(cell, out VoxelCell chunkVoxel))
-                    continue;
-                if (!chunks.TryGetValue(chunkVoxel, out ChunkBuild chunk))
-                    chunks[chunkVoxel] = chunk = new ChunkBuild();
+                    return;
+                var chunk = new ChunkBuild();
+                int caps = 0;
                 List<Piece> cellPieces = pieces[cell];
                 var polygons = new List<List<double[]>>();
                 foreach (Piece piece in cellPieces)
@@ -1378,10 +1483,27 @@ namespace McKrill.Avbd.Samples
                     {
                         P2 p0 = tri[0], p1 = side > 0 ? tri[1] : tri[2], p2 = side > 0 ? tri[2] : tri[1];   // counterclockwise in (u, v) looks along -axis from +axis: normal +axis
                         AddTriangle(chunk, CapCorner(axis, u, v, plane, p0.u, p0.v, side), CapCorner(axis, u, v, plane, p1.u, p1.v, side), CapCorner(axis, u, v, plane, p2.u, p2.v, side));
-                        capCount++;
+                        caps++;
                     }
                 }
+                fragments[cellNumber] = chunk;
+                fragmentCaps[cellNumber] = caps;
+            });
+            for (int cellNumber = 0; cellNumber < cellsWithPieces.Count; cellNumber++)
+            {
+                ChunkBuild fragment = fragments[cellNumber];
+                if (fragment == null)
+                    continue;
+                VoxelCell chunkVoxel = owner[cellsWithPieces[cellNumber]];
+                if (!chunks.TryGetValue(chunkVoxel, out ChunkBuild target))
+                    chunks[chunkVoxel] = target = new ChunkBuild();
+                int offset = target.vertices.Count;
+                target.vertices.AddRange(fragment.vertices);
+                foreach (int index in fragment.triangles)
+                    target.triangles.Add(index + offset);
+                capCount += fragmentCaps[cellNumber];
             }
+            fragments = null;
 
             // 5b. a voxel that has no pieces of its own but owns the pieces of the cells around it (the surface passes outside of it) is solid all through: its faces toward other chunks are whole squares
             var ownersWithoutPieces = new List<VoxelCell>();
@@ -1417,11 +1539,14 @@ namespace McKrill.Avbd.Samples
                 }
             }
 
-            // 6. out: relative to the center of the voxel, in the units of the object, welded
+            Stage("weld");
+            // 6. out: relative to the center of the voxel, in the units of the object, welded (a chunk at a time, on the threads)
             var order = new List<VoxelCell>(chunks.Keys);
             order.Sort();
-            foreach (VoxelCell voxel in order)
+            var built = new VoxelChunk[order.Count];
+            Parallel.For(0, order.Count, po, chunkNumber =>
             {
+                VoxelCell voxel = order[chunkNumber];
                 ChunkBuild chunk = chunks[voxel];
                 double cx = voxel.i + 0.5, cy = voxel.j + 0.5, cz = voxel.k + 0.5;
                 var welded = new Dictionary<(long, long, long, long, long, long), int>();
@@ -1467,12 +1592,20 @@ namespace McKrill.Avbd.Samples
                     }
                 }
                 if (localTriangles.Count == 0)
+                    return;
+                built[chunkNumber] = new VoxelChunk(localPositions.ToArray(), localNormals.ToArray(), localTriangles.ToArray());
+            });
+            for (int chunkNumber = 0; chunkNumber < order.Count; chunkNumber++)
+            {
+                VoxelChunk made = built[chunkNumber];
+                if (made == null)
                     continue;
-                result.chunks[voxel] = new VoxelChunk(localPositions.ToArray(), localNormals.ToArray(), localTriangles.ToArray());
-                result.vertices += localPositions.Count / 3;
-                result.triangles += localTriangles.Count / 3;
+                result.chunks[order[chunkNumber]] = made;
+                result.vertices += made.VertexCount;
+                result.triangles += made.TriangleCount;
             }
             result.capTriangles = capCount;
+            Stage(null);
             return result;
         }
     }

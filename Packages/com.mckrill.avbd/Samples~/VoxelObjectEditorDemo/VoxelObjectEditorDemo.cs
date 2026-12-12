@@ -99,6 +99,7 @@ namespace McKrill.Avbd.Samples
         const string MeshScaleControl = "VoxelObjectEditorMeshScale";
         const string CreaseControl = "VoxelObjectEditorCrease";
         const string ReachControl = "VoxelObjectEditorReach";
+        const string ThreadsControl = "VoxelObjectEditorThreads";
         const string SaveFolderName = "VoxelObjectEditorDemo";
 
         // The room in the buffers for what is drawn besides the model (the grid, the highlights), and the most joints that are drawn (a joint is a box).
@@ -271,6 +272,8 @@ namespace McKrill.Avbd.Samples
         bool meshZUp;
         string creaseField = "50";
         string reachField = "0";
+        string threadsField = "0";
+        RebakeJob rebake;             // the re-bake that is running on other threads, or null
         bool keepOtherChunks;
         bool smoothSurface;           // the voxels that have a chunk are drawn as the chunk (the smooth surface of the file), not as a box
         bool builtSmooth;
@@ -328,6 +331,8 @@ namespace McKrill.Avbd.Samples
 
         void OnDisable()
         {
+            if (rebake != null)
+                rebake.cancel.Cancel();   // the thread stops at its next check; its result is dropped
             if (model != null && model.IsModified)
                 Debug.LogWarning("Voxel Object Editor Demo: the object \"" + model.name + "\" has edits that were not saved.");
             EndStroke();
@@ -387,6 +392,8 @@ namespace McKrill.Avbd.Samples
 
             while (requests.Count > 0)
                 requests.Dequeue()();
+            if (rebake != null && rebake.task.IsCompleted)
+                FinishRebake();
 
             if (partsVersion != model.Version)
                 partsText = "";
@@ -1944,7 +1951,7 @@ namespace McKrill.Avbd.Samples
                 DrawVolumeGizmo(); // under the panel
             DrawPanel();
             string focused = GUI.GetNameOfFocusedControl();
-            typingInText = focused == PathControl || focused == LabelControl || focused == MeshPathControl || focused == MeshScaleControl || focused == CreaseControl || focused == ReachControl;
+            typingInText = focused == PathControl || focused == LabelControl || focused == MeshPathControl || focused == MeshScaleControl || focused == CreaseControl || focused == ReachControl || focused == ThreadsControl;
             if (e.type == EventType.Repaint && boxActive && leftHeld)
                 DrawBoxRectangle();
             if (typingInText)
@@ -2535,14 +2542,53 @@ namespace McKrill.Avbd.Samples
             GUILayout.EndHorizontal();
             meshZUp = GUILayout.Toggle(meshZUp, "The mesh is z-up (turn it to y-up, like the voxelizer's --zup-to-yup)");
             keepOtherChunks = GUILayout.Toggle(keepOtherChunks, "Keep the chunks of voxels that the mesh does not reach (merged or moved objects)");
-            GUILayout.Label("Scale: the factor the mesh was scaled by (the voxelizer's --scale). Crease: the angle, in degrees, up to which edges are smoothed. Reach: the farthest, in cells, that the mesh of a removed voxel may be given away; 0 is no limit, so it always goes to the nearest voxel that is still present.", wrapLabel);
-            if (GUILayout.Button("Re-bake the chunks (can take a while; Ctrl+Z undoes it)"))
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Threads", GUILayout.Width(56f));
+            GUI.SetNextControlName(ThreadsControl);
+            threadsField = GUILayout.TextField(threadsField, GUILayout.Width(50f));
+            GUILayout.Label("(0: all but one of " + Environment.ProcessorCount + ")");
+            GUILayout.EndHorizontal();
+            GUILayout.Label("Scale: the factor the mesh was scaled by (the voxelizer's --scale). Crease: the angle, in degrees up to which edges are smoothed. Reach: the farthest, in cells, that the mesh of a removed voxel may be given away; 0 is no limit, so it always goes to the nearest voxel that is still present. Threads: the re-bake runs on other threads, so the editor stays usable; edits made meanwhile are not in the chunks.", wrapLabel);
+            if (rebake != null)
+            {
+                GUILayout.Label("Re-baking: " + rebake.stage + " (" + rebake.stopwatch.Elapsed.TotalSeconds.ToString("0") + " s)", boldLabel);
+                if (GUILayout.Button("Cancel the re-bake"))
+                    Request(() =>
+                    {
+                        if (rebake != null)
+                            rebake.cancel.Cancel();
+                    });
+            }
+            else if (GUILayout.Button("Re-bake the chunks (Ctrl+Z undoes it)"))
+            {
                 Request(RebakeChunks);
+            }
+        }
+
+        // A re-bake in the background: the mesh is read and baked on a thread of the pool (the baker uses more threads itself), the main thread only shows its stage and, when it is done, applies the result.
+        sealed class RebakeJob
+        {
+            public readonly System.Threading.CancellationTokenSource cancel = new System.Threading.CancellationTokenSource();
+            public readonly System.Diagnostics.Stopwatch stopwatch = System.Diagnostics.Stopwatch.StartNew();
+            public System.Threading.Tasks.Task task;
+            public volatile string stage = "reading the mesh";
+            public VoxelObjectModel model;
+            public int versionAtStart;
+            public bool keepOthers;
+            // what the thread leaves for the main thread
+            public SmoothChunkResult result;
+            public int triangleCount;
+            public double readMilliseconds;
+            public bool cancelled;
+            public string error;
+            public Exception exception;
         }
 
         void RebakeChunks()
         {
             EndStroke();
+            if (rebake != null)
+                return;
             string path = meshPathField.Trim();
             if (path.Length == 0)
             {
@@ -2570,42 +2616,93 @@ namespace McKrill.Avbd.Samples
                 status = "re-bake: the reach must be a whole number, 0 or more";
                 return;
             }
+            if (!int.TryParse(threadsField.Trim(), System.Globalization.NumberStyles.Integer, culture, out int threads) || threads < 0)
+            {
+                status = "re-bake: the threads must be a whole number, 0 or more";
+                return;
+            }
             if (model.VoxelCount == 0)
             {
                 status = "re-bake: there are no voxels";
                 return;
             }
+            if (threads == 0)
+                threads = Math.Max(1, Environment.ProcessorCount - 1);
 
-            float[] triangles;
-            try
+            // the thread gets a copy of everything it needs: the model belongs to the main thread
+            var voxels = new List<VoxelCell>(model.Voxels);
+            float originX = model.originX, originY = model.originY, originZ = model.originZ, voxelSize = model.voxelSize;
+            bool zUp = meshZUp;
+            var job = new RebakeJob { model = model, versionAtStart = model.Version, keepOthers = keepOtherChunks };
+            var options = new SmoothChunkOptions { creaseDegrees = crease, maxReach = reach, maxThreads = threads, cancel = job.cancel.Token, progress = name => job.stage = name };
+            job.task = System.Threading.Tasks.Task.Run(() =>
             {
-                triangles = MeshFileReader.Read(path, scale, meshZUp);
+                try
+                {
+                    var clock = System.Diagnostics.Stopwatch.StartNew();
+                    float[] triangles = MeshFileReader.Read(path, scale, zUp);
+                    job.readMilliseconds = clock.Elapsed.TotalMilliseconds;
+                    job.triangleCount = triangles.Length / 9;
+                    job.result = SmoothChunkBaker.Bake(triangles, originX, originY, originZ, voxelSize, voxels, options);
+                }
+                catch (OperationCanceledException)
+                {
+                    job.cancelled = true;
+                }
+                catch (Exception exception)
+                {
+                    Exception inner = exception;
+                    while (inner is AggregateException aggregate && aggregate.InnerExceptions.Count > 0)
+                        inner = aggregate.InnerExceptions[0];
+                    if (inner is OperationCanceledException)
+                    {
+                        job.cancelled = true;
+                    }
+                    else
+                    {
+                        job.error = inner.Message;
+                        job.exception = inner;
+                    }
+                }
+            });
+            rebake = job;
+            status = "re-bake started on " + threads + " threads";
+        }
+
+        void FinishRebake()
+        {
+            RebakeJob job = rebake;
+            rebake = null;
+            job.cancel.Dispose();
+            if (job.cancelled)
+            {
+                status = "re-bake cancelled; nothing was changed";
+                return;
             }
-            catch (Exception exception)
+            if (job.error != null)
             {
-                status = "re-bake: could not read the mesh: " + exception.Message;
+                if (job.exception != null)
+                    Debug.LogException(job.exception);
+                status = "re-bake failed: " + job.error;
+                return;
+            }
+            if (job.model != model)
+            {
+                status = "re-bake finished after another object was loaded; its result was dropped";
+                return;
+            }
+            SmoothChunkResult result = job.result;
+            if (result == null || result.chunks.Count == 0)
+            {
+                status = "re-bake made no chunks (" + job.triangleCount + " triangles read); the mesh is probably not where the object is: check the scale and the z-up switch. Nothing was changed.";
                 return;
             }
 
-            SmoothChunkResult result;
-            try
-            {
-                result = SmoothChunkBaker.Bake(triangles, model.originX, model.originY, model.originZ, model.voxelSize, model.Voxels, new SmoothChunkOptions { creaseDegrees = crease, maxReach = reach });
-            }
-            catch (Exception exception)
-            {
-                Debug.LogException(exception);
-                status = "re-bake failed: " + exception.Message;
-                return;
-            }
-            if (result.chunks.Count == 0)
-            {
-                status = "re-bake made no chunks (" + (triangles.Length / 9) + " triangles read); the mesh is probably not where the object is: check the scale and the z-up switch. Nothing was changed.";
-                return;
-            }
-
-            int changed = model.ReplaceChunks(result.chunks, keepOtherChunks);
-            status = "re-baked: " + result.Summary() + "; " + changed + " voxels got a different chunk" + (!smoothSurface && chunkMaterial != null ? " (View > Smooth surface shows them)" : "");
+            bool editedMeanwhile = model.Version != job.versionAtStart;
+            int changed = model.ReplaceChunks(result.chunks, job.keepOthers);
+            status = "re-baked: " + result.Summary() + "; " + changed + " voxels got a different chunk. Time: mesh " + job.triangleCount + " triangles read in " + (job.readMilliseconds / 1000.0).ToString("0.00") + " s, bake " + result.TimingText()
+                + (editedMeanwhile ? ". The object was edited meanwhile: the chunks are for the voxels as they were when the re-bake started" : "")
+                + (!smoothSurface && chunkMaterial != null ? " (View > Smooth surface shows them)" : "");
         }
 
         void DrawFileOptions()
