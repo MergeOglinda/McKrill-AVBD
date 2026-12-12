@@ -647,6 +647,53 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
+        public void Connectivity_PathWithManyLocalMinima_NeedsMoreThanOneHook_AndIsFoundWithTheDefaults()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                var h = new BodyHandle[16];
+                for (int i = 0; i < 16; i++)
+                {
+                    h[i] = Spawn(buffers, new float3(i, 0f, 0f), 1f, 1u, float3.zero);
+                    Assert.AreEqual(i, h[i].Slot, "the test builds a path out of slot numbers");
+                }
+
+                // A path through the slots 0, 8, 1, 9, 2, 10, ...: every small slot is a local minimum (both its neighbors are larger), so one hook leaves eight roots.
+                var path = new[] { 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15 };
+                var half = new float3(0.5f, 0f, 0f);
+                var joints = new List<int>();
+                for (int i = 0; i < 15; i++)
+                    joints.Add(constraints.AddJoint(h[path[i]], h[path[i + 1]], half, -half));
+                buffers.ApplyEdits();
+                constraints.Rebuild();
+
+                // The master is the far end of the path. One iteration is the first hook and the compress after it: the master is only joined to the slot 7 and what hung on it.
+                connectivity.MaxIterations = 1;
+                connectivity.SetObject(h[15], joints);
+                connectivity.Refresh();
+                Assert.IsTrue(connectivity.ReadStatus().limitHit, "one hook is not enough, and the search says so");
+                var partial = connectivity.ReadMarks();
+                Assert.IsTrue(partial.Contains(h[15]));
+                Assert.Less(partial.Count, 16, "the marks of a search that ran out are some of the connected bodies");
+
+                connectivity.MaxIterations = 32;
+                connectivity.SetObject(h[15], joints);
+                connectivity.Refresh();
+                Assert.IsFalse(connectivity.ReadStatus().limitHit);
+                Assert.AreEqual(16, connectivity.ReadMarks().Count, "every body of the path is joined to the master");
+
+                connectivity.CompressPasses = 1;
+                connectivity.SetObject(h[0], joints);
+                connectivity.Refresh();
+                Assert.IsFalse(connectivity.ReadStatus().limitHit, "the number of compress passes only changes how many iterations it takes");
+                Assert.AreEqual(16, connectivity.ReadMarks().Count);
+            }
+        }
+
+        [Test]
         public void Connectivity_MasterRemoved_MarksNothing_AndNothingTurns()
         {
             RequireCompute();

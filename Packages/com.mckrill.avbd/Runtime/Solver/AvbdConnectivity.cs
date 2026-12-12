@@ -22,7 +22,7 @@ namespace McKrill.Avbd
         readonly AvbdBodyBuffers bodies;
         readonly AvbdConstraintBuffers constraints;
         readonly ComputeShader shader;
-        readonly int beginKernel, countKernel, decideKernel, initKernel, hookKernel, compressKernel, checkKernel, finishKernel;
+        readonly int beginKernel, countKernel, decideKernel, initKernel, hookKernel, hookUpdateKernel, compressKernel, checkKernel, finishKernel;
         GraphicsBuffer marks;   // one bit per body slot, same layout as BodySelection.Words
         GraphicsBuffer links;   // the joints of the object
         GraphicsBuffer parent;  // the forest of the components computation, one word per body slot
@@ -56,14 +56,15 @@ namespace McKrill.Avbd
             decideKernel = shader.FindKernel("MarkDecide");
             initKernel = shader.FindKernel("MarkInit");
             hookKernel = shader.FindKernel("MarkHook");
+            hookUpdateKernel = shader.FindKernel("MarkHookUpdate");
             compressKernel = shader.FindKernel("MarkCompress");
             checkKernel = shader.FindKernel("MarkCheck");
             finishKernel = shader.FindKernel("MarkFinish");
         }
 
         /// <summary>
-        /// How many iterations of hook, compress and check <see cref="Refresh"/> issues (4 dispatches each, no-ops once the work is done). Each iteration merges the parents of the neighbors, and an object is
-        /// done in a few of them in practice (not proven, not measured); if the iterations run out first the marks are a subset of the connected bodies and <see cref="ReadStatus"/> says so. Default 32.
+        /// How many iterations of hook, compress and check <see cref="Refresh"/> issues (the first hooks with MarkHook, the others with MarkHookUpdate; no-ops once the work is done). An object is done
+        /// in a few of them in practice (not proven, not measured); if the iterations run out first the marks are a subset of the connected bodies and <see cref="ReadStatus"/> says so. At least 1; default 32.
         /// </summary>
         public int MaxIterations
         {
@@ -71,6 +72,17 @@ namespace McKrill.Avbd
             set => maxIterations = Math.Max(1, value);
         }
         int maxIterations = 32;
+
+        /// <summary>
+        /// How many passes of pointer jumping follow each hook. A pass halves the depth of every tree, so 4 take a chain of 16 to a single step; the next hook sees parents that are mostly roots. More is
+        /// only dispatches (the result does not depend on it: the check is made on the parents as they are). At least 1; default 4.
+        /// </summary>
+        public int CompressPasses
+        {
+            get => compressPasses;
+            set => compressPasses = Math.Max(1, value);
+        }
+        int compressPasses = 4;
 
         /// <summary>The master body that the last <see cref="SetObject"/> was given.</summary>
         public BodyHandle Master => master;
@@ -138,7 +150,7 @@ namespace McKrill.Avbd
             shader.SetInts(FloodControlId, linkCount, 0, masterSlot, capacity);
             shader.SetInts(JointControlId, 0, 0, constraints.RecordCount, 0);
             int wordCount = marks.count;
-            int[] kernels = { beginKernel, countKernel, decideKernel, initKernel, hookKernel, compressKernel, checkKernel, finishKernel };
+            int[] kernels = { beginKernel, countKernel, decideKernel, initKernel, hookKernel, hookUpdateKernel, compressKernel, checkKernel, finishKernel };
             foreach (int kernel in kernels)
             {
                 bodies.BindTo(shader, kernel); // _BodyFlags
@@ -155,9 +167,9 @@ namespace McKrill.Avbd
             AvbdDispatch.Linear(shader, initKernel, capacity);
             for (int iteration = 0; iteration < maxIterations; iteration++)
             {
-                AvbdDispatch.Linear(shader, hookKernel, linkCount);
-                AvbdDispatch.Linear(shader, compressKernel, capacity);
-                AvbdDispatch.Linear(shader, compressKernel, capacity);
+                AvbdDispatch.Linear(shader, iteration == 0 ? hookKernel : hookUpdateKernel, linkCount);
+                for (int pass = 0; pass < compressPasses; pass++)
+                    AvbdDispatch.Linear(shader, compressKernel, capacity);
                 shader.Dispatch(checkKernel, 1, 1, 1);
             }
             AvbdDispatch.Linear(shader, finishKernel, wordCount);
