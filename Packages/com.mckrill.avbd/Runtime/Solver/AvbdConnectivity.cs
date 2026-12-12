@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using Unity.Mathematics;
 using UnityEngine;
 
 namespace McKrill.Avbd
@@ -31,10 +32,10 @@ namespace McKrill.Avbd
         readonly int beginKernel, countKernel, decideKernel, initKernel, seedKernel, roundKernel, nextKernel, finishKernel;
         int depth;              // the depth of the graph of the object from the master, measured by SetObject
         GraphicsBuffer marks;   // one bit per body slot, same layout as BodySelection.Words
-        GraphicsBuffer links;   // the joints of the object
+        GraphicsBuffer links;   // the links of the object: (body a, body b, joint, 0) for each joint between two slots
         GraphicsBuffer state;   // eight words, see _RotateFlood in AvbdGroupRotate.compute: [0] the marks are valid, [1] the signature of what they were made for, [2] the rounds ran out
         GraphicsBuffer adjStart; // by body slot: where the links of the body start in adj (capacity + 1 words)
-        GraphicsBuffer adj;      // the links of the object by body: items of the link list
+        GraphicsBuffer adj;      // the links of the object by body: (the body at the other end, joint)
         GraphicsBuffer frontier; // two lists of at most capacity bodies
         GraphicsBuffer args;     // the indirect arguments of a round
         uint[] linkStaging = new uint[0];
@@ -134,9 +135,7 @@ namespace McKrill.Avbd
                 linkStaging[i] = (uint)joint;
             }
 
-            EnsureBuffers(linkCount);
-            if (linkCount > 0)
-                links.SetData(linkStaging, 0, 0, linkCount);
+            EnsureBuffers();
             state.SetData(new uint[StateWords]);
             marks.SetData(new uint[marks.count]);
             depth = BuildGraph(master.Slot);
@@ -196,43 +195,43 @@ namespace McKrill.Avbd
             shader.Dispatch(finishKernel, 1, 1, 1); // _RotateRound is still the one of the last round
         }
 
-        // Builds the links of the object by body (adjStart, adj: the items of the link list at each body) over the links as they were built (the CPU copy: the bodies and the kind, never the broken flag,
-        // which is the GPU's), uploads them, and returns the most joints on a shortest path from the master to a body.
+        // Makes the links of the object from the CPU copy of its joints (the bodies and the kind of a record never change; the broken flag is the GPU's): the link list (body a, body b, joint) and the
+        // links by body (adjStart, adj: at each body the body at the other end and the joint), uploads them, and returns the most joints on a shortest path from the master to a body. A listed
+        // constraint that is not a joint, or has a body that is not a slot, or is joined to itself, is dropped here: it is in no list, and the kernels never look at it.
         int BuildGraph(int masterSlot)
         {
             int capacity = bodies.Capacity;
 
-            // The adjacency of the bodies, in the compact form: start[b] .. start[b + 1] of the entries. A link that is not a joint, or has a body that is not a slot, is in no list.
+            var linkData = new uint4[linkCount];
+            int kept = 0;
             var start = new uint[capacity + 1];
-            var ends = new int[2 * linkCount];
-            int entries = 0;
             for (int i = 0; i < linkCount; i++)
             {
-                ConstraintRecord r = constraints.CpuRecord((int)linkStaging[i]);
+                uint joint = linkStaging[i];
+                ConstraintRecord r = constraints.CpuRecord((int)joint);
                 if (ConstraintFlagLayout.KindOf(r.ident.z) != ConstraintKind.Joint || r.ident.x >= (uint)capacity || r.ident.y >= (uint)capacity || r.ident.x == r.ident.y)
-                {
-                    ends[2 * i] = ends[2 * i + 1] = -1;
                     continue;
-                }
-                ends[2 * i] = (int)r.ident.x;
-                ends[2 * i + 1] = (int)r.ident.y;
+                linkData[kept++] = new uint4(r.ident.x, r.ident.y, joint, 0u);
                 start[r.ident.x + 1]++;
                 start[r.ident.y + 1]++;
-                entries += 2;
             }
+            linkCount = kept;
             for (int b = 0; b < capacity; b++)
                 start[b + 1] += start[b];
-            var list = new uint[Math.Max(1, entries)];
+            var list = new uint2[Math.Max(1, 2 * kept)];
             var fill = new uint[capacity];
-            for (int i = 0; i < linkCount; i++)
+            for (int i = 0; i < kept; i++)
             {
-                int a = ends[2 * i], b = ends[2 * i + 1];
-                if (a < 0)
-                    continue;
-                list[start[a] + fill[a]++] = (uint)i;
-                list[start[b] + fill[b]++] = (uint)i;
+                uint4 link = linkData[i];
+                list[start[link.x] + fill[link.x]++] = new uint2(link.y, link.z);
+                list[start[link.y] + fill[link.y]++] = new uint2(link.x, link.z);
             }
 
+            if (links == null || links.count < kept)
+            {
+                links?.Release();
+                links = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(64, kept), 16);
+            }
             if (adjStart == null || adjStart.count != capacity + 1)
             {
                 adjStart?.Release();
@@ -241,8 +240,10 @@ namespace McKrill.Avbd
             if (adj == null || adj.count < list.Length)
             {
                 adj?.Release();
-                adj = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(64, list.Length), sizeof(uint));
+                adj = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(64, list.Length), 8);
             }
+            if (kept > 0)
+                links.SetData(linkData, 0, 0, kept);
             adjStart.SetData(start);
             adj.SetData(list, 0, 0, list.Length);
 
@@ -261,8 +262,7 @@ namespace McKrill.Avbd
                 deepest = distance[b];
                 for (uint n = start[b]; n < start[b + 1]; n++)
                 {
-                    int item = (int)list[n];
-                    int other = ends[2 * item] == b ? ends[2 * item + 1] : ends[2 * item];
+                    int other = (int)list[n].x;
                     if (distance[other] >= 0)
                         continue;
                     distance[other] = distance[b] + 1;
@@ -297,7 +297,7 @@ namespace McKrill.Avbd
 
         const int StateWords = 8;
 
-        void EnsureBuffers(int count)
+        void EnsureBuffers()
         {
             int words = Math.Max(1, (bodies.Capacity + 31) / 32);
             if (marks == null || marks.count != words)
@@ -316,12 +316,6 @@ namespace McKrill.Avbd
             {
                 args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 3, sizeof(uint));
                 args.SetData(new uint[] { 0u, 1u, 1u });
-            }
-            if (links == null || links.count < count)
-            {
-                int size = Math.Max(Math.Max(64, links != null ? links.count * 2 : 0), count);
-                links?.Release();
-                links = new GraphicsBuffer(GraphicsBuffer.Target.Structured, size, sizeof(uint));
             }
         }
 
