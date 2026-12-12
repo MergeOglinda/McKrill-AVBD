@@ -746,7 +746,7 @@ namespace McKrill.Avbd.Tests
                     for (int call = 0; call < 2; call++)
                     {
                         rotatorA.RotateConnectedAboutLocalAxis(connectivityA, candidatesA, a[1], local, up, 0.4f, patched);
-                        rotatorB.RotateConnectedAboutLocalAxis(connectivityB, set, b[1], local, up, 0.4f);
+                        rotatorB.RotateConnectedSetAboutLocalAxis(connectivityB, set, b[1], local, up, 0.4f);
                     }
                 }
 
@@ -791,17 +791,17 @@ namespace McKrill.Avbd.Tests
                 Assert.Throws<ArgumentOutOfRangeException>(() => rotator.CreateSet(candidates, new[] { 99 }), "no such joint");
 
                 GroupRotateSet set = rotator.CreateSet(candidates, new[] { joints[0] });
-                Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, (GroupRotateSet)null, h[0], float3.zero, up, 1f));
-                Assert.Throws<ArgumentException>(() => other.RotateConnectedAboutLocalAxis(connectivity, set, h[0], float3.zero, up, 1f), "the set is for another rotator");
-                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, set, h[0], float3.zero, float3.zero, 1f), "no axis");
-                Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(connectivity, set, h[0], float3.zero, up, 1f));
+                Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, null, h[0], float3.zero, up, 1f));
+                Assert.Throws<ArgumentException>(() => other.RotateConnectedSetAboutLocalAxis(connectivity, set, h[0], float3.zero, up, 1f), "the set is for another rotator");
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedSetAboutLocalAxis(connectivity, set, h[0], float3.zero, float3.zero, 1f), "no axis");
+                Assert.DoesNotThrow(() => rotator.RotateConnectedSetAboutLocalAxis(connectivity, set, h[0], float3.zero, up, 1f));
                 set.Dispose();
-                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, set, h[0], float3.zero, up, 1f), "the set was disposed");
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedSetAboutLocalAxis(connectivity, set, h[0], float3.zero, up, 1f), "the set was disposed");
 
                 using (GroupRotateSet empty = rotator.CreateSet(new BodySelection(buffers.Capacity)))
                 {
                     Assert.IsTrue(empty.IsEmpty);
-                    Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(connectivity, empty, h[0], float3.zero, up, 1f), "nothing to turn");
+                    Assert.DoesNotThrow(() => rotator.RotateConnectedSetAboutLocalAxis(connectivity, empty, h[0], float3.zero, up, 1f), "nothing to turn");
                 }
             }
         }

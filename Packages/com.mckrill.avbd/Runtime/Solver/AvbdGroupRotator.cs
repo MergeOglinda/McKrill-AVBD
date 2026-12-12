@@ -284,7 +284,7 @@ namespace McKrill.Avbd
         }
 
         /// <summary>
-        /// Puts the candidates and the joints to patch of a plate on the GPU once, for <see cref="RotateConnectedAboutLocalAxis(AvbdConnectivity, GroupRotateSet, BodyHandle, float3, float3, float, GroupRotateOptions)"/>.
+        /// Puts the candidates and the joints to patch of a plate on the GPU once, for <see cref="RotateConnectedSetAboutLocalAxis"/>.
         /// The other calls upload both on every call, which is two uploads of data that never changes for a plate that is rotated every frame the slider moves. The set is a snapshot: it does not follow
         /// later changes of <paramref name="candidates"/> or <paramref name="joints"/>. The joints are validated here (the constraint buffers must have been rebuilt), not on every call. Dispose it
         /// with the rotator at the latest.
@@ -321,7 +321,7 @@ namespace McKrill.Avbd
         /// <see cref="RotateConnectedAboutLocalAxis(AvbdConnectivity, BodySelection, BodyHandle, float3, float3, float, IReadOnlyList{int}, GroupRotateOptions)"/> for a set that is on the GPU already
         /// (<see cref="CreateSet"/>): the same rotation, with no upload and no validation of the lists in the call.
         /// </summary>
-        public void RotateConnectedAboutLocalAxis(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float angle,
+        public void RotateConnectedSetAboutLocalAxis(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float angle,
             GroupRotateOptions options = GroupRotateOptions.None)
         {
             if (disposed)

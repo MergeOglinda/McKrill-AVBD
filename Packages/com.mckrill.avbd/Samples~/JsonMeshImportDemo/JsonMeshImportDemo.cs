@@ -1059,7 +1059,7 @@ namespace McKrill.Avbd.Samples
             {
                 if (plateSets[s] == null || !elevatorPivot[s].IsValid || !bodies.IsAlive(elevatorPivot[s]))
                     continue;
-                rotator.RotateConnectedAboutLocalAxis(connectivity, plateSets[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, radians);
+                rotator.RotateConnectedSetAboutLocalAxis(connectivity, plateSets[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, radians);
             }
             elevatorApplied = elevatorDegrees;
         }
