@@ -11,10 +11,14 @@
 //   MarkInit      parent[body] = body.
 //   MarkHook      for each intact link: if the two bodies have different parents, the larger parent gets the smaller one (an atomic min). A parent only ever goes down and stays in the component of the
 //                 body, so the parents are a forest that points to smaller slots. Any value read here, however old, is valid: the worst it does is cost an iteration.
+//   MarkHookUpdate  the hook of every iteration after the first (FastSV): for each intact link with different parents, the body whose parent is the larger one (x, with parent px) takes the smaller
+//                 parent lo, and so does its old parent: parent[x] = min(parent[x], lo) and parent[px] = min(parent[px], lo), both atomic. Lowering the parent of the old parent is what keeps the tree of
+//                 px joined to lo, which lowering parent[x] alone would cut off (for a root, px = x, it is the same write as MarkHook's); it merges trees faster than MarkHook, which only hooks roots.
+//                 Whatever a race loses is not lost for good: the link is looked at again the next iteration, and the result is only taken as final by MarkCheck, which finds every link equal.
 //   MarkCompress  parent[body] = parent[parent[body]] (pointer jumping, shortens the chains the hooks make).
-//   MarkCheck     if the last MarkHook changed nothing every intact link has the same parent at both ends, so the parent is the same for the whole component: done (_RotateFlood[5]).
+//   MarkCheck     if the last hook (MarkHook or MarkHookUpdate) changed nothing every intact link has the same parent at both ends, so the parent is the same for the whole component: done (_RotateFlood[5]).
 //   MarkFinish    a body is marked if the master is alive and its parent is the parent of the master.
-// The CPU issues a fixed number of iterations (Hook, Compress, Compress, Check) and the ones after done do nothing (the kernels read the flag and leave, a few microseconds each); no readback and
+// The CPU issues a fixed number of iterations (the first: Hook, the others: HookUpdate; then a few Compress, then Check) and the ones after done do nothing (the kernels read the flag and leave, a few microseconds each); no readback and
 // no count that depends on the shape of the object. A walk that was not done after the last iteration sets _RotateFlood[2] and the marks it leaves are a subset of the connected bodies (two bodies
 // with the same parent are always joined), never more.
 // Five kernels, dispatched in this order by one call (the semantics are mirrored by Reference/Stages/CpuGroupRotate.cs):
@@ -49,6 +53,7 @@
 #pragma kernel MarkDecide
 #pragma kernel MarkInit
 #pragma kernel MarkHook
+#pragma kernel MarkHookUpdate
 #pragma kernel MarkCompress
 #pragma kernel MarkCheck
 #pragma kernel MarkFinish
@@ -384,6 +389,32 @@ void MarkHook(uint3 id : SV_DispatchThreadID)
 
     uint before;
     InterlockedMin(_RotateParent[max(pa, pb)], min(pa, pb), before);
+    _RotateFlood[4] = 1u; // every thread that gets here writes the same value
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void MarkHookUpdate(uint3 id : SV_DispatchThreadID)
+{
+    uint item = _Base + id.x;
+    if (item >= _Count || _RotateFlood[5] != 0u)
+        return;
+
+    uint a, b;
+    if (!LiveLink(item, a, b))
+        return;
+
+    uint pa = _RotateParent[a];
+    uint pb = _RotateParent[b];
+    if (pa == pb)
+        return;
+
+    // The body whose parent is the larger one takes the smaller parent, and so does that parent.
+    uint x = pa > pb ? a : b;
+    uint px = max(pa, pb);
+    uint lo = min(pa, pb);
+    uint before;
+    InterlockedMin(_RotateParent[x], lo, before);
+    InterlockedMin(_RotateParent[px], lo, before);
     _RotateFlood[4] = 1u; // every thread that gets here writes the same value
 }
 
