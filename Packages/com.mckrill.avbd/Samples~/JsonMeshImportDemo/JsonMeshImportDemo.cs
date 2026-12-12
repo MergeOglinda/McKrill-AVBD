@@ -298,6 +298,7 @@ namespace McKrill.Avbd.Samples
         BodyHandle masterHandle = BodyHandle.Invalid;        // the master voxel of the airplane
         readonly List<int> objectJoints = new List<int>();   // every joint of the airplane: what the walk from the master follows
         readonly BodySelection[] plateSelection = new BodySelection[2]; // the voxels of each plate: the candidates of the rotation
+        readonly GroupRotateSet[] plateSets = new GroupRotateSet[2];    // the candidates and the joints to patch of each plate, on the GPU: uploaded once, when the model is built
         readonly BodyHandle[] elevatorPivot = new BodyHandle[2];
         readonly float3[] elevatorPivotLocal = new float3[2];
         readonly List<int>[] elevatorJoints = { new List<int>(), new List<int>() };      // the joints between the plate and the fuselage: patched
@@ -1019,36 +1020,46 @@ namespace McKrill.Avbd.Samples
                 hasElevators = true;
             }
             rotator = new AvbdGroupRotator(bodies, constraints);
-            connectivity = new AvbdConnectivity(bodies, constraints); // the object is set on the first use: the joints must be on the GPU
+            connectivity = new AvbdConnectivity(bodies, constraints);
+
+            // Everything the rotation needs goes to the GPU now, not in the frame in which the slider first moves: the joints are built (that reads the shapes and states of the bodies back, once,
+            // which waits for the GPU), the object of the connectivity is set, and the plates' candidates and joints to patch are uploaded as sets that the rotations then use as they are.
+            if (hasElevators)
+            {
+                if (constraints.HasPendingChanges)
+                    constraints.Rebuild();
+                if (masterHandle.IsValid && bodies.IsAlive(masterHandle))
+                    connectivity.SetObject(masterHandle, objectJoints);
+                for (int s = 0; s < 2; s++)
+                {
+                    if (elevatorPivot[s].IsValid)
+                        plateSets[s] = rotator.CreateSet(plateSelection[s], elevatorJoints[s]);
+                }
+            }
         }
 
         // Turns the elevators by the change of the slider since the last frame, about the span axis of the pivot voxel (given in its frame, so it follows the voxel) through the pivot
         // point: the rotation is made on the GPU, before the steps of the frame, and the joints between the plates and the fuselage are turned with it. Positive: the trailing edge goes up.
         // One Refresh finds the voxels that are still joined to the master voxel in the cockpit, and the rotations turn the voxels of their plate that are marked, so a plate (or a piece of
-        // one) that has broken off the airplane does not turn. No readback.
+        // one) that has broken off the airplane does not turn. The joints, the object of the connectivity and the plates' sets are made when the model is built, so a frame in which the slider
+        // moves uploads nothing and reads nothing back (unless joints were added since: they are built first, which reads back).
         void UpdateElevators()
         {
-            if (!hasElevators || rotator == null || connectivity == null)
-                return;
+            if (!hasElevators || rotator == null || connectivity == null || !connectivity.HasObject)
+                return; // no elevators, or no master voxel to be connected to
             float delta = elevatorDegrees - elevatorApplied;
             if (Mathf.Abs(delta) < 0.01f)
                 return;
             if (constraints.HasPendingChanges)
-                constraints.Rebuild(); // the joints must be on the GPU to be walked and patched
-            if (!connectivity.HasObject)
-            {
-                if (!masterHandle.IsValid || !bodies.IsAlive(masterHandle))
-                    return; // the master voxel is gone: nothing is connected to it
-                connectivity.SetObject(masterHandle, objectJoints);
-            }
+                constraints.Rebuild(); // not expected: the joints were built with the model
             connectivity.Refresh();
 
             float radians = delta * Mathf.Deg2Rad;
             for (int s = 0; s < 2; s++)
             {
-                if (!elevatorPivot[s].IsValid || !bodies.IsAlive(elevatorPivot[s]))
+                if (plateSets[s] == null || !elevatorPivot[s].IsValid || !bodies.IsAlive(elevatorPivot[s]))
                     continue;
-                rotator.RotateConnectedAboutLocalAxis(connectivity, plateSelection[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, radians, elevatorJoints[s]);
+                rotator.RotateConnectedAboutLocalAxis(connectivity, plateSets[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, radians);
             }
             elevatorApplied = elevatorDegrees;
         }
@@ -1338,6 +1349,11 @@ namespace McKrill.Avbd.Samples
             labeler = null;
             if (mover != null) mover.Dispose();
             mover = null;
+            for (int s = 0; s < 2; s++)
+            {
+                if (plateSets[s] != null) plateSets[s].Dispose();
+                plateSets[s] = null;
+            }
             if (rotator != null) rotator.Dispose();
             rotator = null;
             if (connectivity != null) connectivity.Dispose();

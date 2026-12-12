@@ -693,6 +693,119 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // Five bodies in a row joined one to the next: the master is the first, the candidates are the other four, and the joint to patch is the one between the first and the second.
+        static void MakeRow(AvbdBodyBuffers buffers, AvbdConstraintBuffers constraints, out BodyHandle[] h, out List<int> joints)
+        {
+            h = new BodyHandle[5];
+            for (int i = 0; i < 5; i++)
+                h[i] = Spawn(buffers, new float3(i, 0.1f * i, 0f), 1f, 1u, new float3(0f, 1f, 0f));
+            var half = new float3(0.5f, 0f, 0f);
+            joints = new List<int>();
+            for (int i = 0; i < 4; i++)
+                joints.Add(constraints.AddJoint(h[i], h[i + 1], half, -half));
+            buffers.ApplyEdits();
+            constraints.Rebuild();
+        }
+
+        [Test]
+        public void RotateConnected_WithAGroupRotateSet_MatchesTheCallWithTheBitmap()
+        {
+            RequireCompute();
+            using (var buffersA = new AvbdBodyBuffers(16))
+            using (var constraintsA = new AvbdConstraintBuffers(buffersA, 16, null, 0, 16))
+            using (var rotatorA = new AvbdGroupRotator(buffersA, constraintsA))
+            using (var connectivityA = new AvbdConnectivity(buffersA, constraintsA))
+            using (var buffersB = new AvbdBodyBuffers(16))
+            using (var constraintsB = new AvbdConstraintBuffers(buffersB, 16, null, 0, 16))
+            using (var rotatorB = new AvbdGroupRotator(buffersB, constraintsB))
+            using (var connectivityB = new AvbdConnectivity(buffersB, constraintsB))
+            {
+                MakeRow(buffersA, constraintsA, out BodyHandle[] a, out List<int> jointsA);
+                MakeRow(buffersB, constraintsB, out BodyHandle[] b, out List<int> jointsB);
+                var candidatesA = new BodySelection(buffersA.Capacity);
+                var candidatesB = new BodySelection(buffersB.Capacity);
+                for (int i = 1; i < 5; i++)
+                {
+                    candidatesA.Set(a[i]);
+                    candidatesB.Set(b[i]);
+                }
+                var patched = new List<int> { jointsA[0] };
+                connectivityA.SetObject(a[0], jointsA);
+                connectivityB.SetObject(b[0], jointsB);
+                connectivityA.Refresh();
+                connectivityB.Refresh();
+                Snapshot before = Read(buffersA);
+
+                var up = new float3(0f, 0f, 1f);
+                var local = new float3(0.25f, 0f, 0f);
+                using (GroupRotateSet set = rotatorB.CreateSet(candidatesB, patched))
+                {
+                    Assert.IsFalse(set.IsEmpty);
+                    Assert.AreEqual(1, set.JointCount);
+                    // Twice, so that the second call starts from what the first left, and the set is used again as it is.
+                    for (int call = 0; call < 2; call++)
+                    {
+                        rotatorA.RotateConnectedAboutLocalAxis(connectivityA, candidatesA, a[1], local, up, 0.4f, patched);
+                        rotatorB.RotateConnectedAboutLocalAxis(connectivityB, set, b[1], local, up, 0.4f);
+                    }
+                }
+
+                Snapshot afterA = Read(buffersA);
+                Snapshot afterB = Read(buffersB);
+                Assert.Greater(MaxDiff(before.State[a[3].Slot], afterA.State[a[3].Slot]), 1e-4f, "the call moved something");
+                for (int i = 0; i < 5; i++)
+                {
+                    Assert.Less(MaxDiff(afterA.State[a[i].Slot], afterB.State[b[i].Slot]), 1e-6f, "pose of body " + i);
+                    Assert.Less(MaxDiff(afterA.Motion[a[i].Slot], afterB.Motion[b[i].Slot]), 1e-6f, "velocity of body " + i);
+                }
+                var recordsA = new ConstraintRecord[constraintsA.Count];
+                var recordsB = new ConstraintRecord[constraintsB.Count];
+                constraintsA.ReadRecords(recordsA);
+                constraintsB.ReadRecords(recordsB);
+                for (int j = 0; j < recordsA.Length; j++)
+                {
+                    Assert.Less(MaxDiff(recordsA[j].anchorA, recordsB[j].anchorA), 1e-6f, "anchor A of joint " + j);
+                    Assert.Less(MaxDiff(recordsA[j].anchorB, recordsB[j].anchorB), 1e-6f, "anchor B of joint " + j);
+                }
+            }
+        }
+
+        [Test]
+        public void GroupRotateSet_RejectsBadInput()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints) { ValidateInput = true })
+            using (var other = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                MakeRow(buffers, constraints, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                var candidates = new BodySelection(buffers.Capacity);
+                candidates.Set(h[1]);
+                var up = new float3(0f, 0f, 1f);
+
+                Assert.Throws<ArgumentNullException>(() => rotator.CreateSet(null));
+                Assert.Throws<ArgumentException>(() => rotator.CreateSet(new BodySelection(8)), "wrong capacity");
+                Assert.Throws<ArgumentOutOfRangeException>(() => rotator.CreateSet(candidates, new[] { 99 }), "no such joint");
+
+                GroupRotateSet set = rotator.CreateSet(candidates, new[] { joints[0] });
+                Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, (GroupRotateSet)null, h[0], float3.zero, up, 1f));
+                Assert.Throws<ArgumentException>(() => other.RotateConnectedAboutLocalAxis(connectivity, set, h[0], float3.zero, up, 1f), "the set is for another rotator");
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, set, h[0], float3.zero, float3.zero, 1f), "no axis");
+                Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(connectivity, set, h[0], float3.zero, up, 1f));
+                set.Dispose();
+                Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, set, h[0], float3.zero, up, 1f), "the set was disposed");
+
+                using (GroupRotateSet empty = rotator.CreateSet(new BodySelection(buffers.Capacity)))
+                {
+                    Assert.IsTrue(empty.IsEmpty);
+                    Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(connectivity, empty, h[0], float3.zero, up, 1f), "nothing to turn");
+                }
+            }
+        }
+
         [Test]
         public void Connectivity_MasterRemoved_MarksNothing_AndNothingTurns()
         {

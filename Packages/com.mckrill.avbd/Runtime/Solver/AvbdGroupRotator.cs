@@ -21,6 +21,41 @@ namespace McKrill.Avbd
         OnlyConnected = 1u << 2,
     }
 
+    /// <summary>
+    /// The candidates and the joints to patch of one group, kept on the GPU between calls (<see cref="AvbdGroupRotator.CreateSet"/>). Dispose it when the group is not rotated any more.
+    /// </summary>
+    public sealed class GroupRotateSet : IDisposable
+    {
+        internal readonly AvbdGroupRotator owner;
+        internal readonly bool isEmpty;
+        internal readonly int capacity;
+        internal readonly int jointCount;
+        internal GraphicsBuffer bitmap;
+        internal GraphicsBuffer joints;
+
+        internal GroupRotateSet(AvbdGroupRotator owner, bool isEmpty, int capacity, int jointCount)
+        {
+            this.owner = owner;
+            this.isEmpty = isEmpty;
+            this.capacity = capacity;
+            this.jointCount = jointCount;
+        }
+
+        /// <summary>Whether the candidates were empty when the set was made: a rotation of it does nothing.</summary>
+        public bool IsEmpty => isEmpty;
+
+        /// <summary>How many joints the set patches.</summary>
+        public int JointCount => jointCount;
+
+        public void Dispose()
+        {
+            bitmap?.Release();
+            bitmap = null;
+            joints?.Release();
+            joints = null;
+        }
+    }
+
     /// <summary>One rotation of a group, for <see cref="AvbdGroupRotator.RotateAll"/>. See <see cref="AvbdGroupRotator.Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/> for the fields.</summary>
     public struct GroupRotation
     {
@@ -249,6 +284,91 @@ namespace McKrill.Avbd
         }
 
         /// <summary>
+        /// Puts the candidates and the joints to patch of a plate on the GPU once, for <see cref="RotateConnectedAboutLocalAxis(AvbdConnectivity, GroupRotateSet, BodyHandle, float3, float3, float, GroupRotateOptions)"/>.
+        /// The other calls upload both on every call, which is two uploads of data that never changes for a plate that is rotated every frame the slider moves. The set is a snapshot: it does not follow
+        /// later changes of <paramref name="candidates"/> or <paramref name="joints"/>. The joints are validated here (the constraint buffers must have been rebuilt), not on every call. Dispose it
+        /// with the rotator at the latest.
+        /// </summary>
+        /// <param name="candidates">The candidates, a bitmap over the slots of the body buffers.</param>
+        /// <param name="joints">The joints to patch, as for <see cref="RotateConnectedAboutLocalAxis(AvbdConnectivity, BodySelection, BodyHandle, float3, float3, float, IReadOnlyList{int}, GroupRotateOptions)"/>.</param>
+        public GroupRotateSet CreateSet(BodySelection candidates, IReadOnlyList<int> joints = null)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            if (candidates == null)
+                throw new ArgumentNullException(nameof(candidates));
+            if (candidates.Capacity != bodies.Capacity)
+                throw new ArgumentException("The selection is for " + candidates.Capacity + " slots, the body buffers have " + bodies.Capacity + ".", nameof(candidates));
+            int jointCount = joints != null ? joints.Count : 0;
+            if (jointCount > 0)
+                ValidateJoints(null, joints);
+
+            var set = new GroupRotateSet(this, candidates.IsEmpty, bodies.Capacity, jointCount);
+            set.bitmap = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (bodies.Capacity + 31) / 32, sizeof(uint));
+            set.bitmap.SetData(candidates.Words);
+            set.joints = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, jointCount), sizeof(uint));
+            if (jointCount > 0)
+            {
+                var staging = new uint[jointCount];
+                for (int i = 0; i < jointCount; i++)
+                    staging[i] = (uint)joints[i];
+                set.joints.SetData(staging);
+            }
+            return set;
+        }
+
+        /// <summary>
+        /// <see cref="RotateConnectedAboutLocalAxis(AvbdConnectivity, BodySelection, BodyHandle, float3, float3, float, IReadOnlyList{int}, GroupRotateOptions)"/> for a set that is on the GPU already
+        /// (<see cref="CreateSet"/>): the same rotation, with no upload and no validation of the lists in the call.
+        /// </summary>
+        public void RotateConnectedAboutLocalAxis(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float angle,
+            GroupRotateOptions options = GroupRotateOptions.None)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            if (!math.all(math.isfinite(axisLocal)) || !(math.lengthsq(axisLocal) > 0f))
+                throw new ArgumentException("The axis must be finite and not zero.", nameof(axisLocal));
+            if (!math.isfinite(angle))
+                throw new ArgumentException("The angle must be finite.", nameof(angle));
+            if (connectivity == null)
+                throw new ArgumentNullException(nameof(connectivity));
+            if (set == null)
+                throw new ArgumentNullException(nameof(set));
+            if (!connectivity.HasObject)
+                throw new InvalidOperationException("The connectivity has no object: call SetObject (and Refresh) first.");
+            if (!ReferenceEquals(connectivity.Bodies, bodies))
+                throw new ArgumentException("The connectivity is for other body buffers.", nameof(connectivity));
+            if (!ReferenceEquals(set.owner, this) || set.bitmap == null)
+                throw new ArgumentException("The set is for another rotator, or was disposed.", nameof(set));
+            if (set.capacity != bodies.Capacity)
+                throw new ArgumentException("The set is for " + set.capacity + " slots, the body buffers have " + bodies.Capacity + ".", nameof(set));
+            if (!math.all(math.isfinite(pivotLocal)))
+                throw new ArgumentException("The pivot point must be finite.", nameof(pivotLocal));
+            if (!pivotBody.IsValid || !bodies.IsAlive(pivotBody))
+                throw new ArgumentException("The pivot body is invalid or stale.", nameof(pivotBody));
+
+            if (set.isEmpty)
+                return;
+            bodies.ApplyEdits();
+            int count = bodies.HighWaterMark;
+            if (count <= 0)
+                return;
+
+            EnsureBuffers(0);
+            float3 axis = math.normalize(axisLocal);
+            uint bit = bits.Acquire();
+            try
+            {
+                SubmitBuffers(set.bitmap, set.joints, pivotBody, pivotLocal, new float4(axis, angle), set.jointCount,
+                    options | GroupRotateOptions.AxisInPivotFrame | GroupRotateOptions.OnlyConnected, bit, count, connectivity);
+            }
+            finally
+            {
+                bits.Release(bit);
+            }
+        }
+
+        /// <summary>
         /// Applies the rotations one after another, in the order of the list: each starts from what the ones before it left (the pivot of the second is found in the poses after the first), as
         /// if they were separate calls. A frame can rotate more groups than the group mask has bits, because every one of them gives its bit back for the next.
         /// </summary>
@@ -276,6 +396,12 @@ namespace McKrill.Avbd
                 jointList.SetData(jointStaging, 0, 0, jointCount);
             }
 
+            SubmitBuffers(bitmap, jointList, pivotBody, pivotLocal, q, jointCount, options, bit, count, connectivity);
+        }
+
+        // The dispatches of one call, from a candidate bitmap and a list of the joints to patch that are on the GPU already (the call's own buffers, or the ones of a GroupRotateSet).
+        void SubmitBuffers(GraphicsBuffer bitmap, GraphicsBuffer jointList, BodyHandle pivotBody, float3 pivotLocal, float4 q, int jointCount, GroupRotateOptions options, uint bit, int count, AvbdConnectivity connectivity)
+        {
             shader.SetVector(QuatId, new Vector4(q.x, q.y, q.z, q.w));
             shader.SetVector(LocalId, new Vector4(pivotLocal.x, pivotLocal.y, pivotLocal.z, 0f));
             shader.SetInts(ControlId, (int)bit, (int)options, pivotBody.Slot, bodies.Capacity);
