@@ -388,63 +388,69 @@ void MarkWalk(uint3 id : SV_DispatchThreadID)
         return; // the marks are as they were, or there is no master
 
     uint capacity = _RotateFloodControl.w;
-    [loop]
-    while (true)
+    bool running = true;
+    // One body per turn. Every way out is a break to the end of the kernel (no return from inside the loops), and every loop has a bound.
+    for (uint turn = 0u; turn < capacity && running; turn++)
     {
-        uint entry;
-        InterlockedAdd(_RotateFlood[4], 1u, entry);
-        if (entry >= capacity)
-            return; // every body has an entry: no more can come
-
-        // Wait for the entry to be written; leave if there is nothing left that could write it.
-        uint body;
-        uint spins = 0u;
-        [loop]
-        while (true)
+        uint slotInQueue = 0u;
+        InterlockedAdd(_RotateFlood[4], 1u, slotInQueue);
+        if (slotInQueue >= capacity)
         {
-            InterlockedOr(_RotateQueue[entry], 0u, body);
-            if (body != AVBD_WALK_EMPTY)
-                break;
-
-            spins++;
-            if ((spins & 31u) == 0u)
+            running = false; // every body has an entry: no more can come
+        }
+        else
+        {
+            // Wait for the entry to be written; leave if there is nothing left that could write it.
+            uint body = AVBD_WALK_EMPTY;
+            for (uint spins = 0u; spins < AVBD_WALK_SPINS && body == AVBD_WALK_EMPTY && running; spins++)
             {
-                uint finished, pushed;
-                InterlockedOr(_RotateFlood[5], 0u, finished); // in this order: see the comment of the kernel
-                InterlockedOr(_RotateFlood[8], 0u, pushed);
-                if (finished == pushed)
-                    return;
-                if (spins >= AVBD_WALK_SPINS)
+                InterlockedOr(_RotateQueue[slotInQueue], 0u, body);
+                if (body == AVBD_WALK_EMPTY && (spins & 31u) == 31u)
                 {
-                    uint old;
-                    InterlockedExchange(_RotateFlood[2], 1u, old);
-                    return;
+                    uint finished = 0u;
+                    uint pushed = 0u;
+                    InterlockedOr(_RotateFlood[5], 0u, finished); // in this order: see the comment of the kernel
+                    InterlockedOr(_RotateFlood[8], 0u, pushed);
+                    if (finished == pushed)
+                        running = false;
                 }
             }
+
+            if (running && body == AVBD_WALK_EMPTY)
+            {
+                uint previous = 0u;
+                InterlockedExchange(_RotateFlood[2], 1u, previous); // waited too long: give up
+                running = false;
+            }
+            else if (running)
+            {
+                uint first = _RotateAdjStart[body];
+                uint last = _RotateAdjStart[body + 1u];
+                for (uint e = first; e < last; e++)
+                {
+                    uint2 linkEnd = _RotateAdj[e]; // the other end, the joint
+                    uint other = linkEnd.x;
+                    bool passable = JointIntact(linkEnd.y) && ((_BodyFlags[other] & AVBD_BODY_FLAG_FREE) == 0u); // the body is alive: it was marked through a live link, or it is the master, which MarkDecide checked
+                    if (passable)
+                    {
+                        uint bit = 1u << (other & 31u);
+                        uint wasMarked = 0u;
+                        InterlockedOr(_RotateMarksRW[other >> 5], bit, wasMarked);
+                        if ((wasMarked & bit) == 0u)
+                        {
+                            uint place = 0u;
+                            uint replaced = 0u;
+                            InterlockedAdd(_RotateFlood[8], 1u, place);
+                            InterlockedExchange(_RotateQueue[place], other, replaced);
+                        }
+                    }
+                }
+
+                DeviceMemoryBarrier(); // the pushes are written before this body is counted
+                uint counted = 0u;
+                InterlockedAdd(_RotateFlood[5], 1u, counted);
+            }
         }
-
-        uint end = _RotateAdjStart[body + 1u];
-        for (uint e = _RotateAdjStart[body]; e < end; e++)
-        {
-            uint2 link = _RotateAdj[e]; // the other end, the joint
-            uint other = link.x;
-            if (!JointIntact(link.y) || (_BodyFlags[other] & AVBD_BODY_FLAG_FREE))
-                continue; // the body is alive: it was marked through a live link, or it is the master, which MarkDecide checked
-
-            uint bit = 1u << (other & 31u);
-            uint before;
-            InterlockedOr(_RotateMarksRW[other >> 5], bit, before);
-            if ((before & bit) != 0u)
-                continue; // marked already: by this walk, by another thread (which pushes it)
-
-            uint place, old;
-            InterlockedAdd(_RotateFlood[8], 1u, place);
-            InterlockedExchange(_RotateQueue[place], other, old);
-        }
-
-        DeviceMemoryBarrier(); // the pushes are written before this body is counted
-        uint counted;
-        InterlockedAdd(_RotateFlood[5], 1u, counted);
     }
 }
 
