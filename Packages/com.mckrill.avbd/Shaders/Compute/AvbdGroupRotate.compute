@@ -4,18 +4,22 @@
 // Marked mode (AVBD_ROTATE_MARKED, AvbdGroupRotator.RotateConnectedAboutLocalAxis): the group is the bitmap the caller gives (the candidates, such as the voxels of a plate) AND the marks of an
 // AvbdConnectivity: the bodies that the last Refresh (the Mark* kernels) found joined to the object's master body. A candidate that is not marked (a plate that has broken off) stays where it is, and if the
 // pivot body is not marked nothing rotates. The rotation does no walk of its own: Select just reads the marks.
-// The marks are made by AvbdConnectivity.Refresh, which is not part of a rotation: a breadth-first search from the master, with a frontier, one indirect dispatch per round over the bodies that the
-// last round marked (so over all the thread groups of the GPU, and no link is looked at more than twice in all: once from each end). The Mark* kernels:
-//   MarkBegin / MarkCountDead / MarkDecide  count the links that are not intact (broken, not a joint, to a free slot) and look at whether the master is alive. That is the signature of the state
-//                 the marks were made for; if the marks are valid and the signature is the same as then, nothing has broken since: the frontier stays empty and every later kernel leaves (skip, _RotateFlood[7]).
-//   MarkInit      clears the marks. MarkSeed marks the master and makes it the frontier (_RotateFrontier has two lists of bodies, the current one and the next one; _RotateFlood[4] and [5] count them).
-//   MarkRound     (indirect; one thread per body of the current frontier) for each link of the body (_RotateAdjStart, _RotateAdj: the links of the object by body, with the body at the other end, made when the object is set): if it
-//                 is intact, marks the other end with an atomic OR; the thread that set the bit appends the body to the next frontier. A body is appended once, so a round marks exactly the bodies one
-//                 joint from the frontier.
-//   MarkNext      the current frontier is used up; writes the arguments of the next round (no groups if the next frontier is empty, and then the rounds that follow launch nothing).
-//   MarkFinish    the marks are valid; _RotateFlood[2] is set if the next frontier of the last round was not empty: the rounds the CPU issued ran out before the search was done.
-// The CPU issues a fixed number of rounds (AvbdConnectivity: the depth of the object's own graph from its master, with a margin), because it never reads anything back. After r rounds the bodies
-// within r joints of the master are marked; if the rounds run out first the marks are a subset of the connected ones, never more.
+// The marks are made by AvbdConnectivity.Refresh, which is not part of a rotation: a breadth-first search from the master in ONE dispatch (MarkWalk) of many thread groups that run until
+// every body that can be marked is, and no link is looked at more than twice in all (once from each end). The Mark* kernels:
+//   MarkBegin / MarkCountDead / MarkDecide  count the links that are not intact (broken, to a free slot) and look at whether the master is alive. That is the signature of the state the marks
+//                 were made for; if the marks are valid and the signature is the same as then, nothing has broken since: every later kernel leaves (skip, _RotateFlood[7]).
+//   MarkInit      clears the marks and empties the queue. MarkSeed marks the master and puts it in the queue (_RotateQueue: at most one entry per body, so `capacity` words; _RotateFlood[8] is
+//                 the number of entries pushed).
+//   MarkWalk      a work queue with no barrier and no rounds. Each thread takes the next entry of the queue (an atomic counter, _RotateFlood[4]), waits until that entry has been written, and
+//                 for each link of its body (_RotateAdjStart, _RotateAdj: the links of the object by body, with the body at the other end, made when the object is set): if the link is intact, marks
+//                 the other end with an atomic OR; the thread that set the bit pushes the body (it takes an entry with an atomic add on _RotateFlood[8] and writes the body in it). A body is pushed
+//                 once, so there is room for all. When the thread has done the links of its body it counts it (_RotateFlood[5]) and takes the next entry. The search is over when everything that
+//                 was pushed has been counted: the threads that wait see it (they read the count of the bodies done first and the count pushed second, so a body that is still being worked on, and
+//                 the ones it may push, cannot be missed) and leave. A thread that has waited for AVBD_WALK_SPINS reads leaves too and sets _RotateFlood[2]: that guards against a GPU that does not
+//                 let a thread group that waits make way for the one that has the work (the marks are then incomplete, a subset of the connected bodies, never more).
+//                 Every access to the queue, the counters and the marks is an atomic, which are done at the same level for all the thread groups, and the writes are fenced (DeviceMemoryBarrier)
+//                 before the count that publishes them.
+//   MarkFinish    the marks are valid; _RotateFlood[2] is also set if what was pushed was not all counted.
 // Five kernels, dispatched in this order by one call (the semantics are mirrored by Reference/Stages/CpuGroupRotate.cs):
 //
 //   Select        bitmap -> group mask bit. Every body that is not free gets the bit if its bit in the bitmap is set and loses it otherwise, so the bit means exactly "in the
@@ -48,8 +52,7 @@
 #pragma kernel MarkDecide
 #pragma kernel MarkInit
 #pragma kernel MarkSeed
-#pragma kernel MarkRound
-#pragma kernel MarkNext
+#pragma kernel MarkWalk
 #pragma kernel MarkFinish
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
@@ -58,7 +61,8 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdPlasticRecords.hlsl"
 
-#define AVBD_ROUND_ROW_GROUPS 65535u // groups per row of an indirect dispatch of MarkRound (the rows are numbered by SV_GroupID.y)
+#define AVBD_WALK_SPINS 131072u      // reads of an entry of the queue that a thread of MarkWalk waits for, at the most
+#define AVBD_WALK_EMPTY 0xFFFFFFFFu  // an entry of the queue that has not been written
 #define AVBD_ROTATE_VELOCITIES 1u // _RotateControl.y: rotate the velocities too
 #define AVBD_ROTATE_MARKED 4u     // _RotateControl.y: only the bodies marked in _RotateMarks are in the group, and nothing rotates if the pivot body is not marked (see above)
 #define AVBD_ROTATE_AXIS_LOCAL 2u // _RotateControl.y: _RotateQuat is (axis in the frame of the pivot body, angle) instead of a rotation in world space
@@ -73,14 +77,13 @@ RWStructuredBuffer<BodyMetaRecord>   _BodyMeta;       // the group mask (ident.y
 StructuredBuffer<uint>               _RotateBitmap;   // bit (slot & 31) of word (slot >> 5): the slot is in the group
 StructuredBuffer<uint>               _RotateJoints;   // constraint indices of the joints to patch
 StructuredBuffer<uint>               _RotateMarks;    // the marks of an AvbdConnectivity (same layout as the bitmap), read by Select and ResolvePivot in marked mode
-RWStructuredBuffer<uint>             _RotateMarksRW;  // the same buffer, written by MarkInit and MarkRound
+RWStructuredBuffer<uint>             _RotateMarksRW;  // the same buffer, written by MarkInit and MarkWalk
 StructuredBuffer<uint4>              _RotateLinks;    // the links the Mark* kernels walk, made when the object is set: (body a, body b, constraint index of the joint, 0). Only joints between two slots
 StructuredBuffer<uint>               _RotateAdjStart; // by body slot (capacity + 1 words): where the links of the body start in _RotateAdj
 StructuredBuffer<uint2>              _RotateAdj;      // the links of the object by body: (the body at the other end, constraint index of the joint)
-RWStructuredBuffer<uint>             _RotateFrontier; // two lists of at most `capacity` bodies: the current and the next frontier of the search
-RWByteAddressBuffer                  _RotateArgs;     // the indirect arguments of the next MarkRound: groups x, groups y, 1
-RWStructuredBuffer<uint>             _RotateFlood;    // [0]: 1 once the marks are valid, [1]: the signature of the state they were made for, [2]: 1 if the rounds ran out before the search was done,
-                                                      // [3]: count of links that are not intact, [4], [5]: the number of bodies in the frontier list A and B, [6]: the master is alive, [7]: skip (the marks are as they were)
+RWStructuredBuffer<uint>             _RotateQueue;    // the bodies marked by MarkWalk, in the order they were marked: at most `capacity` (AVBD_WALK_EMPTY: not written yet)
+RWStructuredBuffer<uint>             _RotateFlood;    // [0]: 1 once the marks are valid, [1]: the signature of the state they were made for, [2]: 1 if the walk gave up before it was done,
+                                                      // [3]: count of links that are not intact, [4]: queue entries taken, [5]: queue entries done, [6]: the master is alive, [7]: skip (the marks are as they were), [8]: queue entries pushed
 RWStructuredBuffer<float4>           _RotatePivot;    // [0]: xyz = the center of rotation in world space, w = 1 if it was found (0: the pivot body is free, nothing rotates); [1]: the rotation R in world space (unit quaternion)
 
 RWStructuredBuffer<ConstraintRecord> _Constraints;
@@ -91,7 +94,6 @@ float4 _RotateQuat;        // the rotation R, a unit quaternion (x, y, z, w), in
 float4 _RotateLocal;       // xyz: the center of rotation in the frame of the pivot body
 uint4  _RotateControl;     // x: the scratch bit (a mask with one bit), y: options (AVBD_ROTATE_*), z: slot of the pivot body, w: capacity of the body arrays
 uint4  _RotateJointControl; // x: number of joints in _RotateJoints, y: 1 if the plastic arrays are bound, z: number of constraint records
-uint4  _RotateRound;        // x, y: offset in _RotateFrontier of the current and the next list, z, w: the word of _RotateFlood that counts the current and the next list
 uint4  _RotateFloodControl; // x: number of joints in _RotateLinks, z: slot of the master body (the capacity if there is none), w: capacity of the body arrays
 
 uint _Base;
@@ -309,7 +311,6 @@ groupshared uint gDead;
 void MarkBegin(uint3 id : SV_DispatchThreadID)
 {
     _RotateFlood[3] = 0u;
-    _RotateArgs.Store3(0, uint3(0u, 1u, 1u)); // no round until MarkSeed has a frontier
 }
 
 // Counts the links that are not intact: a count per group, then one atomic per group. No thread leaves before the barrier.
@@ -344,25 +345,29 @@ void MarkDecide(uint3 id : SV_DispatchThreadID)
     bool alive = master < _RotateFloodControl.w && !(_BodyFlags[master] & AVBD_BODY_FLAG_FREE);
     uint signature = _RotateFlood[3] * 2u + (alive ? 1u : 0u) + 1u; // never 0
     bool skip = _RotateFlood[0] != 0u && _RotateFlood[1] == signature;
+    _RotateFlood[2] = 0u;
     _RotateFlood[4] = 0u;
     _RotateFlood[5] = 0u;
+    _RotateFlood[8] = 0u;
     _RotateFlood[6] = alive ? 1u : 0u;
     _RotateFlood[7] = skip ? 1u : 0u;
     if (!skip)
         _RotateFlood[1] = signature;
 }
 
-// One thread per word of the marks: nothing marked.
+// One thread per body slot: nothing marked (the words of the marks are the first slots), nothing in the queue.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void MarkInit(uint3 id : SV_DispatchThreadID)
 {
-    uint word = _Base + id.x;
-    if (word >= _Count || _RotateFlood[7] != 0u)
+    uint slot = _Base + id.x;
+    if (slot >= _Count || _RotateFlood[7] != 0u)
         return;
-    _RotateMarksRW[word] = 0u;
+    if (slot < ((_RotateFloodControl.w + 31u) >> 5))
+        _RotateMarksRW[slot] = 0u;
+    _RotateQueue[slot] = AVBD_WALK_EMPTY;
 }
 
-// The master is marked and is the frontier of the first round (the list at offset 0, the one the first MarkRound reads).
+// The master is marked and is the first entry of the queue.
 [numthreads(1, 1, 1)]
 void MarkSeed(uint3 id : SV_DispatchThreadID)
 {
@@ -372,56 +377,83 @@ void MarkSeed(uint3 id : SV_DispatchThreadID)
     uint master = _RotateFloodControl.z;
     uint before;
     InterlockedOr(_RotateMarksRW[master >> 5], 1u << (master & 31u), before);
-    _RotateFrontier[0] = master;
-    _RotateFlood[4] = 1u;
-    _RotateArgs.Store3(0, uint3(1u, 1u, 1u));
+    InterlockedExchange(_RotateQueue[0], master, before);
+    _RotateFlood[8] = 1u;
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void MarkRound(uint3 gid : SV_GroupID, uint3 tid : SV_GroupThreadID)
+void MarkWalk(uint3 id : SV_DispatchThreadID)
 {
-    uint index = (gid.y * AVBD_ROUND_ROW_GROUPS + gid.x) * AVBD_GROUP_SIZE + tid.x;
-    if (index >= _RotateFlood[_RotateRound.z])
-        return;
+    if (_RotateFlood[7] != 0u || _RotateFlood[6] == 0u)
+        return; // the marks are as they were, or there is no master
 
-    uint body = _RotateFrontier[_RotateRound.x + index];
-    uint end = _RotateAdjStart[body + 1u];
-    for (uint e = _RotateAdjStart[body]; e < end; e++)
+    uint capacity = _RotateFloodControl.w;
+    [loop]
+    while (true)
     {
-        uint2 entry = _RotateAdj[e]; // the other end, the joint
-        uint other = entry.x;
-        if (!JointIntact(entry.y) || (_BodyFlags[other] & AVBD_BODY_FLAG_FREE))
-            continue; // the body of the frontier is alive: it was marked through a live link, or it is the master, which MarkDecide checked
+        uint entry;
+        InterlockedAdd(_RotateFlood[4], 1u, entry);
+        if (entry >= capacity)
+            return; // every body has an entry: no more can come
 
-        uint bit = 1u << (other & 31u);
-        uint before;
-        InterlockedOr(_RotateMarksRW[other >> 5], bit, before);
-        if ((before & bit) != 0u)
-            continue; // marked already: by an earlier round, or by another thread of this one, which has put it in the next frontier
+        // Wait for the entry to be written; leave if there is nothing left that could write it.
+        uint body;
+        uint spins = 0u;
+        [loop]
+        while (true)
+        {
+            InterlockedOr(_RotateQueue[entry], 0u, body);
+            if (body != AVBD_WALK_EMPTY)
+                break;
 
-        uint place;
-        InterlockedAdd(_RotateFlood[_RotateRound.w], 1u, place);
-        _RotateFrontier[_RotateRound.y + place] = other;
+            spins++;
+            if ((spins & 31u) == 0u)
+            {
+                uint finished, pushed;
+                InterlockedOr(_RotateFlood[5], 0u, finished); // in this order: see the comment of the kernel
+                InterlockedOr(_RotateFlood[8], 0u, pushed);
+                if (finished == pushed)
+                    return;
+                if (spins >= AVBD_WALK_SPINS)
+                {
+                    uint old;
+                    InterlockedExchange(_RotateFlood[2], 1u, old);
+                    return;
+                }
+            }
+        }
+
+        uint end = _RotateAdjStart[body + 1u];
+        for (uint e = _RotateAdjStart[body]; e < end; e++)
+        {
+            uint2 link = _RotateAdj[e]; // the other end, the joint
+            uint other = link.x;
+            if (!JointIntact(link.y) || (_BodyFlags[other] & AVBD_BODY_FLAG_FREE))
+                continue; // the body is alive: it was marked through a live link, or it is the master, which MarkDecide checked
+
+            uint bit = 1u << (other & 31u);
+            uint before;
+            InterlockedOr(_RotateMarksRW[other >> 5], bit, before);
+            if ((before & bit) != 0u)
+                continue; // marked already: by this walk, by another thread (which pushes it)
+
+            uint place, old;
+            InterlockedAdd(_RotateFlood[8], 1u, place);
+            InterlockedExchange(_RotateQueue[place], other, old);
+        }
+
+        DeviceMemoryBarrier(); // the pushes are written before this body is counted
+        uint counted;
+        InterlockedAdd(_RotateFlood[5], 1u, counted);
     }
 }
 
-// After a round: the current frontier is used up, and the arguments of the next round follow from the size of the next one.
-[numthreads(1, 1, 1)]
-void MarkNext(uint3 id : SV_DispatchThreadID)
-{
-    uint next = _RotateFlood[_RotateRound.w];
-    _RotateFlood[_RotateRound.z] = 0u;
-    uint groups = (next + AVBD_GROUP_SIZE - 1u) / AVBD_GROUP_SIZE;
-    uint rows = (groups + AVBD_ROUND_ROW_GROUPS - 1u) / AVBD_ROUND_ROW_GROUPS;
-    _RotateArgs.Store3(0, groups == 0u ? uint3(0u, 1u, 1u) : uint3(min(groups, AVBD_ROUND_ROW_GROUPS), rows, 1u));
-}
-
-// _RotateRound.w is the count of the next frontier of the last round: anything in it is a part of the search that did not run.
 [numthreads(1, 1, 1)]
 void MarkFinish(uint3 id : SV_DispatchThreadID)
 {
     if (_RotateFlood[7] != 0u)
         return;
-    _RotateFlood[2] = _RotateFlood[_RotateRound.w] != 0u ? 1u : 0u;
+    if (_RotateFlood[5] != _RotateFlood[8])
+        _RotateFlood[2] = 1u; // something was pushed that nobody did
     _RotateFlood[0] = 1u;
 }

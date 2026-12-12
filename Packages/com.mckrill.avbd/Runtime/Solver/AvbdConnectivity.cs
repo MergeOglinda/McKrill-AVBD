@@ -10,15 +10,12 @@ namespace McKrill.Avbd
     /// hold the object together. <see cref="Refresh"/> walks from the master over the intact joints of the list and marks every body it reaches as connected; the rest of the object, such as a plate
     /// that has broken off, is not marked. <see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/> then rotates only the marked bodies of the plate it is given, and does no walk of its own.
     ///
-    /// <b>Refresh</b> is a breadth-first search on the GPU with a frontier, with no readback: one indirect dispatch per round over the bodies that the last round marked, so over all the thread
-    /// groups of the GPU (the end of a dispatch is the barrier between two rounds). Each body is looked at once, from its list of links (made by <see cref="SetObject"/>), so the work of the whole
-    /// search is about two visits per link, not a scan of all the links per round. It first counts the links that are no longer intact (broken, to a free slot) and looks at whether the master is
-    /// alive: if that is what the marks were made for, nothing has broken since and every later dispatch of the call leaves at once, after one parallel pass over the list. Otherwise it clears the
-    /// marks and searches again.
-    /// The CPU never reads anything back, so it issues a fixed number of rounds: <see cref="SetObject"/> measures the depth of the object's own graph from the master (a breadth-first search on the
-    /// CPU, over the joints as they were built) and the rounds are <c>depth + 1</c> times <see cref="RoundMargin"/> plus <see cref="ExtraRounds"/>, because broken joints can make the paths
-    /// longer. Once the frontier is empty the rounds that follow launch no thread group. If the rounds run out first, <see cref="ReadStatus"/> says so, and the marks are the bodies within that many
-    /// joints of the master: some connected bodies missing, never a disconnected one marked.
+    /// <b>Refresh</b> is a breadth-first search on the GPU, with no readback, in one dispatch of <see cref="WalkGroups"/> thread groups that work through a queue of bodies until every body that can
+    /// be marked is (no rounds, no barrier, and no count that the CPU has to guess). Each body is looked at once, from its own links, so the search is about two visits per link. It first counts the
+    /// links that are no longer intact (broken, to a free slot) and looks at whether the master is alive: if that is what the marks were made for, nothing has broken since and every later dispatch of
+    /// the call leaves at once, after one parallel pass over the list. Otherwise it clears the marks and searches again.
+    /// The threads that wait for work spin on atomics, and a GPU is not required to let a thread group that spins make way for the one that has the work. A thread that has waited for a long time
+    /// (131072 reads) leaves instead and <see cref="ReadStatus"/> says so: the marks are then some of the connected bodies, never a disconnected one. Not expected on a desktop GPU; not tested on any.
     /// Call it before the rotations of a frame, after the steps that may have broken joints (the GPU runs it in order with them). A body that was removed since, or a joint that broke after the
     /// last <see cref="Refresh"/>, is not seen until the next one: the marks are a snapshot.
     ///
@@ -29,15 +26,13 @@ namespace McKrill.Avbd
         readonly AvbdBodyBuffers bodies;
         readonly AvbdConstraintBuffers constraints;
         readonly ComputeShader shader;
-        readonly int beginKernel, countKernel, decideKernel, initKernel, seedKernel, roundKernel, nextKernel, finishKernel;
-        int depth;              // the depth of the graph of the object from the master, measured by SetObject
+        readonly int beginKernel, countKernel, decideKernel, initKernel, seedKernel, walkKernel, finishKernel;
         GraphicsBuffer marks;   // one bit per body slot, same layout as BodySelection.Words
         GraphicsBuffer links;   // the links of the object: (body a, body b, joint, 0) for each joint between two slots
-        GraphicsBuffer state;   // eight words, see _RotateFlood in AvbdGroupRotate.compute: [0] the marks are valid, [1] the signature of what they were made for, [2] the rounds ran out
+        GraphicsBuffer state;   // nine words, see _RotateFlood in AvbdGroupRotate.compute: [0] the marks are valid, [1] the signature of what they were made for, [2] the walk gave up
         GraphicsBuffer adjStart; // by body slot: where the links of the body start in adj (capacity + 1 words)
         GraphicsBuffer adj;      // the links of the object by body: (the body at the other end, joint)
-        GraphicsBuffer frontier; // two lists of at most capacity bodies
-        GraphicsBuffer args;     // the indirect arguments of a round
+        GraphicsBuffer queue;    // the bodies in the order they were marked: one entry per body at the most
         uint[] linkStaging = new uint[0];
         int linkCount;
         BodyHandle master;
@@ -52,9 +47,7 @@ namespace McKrill.Avbd
         static readonly int ConstraintsId = Shader.PropertyToID("_Constraints");
         static readonly int AdjStartId = Shader.PropertyToID("_RotateAdjStart");
         static readonly int AdjId = Shader.PropertyToID("_RotateAdj");
-        static readonly int FrontierId = Shader.PropertyToID("_RotateFrontier");
-        static readonly int ArgsId = Shader.PropertyToID("_RotateArgs");
-        static readonly int RoundId = Shader.PropertyToID("_RotateRound");
+        static readonly int QueueId = Shader.PropertyToID("_RotateQueue");
 
         /// <param name="bodies">The bodies of the object (and the scene).</param>
         /// <param name="constraints">The joints of the object.</param>
@@ -71,32 +64,20 @@ namespace McKrill.Avbd
             decideKernel = shader.FindKernel("MarkDecide");
             initKernel = shader.FindKernel("MarkInit");
             seedKernel = shader.FindKernel("MarkSeed");
-            roundKernel = shader.FindKernel("MarkRound");
-            nextKernel = shader.FindKernel("MarkNext");
+            walkKernel = shader.FindKernel("MarkWalk");
             finishKernel = shader.FindKernel("MarkFinish");
         }
 
-        /// <summary>The rounds <see cref="Refresh"/> issues are <c>(depth + 1) * RoundMargin + ExtraRounds</c>, where the depth is the one <see cref="SetObject"/> measured. At least 1; default 2: a joint that breaks can lengthen the path to a body (a detour), and the margin is what that may add.</summary>
-        public float RoundMargin
+        /// <summary>
+        /// The thread groups of the one dispatch that does the search (64 threads each; every thread works on one body at a time). A body of the search is worked on by one thread, so the groups can
+        /// only be as busy as the search is wide (the most bodies one joint further from the master than the last, in a voxel airplane a few hundred), and more groups than that only wait. At least 1; default 128.
+        /// </summary>
+        public int WalkGroups
         {
-            get => roundMargin;
-            set => roundMargin = Math.Max(1f, value);
+            get => walkGroups;
+            set => walkGroups = Math.Max(1, value);
         }
-        float roundMargin = 2f;
-
-        /// <summary>Rounds added to the margin: the paths of a small object can double many times over by a few broken joints. At least 0; default 8.</summary>
-        public int ExtraRounds
-        {
-            get => extraRounds;
-            set => extraRounds = Math.Max(0, value);
-        }
-        int extraRounds = 8;
-
-        /// <summary>The rounds that the next <see cref="Refresh"/> issues (see <see cref="RoundMargin"/>).</summary>
-        public int Rounds => Math.Max(1, (int)Math.Ceiling((depth + 1) * roundMargin) + extraRounds);
-
-        /// <summary>The depth of the graph of the object from the master (the most joints on a shortest path to a body), measured on the CPU by the last <see cref="SetObject"/> over the joints as they were built.</summary>
-        public int Depth => depth;
+        int walkGroups = 128;
 
         /// <summary>The master body that the last <see cref="SetObject"/> was given.</summary>
         public BodyHandle Master => master;
@@ -138,14 +119,14 @@ namespace McKrill.Avbd
             EnsureBuffers();
             state.SetData(new uint[StateWords]);
             marks.SetData(new uint[marks.count]);
-            depth = BuildGraph(master.Slot);
+            BuildGraph();
             this.master = master;
             hasObject = true;
         }
 
         /// <summary>
-        /// Finds the bodies joined to the master through the intact joints and marks them (see the class remarks). Two dispatches per round, in order with the work submitted before them; cheap if
-        /// nothing broke since the last call. Applies the pending body edits first, so a master that was removed is seen.
+        /// Finds the bodies joined to the master through the intact joints and marks them (see the class remarks). Seven dispatches, one of them the search, in order with the work submitted before
+        /// them; cheap if nothing broke since the last call. Applies the pending body edits first, so a master that was removed is seen.
         /// </summary>
         public void Refresh()
         {
@@ -162,7 +143,7 @@ namespace McKrill.Avbd
 
             shader.SetInts(FloodControlId, linkCount, 0, masterSlot, capacity);
             shader.SetInts(JointControlId, 0, 0, constraints.RecordCount, 0);
-            int[] kernels = { beginKernel, countKernel, decideKernel, initKernel, seedKernel, roundKernel, nextKernel, finishKernel };
+            int[] kernels = { beginKernel, countKernel, decideKernel, initKernel, seedKernel, walkKernel, finishKernel };
             foreach (int kernel in kernels)
             {
                 bodies.BindTo(shader, kernel); // _BodyFlags
@@ -172,33 +153,22 @@ namespace McKrill.Avbd
                 shader.SetBuffer(kernel, FloodId, state);
                 shader.SetBuffer(kernel, AdjStartId, adjStart);
                 shader.SetBuffer(kernel, AdjId, adj);
-                shader.SetBuffer(kernel, FrontierId, frontier);
-                shader.SetBuffer(kernel, ArgsId, args);
+                shader.SetBuffer(kernel, QueueId, queue);
             }
 
             shader.Dispatch(beginKernel, 1, 1, 1);
             AvbdDispatch.Linear(shader, countKernel, linkCount);
             shader.Dispatch(decideKernel, 1, 1, 1);
-            AvbdDispatch.Linear(shader, initKernel, marks.count);
+            AvbdDispatch.Linear(shader, initKernel, capacity); // a thread per body slot: the marks are the first words, the queue is all of it
             shader.Dispatch(seedKernel, 1, 1, 1);
-            int rounds = Rounds;
-            int last = 0;
-            for (int round = 0; round < rounds; round++)
-            {
-                // The lists take turns: the frontier of a round is the next list of the one before. Their counts are words 4 and 5 of the state.
-                int current = round & 1;
-                last = 1 - current;
-                shader.SetInts(RoundId, current * capacity, last * capacity, 4 + current, 4 + last);
-                shader.DispatchIndirect(roundKernel, args, 0);
-                shader.Dispatch(nextKernel, 1, 1, 1);
-            }
-            shader.Dispatch(finishKernel, 1, 1, 1); // _RotateRound is still the one of the last round
+            shader.Dispatch(walkKernel, walkGroups, 1, 1);
+            shader.Dispatch(finishKernel, 1, 1, 1);
         }
 
         // Makes the links of the object from the CPU copy of its joints (the bodies and the kind of a record never change; the broken flag is the GPU's): the link list (body a, body b, joint) and the
-        // links by body (adjStart, adj: at each body the body at the other end and the joint), uploads them, and returns the most joints on a shortest path from the master to a body. A listed
+        // links by body (adjStart, adj: at each body the body at the other end and the joint) and uploads them. A listed
         // constraint that is not a joint, or has a body that is not a slot, or is joined to itself, is dropped here: it is in no list, and the kernels never look at it.
-        int BuildGraph(int masterSlot)
+        void BuildGraph()
         {
             int capacity = bodies.Capacity;
 
@@ -247,29 +217,6 @@ namespace McKrill.Avbd
             adjStart.SetData(start);
             adj.SetData(list, 0, 0, list.Length);
 
-            if ((uint)masterSlot >= (uint)capacity)
-                return 0;
-            var distance = new int[capacity];
-            for (int b = 0; b < capacity; b++)
-                distance[b] = -1;
-            var queue = new int[capacity];
-            int head = 0, tail = 0, deepest = 0;
-            distance[masterSlot] = 0;
-            queue[tail++] = masterSlot;
-            while (head < tail)
-            {
-                int b = queue[head++];
-                deepest = distance[b];
-                for (uint n = start[b]; n < start[b + 1]; n++)
-                {
-                    int other = (int)list[n].x;
-                    if (distance[other] >= 0)
-                        continue;
-                    distance[other] = distance[b] + 1;
-                    queue[tail++] = other;
-                }
-            }
-            return deepest; // the queue is in order of distance: the last body taken is the deepest
         }
 
         /// <summary>The bodies that the last <see cref="Refresh"/> marked as connected to the master. Reads the GPU, so it waits: for tests and diagnostics, not for every frame.</summary>
@@ -283,7 +230,7 @@ namespace McKrill.Avbd
             return selection;
         }
 
-        /// <summary>Whether the marks are valid (a <see cref="Refresh"/> has run) and whether the walk hit its safety limit of rounds, in which case the marks may be incomplete (not expected). Reads the GPU, so it waits.</summary>
+        /// <summary>Whether the marks are valid (a <see cref="Refresh"/> has run) and whether the walk gave up (a thread waited too long, see the class remarks), in which case the marks may be incomplete (not expected). Reads the GPU, so it waits.</summary>
         public (bool valid, bool limitHit) ReadStatus()
         {
             if (disposed)
@@ -295,7 +242,7 @@ namespace McKrill.Avbd
             return (words[0] != 0u, words[2] != 0u);
         }
 
-        const int StateWords = 8;
+        const int StateWords = 9;
 
         void EnsureBuffers()
         {
@@ -307,15 +254,10 @@ namespace McKrill.Avbd
             }
             if (state == null)
                 state = new GraphicsBuffer(GraphicsBuffer.Target.Structured, StateWords, sizeof(uint));
-            if (frontier == null || frontier.count != 2 * bodies.Capacity)
+            if (queue == null || queue.count != Math.Max(1, bodies.Capacity))
             {
-                frontier?.Release();
-                frontier = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(2, 2 * bodies.Capacity), sizeof(uint));
-            }
-            if (args == null)
-            {
-                args = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw, 3, sizeof(uint));
-                args.SetData(new uint[] { 0u, 1u, 1u });
+                queue?.Release();
+                queue = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, bodies.Capacity), sizeof(uint));
             }
         }
 
@@ -332,10 +274,8 @@ namespace McKrill.Avbd
             adjStart = null;
             adj?.Release();
             adj = null;
-            frontier?.Release();
-            frontier = null;
-            args?.Release();
-            args = null;
+            queue?.Release();
+            queue = null;
         }
     }
 }
