@@ -149,7 +149,7 @@ namespace McKrill.Avbd.Tests
 
                 Probe before = Measure(bodies, records[0], plasticRecords[0]);
                 quaternion r = quaternion.AxisAngle(math.normalize(RandomPoint(rng, 1f) + new float3(0.01f)), (float)rng.NextDouble() * 6f);
-                CpuGroupRotate.Run(bodies, 3, group, 2, RandomPoint(rng, 1f), r, GroupRotateOptions.RotateVelocities, records, plasticRecords, new[] { 0 });
+                CpuGroupRotate.Run(bodies, 3, group, 2, RandomPoint(rng, 1f), r, GroupRotateOptions.None, records, plasticRecords, new[] { 0 });
                 Probe after = Measure(bodies, records[0], plasticRecords[0]);
 
                 worst = math.max(worst, math.cmax(math.abs(after.linear - before.linear)));
@@ -235,15 +235,6 @@ namespace McKrill.Avbd.Tests
                 for (int slot = 0; slot < buffers.HighWaterMark; slot++)
                     Assert.AreEqual(before.Meta[slot].ident.y & ~ScratchBit, after.Meta[slot].ident.y, "mask of slot " + slot);
                 Assert.AreEqual(0, rotator.Bits.InUse, "the bit was given back");
-
-                // With the velocities option they turn with the group.
-                rotator.Rotate(group, pivot, float3.zero, new float3(0f, 0f, 1f), 0.5f, null, GroupRotateOptions.RotateVelocities);
-                Snapshot again = Read(buffers);
-                quaternion turn = quaternion.AxisAngle(new float3(0f, 0f, 1f), 0.5f);
-                AssertNear(math.mul(turn, new float3(1f, 0f, 0f)), again.Motion[a.Slot].linearVel.xyz, "the velocity turned with the group", 1e-5f);
-                AssertNear(math.mul(turn, new float3(0.1f, 0.2f, 0.3f)), again.Motion[a.Slot].angularVel.xyz, "so did the angular velocity", 1e-5f);
-                Assert.AreEqual(after.Motion[pivot.Slot], again.Motion[pivot.Slot], "the pivot body is not in the group");
-                Assert.AreNotEqual(after.State[a.Slot].position, again.State[a.Slot].position);
             }
         }
 
@@ -432,7 +423,7 @@ namespace McKrill.Avbd.Tests
                     BodyHandle pivot = handles[rng.Next(0, 150)];
                     float3 local = RandomPoint(rng, 2f);
                     quaternion r = RandomRotation(rng);
-                    GroupRotateOptions options = round % 2 == 0 ? GroupRotateOptions.RotateVelocities : GroupRotateOptions.None;
+                    GroupRotateOptions options = GroupRotateOptions.None;
 
                     rotator.Rotate(group, pivot, local, r, null, options);
                     CpuGroupRotate.Run(oracle, buffers.HighWaterMark, group, pivot.Slot, local, r, options, null, null, null);

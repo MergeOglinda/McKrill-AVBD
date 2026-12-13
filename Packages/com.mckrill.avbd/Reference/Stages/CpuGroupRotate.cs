@@ -137,15 +137,6 @@ namespace McKrill.Avbd.Reference
                     s.startRotation = s.rotation;
                 }
                 bodies.State[slot] = s;
-
-                if ((options & GroupRotateOptions.RotateVelocities) != 0)
-                {
-                    BodyMotionRecord v = bodies.Motion[slot];
-                    v.linearVel = new float4(AvbdQuat.Rotate(r, v.linearVel.xyz), v.linearVel.w);
-                    v.prevLinearVel = new float4(AvbdQuat.Rotate(r, v.prevLinearVel.xyz), v.prevLinearVel.w);
-                    v.angularVel = new float4(AvbdQuat.Rotate(r, v.angularVel.xyz), v.angularVel.w);
-                    bodies.Motion[slot] = v;
-                }
             }
         }
 

@@ -11,9 +11,6 @@ namespace McKrill.Avbd
     {
         None = 0,
 
-        /// <summary>Rotate the linear velocity, the previous linear velocity and the angular velocity of each body by the rotation too, so that a group that moves keeps moving the way it moved, relative to itself. Not the default: without it the velocity vectors (in world space) are exactly what they were before the rotation.</summary>
-        RotateVelocities = 1u << 0,
-
         /// <summary>Set by <see cref="AvbdGroupRotator.RotateAboutLocalAxis"/>, not to be passed by callers: the rotation is an axis in the frame of the pivot body and an angle. Mirrors AVBD_ROTATE_AXIS_LOCAL.</summary>
         AxisInPivotFrame = 1u << 1,
 
@@ -99,7 +96,7 @@ namespace McKrill.Avbd
     ///
     /// <b>The bodies</b> are turned as a teleport, like <see cref="AvbdGroupMover"/> moves them: position' = pivot + R (position - pivot), rotation' = R * rotation, the step-start pose follows,
     /// nothing else changes (mass, moments, shape, friction, flags, group mask). Free slots and static bodies (mass 0) are never moved; kinematic bodies are. The velocities are not
-    /// touched, so every velocity vector is the same after the rotation as before it; with <see cref="GroupRotateOptions.RotateVelocities"/> they are rotated too.
+    /// touched, so every velocity vector is the same after the rotation as before it.
     ///
     /// <b>The joints</b> are the ones you list (the indices <see cref="AvbdConstraintBuffers.AddJoint"/> returned): normally the ones that cross the border of the group. A listed joint with both
     /// bodies in the group, or none, is left alone. One with exactly one body in the group is kept where it is in the world and keeps its deformation, so that it exerts no force from the rotation

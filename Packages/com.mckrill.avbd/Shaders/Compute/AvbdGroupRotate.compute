@@ -29,9 +29,9 @@
 //                 rotations before this one in the frame). One thread, before any body moves: the pivot body may be in the group itself.
 //   PatchJoints   for each listed joint that has exactly one body in the group (see below). It reads the poses before the move and computes the poses after it, so it runs before RotateBodies.
 //   RotateBodies  position' = pivot + R (position - pivot), rotation' = R * rotation, as a teleport (the step-start pose follows, like the group mover and the SetPose edit).
-//                 With the velocity option the linear velocity, the previous linear velocity and the angular velocity are rotated by R too.
+//                 The velocities are not touched.
 //   RotateBodiesWithVelocity  the same move, but the step-start pose is left alone: for a rotation between the solve and the velocity update of a step, whose velocity update then derives
-//                 the velocity of the turn from (pose - step-start pose). A copy of the kernel, not a flag, so that neither has a branch for it.
+//                 the velocity of the turn from (pose - step-start pose). The code of RotateBodies minus the two lines that reset the step-start pose, copied, so that neither kernel has a branch for it.
 //   ClearBit      takes the scratch bit off every body.
 //
 // The group: bodies that are not free, have the scratch bit and have mass (static bodies are never moved; kinematic bodies are), like the bodies AvbdGroupMove.compute moves.
@@ -67,7 +67,6 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdPlasticRecords.hlsl"
 
-#define AVBD_ROTATE_VELOCITIES 1u // _RotateControl.y: rotate the velocities too
 #define AVBD_ROTATE_MARKED 4u     // _RotateControl.y: only the bodies marked in _RotateMarks are in the group, and nothing rotates if the pivot body is not marked (see above)
 #define AVBD_ROTATE_AXIS_LOCAL 2u // _RotateControl.y: _RotateQuat is (axis in the frame of the pivot body, angle) instead of a rotation in world space
 
@@ -248,9 +247,10 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
     }
 }
 
-// The body of both kernels. `resetStart` is a constant at both call sites, so each kernel has only its own branch.
-void RotateBody(uint slot, bool resetStart)
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void RotateBodies(uint3 id : SV_DispatchThreadID)
 {
+    uint slot = _Base + id.x;
     if (slot >= _Count)
         return;
 
@@ -265,34 +265,32 @@ void RotateBody(uint slot, bool resetStart)
     MovedPose(s.position.xyz, s.rotation, pivotWord.xyz, r, position2, rotation2);
     s.position.xyz = position2;
     s.rotation = rotation2;
-    if (resetStart)
-    {
-        s.startPosition = s.position;
-        s.startRotation = s.rotation;
-    }
+    s.startPosition = s.position; // the step-start pose follows the move
+    s.startRotation = s.rotation;
     _BodyState[slot] = s;
     WritePose(slot, s);
-
-    if (_RotateControl.y & AVBD_ROTATE_VELOCITIES)
-    {
-        BodyMotionRecord v = _BodyMotion[slot];
-        v.linearVel.xyz = AvbdQuatRotate(r, v.linearVel.xyz);
-        v.prevLinearVel.xyz = AvbdQuatRotate(r, v.prevLinearVel.xyz);
-        v.angularVel.xyz = AvbdQuatRotate(r, v.angularVel.xyz);
-        _BodyMotion[slot] = v;
-    }
-}
-
-[numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void RotateBodies(uint3 id : SV_DispatchThreadID)
-{
-    RotateBody(_Base + id.x, true);
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void RotateBodiesWithVelocity(uint3 id : SV_DispatchThreadID)
 {
-    RotateBody(_Base + id.x, false);
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+
+    float4 pivotWord = _RotatePivot[0];
+    if (pivotWord.w == 0.0 || !IsMember(slot))
+        return;
+
+    float4 r = _RotatePivot[1];
+    BodyStateRecord s = _BodyState[slot];
+    float3 position2;
+    float4 rotation2;
+    MovedPose(s.position.xyz, s.rotation, pivotWord.xyz, r, position2, rotation2);
+    s.position.xyz = position2;
+    s.rotation = rotation2;
+    _BodyState[slot] = s; // the step-start pose is left alone
+    WritePose(slot, s);
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
