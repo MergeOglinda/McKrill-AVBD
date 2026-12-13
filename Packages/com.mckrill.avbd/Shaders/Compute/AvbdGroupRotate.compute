@@ -31,7 +31,7 @@
 //   RotateBodies  position' = pivot + R (position - pivot), rotation' = R * rotation, as a teleport (the step-start pose follows, like the group mover and the SetPose edit).
 //                 With the velocity option the linear velocity, the previous linear velocity and the angular velocity are rotated by R too.
 //   RotateBodiesWithVelocity  the same move, but the step-start pose is left alone: for a rotation between the solve and the velocity update of a step, whose velocity update then derives
-//                 the velocity of the turn from (pose - step-start pose). Two kernels, not a flag, so that neither has a branch for it.
+//                 the velocity of the turn from (pose - step-start pose). A copy of the kernel, not a flag, so that neither has a branch for it.
 //   ClearBit      takes the scratch bit off every body.
 //
 // The group: bodies that are not free, have the scratch bit and have mass (static bodies are never moved; kinematic bodies are), like the bodies AvbdGroupMove.compute moves.
@@ -248,30 +248,28 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
     }
 }
 
-// What both RotateBodies kernels share, in two parts, so that neither kernel has a branch for the start pose: the move (false if the thread's body is not in the group), and the writes.
-bool RotateBodyMove(uint slot, out BodyStateRecord s, out float4 r)
+// The body of both kernels. `resetStart` is a constant at both call sites, so each kernel has only its own branch.
+void RotateBody(uint slot, bool resetStart)
 {
-    s = (BodyStateRecord)0;
-    r = float4(0.0, 0.0, 0.0, 1.0);
     if (slot >= _Count)
-        return false;
+        return;
 
     float4 pivotWord = _RotatePivot[0];
     if (pivotWord.w == 0.0 || !IsMember(slot))
-        return false;
+        return;
 
-    r = _RotatePivot[1];
-    s = _BodyState[slot];
+    float4 r = _RotatePivot[1];
+    BodyStateRecord s = _BodyState[slot];
     float3 position2;
     float4 rotation2;
     MovedPose(s.position.xyz, s.rotation, pivotWord.xyz, r, position2, rotation2);
     s.position.xyz = position2;
     s.rotation = rotation2;
-    return true;
-}
-
-void RotateBodyStore(uint slot, BodyStateRecord s, float4 r)
-{
+    if (resetStart)
+    {
+        s.startPosition = s.position;
+        s.startRotation = s.rotation;
+    }
     _BodyState[slot] = s;
     WritePose(slot, s);
 
@@ -288,25 +286,13 @@ void RotateBodyStore(uint slot, BodyStateRecord s, float4 r)
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void RotateBodies(uint3 id : SV_DispatchThreadID)
 {
-    uint slot = _Base + id.x;
-    BodyStateRecord s;
-    float4 r;
-    if (!RotateBodyMove(slot, s, r))
-        return;
-    s.startPosition = s.position; // the step-start pose follows the move
-    s.startRotation = s.rotation;
-    RotateBodyStore(slot, s, r);
+    RotateBody(_Base + id.x, true);
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void RotateBodiesWithVelocity(uint3 id : SV_DispatchThreadID)
 {
-    uint slot = _Base + id.x;
-    BodyStateRecord s;
-    float4 r;
-    if (!RotateBodyMove(slot, s, r))
-        return;
-    RotateBodyStore(slot, s, r); // the step-start pose is left alone
+    RotateBody(_Base + id.x, false);
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
