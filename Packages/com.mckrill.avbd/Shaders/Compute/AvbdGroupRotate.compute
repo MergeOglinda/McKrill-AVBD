@@ -67,6 +67,7 @@
 #define AVBD_ROTATE_VELOCITIES 1u // _RotateControl.y: rotate the velocities too
 #define AVBD_ROTATE_MARKED 4u     // _RotateControl.y: only the bodies marked in _RotateMarks are in the group, and nothing rotates if the pivot body is not marked (see above)
 #define AVBD_ROTATE_AXIS_LOCAL 2u // _RotateControl.y: _RotateQuat is (axis in the frame of the pivot body, angle) instead of a rotation in world space
+#define AVBD_ROTATE_KEEP_START 8u // _RotateControl.y: startPosition and startRotation are not set to the new pose (a rotation between the solve and the velocity update of a step: the velocity update then sees the turn)
 
 RWStructuredBuffer<BodyStateRecord>  _BodyState;
 RWStructuredBuffer<BodyPoseRecord>   _BodyPose; // a copy of the pose in _BodyState (see BodyPoseRecord)
@@ -263,8 +264,11 @@ void RotateBodies(uint3 id : SV_DispatchThreadID)
     MovedPose(s.position.xyz, s.rotation, pivotWord.xyz, r, position2, rotation2);
     s.position.xyz = position2;
     s.rotation = rotation2;
-    s.startPosition = s.position;
-    s.startRotation = s.rotation;
+    if (!(_RotateControl.y & AVBD_ROTATE_KEEP_START))
+    {
+        s.startPosition = s.position;
+        s.startRotation = s.rotation;
+    }
     _BodyState[slot] = s;
     WritePose(slot, s);
 

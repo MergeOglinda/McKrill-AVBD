@@ -131,8 +131,11 @@ namespace McKrill.Avbd.Reference
                 MovedPose(s.position.xyz, new quaternion(s.rotation), pivot, r, out float3 position2, out quaternion rotation2);
                 s.position = new float4(position2, s.position.w);
                 s.rotation = rotation2.value;
-                s.startPosition = s.position;
-                s.startRotation = s.rotation;
+                if ((options & GroupRotateOptions.KeepStart) == 0)
+                {
+                    s.startPosition = s.position;
+                    s.startRotation = s.rotation;
+                }
                 bodies.State[slot] = s;
 
                 if ((options & GroupRotateOptions.RotateVelocities) != 0)

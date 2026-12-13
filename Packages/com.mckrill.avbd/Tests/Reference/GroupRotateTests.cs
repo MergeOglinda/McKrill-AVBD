@@ -806,6 +806,277 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // Five bodies at rest in a row (x = 0 to 4, at height y), joined one to the next. The first is the master of the object, the other four are the plate.
+        static void MakeStillRow(AvbdBodyBuffers buffers, AvbdConstraintBuffers constraints, float y, out BodyHandle[] h, out List<int> joints)
+        {
+            h = new BodyHandle[5];
+            for (int i = 0; i < 5; i++)
+                h[i] = buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, new float3(i, y, 0f)));
+            buffers.ApplyEdits();
+            var half = new float3(0.5f, 0f, 0f);
+            joints = new List<int>();
+            for (int i = 0; i < 4; i++)
+                joints.Add(constraints.AddJoint(h[i], h[i + 1], half, -half));
+            constraints.Rebuild();
+        }
+
+        static BodySelection Plate(AvbdBodyBuffers buffers, BodyHandle[] h)
+        {
+            var plate = new BodySelection(buffers.Capacity);
+            for (int i = 1; i < 5; i++)
+                plate.Set(h[i]);
+            return plate;
+        }
+
+        [Test]
+        public void RotateConnected_KeepStart_LeavesTheStartPoseAlone()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                connectivity.Refresh();
+                var up = new float3(0f, 0f, 1f);
+                var local = new float3(0.25f, 0f, 0f);
+                int slot = h[3].Slot;
+
+                using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
+                {
+                    Snapshot start = Read(buffers);
+                    rotator.RotateConnectedSetAboutLocalAxis(connectivity, set, h[1], local, up, 0.2f);
+                    Snapshot plain = Read(buffers);
+                    Assert.Greater(MaxDiff(start.State[slot].position, plain.State[slot].position), 1e-3f, "the body turned");
+                    Assert.AreEqual(0f, MaxDiff(plain.State[slot].position, plain.State[slot].startPosition), "without the option the start pose follows the rotation");
+                    Assert.AreEqual(0f, MaxDiff(plain.State[slot].rotation, plain.State[slot].startRotation));
+
+                    rotator.RotateConnectedSetAboutLocalAxis(connectivity, set, h[1], local, up, 0.2f, GroupRotateOptions.KeepStart);
+                    Snapshot kept = Read(buffers);
+                    Assert.Greater(MaxDiff(plain.State[slot].position, kept.State[slot].position), 1e-3f, "the body turned again");
+                    Assert.AreEqual(0f, MaxDiff(plain.State[slot].startPosition, kept.State[slot].startPosition), "KeepStart: the start position is as it was");
+                    Assert.AreEqual(0f, MaxDiff(plain.State[slot].startRotation, kept.State[slot].startRotation), "KeepStart: the start rotation is as it was");
+                    Assert.AreEqual(0f, MaxDiff(plain.State[h[0].Slot], kept.State[h[0].Slot]), "the master is not a candidate");
+                }
+            }
+        }
+
+        // The default settings without gravity: the rows below float, so the only motion is the turn.
+        static AvbdSolverSettings NoGravity()
+        {
+            AvbdSolverSettings settings = AvbdSolverSettings.Default;
+            settings.gravity = float3.zero;
+            return settings;
+        }
+
+        // The plate of a row turns by the speed limit times dt in a step, and leaves the step moving the way it turned: the velocity update saw the turn (the start pose is kept).
+        // 0.6 rad about z through the point 0.25 m from the center of body 1, at 3 rad/s and 60 steps per second: 0.05 rad per step, 12 steps.
+        [Test]
+        public void Driver_TurnsByTheSpeedLimitInEachStep_AndTheVelocityUpdateSeesTheTurn()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
+                using (var driver = new AvbdGroupRotationDriver(solver, rotator))
+                {
+                    GroupRotationDrive drive = driver.AddDrive(connectivity, set, h[1], new float3(0.25f, 0f, 0f), new float3(0f, 0f, 1f), 3f);
+                    Assert.AreEqual(1, driver.DriveCount);
+                    drive.TargetAngle = 0.6f;
+
+                    solver.Step();
+                    float dt = solver.Settings.dt;
+                    Assert.AreEqual(3f * dt, drive.Angle, 1e-6f, "one step turns by speed x dt");
+                    Assert.IsFalse(drive.IsDone);
+                    Snapshot first = Read(buffers);
+                    float angularZ = first.Motion[h[3].Slot].angularVel.z;
+                    Assert.That(angularZ, Is.InRange(2f, 4f), "the plate leaves the step turning at about 3 rad/s: " + angularZ);
+                    float tangent = first.Motion[h[4].Slot].linearVel.y; // body 4 is about 2.75 m from the pivot: about 3 x 2.75 m/s
+                    Assert.That(tangent, Is.InRange(6f, 10f), "and its voxels move along the arc: " + tangent);
+                    Assert.Less(math.abs(first.Motion[h[0].Slot].angularVel.z), 0.5f, "the master does not turn");
+                    Assert.Less(math.abs(first.Motion[h[0].Slot].linearVel.y), 0.5f);
+
+                    for (int i = 0; i < 11; i++)
+                        solver.Step();
+                    Assert.AreEqual(0.6f, drive.Angle, 1e-6f, "twelve steps of 0.05 rad reach the target");
+                    Assert.IsTrue(drive.IsDone);
+                    solver.Step();
+                    Assert.AreEqual(0.6f, drive.Angle, "nothing is left to turn");
+
+                    drive.TargetAngle = 0.3f; // back, at the same speed
+                    solver.Step();
+                    Assert.AreEqual(0.6f - 3f * dt, drive.Angle, 1e-5f, "the target can go back");
+
+                    driver.RemoveDrive(drive);
+                    Assert.AreEqual(0, driver.DriveCount);
+                    float stopped = drive.Angle;
+                    solver.Step();
+                    Assert.AreEqual(stopped, drive.Angle, "a removed drive turns nothing");
+                }
+            }
+        }
+
+        [Test]
+        public void Driver_PlateThatIsCutOffFromTheMaster_DoesNotTurn()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                var records = new ConstraintRecord[constraints.Count];
+                constraints.ReadRecords(records);
+                records[joints[0]].ident.z |= (uint)ConstraintFlags.Broken; // the only joint between the master and the plate
+                constraints.WriteRecords(records);
+                connectivity.SetObject(h[0], joints);
+                using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
+                using (var driver = new AvbdGroupRotationDriver(solver, rotator))
+                {
+                    GroupRotationDrive drive = driver.AddDrive(connectivity, set, h[1], new float3(0.25f, 0f, 0f), new float3(0f, 0f, 1f), 3f);
+                    drive.TargetAngle = 0.6f;
+                    solver.Step();
+                    Assert.AreEqual(3f * solver.Settings.dt, drive.Angle, 1e-6f, "the angle is counted on the CPU either way");
+                    Snapshot after = Read(buffers);
+                    for (int i = 1; i < 5; i++)
+                        Assert.Less(math.abs(after.Motion[h[i].Slot].angularVel.z), 0.5f, "the plate body " + i + " is not connected: it does not turn");
+                }
+            }
+        }
+
+        [Test]
+        public void Driver_TurnsSeveralGroupsIndependently()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(32))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 32, null, 0, 32))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivityA = new AvbdConnectivity(buffers, constraints))
+            using (var connectivityB = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] a, out List<int> jointsA);
+                MakeStillRow(buffers, constraints, 20f, out BodyHandle[] b, out List<int> jointsB);
+                connectivityA.SetObject(a[0], jointsA);
+                connectivityB.SetObject(b[0], jointsB);
+                var axis = new float3(0f, 0f, 1f);
+                var local = new float3(0.25f, 0f, 0f);
+                using (GroupRotateSet setA = rotator.CreateSet(Plate(buffers, a), new[] { jointsA[0] }))
+                using (GroupRotateSet setB = rotator.CreateSet(Plate(buffers, b), new[] { jointsB[0] }))
+                using (var driver = new AvbdGroupRotationDriver(solver, rotator))
+                {
+                    GroupRotationDrive driveA = driver.AddDrive(connectivityA, setA, a[1], local, axis, 3f);
+                    GroupRotationDrive driveB = driver.AddDrive(connectivityB, setB, b[1], local, axis, 6f);
+                    driveA.TargetAngle = 0.6f;
+                    driveB.TargetAngle = -0.6f;
+
+                    solver.Step();
+                    float dt = solver.Settings.dt;
+                    Assert.AreEqual(3f * dt, driveA.Angle, 1e-6f);
+                    Assert.AreEqual(-6f * dt, driveB.Angle, 1e-6f);
+                    Snapshot after = Read(buffers);
+                    Assert.That(after.Motion[a[3].Slot].angularVel.z, Is.InRange(2f, 4f), "airplane A turns up at 3 rad/s");
+                    Assert.That(after.Motion[b[3].Slot].angularVel.z, Is.InRange(-7f, -5f), "airplane B turns the other way at 6 rad/s");
+                    Assert.Less(math.abs(after.Motion[a[0].Slot].angularVel.z), 0.5f);
+                    Assert.Less(math.abs(after.Motion[b[0].Slot].angularVel.z), 0.5f);
+
+                    driveB.TargetAngle = 0f; // B goes back to where it was, A goes on
+                    driveB.MaxAngularSpeed = 1000f;
+                    solver.Step();
+                    Assert.AreEqual(0f, driveB.Angle, "a limit above what is left turns the rest in one step");
+                    Assert.AreEqual(6f * dt, driveA.Angle, 1e-6f);
+                }
+            }
+        }
+
+        [Test]
+        public void Driver_ListensToTheSolverOnlyWhileThereIsSomethingToTurn()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
+                {
+                    var driver = new AvbdGroupRotationDriver(solver, rotator);
+                    Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler, "a new driver has no drive");
+                    GroupRotationDrive drive = driver.AddDrive(connectivity, set, h[1], new float3(0.25f, 0f, 0f), new float3(0f, 0f, 1f), 6f);
+                    Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler, "a drive at its target has nothing to turn");
+                    drive.TargetAngle = 0.15f; // 0.1 rad per step: two steps
+                    Assert.IsTrue(solver.HasBeforeVelocityUpdateHandler, "the target is not reached");
+                    solver.Step();
+                    Assert.IsTrue(solver.HasBeforeVelocityUpdateHandler);
+                    solver.Step();
+                    Assert.IsTrue(drive.IsDone);
+                    Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler, "the target is reached: the solver is free to run its tail on the async queue again");
+                    drive.TargetAngle = 0f;
+                    Assert.IsTrue(solver.HasBeforeVelocityUpdateHandler);
+                    driver.RemoveDrive(drive);
+                    Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler, "a removed drive needs no steps");
+                    drive = driver.AddDrive(connectivity, set, h[1], float3.zero, new float3(0f, 0f, 1f), 1f);
+                    drive.TargetAngle = 1f;
+                    Assert.IsTrue(solver.HasBeforeVelocityUpdateHandler);
+                    driver.Dispose();
+                    Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler, "a disposed driver is not listening");
+                }
+            }
+        }
+
+        [Test]
+        public void Driver_RejectsBadInput()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var other = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                var axis = new float3(0f, 0f, 1f);
+                Assert.Throws<ArgumentNullException>(() => new AvbdGroupRotationDriver(null, rotator));
+                Assert.Throws<ArgumentNullException>(() => new AvbdGroupRotationDriver(solver, null));
+                using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h)))
+                using (GroupRotateSet otherSet = other.CreateSet(Plate(buffers, h)))
+                {
+                    var driver = new AvbdGroupRotationDriver(solver, rotator);
+                    Assert.Throws<ArgumentNullException>(() => driver.AddDrive(null, set, h[1], float3.zero, axis, 1f));
+                    Assert.Throws<ArgumentNullException>(() => driver.AddDrive(connectivity, null, h[1], float3.zero, axis, 1f));
+                    Assert.Throws<ArgumentException>(() => driver.AddDrive(connectivity, otherSet, h[1], float3.zero, axis, 1f), "the set is for another rotator");
+                    Assert.Throws<ArgumentException>(() => driver.AddDrive(connectivity, set, h[1], float3.zero, float3.zero, 1f), "no axis");
+                    Assert.Throws<ArgumentException>(() => driver.AddDrive(connectivity, set, BodyHandle.Invalid, float3.zero, axis, 1f));
+                    Assert.Throws<ArgumentException>(() => driver.AddDrive(connectivity, set, h[1], float3.zero, axis, 0f), "speed");
+                    Assert.Throws<ArgumentException>(() => driver.AddDrive(connectivity, set, h[1], float3.zero, axis, float.NaN), "speed");
+                    GroupRotationDrive drive = driver.AddDrive(connectivity, set, h[1], float3.zero, axis, float.PositiveInfinity);
+                    Assert.Throws<ArgumentException>(() => drive.TargetAngle = float.NaN);
+                    Assert.Throws<ArgumentException>(() => drive.MaxAngularSpeed = -1f);
+                    driver.Dispose();
+                    driver.Dispose();
+                    Assert.Throws<ObjectDisposedException>(() => driver.AddDrive(connectivity, set, h[1], float3.zero, axis, 1f));
+                    drive.TargetAngle = 1f;
+                    Assert.DoesNotThrow(() => solver.Step(), "a disposed driver is not called any more");
+                    Assert.AreEqual(0f, drive.Angle);
+                }
+            }
+        }
+
         [Test]
         public void Connectivity_MasterRemoved_MarksNothing_AndNothingTurns()
         {

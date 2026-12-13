@@ -19,6 +19,13 @@ namespace McKrill.Avbd
 
         /// <summary>Set by <see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/>, not to be passed by callers: only the bodies that an <see cref="AvbdConnectivity"/> marked as connected to its master are in the group. Mirrors AVBD_ROTATE_MARKED.</summary>
         OnlyConnected = 1u << 2,
+
+        /// <summary>
+        /// The start pose (<c>startPosition</c>, <c>startRotation</c>) of the bodies is not set to the new pose. For a rotation made between the solve and the velocity update of a step
+        /// (<see cref="AvbdGroupRotationDriver"/>): the update then derives the velocity of each body from the whole move of the step, the turn included, so the group leaves the step moving the way it turned.
+        /// Without it the start pose follows the rotation, so the rotation is a jump that no velocity records. Mirrors AVBD_ROTATE_KEEP_START.
+        /// </summary>
+        KeepStart = 1u << 3,
     }
 
     /// <summary>
@@ -110,7 +117,7 @@ namespace McKrill.Avbd
         readonly AvbdBodyBuffers bodies;
         readonly AvbdConstraintBuffers constraints;
         readonly GroupBitAllocator bits;
-        readonly ComputeShader shader;
+        readonly Cs shader; // the calls are recorded into the step while the solver records one (AvbdRecording)
         readonly int selectKernel;
         readonly int resolveKernel;
         readonly int patchKernel;
@@ -283,6 +290,8 @@ namespace McKrill.Avbd
             Rotate(group, pivotBody, pivotLocal, quaternion.AxisAngle(math.normalize(axis), angle), joints, options);
         }
 
+        internal bool IsAlive(BodyHandle handle) => bodies.IsAlive(handle);
+
         /// <summary>
         /// Puts the candidates and the joints to patch of a plate on the GPU once, for <see cref="RotateConnectedSetAboutLocalAxis"/>.
         /// The other calls upload both on every call, which is two uploads of data that never changes for a plate that is rotated every frame the slider moves. The set is a snapshot: it does not follow
@@ -349,7 +358,8 @@ namespace McKrill.Avbd
 
             if (set.isEmpty)
                 return;
-            bodies.ApplyEdits();
+            if (AvbdRecording.Current == null)
+                bodies.ApplyEdits(); // not while a step is recorded: ApplyEdits waits for the step, which is being recorded
             int count = bodies.HighWaterMark;
             if (count <= 0)
                 return;

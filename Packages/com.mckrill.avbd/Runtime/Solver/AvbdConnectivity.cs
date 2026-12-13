@@ -21,7 +21,7 @@ namespace McKrill.Avbd
     {
         readonly AvbdBodyBuffers bodies;
         readonly AvbdConstraintBuffers constraints;
-        readonly ComputeShader shader;
+        readonly Cs shader; // the calls are recorded into the step while the solver records one (AvbdRecording)
         readonly int beginKernel, countKernel, decideKernel, initKernel, hookKernel, hookUpdateKernel, compressKernel, checkKernel, finishKernel;
         GraphicsBuffer marks;   // one bit per body slot, same layout as BodySelection.Words
         GraphicsBuffer links;   // the joints of the object
@@ -143,7 +143,8 @@ namespace McKrill.Avbd
             if (constraints.HasPendingChanges)
                 throw new InvalidOperationException("Rebuild the constraint buffers first: the joints that were added since are not on the GPU yet.");
 
-            bodies.ApplyEdits();
+            if (AvbdRecording.Current == null)
+                bodies.ApplyEdits(); // not while a step is recorded: ApplyEdits waits for the step, which is being recorded
             int capacity = bodies.Capacity;
             int masterSlot = master.IsValid && bodies.IsAlive(master) ? master.Slot : capacity; // the capacity: no master, nothing is marked
 

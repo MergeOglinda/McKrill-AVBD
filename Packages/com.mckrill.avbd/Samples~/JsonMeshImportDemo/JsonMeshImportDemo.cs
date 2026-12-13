@@ -277,9 +277,10 @@ namespace McKrill.Avbd.Samples
         AvbdGroupLabeler labeler;
         AvbdGroupMover mover;
 
-        // The elevators (the horizontal stabilators) of the F-18 file: the left plate and the right plate (side 0 and 1). The slider turns each whole plate about the span axis through its
-        // root row, the row of voxels next to the fuselage (the cells k = LeftElevatorLastK and k = RightElevatorFirstK), with AvbdGroupRotator.RotateConnectedAboutLocalAxis.
-        // The airplane has a master voxel, the voxel of the F-18 nearest to the cell of the cockpit (MasterCell). Once per frame that the slider moved, AvbdConnectivity.Refresh walks from the
+        // The elevators (the horizontal stabilators) of the F-18 file: the left plate and the right plate (side 0 and 1). The slider sets the target angle of each whole plate, which an
+        // AvbdGroupRotationDriver turns a little in every step (about the span axis through its root row, the row of voxels next to the fuselage: the cells k = LeftElevatorLastK and
+        // k = RightElevatorFirstK), after the solve of the step and before its velocity update, so the voxels get the velocity of the turn.
+        // The airplane has a master voxel, the voxel of the F-18 nearest to the cell of the cockpit (MasterCell). In every step that turns a plate, AvbdConnectivity.Refresh walks from the
         // master over the intact joints of the airplane and marks every voxel that is still joined to it; a piece that has broken off the airplane is not marked. The rotation then turns only the
         // voxels of the plate that are marked (it does no walk of its own), so a plate that is cut off from the cockpit stays where it is, and nothing turns if the pivot voxel is not marked.
         // The center of rotation is a point in the frame of one voxel of the root row (the pivot voxel), the axis is fixed to that voxel's frame, and the joints between the plate and the fuselage
@@ -304,7 +305,9 @@ namespace McKrill.Avbd.Samples
         readonly List<int>[] elevatorJoints = { new List<int>(), new List<int>() };      // the joints between the plate and the fuselage: patched
         bool hasElevators;
         float elevatorDegrees;         // the slider: where the elevators should be, -90 to 90
-        float elevatorApplied;         // where they are (the rotation is applied by the difference)
+        float elevatorSpeedDegrees = 90f; // the most they turn per second (the steps turn them by at most this times the time step)
+        AvbdGroupRotationDriver elevatorDriver;                          // turns the plates a little in every step, inside the step (after the solve, before the velocity update)
+        readonly GroupRotationDrive[] elevatorDrives = new GroupRotationDrive[2];
 
         // 0 for a voxel of the left elevator, 1 for the right one, -1 for any other voxel (and for any other file). (The color of a plate; the root row has its own test below.)
         static bool IsElevatorFile(VoxelMeshData data)
@@ -972,7 +975,6 @@ namespace McKrill.Avbd.Samples
         {
             hasElevators = false;
             elevatorDegrees = 0f;
-            elevatorApplied = 0f;
             for (int s = 0; s < 2; s++)
             {
                 elevatorPivot[s] = BodyHandle.Invalid;
@@ -1030,38 +1032,35 @@ namespace McKrill.Avbd.Samples
                     constraints.Rebuild();
                 if (masterHandle.IsValid && bodies.IsAlive(masterHandle))
                     connectivity.SetObject(masterHandle, objectJoints);
+                // The plates are turned inside the steps of the solver: a drive per plate, with the target angle taken from the slider every frame.
+                elevatorDriver = new AvbdGroupRotationDriver(solver, rotator);
                 for (int s = 0; s < 2; s++)
                 {
-                    if (elevatorPivot[s].IsValid)
-                        plateSets[s] = rotator.CreateSet(plateSelection[s], elevatorJoints[s]);
+                    if (!elevatorPivot[s].IsValid)
+                        continue;
+                    plateSets[s] = rotator.CreateSet(plateSelection[s], elevatorJoints[s]);
+                    elevatorDrives[s] = elevatorDriver.AddDrive(connectivity, plateSets[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, elevatorSpeedDegrees * Mathf.Deg2Rad);
                 }
             }
         }
 
-        // Turns the elevators by the change of the slider since the last frame, about the span axis of the pivot voxel (given in its frame, so it follows the voxel) through the pivot
-        // point: the rotation is made on the GPU, before the steps of the frame, and the joints between the plates and the fuselage are turned with it. Positive: the trailing edge goes up.
-        // One Refresh finds the voxels that are still joined to the master voxel in the cockpit, and the rotations turn the voxels of their plate that are marked, so a plate (or a piece of
-        // one) that has broken off the airplane does not turn. The joints, the object of the connectivity and the plates' sets are made when the model is built, so a frame in which the slider
-        // moves uploads nothing and reads nothing back (unless joints were added since: they are built first, which reads back).
+        // The slider sets the target angle of the two plates. The turning is done by the steps (AvbdGroupRotationDriver): in each step, after the solve and before the velocity update, the plates turn
+        // by at most the speed limit times the time step, about the span axis of the pivot voxel (given in its frame, so it follows the voxel) through the pivot point, and the joints between the
+        // plates and the fuselage are turned with them. Positive: the trailing edge goes up. The start pose of the voxels is not reset, so the velocity update gives them the velocity of the turn and
+        // they leave each step moving the way they turn. In each step that turns something, one Refresh (after that step's solve, so the joints that it broke count) finds the voxels that are still
+        // joined to the master voxel in the cockpit, and only the voxels of a plate that are marked turn, so a plate (or a piece of one) that has broken off the airplane does not turn. The joints,
+        // the object of the connectivity and the plates' sets are made when the model is built, so the steps upload nothing and read nothing back. The plates only move while steps run.
         void UpdateElevators()
         {
-            if (!hasElevators || rotator == null || connectivity == null || !connectivity.HasObject)
+            if (elevatorDriver == null)
                 return; // no elevators, or no master voxel to be connected to
-            float delta = elevatorDegrees - elevatorApplied;
-            if (Mathf.Abs(delta) < 0.01f)
-                return;
-            if (constraints.HasPendingChanges)
-                constraints.Rebuild(); // not expected: the joints were built with the model
-            connectivity.Refresh();
-
-            float radians = delta * Mathf.Deg2Rad;
             for (int s = 0; s < 2; s++)
             {
-                if (plateSets[s] == null || !elevatorPivot[s].IsValid || !bodies.IsAlive(elevatorPivot[s]))
+                if (elevatorDrives[s] == null)
                     continue;
-                rotator.RotateConnectedSetAboutLocalAxis(connectivity, plateSets[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, radians);
+                elevatorDrives[s].TargetAngle = elevatorDegrees * Mathf.Deg2Rad;
+                elevatorDrives[s].MaxAngularSpeed = Mathf.Max(elevatorSpeedDegrees, 1f) * Mathf.Deg2Rad;
             }
-            elevatorApplied = elevatorDegrees;
         }
 
         // The mesh of all chunks, and the record of each (the body slot and the color of its block). The chunks of a file are stored one after the other, so the
@@ -1349,8 +1348,11 @@ namespace McKrill.Avbd.Samples
             labeler = null;
             if (mover != null) mover.Dispose();
             mover = null;
+            if (elevatorDriver != null) elevatorDriver.Dispose();
+            elevatorDriver = null;
             for (int s = 0; s < 2; s++)
             {
+                elevatorDrives[s] = null;
                 if (plateSets[s] != null) plateSets[s].Dispose();
                 plateSets[s] = null;
             }
@@ -2096,6 +2098,8 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Space(4f);
                 GUILayout.Label("Elevators (F-18): " + elevatorDegrees.ToString("0") + " degrees" + (plasticJoints ? "" : "   (turn on plastic joints: rigid joints without a rest rotation pull the plates back)"));
                 elevatorDegrees = Mathf.Round(GUILayout.HorizontalSlider(elevatorDegrees, -90f, 90f));
+                GUILayout.Label("Elevator speed: " + elevatorSpeedDegrees.ToString("0") + " degrees per second");
+                elevatorSpeedDegrees = Mathf.Round(GUILayout.HorizontalSlider(elevatorSpeedDegrees, 5f, 360f));
                 if (GUILayout.Button("Elevators to 0"))
                     elevatorDegrees = 0f;
             }
