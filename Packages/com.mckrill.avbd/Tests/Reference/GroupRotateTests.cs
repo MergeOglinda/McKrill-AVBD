@@ -1000,6 +1000,46 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
+        public void Driver_KeepStartFalse_TurnsWithoutVelocity_NextToADriveThatGivesIt()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(32))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 32, null, 0, 32))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivityA = new AvbdConnectivity(buffers, constraints))
+            using (var connectivityB = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] a, out List<int> jointsA);
+                MakeStillRow(buffers, constraints, 20f, out BodyHandle[] b, out List<int> jointsB);
+                connectivityA.SetObject(a[0], jointsA);
+                connectivityB.SetObject(b[0], jointsB);
+                var axis = new float3(0f, 0f, 1f);
+                var local = new float3(0.25f, 0f, 0f);
+                using (GroupRotateSet setA = rotator.CreateSet(Plate(buffers, a), new[] { jointsA[0] }))
+                using (GroupRotateSet setB = rotator.CreateSet(Plate(buffers, b), new[] { jointsB[0] }))
+                using (var driver = new AvbdGroupRotationDriver(solver, rotator))
+                {
+                    GroupRotationDrive withVelocity = driver.AddDrive(connectivityA, setA, a[1], local, axis, 3f);
+                    GroupRotationDrive jump = driver.AddDrive(connectivityB, setB, b[1], local, axis, 3f, keepStart: false);
+                    Assert.IsTrue(withVelocity.KeepStart, "the default");
+                    Assert.IsFalse(jump.KeepStart);
+                    withVelocity.TargetAngle = 0.6f;
+                    jump.TargetAngle = 0.6f;
+
+                    solver.Step();
+                    Assert.AreEqual(withVelocity.Angle, jump.Angle, 1e-6f, "both turn by the same angle");
+                    Snapshot after = Read(buffers);
+                    Assert.That(after.Motion[a[3].Slot].angularVel.z, Is.InRange(2f, 4f), "the drive that keeps the start pose gives the plate its velocity");
+                    Assert.Less(math.abs(after.Motion[b[3].Slot].angularVel.z), 0.5f, "the drive that resets it turns the plate as a jump");
+                    Assert.Less(math.abs(after.Motion[b[4].Slot].linearVel.y), 0.5f);
+                    Assert.AreEqual(0f, MaxDiff(after.State[b[3].Slot].position, after.State[b[3].Slot].startPosition), "the start pose of the jump follows the turn");
+                    Assert.Greater(MaxDiff(after.State[a[3].Slot].position, after.State[a[3].Slot].startPosition), 1e-4f, "and the other keeps its start pose");
+                }
+            }
+        }
+
+        [Test]
         public void Driver_ListensToTheSolverOnlyWhileThereIsSomethingToTurn()
         {
             RequireCompute();

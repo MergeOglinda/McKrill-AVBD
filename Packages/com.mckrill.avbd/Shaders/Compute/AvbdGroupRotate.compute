@@ -30,6 +30,8 @@
 //   PatchJoints   for each listed joint that has exactly one body in the group (see below). It reads the poses before the move and computes the poses after it, so it runs before RotateBodies.
 //   RotateBodies  position' = pivot + R (position - pivot), rotation' = R * rotation, as a teleport (the step-start pose follows, like the group mover and the SetPose edit).
 //                 With the velocity option the linear velocity, the previous linear velocity and the angular velocity are rotated by R too.
+//   RotateBodiesWithVelocity  the same move, but the step-start pose is left alone: for a rotation between the solve and the velocity update of a step, whose velocity update then derives
+//                 the velocity of the turn from (pose - step-start pose). A copy of the kernel, not a flag, so that neither has a branch for it.
 //   ClearBit      takes the scratch bit off every body.
 //
 // The group: bodies that are not free, have the scratch bit and have mass (static bodies are never moved; kinematic bodies are), like the bodies AvbdGroupMove.compute moves.
@@ -47,6 +49,7 @@
 #pragma kernel ResolvePivot
 #pragma kernel PatchJoints
 #pragma kernel RotateBodies
+#pragma kernel RotateBodiesWithVelocity
 #pragma kernel ClearBit
 #pragma kernel MarkBegin
 #pragma kernel MarkCountDead
@@ -67,7 +70,6 @@
 #define AVBD_ROTATE_VELOCITIES 1u // _RotateControl.y: rotate the velocities too
 #define AVBD_ROTATE_MARKED 4u     // _RotateControl.y: only the bodies marked in _RotateMarks are in the group, and nothing rotates if the pivot body is not marked (see above)
 #define AVBD_ROTATE_AXIS_LOCAL 2u // _RotateControl.y: _RotateQuat is (axis in the frame of the pivot body, angle) instead of a rotation in world space
-#define AVBD_ROTATE_KEEP_START 8u // _RotateControl.y: startPosition and startRotation are not set to the new pose (a rotation between the solve and the velocity update of a step: the velocity update then sees the turn)
 
 RWStructuredBuffer<BodyStateRecord>  _BodyState;
 RWStructuredBuffer<BodyPoseRecord>   _BodyPose; // a copy of the pose in _BodyState (see BodyPoseRecord)
@@ -246,10 +248,9 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
     }
 }
 
-[numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void RotateBodies(uint3 id : SV_DispatchThreadID)
+// The body of both kernels. `resetStart` is a constant at both call sites, so each kernel has only its own branch.
+void RotateBody(uint slot, bool resetStart)
 {
-    uint slot = _Base + id.x;
     if (slot >= _Count)
         return;
 
@@ -264,7 +265,7 @@ void RotateBodies(uint3 id : SV_DispatchThreadID)
     MovedPose(s.position.xyz, s.rotation, pivotWord.xyz, r, position2, rotation2);
     s.position.xyz = position2;
     s.rotation = rotation2;
-    if (!(_RotateControl.y & AVBD_ROTATE_KEEP_START))
+    if (resetStart)
     {
         s.startPosition = s.position;
         s.startRotation = s.rotation;
@@ -280,6 +281,18 @@ void RotateBodies(uint3 id : SV_DispatchThreadID)
         v.angularVel.xyz = AvbdQuatRotate(r, v.angularVel.xyz);
         _BodyMotion[slot] = v;
     }
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void RotateBodies(uint3 id : SV_DispatchThreadID)
+{
+    RotateBody(_Base + id.x, true);
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void RotateBodiesWithVelocity(uint3 id : SV_DispatchThreadID)
+{
+    RotateBody(_Base + id.x, false);
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]

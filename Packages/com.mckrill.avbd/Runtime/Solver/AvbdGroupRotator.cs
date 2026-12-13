@@ -23,7 +23,7 @@ namespace McKrill.Avbd
         /// <summary>
         /// The start pose (<c>startPosition</c>, <c>startRotation</c>) of the bodies is not set to the new pose. For a rotation made between the solve and the velocity update of a step
         /// (<see cref="AvbdGroupRotationDriver"/>): the update then derives the velocity of each body from the whole move of the step, the turn included, so the group leaves the step moving the way it turned.
-        /// Without it the start pose follows the rotation, so the rotation is a jump that no velocity records. Mirrors AVBD_ROTATE_KEEP_START.
+        /// Without it the start pose follows the rotation, so the rotation is a jump that no velocity records. Selects the kernel <c>RotateBodiesWithVelocity</c> in place of <c>RotateBodies</c>.
         /// </summary>
         KeepStart = 1u << 3,
     }
@@ -122,6 +122,7 @@ namespace McKrill.Avbd
         readonly int resolveKernel;
         readonly int patchKernel;
         readonly int rotateKernel;
+        readonly int rotateKeepStartKernel; // RotateBodiesWithVelocity: the same move, the start pose left alone
         readonly int clearKernel;
         readonly HashSet<int> listed = new HashSet<int>();
         GraphicsBuffer bitmap;     // the selection, one bit per body slot
@@ -162,6 +163,7 @@ namespace McKrill.Avbd
             resolveKernel = shader.FindKernel("ResolvePivot");
             patchKernel = shader.FindKernel("PatchJoints");
             rotateKernel = shader.FindKernel("RotateBodies");
+            rotateKeepStartKernel = shader.FindKernel("RotateBodiesWithVelocity");
             clearKernel = shader.FindKernel("ClearBit");
         }
 
@@ -426,8 +428,10 @@ namespace McKrill.Avbd
             bodies.BindTo(shader, resolveKernel);
             shader.SetBuffer(resolveKernel, PivotId, pivot);
             shader.SetBuffer(resolveKernel, MarksId, marks);
-            bodies.BindTo(shader, rotateKernel);
-            shader.SetBuffer(rotateKernel, PivotId, pivot);
+            // KeepStart picks the kernel: a copy of RotateBodies that does not reset the start pose, so no kernel tests a flag for it.
+            int moveKernel = (options & GroupRotateOptions.KeepStart) != 0 ? rotateKeepStartKernel : rotateKernel;
+            bodies.BindTo(shader, moveKernel);
+            shader.SetBuffer(moveKernel, PivotId, pivot);
             bodies.BindTo(shader, clearKernel);
 
             AvbdDispatch.Linear(shader, selectKernel, count);
@@ -442,7 +446,7 @@ namespace McKrill.Avbd
                 shader.SetBuffer(patchKernel, PlasticColdId, plastic ? constraints.PlasticColdBuffer : noCold);
                 AvbdDispatch.Linear(shader, patchKernel, jointCount);
             }
-            AvbdDispatch.Linear(shader, rotateKernel, count);
+            AvbdDispatch.Linear(shader, moveKernel, count);
             AvbdDispatch.Linear(shader, clearKernel, count);
         }
 

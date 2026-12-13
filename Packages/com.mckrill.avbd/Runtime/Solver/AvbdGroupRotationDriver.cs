@@ -15,13 +15,15 @@ namespace McKrill.Avbd
         internal readonly BodyHandle pivotBody;
         internal readonly float3 pivotLocal;
         internal readonly float3 axisLocal;
+        readonly bool keepStart;
         internal bool removed;
         internal AvbdGroupRotationDriver owner;
         float targetAngle;
         float maxAngularSpeed;
 
-        internal GroupRotationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float maxAngularSpeed)
+        internal GroupRotationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float maxAngularSpeed, bool keepStart)
         {
+            this.keepStart = keepStart;
             this.connectivity = connectivity;
             this.set = set;
             this.pivotBody = pivotBody;
@@ -67,6 +69,13 @@ namespace McKrill.Avbd
 
         /// <summary>The pivot body of the rotation.</summary>
         public BodyHandle PivotBody => pivotBody;
+
+        /// <summary>
+        /// True (the default): the steps leave the start pose of the turned bodies alone (<see cref="GroupRotateOptions.KeepStart"/>, kernel <c>RotateBodiesWithVelocity</c>), so the velocity update gives them the
+        /// velocity of the turn. False: the start pose follows the turn (kernel <c>RotateBodies</c>), the turn is a jump that no velocity records, and the bodies leave the step with the velocity the solve gave them.
+        /// Fixed when the drive is made; drives of both kinds can be driven by one driver.
+        /// </summary>
+        public bool KeepStart => keepStart;
     }
 
     /// <summary>
@@ -118,7 +127,8 @@ namespace McKrill.Avbd
         /// airplane stays where it is), and nothing turns while the pivot body is not marked. The drive starts at angle 0 with target 0: set <see cref="GroupRotationDrive.TargetAngle"/>.
         /// </summary>
         /// <param name="maxAngularSpeed">Radians per second at most; above zero, <see cref="float.PositiveInfinity"/> for no limit.</param>
-        public GroupRotationDrive AddDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float maxAngularSpeed)
+        /// <param name="keepStart">True: the turn gives the bodies velocity (the start pose is left alone, see <see cref="GroupRotationDrive.KeepStart"/>). False: the turn is a jump without velocity.</param>
+        public GroupRotationDrive AddDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float maxAngularSpeed, bool keepStart = true)
         {
             if (disposed)
                 throw new ObjectDisposedException(nameof(AvbdGroupRotationDriver));
@@ -137,7 +147,7 @@ namespace McKrill.Avbd
             if (!(maxAngularSpeed > 0f))
                 throw new ArgumentException("The speed must be above zero (infinity is allowed).", nameof(maxAngularSpeed));
 
-            var drive = new GroupRotationDrive(connectivity, set, pivotBody, pivotLocal, math.normalize(axisLocal), maxAngularSpeed) { owner = this };
+            var drive = new GroupRotationDrive(connectivity, set, pivotBody, pivotLocal, math.normalize(axisLocal), maxAngularSpeed, keepStart) { owner = this };
             drives.Add(drive);
             return drive;
         }
@@ -236,7 +246,7 @@ namespace McKrill.Avbd
                 if (stepAngles[i] == 0f)
                     continue;
                 GroupRotationDrive d = drives[i];
-                rotator.RotateConnectedSetAboutLocalAxis(d.connectivity, d.set, d.pivotBody, d.pivotLocal, d.axisLocal, stepAngles[i], GroupRotateOptions.KeepStart);
+                rotator.RotateConnectedSetAboutLocalAxis(d.connectivity, d.set, d.pivotBody, d.pivotLocal, d.axisLocal, stepAngles[i], d.KeepStart ? GroupRotateOptions.KeepStart : GroupRotateOptions.None);
             }
             UpdateSubscription(); // the drives that reached their target need no more steps
         }
