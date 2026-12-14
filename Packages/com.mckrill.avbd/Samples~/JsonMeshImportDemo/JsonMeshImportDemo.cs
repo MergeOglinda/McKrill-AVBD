@@ -285,18 +285,23 @@ namespace McKrill.Avbd.Samples
         // While the toggle is on, an AvbdGroupRotationDriver moves the airplane in every step, inside the step (after the solve, before the velocity update), with five drives on one
         // connectivity, so the single AvbdConnectivity.Refresh of that step (from the master over the intact joints, after the solve) serves all of them, and only the voxels that are still joined to
         // the master move (a piece that has broken off stays where it is):
-        //   lift   (translation, world up)     climbs to OrbitHeight at ClimbSpeed, and holds the height: gravity is undone by moving the airplane up by what the solver made it fall, g dt^2 a step
-        //                                      (the drives reset the start pose, so the airplane has no velocity at the start of a step and the solver's own fall is exactly g dt^2)
-        //   orbit  (translation, world)        the chord of the circle for this step (OrbitSpeed m/s on a circle of OrbitRadius m, in the horizontal plane)
+        //   lift   (translation, world up)     the vertical part of the motion: climbs to OrbitHeight at ClimbSpeed, then holds the height (gravity is undone: see below)
+        //   orbit  (translation, world)        the horizontal part: the chord of the circle for this step (OrbitSpeed m/s on a circle of OrbitRadius m, in the horizontal plane)
         //   yaw    (rotation about the vertical through the middle of the airplane) the turn of this step: the nose points along the direction of travel. A rotation about the middle of the
         //                                      airplane and the chord of the circle together are the rigid motion about the center of the circle, the circle itself
         //   elevators (two rotations, the plates)   sweep between +ElevatorMaxDegrees and -ElevatorMaxDegrees at ElevatorDegreesPerSecond, for as long as the toggle is on
-        // The three drives of the airplane as a whole do not keep the start pose (keepStart: false; the airplane is moved like a kinematic body: with no velocity, and a drive that gave it its velocity
-        // every step would add the motion that inertia already carries on top of it); the elevators do (the plates leave the step turning), and they are applied after the airplane's drives, which
-        // reset the start pose of every voxel of the airplane, the plates included, so the elevators must come last. The circle is computed from the start of the flight (nothing is read back during it).
-        // The toggle is the switch of all of them: off, every drive is told to stay where it is, so nothing runs (the driver stops listening to the solver), the airplane falls and the elevators stop
-        // where they are. On again, a new flight starts from where the airplane is: the height and the direction of the nose are read from the master voxel once, the airplane's drives are restarted
-        // (AvbdGroupDrive.Restart: their offset and angle count from here), it climbs what is left to OrbitHeight above where it stood, and the elevators go on from the angle they stopped at.
+        // All the drives keep the start pose (keepStart: true), so the velocity update gives every voxel the velocity of the whole move of the step, and the airplane leaves each step flying (the pieces
+        // that break off fly on with it; with the toggle off nothing holds it, and it goes on as it was moving). Because the velocity is carried to the next step, the drives of the airplane as a whole
+        // must not ask for the whole motion of a step again (inertia has made that part already, and asking for it every step would make the velocity grow every step). The solver's step brings a free airplane to
+        // pos + vel dt + g dt^2, so a step's move only has to be what is missing: the change of the wanted displacement per step since the step before, plus g dt^2 upwards. A drive's target is the sum of
+        // those moves: lift target = (wanted climb per step - what the plane was climbing per step when the flight began) + what gravity has taken so far, and the same for the circle (the change of
+        // the chord from step to step: the centripetal part) and for the yaw (its rate changes once, from the spin the plane had to the turn of the circle, and then the solver's own angular velocity turns it).
+        // The plates are moved by their own drives on top, with their velocity added: they are held by joints to the fuselage, which do not let the carried velocity run away. The CPU does not read the pose back
+        // during a flight (only once, on the toggle), so it is a flight by dead reckoning: the pose is what the solver makes of the moves it was asked for, and an error does not correct itself.
+        // The toggle is the switch of all of them: off, every drive is told to stay where it is, so nothing runs (the driver stops listening to the solver), the elevators stop where they are, and the
+        // airplane flies on as it was (and falls). On again, a new flight starts from where the airplane is and how it is moving: the height, the direction of the nose and the velocity are read from the master
+        // voxel once, the airplane's drives are restarted (GroupDrive.Restart: their offset and angle count from here), it climbs what is left to OrbitHeight above where it stood, and the elevators go on from
+        // the angle they stopped at.
         // The center of rotation of a plate is a point in the frame of one voxel of its root row (the row next to the fuselage), the axis is fixed to that voxel's frame, and the joints between the plate
         // and the fuselage are patched with the rotation.
         const string ElevatorFile = "f18";
@@ -328,6 +333,9 @@ namespace McKrill.Avbd.Samples
         bool orbitOn;                                                   // the toggle
         bool flying;                                                    // the drives of the flight are running (the toggle was on at the last step)
         bool climbDone;                                                 // the airplane is at its height: the circle begins
+        float climbed;                                                  // how far up the climb of this flight has asked for so far
+        float3 launchStep;                                              // what the airplane moved in a step (velocity x dt) when this flight started
+        float launchYawStep;                                            // how far it turned about the vertical in a step
         float climbHeight;                                              // how far up this flight climbs (OrbitHeight above where the airplane stood, less what it is up already)
         float masterStartY;                                             // the height of the master voxel when the model was built
         float3 launchNose;                                              // the horizontal direction of the nose when this flight started
@@ -1086,9 +1094,9 @@ namespace McKrill.Avbd.Samples
             // No joint crosses the border of the whole airplane (the file's joints never join two objects), so its set has no joints to patch.
             flightDriver = new AvbdGroupRotationDriver(solver, rotator);
             bodySet = rotator.CreateSet(airplane);
-            liftDrive = flightDriver.AddTranslationDrive(connectivity, bodySet, BodyHandle.Invalid, ClimbSpeed, keepStart: false);
-            orbitDrive = flightDriver.AddTranslationDrive(connectivity, bodySet, BodyHandle.Invalid, float.PositiveInfinity, keepStart: false); // the target is the next step's: no limit
-            yawDrive = flightDriver.AddDrive(connectivity, bodySet, masterHandle, yawPivotLocal, new float3(0f, 1f, 0f), float.PositiveInfinity, keepStart: false);
+            liftDrive = flightDriver.AddTranslationDrive(connectivity, bodySet, BodyHandle.Invalid, float.PositiveInfinity, keepStart: true); // the target is the next step's: no limit
+            orbitDrive = flightDriver.AddTranslationDrive(connectivity, bodySet, BodyHandle.Invalid, float.PositiveInfinity, keepStart: true);
+            yawDrive = flightDriver.AddDrive(connectivity, bodySet, masterHandle, yawPivotLocal, new float3(0f, 1f, 0f), float.PositiveInfinity, keepStart: true);
             for (int s = 0; s < 2; s++)
             {
                 if (!elevatorPivot[s].IsValid)
@@ -1104,12 +1112,19 @@ namespace McKrill.Avbd.Samples
         {
             climbHeight = OrbitHeight;
             launchNose = NoseDirection;
+            launchStep = float3.zero;
+            launchYawStep = 0f;
             if (bodies.IsAlive(masterHandle))
             {
                 var state = new BodyStateRecord[bodies.Capacity];
                 bodies.WaitForAsyncWork(); // the step may be running on the compute queue
                 bodies.State.GetData(state);
+                var motion = new BodyMotionRecord[bodies.Capacity];
+                bodies.Motion.GetData(motion);
                 BodyStateRecord master = state[masterHandle.Slot];
+                float dtStart = solver.Settings.dt;
+                launchStep = motion[masterHandle.Slot].linearVel.xyz * dtStart; // the velocity that the last step left it with: what inertia carries into the first step of the flight
+                launchYawStep = motion[masterHandle.Slot].angularVel.y * dtStart;
                 climbHeight = math.max(0f, masterStartY + OrbitHeight - master.position.y); // already up (it was stopped in the air and has not fallen far): only the rest
                 float3 nose = math.mul(new quaternion(master.rotation), NoseDirection); // the voxels start unrotated: the frame of the master is the frame of the airplane
                 nose.y = 0f;
@@ -1121,12 +1136,13 @@ namespace McKrill.Avbd.Samples
             orbitDrive.Restart();
             yawDrive.Restart();
             climbDone = false;
+            climbed = 0f;
             orbitAngle = 0f;
             hover = float3.zero;
         }
 
-        // The toggle went off: every drive is told to stay where it is, so none of them has anything to do (the driver stops listening to the solver) and the airplane is free: gravity takes it
-        // from the state in which the last step left it (the drives of the airplane reset the start pose, so it has no velocity from them), and the elevators stop where they are.
+        // The toggle went off: every drive is told to stay where it is, so none of them has anything to do (the driver stops listening to the solver) and the airplane is free: it goes on with the
+        // velocity that the last step gave it and gravity takes it, and the elevators stop where they are.
         void StopFlight()
         {
             liftDrive.TargetOffset = liftDrive.Offset;
@@ -1157,12 +1173,42 @@ namespace McKrill.Avbd.Samples
                 return;
 
             float dt = solver.Settings.dt;
-            // The airplane is at its height when the lift has got to what it asked for in the step before (that target was the climb plus what gravity had taken until then).
-            if (!climbDone && liftDrive.Offset.y - hover.y >= climbHeight - 1e-3f)
-                climbDone = true;
-            // The airplane has no velocity at the start of a step (its drives reset the start pose), so the solver lets it fall by g dt^2: move it back up by that much, every step.
+            // The wanted displacement of this step, for the vertical part (the climb at ClimbSpeed, then none) and the horizontal part (the chord of the circle, once the climb is done).
+            float climbStep = 0f;
+            if (!climbDone)
+            {
+                climbStep = math.min(ClimbSpeed * dt, climbHeight - climbed);
+                if (climbStep <= 1e-6f)
+                {
+                    climbStep = 0f;
+                    climbDone = true; // the circle begins in this step
+                }
+                else
+                {
+                    climbed += climbStep;
+                    if (climbed >= climbHeight - 1e-6f)
+                        climbDone = true; // the circle begins in the next step
+                }
+            }
+            float3 up = new float3(0f, 1f, 0f);
+            float3 chord = float3.zero;
+            float yawStep = 0f;
+            if (climbDone && climbStep == 0f)
+            {
+                // The airplane turns about the center of the circle: the center is a radius to the side of the middle of the airplane, where the nose points along the tangent, so the motion is the
+                // turn of the airplane about its own middle (the yaw) plus the chord of the circle (the orbit): Ry(a) r0 - r0, where r0 is the vector from the center to the airplane.
+                float3 fromCenter = OrbitRadius * math.cross(launchNose, up); // up x (nose x up) = nose: the nose is along the direction of travel
+                float3 before = math.mul(quaternion.AxisAngle(up, orbitAngle), fromCenter);
+                yawStep = OrbitSpeed / OrbitRadius * dt;
+                orbitAngle += yawStep;
+                chord = math.mul(quaternion.AxisAngle(up, orbitAngle), fromCenter) - before;
+            }
+            // The solver's step brings the airplane to pos + vel dt + g dt^2 (its velocity is the move of the step before), so the drives add what is missing: the change of the wanted displacement
+            // since the start of the flight (a velocity that is not changed is carried by the airplane itself), and g dt^2 upwards, every step (hover is what gravity has taken so far).
             hover -= (float3)solver.Settings.gravity * (dt * dt);
-            liftDrive.TargetOffset = new float3(0f, climbHeight, 0f) + hover;
+            liftDrive.TargetOffset = new float3(0f, climbStep - launchStep.y, 0f) + hover;
+            orbitDrive.TargetOffset = new float3(chord.x - launchStep.x, 0f, chord.z - launchStep.z);
+            yawDrive.TargetAngle = yawStep - launchYawStep;
 
             // The elevators sweep between the two limits (both plates have the same angle): the direction turns round at a limit, and is kept in between, also when a flight starts again.
             float limit = ElevatorMaxDegrees * Mathf.Deg2Rad;
@@ -1182,18 +1228,6 @@ namespace McKrill.Avbd.Samples
                 if (elevatorDrives[s] != null)
                     elevatorDrives[s].TargetAngle = plateTarget;
             }
-
-            // The circle begins when the airplane has climbed to its height.
-            if (!climbDone)
-                return;
-
-            // The airplane turns about the center of the circle: the center is a radius to the side of the middle of the airplane, where the nose points along the tangent, so the motion is the
-            // turn of the airplane about its own middle (the yaw) plus the chord of the circle (the orbit): Ry(a) r0 - r0, where r0 is the vector from the center to the airplane.
-            orbitAngle += OrbitSpeed / OrbitRadius * dt;
-            float3 up = new float3(0f, 1f, 0f);
-            float3 fromCenter = OrbitRadius * math.cross(launchNose, up); // up x (nose x up) = nose: the nose is along the direction of travel
-            yawDrive.TargetAngle = orbitAngle;
-            orbitDrive.TargetOffset = math.mul(quaternion.AxisAngle(up, orbitAngle), fromCenter) - fromCenter;
         }
 
         // The mesh of all chunks, and the record of each (the body slot and the color of its block). The chunks of a file are stored one after the other, so the
