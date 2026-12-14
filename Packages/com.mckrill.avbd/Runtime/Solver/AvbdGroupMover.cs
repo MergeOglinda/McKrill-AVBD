@@ -38,6 +38,7 @@ namespace McKrill.Avbd
         readonly int moveKernel;
         readonly int holdCaptureKernel;
         readonly int holdApplyKernel;
+        readonly int setDrivenKernel;
         GraphicsBuffer holdOffsets; // one float4 per slot of the body buffers: the offset of the body from the held point, w = 1 if it is held
         bool disposed;
 
@@ -58,6 +59,7 @@ namespace McKrill.Avbd
             moveKernel = shader.FindKernel("Move");
             holdCaptureKernel = shader.FindKernel("HoldCapture");
             holdApplyKernel = shader.FindKernel("HoldApply");
+            setDrivenKernel = shader.FindKernel("SetDriven");
         }
 
         /// <summary>
@@ -91,6 +93,24 @@ namespace McKrill.Avbd
             shader.SetInts(MoveControlId, (int)groupMask, (int)fields, 0, 0);
             bodies.BindTo(shader, moveKernel);
             AvbdDispatch.Linear(shader, moveKernel, bodies.HighWaterMark);
+        }
+
+        /// <summary>
+        /// Marks the bodies of the group as driven (or not): with <see cref="AvbdSolverSettings.enableSleeping"/>, a driven body only needs a small unbalanced force to count as quiet,
+        /// not a small speed too, because a driver moves it. Moving bodies with this class never wakes a sleeping one. The mark is not changed by anything else; clear it when the
+        /// driver lets go, and the body needs both tests again. (The group rotation of branch group-rotate-components is not wired to it yet.)
+        /// </summary>
+        public void SetDriven(uint groupMask, bool driven)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupMover));
+            if (groupMask == 0u)
+                return;
+
+            bodies.ApplyEdits();
+            shader.SetInts(MoveControlId, (int)groupMask, driven ? 1 : 0, 0, 0);
+            bodies.BindTo(shader, setDrivenKernel);
+            AvbdDispatch.Linear(shader, setDrivenKernel, bodies.HighWaterMark);
         }
 
         /// <summary>Adds <paramref name="translation"/> to the position of the bodies of the group, and sets their linear velocity to <paramref name="linearVelocity"/>.</summary>

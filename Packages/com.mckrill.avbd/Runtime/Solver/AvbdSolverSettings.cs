@@ -45,6 +45,34 @@ namespace McKrill.Avbd
         public float sphereContactAngularDamping;
 
         /// <summary>
+        /// Lets bodies fall asleep (off by default: every other stage then runs exactly as without sleeping). A body is quiet in a step if its speed and its unbalanced force are
+        /// below <see cref="sleepSpeed"/> and <see cref="sleepForce"/> (a driven body, see <c>AvbdGroupMover.SetDriven</c>, only needs the force test). A body that has been quiet
+        /// for <see cref="sleepMinSteps"/> steps in a row, and whose neighbors (its joints and its contacts) that are awake are all as quiet, goes to sleep: it leaves the solve and
+        /// is a fixed body to the others. It wakes when an awake body touches it, when a joint neighbor that is not quiet pulls on it, by an edit, an explosion, a force field, or
+        /// a joint added to or removed from it. Moving a body with the group mover does not wake it.
+        /// </summary>
+        public bool enableSleeping;
+
+        /// <summary>Steps a body has to be quiet in a row before it can sleep (the flicker guard: a body at the top of a throw is slow for a moment only).</summary>
+        public int sleepMinSteps;
+
+        /// <summary>Speed below which a body is quiet, in m/s: the larger of its linear speed and its angular speed times its bounding radius.</summary>
+        public float sleepSpeed;
+
+        /// <summary>
+        /// Unbalanced force below which a body is quiet, as the speed (m/s) that the force would give the body in one step: the size of the primal stage's right-hand side
+        /// (the inertia term plus the forces of the constraints) times dt over the mass, and the angular part times the bounding radius. A body at rest on a floor has
+        /// balanced forces, a body that rolls has none: so the speed test is needed too, except for a body that a driver moves.
+        /// </summary>
+        public float sleepForce;
+
+        /// <summary>The sleep test (which bodies fall asleep) runs every this many steps. The quiet counters are updated every step.</summary>
+        public int sleepCheckInterval;
+
+        /// <summary>Rounds of the wake pass per step: a sleeping body wakes when a joint neighbor that is not quiet is awake, so a round wakes one more voxel deep into an object.</summary>
+        public int sleepWakeRounds;
+
+        /// <summary>
         /// 60 Hz, 10 iterations, upstream's stabilization constants, and gravity (0, -10, 0) for Unity's y-up world.
         /// Upstream's demo scenes are z-up and need gravity (0, 0, -10).
         /// </summary>
@@ -60,6 +88,12 @@ namespace McKrill.Avbd
             penaltyMin = 1f,
             penaltyMax = 1e10f,
             sphereContactAngularDamping = 0f,
+            enableSleeping = false,
+            sleepMinSteps = 30,
+            sleepSpeed = 0.05f,
+            sleepForce = 0.05f,
+            sleepCheckInterval = 2,
+            sleepWakeRounds = 2,
         };
 
         /// <summary>Throws ArgumentException if a value is out of range.</summary>
@@ -85,6 +119,19 @@ namespace McKrill.Avbd
                 throw new ArgumentException("penaltyMax must be finite and at least penaltyMin.", nameof(penaltyMax));
             if (!(sphereContactAngularDamping >= 0f) || !math.isfinite(sphereContactAngularDamping))
                 throw new ArgumentException("sphereContactAngularDamping must be finite and not negative.", nameof(sphereContactAngularDamping));
+            if (enableSleeping)
+            {
+                if (sleepMinSteps < 1)
+                    throw new ArgumentException("sleepMinSteps must be at least 1.", nameof(sleepMinSteps));
+                if (!(sleepSpeed >= 0f) || !math.isfinite(sleepSpeed))
+                    throw new ArgumentException("sleepSpeed must be finite and not negative.", nameof(sleepSpeed));
+                if (!(sleepForce >= 0f) || !math.isfinite(sleepForce))
+                    throw new ArgumentException("sleepForce must be finite and not negative.", nameof(sleepForce));
+                if (sleepCheckInterval < 1)
+                    throw new ArgumentException("sleepCheckInterval must be at least 1.", nameof(sleepCheckInterval));
+                if (sleepWakeRounds < 0)
+                    throw new ArgumentException("sleepWakeRounds must not be negative.", nameof(sleepWakeRounds));
+            }
         }
     }
 }

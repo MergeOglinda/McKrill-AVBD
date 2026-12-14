@@ -147,6 +147,10 @@ namespace McKrill.Avbd.Reference
                 uint bit = (uint)BodyFlags.Kinematic;
                 Flags[slot] = (Flags[slot] & ~bit) | (c.meta.x & bit);
             }
+
+            // AvbdBodyEdits.compute: an edit of a sleeping body, other than of its appearance, asks it to wake.
+            if (((uint)fields & ~(uint)EditFields.Appearance) != 0u && (Flags[slot] & (uint)BodyFlags.Asleep) != 0u)
+                Flags[slot] |= (uint)BodyFlags.Wake;
         }
 
         // AvbdFreeFlagsWord in AvbdBodyRecords.hlsl.

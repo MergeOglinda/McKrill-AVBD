@@ -19,6 +19,8 @@ namespace McKrill.Avbd
         AvbdConstraintBuffers constraints;
         bool ownsConstraints;
         AvbdBroadphase broadphase;
+        readonly AvbdSleep sleep;             // stage Z
+        long sleepStepCounter;                // steps recorded or run, for sleepCheckInterval
         readonly int predictKernel;
         readonly int predictExplosionsKernel;
         readonly int resolveExplosionsKernel;
@@ -130,6 +132,8 @@ namespace McKrill.Avbd
         static readonly int LastSweepId = Shader.PropertyToID("_LastSweep");
         static readonly int FinalUpdatesId = Shader.PropertyToID("_FinalUpdates");
         static readonly int StatusId = Shader.PropertyToID("_Status");
+        static readonly int BodyResidualId = Shader.PropertyToID("_BodyResidual");
+        static readonly int ResidualWriteId = Shader.PropertyToID("_ResidualWrite");
         static readonly int ContactPairsId = Shader.PropertyToID("_ContactPairs");
         static readonly int ContactPointsId = Shader.PropertyToID("_ContactPoints");
         static readonly int PairTableId = Shader.PropertyToID("_PairTable");
@@ -188,6 +192,9 @@ namespace McKrill.Avbd
             if (shaders.Predict == null)
                 throw new System.InvalidOperationException("The AvbdShaderSet has no predict shader.");
 
+            sleep = new AvbdSleep(shaders.Sleep);
+            bodies.SleepingEnabled = settings.enableSleeping;
+
             predictKernel = shaders.Predict.FindKernel("Predict");
             predictExplosionsKernel = shaders.Predict.FindKernel("PredictExplosions");
             resolveExplosionsKernel = shaders.Predict.FindKernel("ResolveExplosions");
@@ -237,6 +244,7 @@ namespace McKrill.Avbd
             {
                 value.Validate();
                 settings = value;
+                bodies.SleepingEnabled = value.enableSleeping;
             }
         }
 
@@ -247,12 +255,14 @@ namespace McKrill.Avbd
         /// The constraint lists (stage G) are built and the graph is colored (stage C) on the GPU. With contacts, both are rebuilt every step after the
         /// narrow phase; neither waits for the GPU: the lists need no readback, and the coloring keeps the colors of the step before and is tuned from statistics that
         /// arrive a few frames late (<see cref="AvbdConstraintBuffers.PersistentColoring"/>). A rebuild (constraints or bodies added) still colors from scratch and waits.
-        /// Stages S, Z and R do not exist yet; the constraints come from <see cref="AvbdConstraintBuffers"/>.
+        /// With <see cref="AvbdSolverSettings.enableSleeping"/>, stage Z lets quiet bodies sleep after the velocity update and wakes them before the predict of a step.
+        /// Stages S and R do not exist yet; the constraints come from <see cref="AvbdConstraintBuffers"/>.
         /// Must be called from the main thread. The previous step's results are the next step's input, so call it once per time step.
         /// </summary>
         public void Step()
         {
             bodies.WaitForAsyncWork(); // the step (or the tail of the step) before may still be running on the compute queue
+            sleep.Prepare(settings.enableSleeping, bodies.Capacity); // makes the buffers (an upload): before anything of the step is recorded
             bodies.ApplyEdits();
             if (constraints == null)
             {
@@ -397,13 +407,14 @@ namespace McKrill.Avbd
             }
             DispatchConstraintInit();
             DispatchSolveHeader();
+            bool sleepNow = settings.enableSleeping && sleepStepCounter++ % settings.sleepCheckInterval == 0;
             bool fused = FuseDualUpdate && (constraints.RecordCount > 0 || constraints.HasContacts);
             lastDualSweep = 0u;
             for (int it = 0; it < settings.iterations; it++)
             {
                 if (it == 0)
                     BindPrimalSweep(fused); // once for all the sweeps of the step
-                DispatchBoundPrimalSweep(fused && it > 0); // the first sweep has no dual update before it
+                DispatchBoundPrimalSweep(fused && it > 0, it == settings.iterations - 1); // the first sweep has no dual update before it
                 if (!fused)
                 {
                     DispatchDual();
@@ -414,7 +425,7 @@ namespace McKrill.Avbd
             LastStepUsedAsyncTail = asyncTail;
             if (asyncTail)
             {
-                DispatchTailAsync(finalDual);
+                DispatchTailAsync(finalDual, sleepNow);
                 return;
             }
             if (finalDual)
@@ -427,6 +438,8 @@ namespace McKrill.Avbd
             {
                 DispatchVelocity(); // runs even if a handler threw, so the step is never left without its velocity update
             }
+            if (sleepNow)
+                DispatchSleep();
         }
 
         // The whole step on the async compute queue (OverlapStepWithRendering). What has to be done on the CPU, or by commands on the graphics queue, comes first; a fence
@@ -684,6 +697,7 @@ namespace McKrill.Avbd
             BeforeVelocityUpdate = null;
             broadphase?.Dispose();
             broadphase = null;
+            sleep.Dispose();
             explosionBuffer?.Release();
             explosionBuffer = null;
             pendingExplosionCount = 0;
@@ -698,6 +712,32 @@ namespace McKrill.Avbd
             ownsConstraints = false;
         }
 
+        // The residual buffer for the kernels that declare it: made here if sleeping is on and it does not exist yet (a dispatch alone, outside Step), a dummy otherwise.
+        GraphicsBuffer ResidualBuffer()
+        {
+            sleep.Prepare(settings.enableSleeping, bodies.Capacity);
+            return sleep.Residual;
+        }
+
+        // Stage Z, after the velocity update: the sleep test. Does nothing without sleeping.
+        internal void DispatchSleep()
+        {
+            if (!settings.enableSleeping || constraints == null)
+                return;
+            sleep.DispatchSleep(bodies, constraints, settings);
+        }
+
+        // Stage Z, before the predict: applies the requests to wake bodies and adds the bodies that the explosions and the force fields of this step reach (their world
+        // centers must be resolved already). Does nothing without sleeping.
+        void DispatchSleepWake(bool blasts, bool forces)
+        {
+            if (!settings.enableSleeping || constraints == null)
+                return;
+            sleep.DispatchWake(bodies, constraints, settings,
+                               blasts ? explosionBuffer : null, blasts ? pendingExplosionCount : 0,
+                               forces ? forceFieldBuffer : null, forces ? forceFieldSlots : 0);
+        }
+
         // Stage P over every slot that has ever been used. With explosions queued it runs the variant that applies them first, and the queue is emptied. With
         // force fields it runs the variant that adds their acceleration.
         internal void DispatchPredict()
@@ -710,6 +750,16 @@ namespace McKrill.Avbd
             bool forces = forceFieldCount > 0;
             bool blasts = pendingExplosionCount > 0;
             int kernel = forces ? (blasts ? predictForcesExplosionsKernel : predictForcesKernel) : (blasts ? predictExplosionsKernel : predictKernel);
+
+            if (blasts && pendingAnchoredCount > 0)
+            {
+                // Centers relative to a body become world positions first, from the poses before this predict moves anything. (Before stage Z wakes the bodies they reach.)
+                shader.SetInt(ExplosionCountId, pendingExplosionCount);
+                shader.SetBuffer(resolveExplosionsKernel, ExplosionsId, explosionBuffer);
+                bodies.BindTo(shader, resolveExplosionsKernel);
+                shader.Dispatch(resolveExplosionsKernel, 1, 1, 1);
+            }
+            DispatchSleepWake(blasts, forces); // before the spring sums below, which count the bodies that the predict moves
 
             if (forces)
             {
@@ -736,13 +786,6 @@ namespace McKrill.Avbd
             if (blasts)
             {
                 shader.SetInt(ExplosionCountId, pendingExplosionCount);
-                if (pendingAnchoredCount > 0)
-                {
-                    // Centers relative to a body become world positions first, from the poses before this predict moves anything.
-                    shader.SetBuffer(resolveExplosionsKernel, ExplosionsId, explosionBuffer);
-                    bodies.BindTo(shader, resolveExplosionsKernel);
-                    shader.Dispatch(resolveExplosionsKernel, 1, 1, 1);
-                }
                 shader.SetBuffer(kernel, ExplosionsId, explosionBuffer);
                 pendingExplosionCount = 0;
                 pendingAnchoredCount = 0;
@@ -790,6 +833,7 @@ namespace McKrill.Avbd
             Cs shader = shaders.Velocity;
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, velocityKernel);
+            shader.SetBuffer(velocityKernel, BodyResidualId, ResidualBuffer()); // read with sleeping on only, bound always
             AvbdDispatch.Linear(shader, velocityKernel, bodies.HighWaterMark);
         }
 
@@ -797,7 +841,7 @@ namespace McKrill.Avbd
         // issued the last sweep, so a fence created now is reached when the sweep is done; the commands wait for it on the compute queue, run, and signal a fence
         // of their own, which the body buffers hand to the graphics queue at the next WaitForAsyncWork. Uniforms and buffer bindings are recorded into the
         // commands (AvbdRecording), so the shaders' immediate state is not touched. The poses are not written by anything in here: the renderer can draw them meanwhile.
-        void DispatchTailAsync(bool finalDual)
+        void DispatchTailAsync(bool finalDual, bool sleepNow)
         {
             GraphicsFence sweepsDone = Graphics.CreateGraphicsFence(GraphicsFenceType.AsyncQueueSynchronisation, SynchronisationStageFlags.ComputeProcessing);
             CommandBuffer cmd = BeginAsyncCommands(sweepsDone);
@@ -807,6 +851,8 @@ namespace McKrill.Avbd
                 if (finalDual)
                     DispatchFinalDual();
                 DispatchVelocity();
+                if (sleepNow)
+                    DispatchSleep();
             }
             finally
             {
@@ -852,10 +898,11 @@ namespace McKrill.Avbd
             shader.SetBuffer(primalKernel, ColorBodiesId, constraints.ColorBodies);
             shader.SetBuffer(primalKernel, ColorWorkId, constraints.ColorWork);
             shader.SetBuffer(primalKernel, StatusId, constraints.Status);
+            shader.SetBuffer(primalKernel, BodyResidualId, ResidualBuffer()); // written by the last sweep of a step with sleeping on, bound always
         }
 
         // One sweep with what BindPrimalSweep set: only the id of the sweep and the color change. `runsDual` is only for the fused variant.
-        void DispatchBoundPrimalSweep(bool runsDual)
+        void DispatchBoundPrimalSweep(bool runsDual, bool lastSweep = false)
         {
             if (constraints == null)
                 return;
@@ -872,6 +919,7 @@ namespace McKrill.Avbd
                 lastDualSweep = sweepId;
             }
             shader.SetInt(DualSweepId, (int)sweepId);
+            shader.SetInt(ResidualWriteId, settings.enableSleeping && lastSweep ? 1 : 0); // the sleep test's measure of the force on a body: from the last sweep only
             for (int color = 0; color < constraints.ColorCount; color++)
             {
                 shader.SetInt(ColorId, color);

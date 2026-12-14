@@ -1,0 +1,260 @@
+// Stage Z: sleeping, per body. A sleeping body (AVBD_BODY_FLAG_ASLEEP) is solved by no stage and is a fixed body to the others (AvbdIsSolved in AvbdBodyRecords.hlsl).
+//
+// Falling asleep (after the velocity update, every sleepCheckInterval steps):
+//   TaintClear, TaintJoints, TaintContacts   A body whose sleep counter (BodyMetaRecord.state.y, counted by the velocity update) has reached sleepMinSteps is a candidate.
+//                                            A candidate with an awake solved neighbor that is not a candidate (across a joint, a spring or a manifold) is tainted.
+//                                            Only the neighbor in the constraint graph counts, not the whole group of bodies that it belongs to: islands come later.
+//   SleepApply                               A candidate that is not tainted goes to sleep: the flag, zero velocity, and the counter set to AVBD_SLEPT_MARK, which asks
+//                                            WakeApply of the next step to move the step-start pose onto the pose (the tail of a step does not write the state record).
+//                                            Candidates next to each other are all judged on the same counters (the dispatches are separate), so a block of quiet bodies
+//                                            goes to sleep together.
+//
+// Waking (before the predict of every step, after the broadphase and the edits):
+//   the requests are a WAKE bit in the flags of a sleeping body, ORed by the broadphase (an awake solved body whose box tests pass against it), by the edit kernel
+//   (an edit of the body, or a call of AvbdBodyBuffers.Wake: also made for the joints added to it), and by these kernels:
+//   WakeBlasts   a body inside the radius of an explosion of the step.
+//   WakeFields   a body of a group that a force field of the step acts on (a drag or wing field of a still air, and a constant one of no force, do not count).
+//   WakeJoints   a body joined (joint or spring) to an awake solved body that is not quiet (its counter is 0): the wake spreads a voxel per round.
+//   WakeApply    clears ASLEEP and WAKE of the bodies that have WAKE, and the counter, so that they count as not quiet.
+// Moving a body with the group mover is not a request: driving does not wake.
+
+#pragma kernel TaintClear
+#pragma kernel TaintJoints
+#pragma kernel TaintContacts
+#pragma kernel SleepApply
+#pragma kernel WakeBlasts
+#pragma kernel WakeFields
+#pragma kernel WakeJoints
+#pragma kernel WakeApply
+
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContacts.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContactRecords.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSolverParams.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdIndirect.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdExplosions.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdForceFields.hlsl"
+
+// The counter of a body that went to sleep in the step that just ended: WakeApply of the next step puts its step-start pose on its pose and clears the counter.
+#define AVBD_SLEPT_MARK 0xFFFFFFFFu
+
+RWStructuredBuffer<BodyStateRecord>   _BodyState;
+StructuredBuffer<BodyPoseRecord>      _BodyPose;
+RWStructuredBuffer<BodyMotionRecord>  _BodyMotion;
+StructuredBuffer<BodyMassRecord>      _BodyMass;
+RWStructuredBuffer<uint>              _BodyFlags;
+RWStructuredBuffer<BodyMetaRecord>    _BodyMeta;
+RWStructuredBuffer<uint>              _SleepTaint;    // one word per body: 1 = a candidate with an awake neighbor that is not one
+StructuredBuffer<ConstraintRecord>    _Constraints;
+StructuredBuffer<ContactPairRecord>   _ContactPairs;
+StructuredBuffer<uint>                _NpControl;     // the manifold pool's control words (the high-water mark)
+StructuredBuffer<ExplosionRecord>     _Explosions;
+StructuredBuffer<ForceFieldRecord>    _ForceFields;
+
+uint _Base;
+uint _Count;         // end of the range: items [_Base, _Count)
+uint _SlotCapacity;  // manifold slots
+uint _ExplosionCount;
+uint _ForceFieldCount;
+
+// What an end of a constraint is to the sleep test: 0 = not a solved body (the world, a free, kinematic, static or sleeping body), 1 = a solved body that is not a
+// candidate, 2 = a candidate.
+uint EndKind(uint slot)
+{
+    if (slot == AVBD_INVALID)
+        return 0u;
+    if (!AvbdIsSolved(_BodyFlags[slot], _BodyMass[slot].momentMass.w))
+        return 0u;
+    return _BodyMeta[slot].state.y >= AVBD_SLEEP_MIN_STEPS ? 2u : 1u;
+}
+
+// Every thread that taints writes the same word, so the order of the threads does not matter.
+void TaintEdge(uint a, uint b)
+{
+    uint kindA = EndKind(a);
+    uint kindB = EndKind(b);
+    if (kindA == 2u && kindB == 1u)
+        _SleepTaint[a] = 1u;
+    if (kindB == 2u && kindA == 1u)
+        _SleepTaint[b] = 1u;
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void TaintClear(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+    _SleepTaint[slot] = 0u;
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void TaintJoints(uint3 id : SV_DispatchThreadID)
+{
+    uint index = _Base + id.x;
+    if (index >= _Count)
+        return;
+
+    uint4 ident = _Constraints[index].ident;
+    if (ident.z & AVBD_CONSTRAINT_FLAG_BROKEN)
+        return;
+    TaintEdge(ident.x, ident.y);
+}
+
+// Indirect, with the arguments of the dual update of the contacts: one thread per manifold slot below the pool's high-water mark.
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void TaintContacts(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = AvbdIndirectItem(id);
+    if (slot >= min(_NpControl[AVBD_NP_HIGH_WATER], _SlotCapacity))
+        return;
+
+    uint4 ident = _ContactPairs[slot].ident;
+    if (ident.x == AVBD_INVALID || ident.z == 0u)
+        return;
+    TaintEdge(ident.x, ident.y);
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void SleepApply(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+
+    uint flags = _BodyFlags[slot];
+    if (!AvbdIsSolved(flags, _BodyMass[slot].momentMass.w))
+        return;
+    if (_BodyMeta[slot].state.y < AVBD_SLEEP_MIN_STEPS || _SleepTaint[slot] != 0u)
+        return;
+
+    _BodyFlags[slot] = (flags | AVBD_BODY_FLAG_ASLEEP) & ~AVBD_BODY_FLAG_WAKE;
+    _BodyMeta[slot].state.y = AVBD_SLEPT_MARK;
+    _BodyMotion[slot] = (BodyMotionRecord)0;
+}
+
+// A bit set in the flags of a sleeping body by several threads: an atomic OR.
+void RequestWake(uint slot)
+{
+    uint ignored;
+    InterlockedOr(_BodyFlags[slot], AVBD_BODY_FLAG_WAKE, ignored);
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void WakeBlasts(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+    if (!(_BodyFlags[slot] & AVBD_BODY_FLAG_ASLEEP))
+        return;
+
+    float3 position = _BodyPose[slot].position.xyz;
+    for (uint i = 0u; i < _ExplosionCount; i++)
+    {
+        float4 centerRadius = _Explosions[i].centerRadius;
+        float3 d = position - centerRadius.xyz;
+        if (dot(d, d) < centerRadius.w * centerRadius.w)
+        {
+            RequestWake(slot);
+            return;
+        }
+    }
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void WakeFields(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+    if (!(_BodyFlags[slot] & AVBD_BODY_FLAG_ASLEEP))
+        return;
+
+    uint groupMask = _BodyMeta[slot].ident.y;
+    for (uint i = 0u; i < _ForceFieldCount; i++)
+    {
+        ForceFieldRecord f = _ForceFields[i];
+        uint kind = f.ident.x;
+        if (kind == AVBD_FORCE_NONE || (groupMask & f.ident.y) == 0u)
+            continue;
+
+        bool acts = true;
+        if (kind == AVBD_FORCE_CONSTANT || kind == AVBD_FORCE_DRAG || kind == AVBD_FORCE_WING)
+            acts = any(f.value.xyz != float3(0.0, 0.0, 0.0)); // a force, or a wind: a still body in still air feels nothing
+        else if (kind == AVBD_FORCE_GRAVITY_SCALE)
+            acts = f.coefficients.x != 1.0;
+        if (acts)
+        {
+            RequestWake(slot);
+            return;
+        }
+    }
+}
+
+// A sleeping body and an awake solved body that is not quiet (its counter is 0: it moves, or a force acts on it) on the two ends of a joint or a spring.
+void WakeEdge(uint a, uint b)
+{
+    if (a == AVBD_INVALID || b == AVBD_INVALID)
+        return;
+    uint flagsA = _BodyFlags[a];
+    uint flagsB = _BodyFlags[b];
+    bool sleepingA = (flagsA & AVBD_BODY_FLAG_ASLEEP) != 0u;
+    bool sleepingB = (flagsB & AVBD_BODY_FLAG_ASLEEP) != 0u;
+    if (sleepingA == sleepingB)
+        return;
+    uint sleeper = sleepingA ? a : b;
+    uint other = sleepingA ? b : a;
+    if (AvbdIsSolved(sleepingA ? flagsB : flagsA, _BodyMass[other].momentMass.w) && _BodyMeta[other].state.y == 0u)
+        RequestWake(sleeper);
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void WakeJoints(uint3 id : SV_DispatchThreadID)
+{
+    uint index = _Base + id.x;
+    if (index >= _Count)
+        return;
+
+    uint4 ident = _Constraints[index].ident;
+    if (ident.z & AVBD_CONSTRAINT_FLAG_BROKEN)
+        return;
+    WakeEdge(ident.x, ident.y);
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void WakeApply(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+
+    uint flags = _BodyFlags[slot];
+    if (flags & AVBD_BODY_FLAG_FREE)
+        return;
+
+    if (flags & AVBD_BODY_FLAG_ASLEEP)
+    {
+        if (flags & AVBD_BODY_FLAG_WAKE)
+        {
+            _BodyFlags[slot] = flags & ~(AVBD_BODY_FLAG_ASLEEP | AVBD_BODY_FLAG_WAKE);
+            _BodyMeta[slot].state.y = 0u; // not quiet: its sleeping neighbors wake in the next round
+        }
+        else if (_BodyMeta[slot].state.y == AVBD_SLEPT_MARK)
+        {
+            // It went to sleep at the end of the last step: its step-start pose becomes its pose, so that the narrow phase collides it where it is and the dual update of a
+            // manifold finds no displacement.
+            BodyPoseRecord pose = _BodyPose[slot];
+            BodyStateRecord s = _BodyState[slot];
+            s.startPosition = pose.position;
+            s.startRotation = pose.rotation;
+            _BodyState[slot] = s;
+            _BodyMeta[slot].state.y = 0u;
+        }
+    }
+    else if (flags & AVBD_BODY_FLAG_WAKE)
+    {
+        _BodyFlags[slot] = flags & ~AVBD_BODY_FLAG_WAKE; // a request for a body that is awake already
+    }
+}
