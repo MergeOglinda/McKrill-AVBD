@@ -28,6 +28,7 @@ namespace McKrill.Avbd
         [SerializeField] ComputeShader groupMove;
         [SerializeField] ComputeShader groupRotate;
         [SerializeField] ComputeShader voxelSurface;
+        [SerializeField] ComputeShader sleep;
         [SerializeField] Shader instancedBoxes;
         [SerializeField] Shader blockChunks;
 
@@ -75,6 +76,10 @@ namespace McKrill.Avbd
 
         /// <summary>Computes the shared corners of voxel objects for drawing (<see cref="AvbdVoxelSurface"/>).</summary>
         public ComputeShader VoxelSurface => voxelSurface;
+
+
+        /// <summary>Stage Z: bodies fall asleep and wake (<c>AvbdSleep.compute</c>, used when <see cref="AvbdSolverSettings.enableSleeping"/> is on).</summary>
+        public ComputeShader Sleep => sleep;
 
         /// <summary>
         /// Draw shader for boxes read straight from the body state buffer, one instance per box (<c>Shaders/Rendering/AvbdInstancedBoxes.shader</c>).

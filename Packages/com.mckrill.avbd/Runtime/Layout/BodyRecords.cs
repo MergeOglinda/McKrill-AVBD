@@ -28,8 +28,14 @@ namespace McKrill.Avbd
         /// <summary>Moved by the user, not solved. Owner: stage E.</summary>
         Kinematic = 1u << 1,
 
-        /// <summary>Resting, skipped by the solver. Owner: stage Z (never written by stage E).</summary>
+        /// <summary>Resting, skipped by the solver and collided as a fixed body. Owner: stage Z (stage E only keeps it on a removed slot that was asleep).</summary>
         Asleep = 1u << 2,
+
+        /// <summary>Moved by a driver: the sleep test does not look at the speed of the body. Owner: the driver (<c>AvbdGroupMover.SetDriven</c>).</summary>
+        Driven = 1u << 3,
+
+        /// <summary>Request to wake a sleeping body (set on an asleep body only, cleared by stage Z).</summary>
+        Wake = 1u << 4,
     }
 
     /// <summary>Shape type, stored in the high 8 bits of the flags word (rule P7).</summary>
