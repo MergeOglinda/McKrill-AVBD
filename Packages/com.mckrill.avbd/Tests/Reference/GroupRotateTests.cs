@@ -1291,6 +1291,404 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // ---- translation ---------------------------------------------------------------------------------------
+
+        [Test]
+        public void Translate_MovesTheGroupAndPatchesTheJointsThatCrossTheBorder_LikeTheOracle()
+        {
+            RequireCompute();
+            const int Capacity = 32;
+            using (var buffers = new AvbdBodyBuffers(Capacity))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 32, null, 0, 32))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            {
+                var h = new BodyHandle[8];
+                for (int i = 0; i < 8; i++)
+                {
+                    BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, new float3(i, 0.1f * i, 0f));
+                    d.rotation = quaternion.RotateZ(0.1f * i);
+                    h[i] = buffers.Spawn(d);
+                }
+                var applied = new List<EditCommand>();
+                buffers.ApplyEdits(applied);
+                var oracle = new CpuBodyArrays(Capacity);
+                oracle.Apply(applied);
+
+                float inf = float.PositiveInfinity;
+                var half = new float3(0.5f, 0f, 0f);
+                int outside = constraints.AddJoint(h[2], h[3], half, -half);
+                int cross = constraints.AddJoint(h[3], h[4], half, -half, inf, inf, inf, 1e9f, 1.0f, inf, 1e9f, 3f);   // B in the group: plastic in both rows
+                int inside = constraints.AddJoint(h[4], h[5], half, -half, inf, inf, inf, 1e9f, 1.0f);
+                int world = constraints.AddJoint(BodyHandle.Invalid, h[5], new float3(5f, 0.5f, 0f), -half);           // a joint to the world: B in the group
+                int reversed = constraints.AddJoint(h[6], h[1], half, -half, inf, inf, inf, 1e9f, 1.0f, inf, 1e9f, 3f); // A in the group
+                int spring = constraints.AddSpring(h[3], h[4], half, -half, 100f);
+                constraints.Rebuild();
+                int count = constraints.Count;
+                var recordsBefore = new ConstraintRecord[count];
+                constraints.ReadRecords(recordsBefore);
+                PlasticRecord[] plasticBefore = constraints.ReadPlastic();
+
+                var group = new BodySelection(Capacity);
+                for (int i = 4; i <= 7; i++)
+                    group.Set(h[i]);
+                var listed = new List<int> { outside, cross, inside, world, reversed, spring };
+                var t = new float3(0.7f, -0.4f, 0.25f);
+                rotator.Translate(group, t, listed);
+
+                var recordsOracle = (ConstraintRecord[])recordsBefore.Clone();
+                var plasticOracle = (PlasticRecord[])plasticBefore.Clone();
+                CpuGroupTranslate.Run(oracle, buffers.HighWaterMark, group, -1, t, GroupRotateOptions.None, recordsOracle, plasticOracle, listed);
+
+                Snapshot gpu = Read(buffers);
+                for (int slot = 0; slot < buffers.HighWaterMark; slot++)
+                    Assert.Less(MaxDiff(oracle.State[slot], gpu.State[slot]), 5e-4f, "pose of slot " + slot);
+                for (int i = 0; i < 8; i++)
+                {
+                    float3 expected = oracle.State[h[i].Slot].position.xyz;
+                    AssertNear(expected, gpu.State[h[i].Slot].position.xyz, "body " + i, 5e-4f);
+                }
+                var recordsGpu = new ConstraintRecord[count];
+                constraints.ReadRecords(recordsGpu);
+                PlasticRecord[] plasticGpu = constraints.ReadPlastic();
+                for (int j = 0; j < count; j++)
+                {
+                    Assert.Less(MaxDiff(recordsOracle[j].anchorA, recordsGpu[j].anchorA), 5e-4f, "anchor A of joint " + j);
+                    Assert.Less(MaxDiff(recordsOracle[j].anchorB, recordsGpu[j].anchorB), 5e-4f, "anchor B of joint " + j);
+                    Assert.AreEqual(recordsBefore[j].ident, recordsGpu[j].ident, "bodies and flags of joint " + j);
+                    Assert.AreEqual(recordsBefore[j].lambdaLin, recordsGpu[j].lambdaLin, "the multipliers are kept, joint " + j);
+                }
+                for (int s = 0; s < plasticGpu.Length; s++)
+                {
+                    Assert.Less(MaxDiff(plasticOracle[s].reserved, plasticGpu[s].reserved), 5e-4f, "stretch origin of plastic slot " + s);
+                    Assert.Less(MaxDiff(plasticOracle[s].rest, plasticGpu[s].rest), 5e-4f, "rest of plastic slot " + s);
+                    Assert.AreEqual(plasticBefore[s].limits, plasticGpu[s].limits, "the limits are kept, plastic slot " + s);
+                }
+                Assert.AreEqual(recordsBefore[outside].anchorB, recordsGpu[outside].anchorB, "a joint outside the group is left alone");
+                Assert.AreEqual(recordsBefore[inside].anchorB, recordsGpu[inside].anchorB, "so is one inside it");
+                Assert.AreEqual(recordsBefore[cross].anchorA, recordsGpu[cross].anchorA, "A did not move: its anchor stays");
+                Assert.AreNotEqual(recordsBefore[cross].anchorB, recordsGpu[cross].anchorB, "B moved: its anchor is re-expressed");
+                Assert.AreEqual(0f, MaxDiff(gpu.State[h[5].Slot].position, gpu.State[h[5].Slot].startPosition), "a teleport: the start pose follows");
+                PoseMirror.Assert(buffers, "after a translation");
+            }
+        }
+
+        [Test]
+        public void TranslateConnected_MovesTheMarkedCandidatesOnly_AndKeepStartLeavesTheStartPose()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                connectivity.Refresh();
+                var up = new float3(0f, 0.5f, 0f);
+                using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
+                {
+                    Snapshot start = Read(buffers);
+                    rotator.TranslateConnectedSet(connectivity, set, BodyHandle.Invalid, up);
+                    Snapshot moved = Read(buffers);
+                    for (int i = 1; i < 5; i++)
+                    {
+                        AssertNear(start.State[h[i].Slot].position.xyz + up, moved.State[h[i].Slot].position.xyz, "plate body " + i);
+                        Assert.AreEqual(0f, MaxDiff(moved.State[h[i].Slot].position, moved.State[h[i].Slot].startPosition), "the start pose follows (a teleport)");
+                    }
+                    Assert.AreEqual(0f, MaxDiff(start.State[h[0].Slot], moved.State[h[0].Slot]), "the master is not a candidate");
+
+                    rotator.TranslateConnectedSet(connectivity, set, BodyHandle.Invalid, up, GroupRotateOptions.KeepStart);
+                    Snapshot kept = Read(buffers);
+                    AssertNear(moved.State[h[3].Slot].position.xyz + up, kept.State[h[3].Slot].position.xyz, "moved again");
+                    Assert.AreEqual(0f, MaxDiff(moved.State[h[3].Slot].startPosition, kept.State[h[3].Slot].startPosition), "KeepStart: the start position is as it was");
+                    Assert.AreEqual(0f, MaxDiff(moved.State[h[3].Slot].startRotation, kept.State[h[3].Slot].startRotation));
+                    Assert.AreEqual(0f, MaxDiff(moved.Motion[h[3].Slot], kept.Motion[h[3].Slot]), "the velocities are not touched");
+
+                    // The joint between body 1 and body 2 breaks: what is beyond it is not connected to the master any more and stays.
+                    var records = new ConstraintRecord[constraints.Count];
+                    constraints.ReadRecords(records);
+                    records[joints[1]].ident.z |= (uint)ConstraintFlags.Broken;
+                    constraints.WriteRecords(records);
+                    connectivity.Refresh();
+                    rotator.TranslateConnectedSet(connectivity, set, BodyHandle.Invalid, up);
+                    Snapshot cut = Read(buffers);
+                    AssertNear(kept.State[h[1].Slot].position.xyz + up, cut.State[h[1].Slot].position.xyz, "body 1 is still joined to the master");
+                    for (int i = 2; i < 5; i++)
+                        Assert.AreEqual(0f, MaxDiff(kept.State[h[i].Slot], cut.State[h[i].Slot]), "body " + i + " is cut off: it stays");
+                }
+            }
+        }
+
+        [Test]
+        public void TranslateConnected_OffsetInTheFrameOfABody_FollowsItsRotation_AndAFrameBodyThatIsNotConnectedMovesNothing()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                connectivity.Refresh();
+                using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
+                {
+                    // The plate (body 1 included) turns a quarter about the z axis through its first body: the x axis of that body is the world y axis now.
+                    rotator.Rotate(Plate(buffers, h), h[1], float3.zero, new float3(0f, 0f, 1f), math.PI * 0.5f);
+                    Snapshot turned = Read(buffers);
+                    rotator.TranslateConnectedSet(connectivity, set, h[1], new float3(2f, 0f, 0f));
+                    Snapshot moved = Read(buffers);
+                    for (int i = 1; i < 5; i++)
+                        AssertNear(turned.State[h[i].Slot].position.xyz + new float3(0f, 2f, 0f), moved.State[h[i].Slot].position.xyz, "plate body " + i, 1e-3f);
+
+                    // The frame body (body 3) is cut off from the master: nothing moves, not even the candidates that are still joined to it.
+                    var records = new ConstraintRecord[constraints.Count];
+                    constraints.ReadRecords(records);
+                    records[joints[2]].ident.z |= (uint)ConstraintFlags.Broken; // between bodies 2 and 3
+                    constraints.WriteRecords(records);
+                    connectivity.Refresh();
+                    rotator.TranslateConnectedSet(connectivity, set, h[3], new float3(2f, 0f, 0f));
+                    Snapshot after = Read(buffers);
+                    for (int i = 1; i < 5; i++)
+                        Assert.AreEqual(0f, MaxDiff(moved.State[h[i].Slot], after.State[h[i].Slot]), "body " + i + ": the frame body is not marked");
+                }
+            }
+        }
+
+        [Test]
+        public void Driver_TranslationDrive_MovesByTheSpeedLimitInEachStep_AndGivesVelocityOnlyWithKeepStart()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(32))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 32, null, 0, 32))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivityA = new AvbdConnectivity(buffers, constraints))
+            using (var connectivityB = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] a, out List<int> jointsA);
+                MakeStillRow(buffers, constraints, 20f, out BodyHandle[] b, out List<int> jointsB);
+                connectivityA.SetObject(a[0], jointsA);
+                connectivityB.SetObject(b[0], jointsB);
+                using (GroupRotateSet setA = rotator.CreateSet(Plate(buffers, a), new[] { jointsA[0] }))
+                using (GroupRotateSet setB = rotator.CreateSet(Plate(buffers, b), new[] { jointsB[0] }))
+                using (var driver = new AvbdGroupRotationDriver(solver, rotator))
+                {
+                    GroupTranslationDrive withVelocity = driver.AddTranslationDrive(connectivityA, setA, BodyHandle.Invalid, 3f);
+                    GroupTranslationDrive jump = driver.AddTranslationDrive(connectivityB, setB, BodyHandle.Invalid, 3f, keepStart: false);
+                    Assert.IsTrue(withVelocity.KeepStart, "the default");
+                    Assert.IsFalse(jump.KeepStart);
+                    Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler, "at its target (0) a drive has nothing to move");
+                    withVelocity.TargetOffset = new float3(0f, 0.6f, 0f);
+                    jump.TargetOffset = new float3(0f, 0.6f, 0f);
+                    Assert.IsTrue(solver.HasBeforeVelocityUpdateHandler);
+
+                    solver.Step();
+                    float dt = solver.Settings.dt;
+                    AssertNear(new float3(0f, 3f * dt, 0f), withVelocity.Offset, "one step moves by speed x dt", 1e-6f);
+                    AssertNear(withVelocity.Offset, jump.Offset, "both move by the same");
+                    Snapshot after = Read(buffers);
+                    Assert.That(after.Motion[a[3].Slot].linearVel.y, Is.InRange(2f, 4f), "the plate leaves the step moving at about 3 m/s");
+                    Assert.Less(math.abs(after.Motion[a[0].Slot].linearVel.y), 0.5f, "the master does not move");
+                    Assert.Less(math.abs(after.Motion[b[3].Slot].linearVel.y), 0.5f, "the drive that resets the start pose moves the plate as a jump");
+                    Assert.AreEqual(0f, MaxDiff(after.State[b[3].Slot].position, after.State[b[3].Slot].startPosition), "its start pose follows");
+                    Assert.Greater(MaxDiff(after.State[a[3].Slot].position, after.State[a[3].Slot].startPosition), 1e-4f, "the other keeps its start pose");
+
+                    for (int i = 0; i < 11; i++)
+                        solver.Step();
+                    Assert.AreEqual(0.6f, withVelocity.Offset.y, 1e-6f, "twelve steps of 0.05 m reach the target");
+                    Assert.IsTrue(withVelocity.IsDone);
+                    Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler, "nothing is left to move");
+
+                    withVelocity.MaxSpeed = float.PositiveInfinity; // the rest in one step
+                    withVelocity.TargetOffset = new float3(1f, 0f, 0f);
+                    solver.Step();
+                    Assert.IsTrue(withVelocity.IsDone, "no limit: the target is reached in the next step");
+                    AssertNear(new float3(1f, 0f, 0f), withVelocity.Offset, "the offset", 1e-6f);
+                }
+            }
+        }
+
+        // One object with a turn of its plate and two moves (the plate, and the whole row) and a second object with a move: each object is refreshed once per step, however many drives it has.
+        [Test]
+        public void Driver_RefreshesOncePerObjectAndStep_AndAppliesTheDrivesInTheOrderTheyWereAdded()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(32))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 32, null, 0, 32))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivityA = new AvbdConnectivity(buffers, constraints))
+            using (var connectivityB = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] a, out List<int> jointsA);
+                MakeStillRow(buffers, constraints, 20f, out BodyHandle[] b, out List<int> jointsB);
+                connectivityA.SetObject(a[0], jointsA);
+                connectivityB.SetObject(b[0], jointsB);
+                var all = new BodySelection(buffers.Capacity);
+                for (int i = 0; i < 5; i++)
+                    all.Set(a[i]);
+                var axis = new float3(0f, 0f, 1f);
+                using (GroupRotateSet plateA = rotator.CreateSet(Plate(buffers, a), new[] { jointsA[0] }))
+                using (GroupRotateSet wholeA = rotator.CreateSet(all))
+                using (GroupRotateSet plateB = rotator.CreateSet(Plate(buffers, b), new[] { jointsB[0] }))
+                using (var driver = new AvbdGroupRotationDriver(solver, rotator))
+                {
+                    GroupTranslationDrive liftA = driver.AddTranslationDrive(connectivityA, wholeA, BodyHandle.Invalid, float.PositiveInfinity, keepStart: false);
+                    GroupRotationDrive turnA = driver.AddDrive(connectivityA, plateA, a[1], new float3(0.25f, 0f, 0f), axis, 3f);
+                    GroupTranslationDrive slideA = driver.AddTranslationDrive(connectivityA, plateA, BodyHandle.Invalid, 3f);
+                    GroupTranslationDrive slideB = driver.AddTranslationDrive(connectivityB, plateB, BodyHandle.Invalid, 3f);
+                    Assert.AreEqual(4, driver.DriveCount);
+                    liftA.TargetOffset = new float3(0f, 5f, 0f);
+                    turnA.TargetAngle = 0.6f;
+                    slideA.TargetOffset = new float3(0f, 0.6f, 0f);
+                    slideB.TargetOffset = new float3(0f, 0.6f, 0f);
+
+                    int refreshA = connectivityA.RefreshCount, refreshB = connectivityB.RefreshCount;
+                    solver.Step();
+                    Assert.AreEqual(refreshA + 1, connectivityA.RefreshCount, "three drives on one object: one Refresh");
+                    Assert.AreEqual(refreshB + 1, connectivityB.RefreshCount, "the other object has its own");
+                    Snapshot after = Read(buffers);
+                    Assert.AreEqual(5f, after.State[a[0].Slot].position.y, 1e-3f, "the whole row was lifted first (a jump, no velocity)");
+                    Assert.Less(math.abs(after.Motion[a[0].Slot].linearVel.y), 0.5f);
+                    Assert.That(after.Motion[a[3].Slot].angularVel.z, Is.InRange(2f, 4f), "the plate also turned in the same step");
+                    Assert.AreEqual(20f + 0.05f, after.State[b[3].Slot].position.y, 1e-3f, "and the other object moved by its own drive");
+
+                    liftA.TargetOffset = new float3(0f, 5f, 0f); // no change: nothing to do for it
+                    for (int i = 0; i < 12; i++)
+                        solver.Step();
+                    Assert.IsTrue(turnA.IsDone && slideA.IsDone && slideB.IsDone && liftA.IsDone);
+                    refreshA = connectivityA.RefreshCount;
+                    refreshB = connectivityB.RefreshCount;
+                    solver.Step();
+                    Assert.AreEqual(refreshA, connectivityA.RefreshCount, "every drive is at its target: no Refresh");
+                    Assert.AreEqual(refreshB, connectivityB.RefreshCount);
+                }
+            }
+        }
+
+        [Test]
+        public void Translate_RejectsBadInput()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var other = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            using (var idle = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                connectivity.Refresh();
+                BodySelection plate = Plate(buffers, h);
+                var t = new float3(0f, 1f, 0f);
+                Assert.Throws<ArgumentNullException>(() => rotator.Translate(null, t));
+                Assert.Throws<ArgumentException>(() => rotator.Translate(new BodySelection(4), t), "the selection is for other buffers");
+                Assert.Throws<ArgumentException>(() => rotator.Translate(plate, new float3(float.NaN, 0f, 0f)), "not finite");
+                Assert.Throws<ArgumentException>(() => rotator.Translate(plate, new float3(float.PositiveInfinity, 0f, 0f)));
+                Assert.DoesNotThrow(() => rotator.Translate(new BodySelection(buffers.Capacity), t), "an empty selection moves nothing");
+                Assert.Throws<ArgumentNullException>(() => rotator.TranslateConnected(null, plate, BodyHandle.Invalid, t));
+                Assert.Throws<InvalidOperationException>(() => rotator.TranslateConnected(idle, plate, BodyHandle.Invalid, t), "the connectivity has no object");
+                var stale = h[4];
+                buffers.Remove(stale);
+                buffers.ApplyEdits();
+                Assert.Throws<ArgumentException>(() => rotator.TranslateConnected(connectivity, plate, stale, t), "the frame body is stale");
+
+                using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h)))
+                using (GroupRotateSet otherSet = other.CreateSet(Plate(buffers, h)))
+                {
+                    Assert.Throws<ArgumentNullException>(() => rotator.TranslateConnectedSet(connectivity, null, BodyHandle.Invalid, t));
+                    Assert.Throws<ArgumentException>(() => rotator.TranslateConnectedSet(connectivity, otherSet, BodyHandle.Invalid, t), "the set is for another rotator");
+                    Assert.Throws<ArgumentException>(() => rotator.TranslateConnectedSet(connectivity, set, BodyHandle.Invalid, new float3(0f, float.NaN, 0f)));
+                    using (var driver = new AvbdGroupRotationDriver(solver, rotator))
+                    {
+                        Assert.Throws<ArgumentNullException>(() => driver.AddTranslationDrive(null, set, BodyHandle.Invalid, 1f));
+                        Assert.Throws<ArgumentNullException>(() => driver.AddTranslationDrive(connectivity, null, BodyHandle.Invalid, 1f));
+                        Assert.Throws<ArgumentException>(() => driver.AddTranslationDrive(connectivity, otherSet, BodyHandle.Invalid, 1f), "the set is for another rotator");
+                        Assert.Throws<ArgumentException>(() => driver.AddTranslationDrive(connectivity, set, BodyHandle.Invalid, 0f), "speed");
+                        Assert.Throws<ArgumentException>(() => driver.AddTranslationDrive(connectivity, set, BodyHandle.Invalid, float.NaN), "speed");
+                        Assert.Throws<ArgumentException>(() => driver.AddTranslationDrive(connectivity, set, stale, 1f), "the frame body is stale");
+                        GroupTranslationDrive drive = driver.AddTranslationDrive(connectivity, set, BodyHandle.Invalid, float.PositiveInfinity);
+                        Assert.Throws<ArgumentException>(() => drive.TargetOffset = new float3(0f, float.NaN, 0f));
+                        Assert.Throws<ArgumentException>(() => drive.MaxSpeed = -1f);
+                        driver.Dispose();
+                        drive.TargetOffset = t;
+                        Assert.DoesNotThrow(() => solver.Step(), "a disposed driver is not called any more");
+                        Assert.AreEqual(float3.zero, drive.Offset);
+                    }
+                }
+            }
+        }
+
+        [Test]
+        public void Oracle_TranslatePatch_KeepsTheDeformationOfTheJoint_AndTheBendAndStretch()
+        {
+            var rng = new System.Random(12);
+            float worst = 0f;
+            for (int trial = 0; trial < 600; trial++)
+            {
+                int which = trial % 3;
+                var bodies = new CpuBodyArrays(3);
+                for (int i = 0; i < 3; i++)
+                    PutBody(bodies, i, RandomPoint(rng, 4f), RandomRotation(rng), 1f);
+
+                uint a = which == 2 ? AvbdConst.Invalid : 0u;
+                var group = new BodySelection(3);
+                group.Set(which == 1 ? 0 : 1);
+
+                var record = new ConstraintRecord
+                {
+                    ident = new uint4(a, 1u, ConstraintFlagLayout.Pack(ConstraintFlags.HardLinear | ConstraintFlags.HardAngular | ConstraintFlags.Plastic | ConstraintFlags.PlasticLinear, ConstraintKind.Joint), 0u),
+                    anchorA = new float4(RandomPoint(rng, 1f), 0f),
+                    anchorB = new float4(RandomPoint(rng, 1f), 0f),
+                };
+                var plastic = new PlasticRecord
+                {
+                    rest = RandomRotation(rng).value,
+                    restStart = RandomRotation(rng).value,
+                    reserved = new float4(record.anchorA.xyz + RandomPoint(rng, 0.25f), 0f),
+                    limits = new float4(1f, 1f, 1f, 1f),
+                };
+                var records = new[] { record };
+                var plasticRecords = new[] { plastic };
+
+                Probe before = Measure(bodies, records[0], plasticRecords[0]);
+                CpuGroupTranslate.Run(bodies, 3, group, -1, RandomPoint(rng, 3f), GroupRotateOptions.None, records, plasticRecords, new[] { 0 });
+                Probe after = Measure(bodies, records[0], plasticRecords[0]);
+
+                worst = math.max(worst, math.cmax(math.abs(after.linear - before.linear)));
+                worst = math.max(worst, math.cmax(math.abs(after.angular - before.angular)));
+                worst = math.max(worst, math.abs(after.bend - before.bend));
+                worst = math.max(worst, math.abs(after.stretch - before.stretch));
+            }
+            Assert.Less(worst, 2e-4f, "the constraint values, the bend and the stretch of the joint are what they were");
+        }
+
+        [Test]
+        public void Oracle_Translate_LeavesTheStartPoseWithKeepStart_AndOnlyMovesTheGroup()
+        {
+            var bodies = new CpuBodyArrays(3);
+            for (int i = 0; i < 3; i++)
+                PutBody(bodies, i, new float3(i, 0f, 0f), quaternion.identity, 1f);
+            var group = new BodySelection(3);
+            group.Set(1);
+            group.Set(2);
+            var t = new float3(1f, 2f, 3f);
+
+            CpuGroupTranslate.TranslateBodies(bodies, 3, group, t, GroupRotateOptions.KeepStart);
+            Assert.AreEqual(new float3(2f, 2f, 3f), bodies.State[1].position.xyz);
+            Assert.AreEqual(new float3(1f, 0f, 0f), bodies.State[1].startPosition.xyz, "KeepStart: the start pose is as it was");
+            Assert.AreEqual(new float3(0f, 0f, 0f), bodies.State[0].position.xyz, "not in the group");
+            CpuGroupTranslate.TranslateBodies(bodies, 3, group, t, GroupRotateOptions.None);
+            Assert.AreEqual(bodies.State[2].position, bodies.State[2].startPosition, "otherwise the start pose follows");
+            Assert.IsTrue(CpuGroupTranslate.ResolveOffset(bodies, -1, t, out float3 world));
+            Assert.AreEqual(t, world, "no frame body: world space");
+            Assert.IsTrue(CpuGroupTranslate.ResolveOffset(bodies, 0, t, out world));
+            Assert.AreEqual(t, world, "a frame body with the identity rotation");
+        }
+
         [Test]
         public void Rotate_RejectsBadInput()
         {

@@ -5,31 +5,103 @@ using Unity.Mathematics;
 namespace McKrill.Avbd
 {
     /// <summary>
-    /// A rotation that <see cref="AvbdGroupRotationDriver"/> carries out a little in every step: a group of bodies (a <see cref="GroupRotateSet"/>, the plate of a wing, say) that is turned
-    /// about an axis fixed to a pivot body until it has turned <see cref="TargetAngle"/>, at most <see cref="MaxAngularSpeed"/> radians per second. Made by <see cref="AvbdGroupRotationDriver.AddDrive"/>.
+    /// What <see cref="AvbdGroupRotationDriver"/> carries out a little in every step: a rotation (<see cref="GroupRotationDrive"/>) or a translation (<see cref="GroupTranslationDrive"/>) of a group of bodies
+    /// (a <see cref="GroupRotateSet"/>, the plate of a wing or a landing gear, say) of an object whose <see cref="AvbdConnectivity"/> says which of them are still joined to its master.
     /// </summary>
-    public sealed class GroupRotationDrive
+    public abstract class GroupDrive
     {
         internal readonly AvbdConnectivity connectivity;
         internal readonly GroupRotateSet set;
-        internal readonly BodyHandle pivotBody;
-        internal readonly float3 pivotLocal;
-        internal readonly float3 axisLocal;
         readonly bool keepStart;
         internal bool removed;
         internal AvbdGroupRotationDriver owner;
-        float targetAngle;
-        float maxAngularSpeed;
 
-        internal GroupRotationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float maxAngularSpeed, bool keepStart)
+        internal GroupDrive(AvbdConnectivity connectivity, GroupRotateSet set, bool keepStart)
         {
-            this.keepStart = keepStart;
             this.connectivity = connectivity;
             this.set = set;
+            this.keepStart = keepStart;
+        }
+
+        /// <summary>
+        /// True (the default): the steps leave the start pose of the moved bodies alone (<see cref="GroupRotateOptions.KeepStart"/>, the kernels <c>RotateBodiesWithVelocity</c> and <c>TranslateBodiesWithVelocity</c>),
+        /// so the velocity update gives them the velocity of the move. False: the start pose follows the move (a jump that no velocity records), and the bodies leave the step with the velocity the solve gave them.
+        /// Fixed when the drive is made; drives of both kinds, rotations and translations, can be driven by one driver.
+        /// </summary>
+        public bool KeepStart => keepStart;
+
+        /// <summary>True when there is nothing left to move: the amount asked for so far is the target.</summary>
+        public abstract bool IsDone { get; }
+
+        // Decides what this step moves (and counts it as asked for): true if the drive has something to apply in this step.
+        internal abstract bool Plan(float dt, AvbdGroupRotator rotator);
+
+        // Issues the move that Plan decided. The marks of the connectivity are fresh.
+        internal abstract void Apply(AvbdGroupRotator rotator);
+
+        internal void Changed()
+        {
+            if (owner != null)
+                owner.UpdateSubscription();
+        }
+
+        internal GroupRotateOptions Options => keepStart ? GroupRotateOptions.KeepStart : GroupRotateOptions.None;
+    }
+
+    /// <summary>
+    /// A rotation that <see cref="AvbdGroupRotationDriver"/> carries out a little in every step: a group of bodies (a <see cref="GroupRotateSet"/>, the plate of a wing, say) that is turned
+    /// about an axis fixed to a pivot body until it has turned <see cref="TargetAngle"/>, at most <see cref="MaxAngularSpeed"/> radians per second. Made by <see cref="AvbdGroupRotationDriver.AddDrive"/>.
+    /// </summary>
+    public sealed class GroupRotationDrive : GroupDrive
+    {
+        internal readonly BodyHandle pivotBody;
+        internal readonly float3 pivotLocal;
+        internal readonly float3 axisLocal;
+        float targetAngle;
+        float maxAngularSpeed;
+        float stepAngle;
+
+        internal GroupRotationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float maxAngularSpeed, bool keepStart)
+            : base(connectivity, set, keepStart)
+        {
             this.pivotBody = pivotBody;
             this.pivotLocal = pivotLocal;
             this.axisLocal = axisLocal;
             this.maxAngularSpeed = maxAngularSpeed;
+        }
+
+        /// <summary>A target within this many radians of the angle is taken as reached (and the angle is set to it), without a turn: it spares the step its dispatches.</summary>
+        const float Tolerance = 1e-6f;
+
+        internal override bool Plan(float dt, AvbdGroupRotator rotator)
+        {
+            stepAngle = 0f;
+            float remaining = targetAngle - Angle;
+            if (remaining == 0f || !connectivity.HasObject || !rotator.IsAlive(pivotBody))
+                return false;
+            if (math.abs(remaining) <= Tolerance)
+            {
+                Angle = targetAngle; // nothing visible left: no dispatch for it
+                return false;
+            }
+
+            float limit = maxAngularSpeed * dt; // infinity stays infinity
+            if (math.abs(remaining) <= limit)
+            {
+                stepAngle = remaining;
+                Angle = targetAngle; // reached exactly: no rounding left to chase in the next step
+            }
+            else
+            {
+                stepAngle = remaining > 0f ? limit : -limit;
+                Angle += stepAngle;
+            }
+            return true;
+        }
+
+        internal override void Apply(AvbdGroupRotator rotator)
+        {
+            rotator.RotateConnectedSetAboutLocalAxis(connectivity, set, pivotBody, pivotLocal, axisLocal, stepAngle, Options);
         }
 
         /// <summary>The angle, in radians, that the group should have turned in all, from where it was when the drive was made. The steps turn it towards this at <see cref="MaxAngularSpeed"/>. Positive is a right-handed turn about the axis.</summary>
@@ -41,8 +113,7 @@ namespace McKrill.Avbd
                 if (!float.IsFinite(value))
                     throw new ArgumentException("The target angle must be finite.", nameof(value));
                 targetAngle = value;
-                if (owner != null)
-                    owner.UpdateSubscription();
+                Changed();
             }
         }
 
@@ -65,21 +136,105 @@ namespace McKrill.Avbd
         }
 
         /// <summary>True when <see cref="Angle"/> is <see cref="TargetAngle"/>: the steps have nothing left to turn.</summary>
-        public bool IsDone => Angle == targetAngle;
+        public override bool IsDone => Angle == targetAngle;
 
         /// <summary>The pivot body of the rotation.</summary>
         public BodyHandle PivotBody => pivotBody;
-
-        /// <summary>
-        /// True (the default): the steps leave the start pose of the turned bodies alone (<see cref="GroupRotateOptions.KeepStart"/>, kernel <c>RotateBodiesWithVelocity</c>), so the velocity update gives them the
-        /// velocity of the turn. False: the start pose follows the turn (kernel <c>RotateBodies</c>), the turn is a jump that no velocity records, and the bodies leave the step with the velocity the solve gave them.
-        /// Fixed when the drive is made; drives of both kinds can be driven by one driver.
-        /// </summary>
-        public bool KeepStart => keepStart;
     }
 
     /// <summary>
-    /// Turns groups of bodies a little in every step of an <see cref="AvbdSolver"/>, inside the step: between the last solve and the velocity update (<see cref="AvbdSolver.BeforeVelocityUpdate"/>),
+    /// A translation that <see cref="AvbdGroupRotationDriver"/> carries out a little in every step: a group of bodies moves along a vector given in the frame of a frame body (a slide fixed to the aircraft)
+    /// or in world space, until it has moved <see cref="TargetOffset"/>, at most <see cref="MaxSpeed"/> meters per second. Made by <see cref="AvbdGroupRotationDriver.AddTranslationDrive"/>.
+    /// </summary>
+    public sealed class GroupTranslationDrive : GroupDrive
+    {
+        internal readonly BodyHandle frameBody;
+        float3 targetOffset;
+        float maxSpeed;
+        float3 stepOffset;
+
+        internal GroupTranslationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle frameBody, float maxSpeed, bool keepStart)
+            : base(connectivity, set, keepStart)
+        {
+            this.frameBody = frameBody;
+            this.maxSpeed = maxSpeed;
+        }
+
+        /// <summary>A target within this many meters of the offset is taken as reached (and the offset is set to it), without a move.</summary>
+        const float Tolerance = 1e-7f;
+
+        /// <summary>The offset, in meters, that the group should have moved in all, from where it was when the drive was made, in the frame of <see cref="FrameBody"/> (world space if there is none). The steps move it towards this at <see cref="MaxSpeed"/>.</summary>
+        public float3 TargetOffset
+        {
+            get => targetOffset;
+            set
+            {
+                if (!math.all(math.isfinite(value)))
+                    throw new ArgumentException("The target offset must be finite.", nameof(value));
+                targetOffset = value;
+                Changed();
+            }
+        }
+
+        /// <summary>
+        /// The offset, in the same frame, that the steps have asked for so far. It is kept on the CPU (no readback): a step in which the group did not move on the GPU, because the frame body is not connected to
+        /// the master any more, still counts. It reaches <see cref="TargetOffset"/> exactly.
+        /// </summary>
+        public float3 Offset { get; internal set; }
+
+        /// <summary>The most the group is moved per second, in meters; above zero, infinity allowed (the whole offset in the next step). A step moves it by at most <c>MaxSpeed * dt</c>.</summary>
+        public float MaxSpeed
+        {
+            get => maxSpeed;
+            set
+            {
+                if (!(value > 0f))
+                    throw new ArgumentException("The speed must be above zero (infinity is allowed).", nameof(value));
+                maxSpeed = value;
+            }
+        }
+
+        /// <summary>True when <see cref="Offset"/> is <see cref="TargetOffset"/>.</summary>
+        public override bool IsDone => math.all(Offset == targetOffset);
+
+        /// <summary>The body whose frame the offset is given in; <see cref="BodyHandle.Invalid"/>: world space.</summary>
+        public BodyHandle FrameBody => frameBody;
+
+        internal override bool Plan(float dt, AvbdGroupRotator rotator)
+        {
+            stepOffset = float3.zero;
+            float3 remaining = targetOffset - Offset;
+            if (math.all(remaining == float3.zero) || !connectivity.HasObject || (frameBody.IsValid && !rotator.IsAlive(frameBody)))
+                return false;
+            float length = math.length(remaining);
+            if (length <= Tolerance)
+            {
+                Offset = targetOffset;
+                return false;
+            }
+
+            float limit = maxSpeed * dt; // infinity stays infinity
+            if (length <= limit)
+            {
+                stepOffset = remaining;
+                Offset = targetOffset;
+            }
+            else
+            {
+                stepOffset = remaining * (limit / length);
+                Offset += stepOffset;
+            }
+            return true;
+        }
+
+        internal override void Apply(AvbdGroupRotator rotator)
+        {
+            rotator.TranslateConnectedSet(connectivity, set, frameBody, stepOffset, Options);
+        }
+    }
+
+    /// <summary>
+    /// Turns and moves groups of bodies a little in every step of an <see cref="AvbdSolver"/>, inside the step: between the last solve and the velocity update (<see cref="AvbdSolver.BeforeVelocityUpdate"/>),
     /// with the start pose of the bodies left alone (<see cref="GroupRotateOptions.KeepStart"/>). The velocity update then derives the linear and angular velocity of every turned body from the
     /// whole move of the step, the turn included, so the voxels of a plate leave the step moving the way they turned, and the next step carries that motion on (inertia), pushes on what the plate
     /// touches and loads the joints that hold it.
@@ -89,9 +244,11 @@ namespace McKrill.Avbd
     /// affect each other, and groups that do are turned in the order in which the drives were added.
     /// </para>
     /// <para>
-    /// In every step that has something to turn for an <see cref="AvbdConnectivity"/>, its <see cref="AvbdConnectivity.Refresh"/> runs first, after the solve of that step (so the joints that
-    /// the step broke are already counted), and the marks it makes are used by that step's rotations only: they are never older than the step. A step with nothing to turn (every drive of an
-    /// object has reached its target) runs no dispatch of the driver. A <c>Refresh</c> is about 4 + 6 x <see cref="AvbdConnectivity.MaxIterations"/> small dispatches and each turned plate adds 5, per step.
+    /// In every step that has something to move for an <see cref="AvbdConnectivity"/>, its <see cref="AvbdConnectivity.Refresh"/> runs first, after the solve of that step (so the joints that
+    /// the step broke are already counted), and the marks it makes are used by that step's rotations and translations only: they are never older than the step. The <b>Refresh runs once per connectivity
+    /// per step, however many drives of either kind use it</b>: a group that is turned and moved in the same step, or two plates of one airplane, share it. A step with nothing to move (every drive of an
+    /// object has reached its target) runs no dispatch of the driver. A <c>Refresh</c> is about 4 + 6 x <see cref="AvbdConnectivity.MaxIterations"/> small dispatches and each moved plate adds 5 (a rotation) or
+    /// 4 to 5 (a translation: select, offset, joints if the set has any, move, clear), per step. The drives are applied in the order in which they were added, so a group that has both is turned and moved in that order.
     /// </para>
     /// <para>
     /// Not compiled, run or measured (no Unity or GPU where this was written).
@@ -99,14 +256,11 @@ namespace McKrill.Avbd
     /// </summary>
     public sealed class AvbdGroupRotationDriver : IDisposable
     {
-        /// <summary>A target within this many radians of the angle is taken as reached (and the angle is set to it), without a turn: it spares the step its dispatches.</summary>
-        const float Tolerance = 1e-6f;
-
         readonly AvbdSolver solver;
         readonly AvbdGroupRotator rotator;
-        readonly List<GroupRotationDrive> drives = new List<GroupRotationDrive>();
+        readonly List<GroupDrive> drives = new List<GroupDrive>();
         readonly List<AvbdConnectivity> refreshed = new List<AvbdConnectivity>();
-        float[] stepAngles = new float[8];
+        bool[] active = new bool[8];
         bool subscribed;
         bool disposed;
 
@@ -152,8 +306,35 @@ namespace McKrill.Avbd
             return drive;
         }
 
+        /// <summary>
+        /// Adds a translation of the bodies of a set: along a vector given in the frame of <paramref name="frameBody"/> (turned by the rotation that body has when the step moves the group, so a slide fixed to the
+        /// aircraft moves with it), as for <see cref="AvbdGroupRotator.TranslateConnectedSet"/>; with no frame body (<see cref="BodyHandle.Invalid"/>) in world space. Only the bodies of the set that the connectivity
+        /// marks as joined to its master move, and nothing moves while the frame body is not marked. The drive starts at offset 0 with target 0: set <see cref="GroupTranslationDrive.TargetOffset"/>.
+        /// </summary>
+        /// <param name="maxSpeed">Meters per second at most; above zero, <see cref="float.PositiveInfinity"/> for no limit.</param>
+        /// <param name="keepStart">True: the move gives the bodies velocity (see <see cref="GroupDrive.KeepStart"/>). False: the move is a jump without velocity.</param>
+        public GroupTranslationDrive AddTranslationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle frameBody, float maxSpeed, bool keepStart = true)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotationDriver));
+            if (connectivity == null)
+                throw new ArgumentNullException(nameof(connectivity));
+            if (set == null)
+                throw new ArgumentNullException(nameof(set));
+            if (!ReferenceEquals(set.owner, rotator))
+                throw new ArgumentException("The set is for another rotator.", nameof(set));
+            if (frameBody.IsValid && !rotator.IsAlive(frameBody))
+                throw new ArgumentException("The frame body is stale.", nameof(frameBody));
+            if (!(maxSpeed > 0f))
+                throw new ArgumentException("The speed must be above zero (infinity is allowed).", nameof(maxSpeed));
+
+            var drive = new GroupTranslationDrive(connectivity, set, frameBody, maxSpeed, keepStart) { owner = this };
+            drives.Add(drive);
+            return drive;
+        }
+
         /// <summary>Stops a drive: the group stays where it is. Safe to call more than once, and for a drive of another driver (nothing happens).</summary>
-        public void RemoveDrive(GroupRotationDrive drive)
+        public void RemoveDrive(GroupDrive drive)
         {
             if (drive == null || drive.removed)
                 return;
@@ -173,7 +354,7 @@ namespace McKrill.Avbd
                 return;
             bool needed = false;
             for (int i = 0; i < drives.Count && !needed; i++)
-                needed = drives[i].Angle != drives[i].TargetAngle;
+                needed = !drives[i].IsDone;
             if (needed == subscribed)
                 return;
             subscribed = needed;
@@ -193,38 +374,15 @@ namespace McKrill.Avbd
             }
 
             float dt = solver.Settings.dt;
-            if (stepAngles.Length < count)
-                stepAngles = new float[Math.Max(count, stepAngles.Length * 2)];
+            if (active.Length < count)
+                active = new bool[Math.Max(count, active.Length * 2)];
 
-            // What every drive turns in this step, and which connectivities need their marks for it (each is refreshed once).
-            refreshed.Clear();
+            // What every drive moves in this step.
             bool any = false;
             for (int i = 0; i < count; i++)
             {
-                GroupRotationDrive d = drives[i];
-                stepAngles[i] = 0f;
-                float remaining = d.TargetAngle - d.Angle;
-                if (remaining == 0f || !d.connectivity.HasObject || !rotator.IsAlive(d.pivotBody))
-                    continue;
-
-                if (math.abs(remaining) <= Tolerance)
-                {
-                    d.Angle = d.TargetAngle; // nothing visible left: no dispatch for it
-                    continue;
-                }
-
-                float limit = d.MaxAngularSpeed * dt; // infinity stays infinity
-                if (math.abs(remaining) <= limit)
-                {
-                    stepAngles[i] = remaining;
-                    d.Angle = d.TargetAngle; // reached exactly: no rounding left to chase in the next step
-                }
-                else
-                {
-                    stepAngles[i] = remaining > 0f ? limit : -limit;
-                    d.Angle += stepAngles[i];
-                }
-                any = true;
+                active[i] = drives[i].Plan(dt, rotator);
+                any |= active[i];
             }
             if (!any)
             {
@@ -232,10 +390,11 @@ namespace McKrill.Avbd
                 return;
             }
 
-            // The marks of the state the step ended in: the solve is over, so the joints that broke in it count.
+            // The marks of the state the step ended in: the solve is over, so the joints that broke in it count. Each connectivity is refreshed once, for the rotations and the translations alike.
+            refreshed.Clear();
             for (int i = 0; i < count; i++)
             {
-                if (stepAngles[i] != 0f && !refreshed.Contains(drives[i].connectivity))
+                if (active[i] && !refreshed.Contains(drives[i].connectivity))
                 {
                     drives[i].connectivity.Refresh();
                     refreshed.Add(drives[i].connectivity);
@@ -243,10 +402,8 @@ namespace McKrill.Avbd
             }
             for (int i = 0; i < count; i++)
             {
-                if (stepAngles[i] == 0f)
-                    continue;
-                GroupRotationDrive d = drives[i];
-                rotator.RotateConnectedSetAboutLocalAxis(d.connectivity, d.set, d.pivotBody, d.pivotLocal, d.axisLocal, stepAngles[i], d.KeepStart ? GroupRotateOptions.KeepStart : GroupRotateOptions.None);
+                if (active[i])
+                    drives[i].Apply(rotator);
             }
             UpdateSubscription(); // the drives that reached their target need no more steps
         }

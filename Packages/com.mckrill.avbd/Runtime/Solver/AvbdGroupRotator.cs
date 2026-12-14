@@ -120,6 +120,10 @@ namespace McKrill.Avbd
         readonly int patchKernel;
         readonly int rotateKernel;
         readonly int rotateKeepStartKernel; // RotateBodiesWithVelocity: the same move, the start pose left alone
+        readonly int resolveOffsetKernel;
+        readonly int patchTranslateKernel;
+        readonly int translateKernel;
+        readonly int translateKeepStartKernel; // TranslateBodiesWithVelocity: the same move, the start pose left alone
         readonly int clearKernel;
         readonly HashSet<int> listed = new HashSet<int>();
         GraphicsBuffer bitmap;     // the selection, one bit per body slot
@@ -161,6 +165,10 @@ namespace McKrill.Avbd
             patchKernel = shader.FindKernel("PatchJoints");
             rotateKernel = shader.FindKernel("RotateBodies");
             rotateKeepStartKernel = shader.FindKernel("RotateBodiesWithVelocity");
+            resolveOffsetKernel = shader.FindKernel("ResolveOffset");
+            patchTranslateKernel = shader.FindKernel("PatchJointsTranslate");
+            translateKernel = shader.FindKernel("TranslateBodies");
+            translateKeepStartKernel = shader.FindKernel("TranslateBodiesWithVelocity");
             clearKernel = shader.FindKernel("ClearBit");
         }
 
@@ -289,6 +297,162 @@ namespace McKrill.Avbd
             Rotate(group, pivotBody, pivotLocal, quaternion.AxisAngle(math.normalize(axis), angle), joints, options);
         }
 
+        // ------------------------------------------------------------------------------------------------------------------------------------------------------------------
+        // Translating groups: the same calls as the rotations, with an offset in place of the rotation and no center. The kernels are in the same shader file (AvbdGroupRotate.compute).
+        // ------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+        /// <summary>
+        /// Moves the bodies of <paramref name="group"/> by <paramref name="offset"/> (a vector in world space, in m) as a teleport (the step-start pose follows; with <see cref="GroupRotateOptions.KeepStart"/> it does not),
+        /// and patches the joints in <paramref name="joints"/> that cross the border of the group: the anchor on the body that moves is re-expressed so that the joint stays where it is in the world and keeps its
+        /// deformation (no force appears from the move). The bodies are the ones that <see cref="Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/> would turn: not free,
+        /// with mass (kinematic ones move). The velocities are not touched. Calls are submitted in order with the steps, the edits and the rotations before and after them; no readback.
+        /// </summary>
+        /// <param name="joints">As for the rotation: constraint indices of joints or springs, without repeats, or null. Plastic joints need nothing else (a translation changes no rotation).</param>
+        public void Translate(BodySelection group, float3 offset, IReadOnlyList<int> joints = null, GroupRotateOptions options = GroupRotateOptions.None)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            CheckTranslateInput(group, offset, BodyHandle.Invalid, nameof(offset));
+            TranslateCore(group, null, BodyHandle.Invalid, offset, joints, options & GroupRotateOptions.KeepStart, null);
+        }
+
+        /// <summary>
+        /// Like <see cref="Translate"/>, but only the bodies of <paramref name="group"/> that are <b>connected to the master</b> of an object move, as for <see cref="RotateConnectedAboutLocalAxis"/>: the group is the
+        /// candidates AND the marks that the last <see cref="AvbdConnectivity.Refresh"/> left (the call does no walk of its own, and a translation and a rotation of the same step share one Refresh). The offset is
+        /// given in the frame of <paramref name="frameBody"/>, turned by the rotation that body has when the call runs, so a slide fixed to the aircraft moves with it; if the frame body is not marked, nothing moves.
+        /// With no frame body (<see cref="BodyHandle.Invalid"/>) the offset is in world space and no body has to be marked.
+        /// </summary>
+        public void TranslateConnected(AvbdConnectivity connectivity, BodySelection group, BodyHandle frameBody, float3 offsetLocal, IReadOnlyList<int> joints = null,
+            GroupRotateOptions options = GroupRotateOptions.None)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            CheckConnectivity(connectivity);
+            CheckTranslateInput(group, offsetLocal, frameBody, nameof(offsetLocal));
+            TranslateCore(group, null, frameBody, offsetLocal, joints, options & GroupRotateOptions.KeepStart, connectivity);
+        }
+
+        /// <summary>
+        /// <see cref="TranslateConnected"/> for a set that is on the GPU already (<see cref="CreateSet"/>): the same move, with no upload and no validation of the lists in the call.
+        /// </summary>
+        public void TranslateConnectedSet(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle frameBody, float3 offsetLocal, GroupRotateOptions options = GroupRotateOptions.None)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            if (set == null)
+                throw new ArgumentNullException(nameof(set));
+            CheckConnectivity(connectivity);
+            if (!ReferenceEquals(set.owner, this) || set.bitmap == null)
+                throw new ArgumentException("The set is for another rotator, or was disposed.", nameof(set));
+            if (set.capacity != bodies.Capacity)
+                throw new ArgumentException("The set is for " + set.capacity + " slots, the body buffers have " + bodies.Capacity + ".", nameof(set));
+            CheckOffset(offsetLocal, frameBody, nameof(offsetLocal));
+            if (set.isEmpty)
+                return;
+            TranslateCore(null, set, frameBody, offsetLocal, null, options & GroupRotateOptions.KeepStart, connectivity);
+        }
+
+        void CheckConnectivity(AvbdConnectivity connectivity)
+        {
+            if (connectivity == null)
+                throw new ArgumentNullException(nameof(connectivity));
+            if (!connectivity.HasObject)
+                throw new InvalidOperationException("The connectivity has no object: call SetObject (and Refresh) first.");
+            if (!ReferenceEquals(connectivity.Bodies, bodies))
+                throw new ArgumentException("The connectivity is for other body buffers.", nameof(connectivity));
+        }
+
+        void CheckOffset(float3 offset, BodyHandle frameBody, string name)
+        {
+            if (!math.all(math.isfinite(offset)))
+                throw new ArgumentException("The offset must be finite.", name);
+            if (frameBody.IsValid && !bodies.IsAlive(frameBody))
+                throw new ArgumentException("The frame body is stale.", nameof(frameBody));
+        }
+
+        void CheckTranslateInput(BodySelection group, float3 offset, BodyHandle frameBody, string name)
+        {
+            if (group == null)
+                throw new ArgumentNullException(nameof(group));
+            if (group.Capacity != bodies.Capacity)
+                throw new ArgumentException("The selection is for " + group.Capacity + " slots, the body buffers have " + bodies.Capacity + ".", nameof(group));
+            CheckOffset(offset, frameBody, name);
+        }
+
+        // Either `group` (uploaded with the joints) or `set` (on the GPU already) is given. An invalid frame body: the offset is in world space.
+        void TranslateCore(BodySelection group, GroupRotateSet set, BodyHandle frameBody, float3 offset, IReadOnlyList<int> joints, GroupRotateOptions options, AvbdConnectivity connectivity)
+        {
+            int jointCount = set != null ? set.jointCount : (joints != null ? joints.Count : 0);
+            if (set == null)
+            {
+                if (jointCount > 0)
+                    ValidateJoints(connectivity != null ? null : group, joints, false);
+                if (group.IsEmpty)
+                    return;
+            }
+            if (AvbdRecording.Current == null)
+                bodies.ApplyEdits(); // not while a step is recorded: ApplyEdits waits for the step, which is being recorded
+            int count = bodies.HighWaterMark;
+            if (count <= 0)
+                return;
+
+            if (set != null)
+                EnsureBuffers(0);
+            else
+                UploadCall(group, joints, jointCount);
+
+            if (frameBody.IsValid)
+                options |= GroupRotateOptions.AxisInPivotFrame; // the offset is in the frame of the frame body
+            if (connectivity != null)
+                options |= GroupRotateOptions.OnlyConnected;
+            uint bit = bits.Acquire();
+            try
+            {
+                SubmitTranslate(set != null ? set.bitmap : bitmap, set != null ? set.joints : jointList, frameBody, offset, jointCount, options, bit, count, connectivity);
+            }
+            finally
+            {
+                bits.Release(bit);
+            }
+        }
+
+        // The dispatches of one translation, from a candidate bitmap and a list of joints on the GPU already.
+        void SubmitTranslate(GraphicsBuffer bitmap, GraphicsBuffer jointList, BodyHandle frameBody, float3 offset, int jointCount, GroupRotateOptions options, uint bit, int count, AvbdConnectivity connectivity)
+        {
+            shader.SetVector(QuatId, new Vector4(0f, 0f, 0f, 1f));
+            shader.SetVector(LocalId, new Vector4(offset.x, offset.y, offset.z, 0f));
+            shader.SetInts(ControlId, (int)bit, (int)options, frameBody.IsValid ? frameBody.Slot : bodies.Capacity, bodies.Capacity);
+            bool plastic = constraints != null && constraints.PlasticHotBuffer != null;
+            shader.SetInts(JointControlId, jointCount, plastic ? 1 : 0, constraints != null ? constraints.RecordCount : 0, 0);
+
+            GraphicsBuffer marks = connectivity != null ? connectivity.Marks : noMarks;
+            bodies.BindTo(shader, selectKernel);
+            shader.SetBuffer(selectKernel, BitmapId, bitmap);
+            shader.SetBuffer(selectKernel, MarksId, marks);
+            bodies.BindTo(shader, resolveOffsetKernel);
+            shader.SetBuffer(resolveOffsetKernel, PivotId, pivot);
+            shader.SetBuffer(resolveOffsetKernel, MarksId, marks);
+            int moveKernel = (options & GroupRotateOptions.KeepStart) != 0 ? translateKeepStartKernel : translateKernel;
+            bodies.BindTo(shader, moveKernel);
+            shader.SetBuffer(moveKernel, PivotId, pivot);
+            bodies.BindTo(shader, clearKernel);
+
+            AvbdDispatch.Linear(shader, selectKernel, count);
+            shader.Dispatch(resolveOffsetKernel, 1, 1, 1);
+            if (jointCount > 0)
+            {
+                bodies.BindTo(shader, patchTranslateKernel);
+                shader.SetBuffer(patchTranslateKernel, PivotId, pivot);
+                shader.SetBuffer(patchTranslateKernel, JointsId, jointList);
+                shader.SetBuffer(patchTranslateKernel, ConstraintsId, constraints.Records);
+                shader.SetBuffer(patchTranslateKernel, PlasticHotId, plastic ? constraints.PlasticHotBuffer : noHot);
+                shader.SetBuffer(patchTranslateKernel, PlasticColdId, plastic ? constraints.PlasticColdBuffer : noCold);
+                AvbdDispatch.Linear(shader, patchTranslateKernel, jointCount);
+            }
+            AvbdDispatch.Linear(shader, moveKernel, count);
+            AvbdDispatch.Linear(shader, clearKernel, count);
+        }
+
         internal bool IsAlive(BodyHandle handle) => bodies.IsAlive(handle);
 
         /// <summary>
@@ -394,6 +558,13 @@ namespace McKrill.Avbd
 
         void Submit(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float4 q, IReadOnlyList<int> joints, int jointCount, GroupRotateOptions options, uint bit, int count, AvbdConnectivity connectivity)
         {
+            UploadCall(group, joints, jointCount);
+            SubmitBuffers(bitmap, jointList, pivotBody, pivotLocal, q, jointCount, options, bit, count, connectivity);
+        }
+
+        // The candidates and the joints to patch of a call that does not use a set: into the rotator's own buffers.
+        void UploadCall(BodySelection group, IReadOnlyList<int> joints, int jointCount)
+        {
             EnsureBuffers(jointCount);
             bitmap.SetData(group.Words);
             if (jointCount > 0)
@@ -404,8 +575,6 @@ namespace McKrill.Avbd
                     jointStaging[i] = (uint)joints[i];
                 jointList.SetData(jointStaging, 0, 0, jointCount);
             }
-
-            SubmitBuffers(bitmap, jointList, pivotBody, pivotLocal, q, jointCount, options, bit, count, connectivity);
         }
 
         // The dispatches of one call, from a candidate bitmap and a list of the joints to patch that are on the GPU already (the call's own buffers, or the ones of a GroupRotateSet).
@@ -449,7 +618,7 @@ namespace McKrill.Avbd
 
         // The joints must exist on the GPU, be joints or springs, and not repeat (a joint patched twice would be moved twice). A joint that crosses the border and has an angular row without a rest
         // rotation to change is reported once.
-        void ValidateJoints(BodySelection group, IReadOnlyList<int> joints)
+        void ValidateJoints(BodySelection group, IReadOnlyList<int> joints, bool warnAboutAngularRows = true)
         {
             if (constraints == null)
                 throw new InvalidOperationException("The rotator was made without constraint buffers, so no joint can be listed.");
@@ -472,8 +641,8 @@ namespace McKrill.Avbd
                 if (kind != ConstraintKind.Joint && kind != ConstraintKind.Spring)
                     throw new ArgumentException("Constraint " + joint + " is not a joint or a spring.", nameof(joints));
 
-                if (warnedAngular || kind != ConstraintKind.Joint)
-                    continue;
+                if (warnedAngular || kind != ConstraintKind.Joint || !warnAboutAngularRows)
+                    continue; // (a translation changes no rotation, so an angular row is nothing to warn about)
                 ConstraintFlags flags = ConstraintFlagLayout.FlagsOf(r.ident.z);
                 bool angularRow = (flags & ConstraintFlags.HardAngular) != 0 || r.anchorB.w > 0f;
                 // Without a group (marked mode: the bodies that turn are only known on the GPU) a listed joint is taken to cross its border: that is what it is listed for.

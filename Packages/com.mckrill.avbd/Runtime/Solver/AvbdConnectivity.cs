@@ -130,6 +130,9 @@ namespace McKrill.Avbd
             hasObject = true;
         }
 
+        /// <summary>How many times <see cref="Refresh"/> has run its dispatches (for tests of the callers that share one Refresh).</summary>
+        internal int RefreshCount { get; private set; }
+
         /// <summary>
         /// Walks from the master over the intact joints and marks the bodies it reaches (see the class remarks). One dispatch, in order with the work submitted before it; cheap if nothing broke
         /// since the last call. Applies the pending body edits first, so a master that was removed is seen.
@@ -143,6 +146,7 @@ namespace McKrill.Avbd
             if (constraints.HasPendingChanges)
                 throw new InvalidOperationException("Rebuild the constraint buffers first: the joints that were added since are not on the GPU yet.");
 
+            RefreshCount++;
             if (AvbdRecording.Current == null)
                 bodies.ApplyEdits(); // not while a step is recorded: ApplyEdits waits for the step, which is being recorded
             int capacity = bodies.Capacity;
