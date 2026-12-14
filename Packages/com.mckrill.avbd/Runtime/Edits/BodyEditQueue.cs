@@ -234,6 +234,17 @@ namespace McKrill.Avbd
             return true;
         }
 
+        /// <summary>Asks a sleeping body to wake up before the next step. Does nothing to a body that is awake.</summary>
+        public bool Wake(BodyHandle handle)
+        {
+            if (!allocator.IsAlive(handle))
+                return false;
+
+            Pending p = Touch(handle.Slot);
+            Mark(p, EditFields.Wake);
+            return true;
+        }
+
         // ---- draining ---------------------------------------------------------------------------------
 
         /// <summary>

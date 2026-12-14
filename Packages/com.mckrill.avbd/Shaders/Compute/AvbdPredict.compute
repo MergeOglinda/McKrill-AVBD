@@ -233,12 +233,10 @@ void PredictSlot(uint slot)
     if (slot >= _Count)
         return;
 
-    // Free slots, kinematic bodies and static bodies (mass 0) are not predicted and keep their pose.
+    // Free slots, kinematic bodies, sleeping bodies and static bodies (mass 0) are not predicted and keep their pose.
     uint flags = _BodyFlags[slot];
-    if (flags & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_KINEMATIC))
-        return;
     float mass = _BodyMass[slot].momentMass.w;
-    if (!(mass > 0.0))
+    if (!AvbdIsSolved(flags, mass))
         return;
 
     float dt = AVBD_DT;
@@ -340,9 +338,7 @@ void ForceFieldAccumulate(uint3 id : SV_DispatchThreadID)
     if (slot >= _Count)
         return;
 
-    if (_BodyFlags[slot] & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_KINEMATIC))
-        return;
-    if (!(_BodyMass[slot].momentMass.w > 0.0))
+    if (!AvbdIsSolved(_BodyFlags[slot], _BodyMass[slot].momentMass.w))
         return;
 
     uint groupMask = _BodyMeta[slot].ident.y;

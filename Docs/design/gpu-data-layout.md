@@ -39,7 +39,7 @@ This matrix covers dynamic rigid bodies and their contacts. Soft-body particles 
 | V | Solve | Primal update of each body, once per color per iteration |
 | D | Dual update | Updates multiplier and penalty of each constraint, once per iteration |
 | U | Velocity update | Derives velocity from displacement, snapshots warm-start data. A speed limit is planned (see section 11, stage U) |
-| Z | Sleep | Updates sleep counters and compacts the active list |
+| Z | Sleep | Per body: bodies that have been quiet for a number of steps fall asleep after U and wake before P (see "Sleeping" below). The compacted active list is not built yet |
 | R | Render | Culls and bins instances, then draws them |
 
 Order within one step: E, S, B, N, G, C, P, then (V, D) repeated per iteration, then U and Z. R runs once per frame.
@@ -239,7 +239,7 @@ A body is a slot (a row in every array) plus a handle. `BodyHandle` carries the 
 | --- | --- |
 | Spawn | Writes every persistent field of the slot. Clears the Free flag. Sets the step-start pose and the previous velocity. Graph color is invalid, sleep counter zero, range empty |
 | Remove | Sets the Free flag, keeps the shape kind, clears the other flags, zeroes the mass and the range, sets the appearance id and graph color to invalid |
-| Set | Overwrites the fields named in a field mask: pose, velocity, shape (size and density), friction, group mask, appearance id, kinematic flag |
+| Set | Overwrites the fields named in a field mask: pose, velocity, shape (size and density), friction, group mask, appearance id, kinematic flag. Any field but the appearance id, and the `Wake` request (`AvbdBodyBuffers.Wake`), set the Wake flag of a sleeping body |
 
 Pose and velocity edits also reset the step-start pose and the previous velocity (see section 3). A kinematic transform upload is a pose edit plus a velocity edit. Kinematic bodies have no counterpart in the CPU reference, so their contact behavior is untested against an oracle.
 
@@ -821,3 +821,19 @@ Stage D marks a joint that fractured with the `Broken` flag. Stage G reads the f
 None of the Unity code, shaders and tests of this stage has been compiled or run here (no editor, compiler or GPU in the environment).
 
 The pool is checked by `ManifoldPoolTests`: a slot is given back when its pair separates; a full pool drops pairs, stores only touching ones and recovers; 700 bodies collide (the dense layout stopped at 512) with every face-neighbor pair present and nothing but neighbors; and over 40 steps of a falling pyramid every slot is used or free, no pair has two slots, no used slot is empty and body A is always the higher slot. The high-water mark is above every used slot and never falls, and for a pool of 20,000 slots under a small pyramid the planned arguments (retire, both allocate bins, narrowphase, dual) equal the sizes derived from the mark and from the broadphase's counters, and are a small fraction of what the capacity would need. `ContactTests` compares the manifolds of the GPU, wherever the pool put them, with the oracle's, which also runs the indirect kernels.
+
+## Sleeping (stage Z, per body)
+
+Turned on with `AvbdSolverSettings.enableSleeping` (off by default: every stage then runs as before). No islands yet: each body sleeps on its own test, with one level of context from its neighbors.
+
+**Flags.** `Asleep` (bit 2), `Driven` (bit 3: a driver moves the body, set with `AvbdGroupMover.SetDriven`) and `Wake` (bit 4: a request to wake a sleeping body). `AvbdIsSolved(flags, mass)` in `AvbdBodyRecords.hlsl` is the one definition of "solved" (not free, not kinematic, not asleep, mass above zero) that every stage uses. A sleeping body is not predicted, colored, listed, solved or given a velocity; the broadphase classifies it as static, and the narrow phase collides it as a fixed body.
+
+**Quiet.** The velocity update counts, in `Meta.state.y`, the steps in a row that a body was quiet: its speed (the larger of the linear speed and the angular speed times the bounding radius) is below `sleepSpeed`, and the unbalanced force on it is below `sleepForce`. The force is the right-hand side of the body's primal system in the last sweep (the inertia term plus the constraint forces: zero for a body at its optimum, balanced forces included), scaled to a speed by `dt / mass` (angular: `dt / moment`, times the radius). It is written to a per-body buffer owned by `AvbdSleep` (8 B per body, outside the 296 B of the body arrays). A driven body only needs the force test: a rolling ball has no net force, so the speed test cannot be dropped for a body that nobody drives.
+
+**Falling asleep.** Every `sleepCheckInterval` steps, after the velocity update: a body whose counter has reached `sleepMinSteps` is a candidate; a candidate with an awake solved neighbor (joint, spring or manifold) that is not a candidate is tainted; the others go to sleep (flag, zero velocity, counter set to a mark). The next step's wake pass moves the step-start pose of a sleeper onto its pose, so that the narrow phase and the dual update of its manifolds see no motion. A joint or manifold with no solved body and a sleeping one is frozen: the narrow phase keeps the manifold (and its warm start) without colliding it again, and the warm start decay and the dual updates of the constraint skip it.
+
+**Waking.** Requests are the Wake flag, applied by `WakeApply` before predict: the broadphase (a solved body whose box tests pass against the sleeper; a joint neighbor is excluded from pairs), an edit of the sleeping body (anything but its appearance) or `AvbdBodyBuffers.Wake`, a joint or spring added to it, an explosion of the step whose radius reaches it, a force field of the step on its group (a wind or a constant force of zero does not count), and a joint neighbor that is awake and not quiet (its counter is 0): `sleepWakeRounds` rounds per step, so the wake spreads that many voxels deep per step. Driving (`AvbdGroupMover.Move`, holds) does not wake.
+
+**Known limits** (decided with the user, to come later): no islands (an object sleeps and wakes voxel by voxel, and the wake travels through joints at `sleepWakeRounds` per step); the driver start and stop transitions and the group-rotate integration are not wired (`SetDriven` is manual); a sleeper resting on a kinematic body that moves, and global changes such as gravity, do not wake it; a removed joint does not wake its bodies (joints only break, in the dual update, and a broken joint frees both ends); the thresholds are unmeasured guesses; with a quiet awake body next to a sleeper that is not a candidate itself, the broadphase wakes the sleeper again after the minimum number of steps (a flicker, not a wrong result).
+
+Not compiled, not run, not measured: no editor, shader compiler or GPU in the environment.

@@ -14,6 +14,7 @@
 #pragma kernel Move
 #pragma kernel HoldCapture
 #pragma kernel HoldApply
+#pragma kernel SetDriven
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSolverParams.hlsl"
@@ -26,7 +27,7 @@ RWStructuredBuffer<BodyStateRecord>  _BodyState;
 RWStructuredBuffer<BodyPoseRecord>   _BodyPose; // a copy of the pose in _BodyState (see BodyPoseRecord)
 RWStructuredBuffer<BodyMotionRecord> _BodyMotion;
 StructuredBuffer<BodyMassRecord>     _BodyMass;
-StructuredBuffer<uint>                _BodyFlags;
+RWStructuredBuffer<uint>             _BodyFlags;      // SetDriven writes the DRIVEN bit
 StructuredBuffer<BodyMetaRecord>     _BodyMeta;       // the group mask (ident.y)
 
 float4 _MoveTranslation; // xyz: added to the position (with AVBD_MOVE_POSITION)
@@ -133,4 +134,21 @@ void HoldApply(uint3 id : SV_DispatchThreadID)
     v.linearVel.xyz = _MoveLinear.xyz;
     v.prevLinearVel.xyz = _MoveLinear.xyz;
     _BodyMotion[slot] = v;
+}
+
+// Sets (_MoveControl.y = 1) or clears (0) the DRIVEN flag of the bodies of the group (_MoveControl.x): the sleep test does not look at the speed of a driven body, only at the
+// unbalanced force on it (stage Z, AvbdSleep.compute). Free slots are skipped. Moving a body with Move or a hold never wakes a sleeping one: driving does not wake.
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void SetDriven(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+
+    uint flags = _BodyFlags[slot];
+    if (flags & AVBD_BODY_FLAG_FREE)
+        return;
+    if ((_BodyMeta[slot].ident.y & _MoveControl.x) == 0u)
+        return;
+    _BodyFlags[slot] = _MoveControl.y != 0u ? (flags | AVBD_BODY_FLAG_DRIVEN) : (flags & ~AVBD_BODY_FLAG_DRIVEN);
 }

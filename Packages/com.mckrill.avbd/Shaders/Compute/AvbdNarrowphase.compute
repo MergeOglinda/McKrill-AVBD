@@ -83,12 +83,6 @@ bool BitIsSet(uint word, uint index)
     return (word & (1u << (index & 31u))) != 0u;
 }
 
-// A body the primal stage solves: not free, not kinematic, mass above zero.
-bool IsSolved(uint meta, float mass)
-{
-    return (meta & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_KINEMATIC)) == 0u && mass > 0.0;
-}
-
 uint HashPair(uint a, uint b)
 {
     uint h = (a * 0x9E3779B1u) ^ ((b + 0x7F4A7C15u) * 0x85EBCA6Bu);
@@ -260,8 +254,14 @@ void Narrowphase(uint3 id : SV_DispatchThreadID)
     float massB = _BodyMass[b].momentMass.w;
 
     // Free slots take no part. Two bodies that are not solved cannot move each other, so their contacts would change nothing.
-    if ((metaA & AVBD_BODY_FLAG_FREE) || (metaB & AVBD_BODY_FLAG_FREE) || (!IsSolved(metaA, massA) && !IsSolved(metaB, massB)))
+    bool solvedA = AvbdIsSolved(metaA, massA);
+    bool solvedB = AvbdIsSolved(metaB, massB);
+    if ((metaA & AVBD_BODY_FLAG_FREE) || (metaB & AVBD_BODY_FLAG_FREE) || (!solvedA && !solvedB))
     {
+        // A sleeping body does not move and nothing that moves is near it (the broadphase wakes it otherwise), so its manifold is kept as it is, with its
+        // warm start, for when the body wakes; the pair is not collided again either. Only a pair with no sleeper in it is given back.
+        if (!((metaA | metaB) & AVBD_BODY_FLAG_FREE) && ((metaA | metaB) & AVBD_BODY_FLAG_ASLEEP))
+            return;
         FreeSlot(slot);
         return;
     }

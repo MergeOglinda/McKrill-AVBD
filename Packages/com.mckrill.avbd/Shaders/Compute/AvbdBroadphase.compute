@@ -84,7 +84,7 @@
 StructuredBuffer<BodyPoseRecord>    _BodyPose;    // position and rotation, 32 B per body (the broadphase never needs the start-of-step pose)
 StructuredBuffer<BodyMassRecord>    _BodyMass;
 StructuredBuffer<BodyShapeRecord>   _BodyShape;
-StructuredBuffer<uint>               _BodyFlags;
+RWStructuredBuffer<uint>             _BodyFlags;  // written only to ask a sleeping body to wake (AVBD_BODY_FLAG_WAKE, an atomic OR in TestPair)
 StructuredBuffer<BodyRangeRecord>   _BodyRange;
 StructuredBuffer<uint>              _ConstraintOther; // per entry of the constraint lists: the body on the other side (AVBD_INVALID for a world pin); the layout of the lists, written by stage G
 
@@ -112,9 +112,9 @@ uint Classify(uint slot)
     uint flags = _BodyFlags[slot];
     if (flags & AVBD_BODY_FLAG_FREE)
         return CLASS_FREE;
-    if (!(flags & AVBD_BODY_FLAG_KINEMATIC) && _BodyMass[slot].momentMass.w > 0.0)
+    if (AvbdIsSolved(flags, _BodyMass[slot].momentMass.w))
         return CLASS_SOLVED;
-    return CLASS_STATIC;
+    return CLASS_STATIC; // kinematic, mass 0, or asleep: a sleeping body is a fixed one to the pairs
 }
 
 bool IsSphere(uint slot)
@@ -655,6 +655,15 @@ void TestPairWith(BpProbe probe, uint other, uint otherWord, float4 otherRecord)
             bool excluded = probe.solved ? Constrained(probe.slot, other) : Constrained(other, probe.slot);
             if (!excluded)
             {
+                // A solved body that touches a sleeping one wakes it (the sleeper is a static body to the pair, see Classify): stage Z applies the request before the predict.
+                // A joint neighbor is excluded above, and wakes by the rule of stage Z for joints.
+                // (A static probe, BpPairsFixed, has a solved body as `other`: the probe is the one that may sleep.)
+                uint sleeper = probe.solved ? (otherStatic ? other : AVBD_INVALID) : probe.slot;
+                if (sleeper != AVBD_INVALID && (_BodyFlags[sleeper] & AVBD_BODY_FLAG_ASLEEP))
+                {
+                    uint ignored;
+                    InterlockedOr(_BodyFlags[sleeper], AVBD_BODY_FLAG_WAKE, ignored);
+                }
                 // Body A of the pair is the higher slot.
                 bool probeIsA = probe.slot > other;
                 uint shapeBits = ((probeIsA ? probe.sphere : otherSphere) ? AVBD_PAIR_SPHERE_A : 0u) | ((probeIsA ? otherSphere : probe.sphere) ? AVBD_PAIR_SPHERE_B : 0u);
