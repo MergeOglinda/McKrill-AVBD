@@ -1568,6 +1568,59 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
+        public void Driver_Restart_CountsFromHere_AndAStoppedDriveStopsListening()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
+                using (var driver = new AvbdGroupRotationDriver(solver, rotator))
+                {
+                    GroupTranslationDrive slide = driver.AddTranslationDrive(connectivity, set, BodyHandle.Invalid, float.PositiveInfinity, keepStart: false);
+                    GroupRotationDrive turn = driver.AddDrive(connectivity, set, h[1], new float3(0.25f, 0f, 0f), new float3(0f, 0f, 1f), float.PositiveInfinity, keepStart: false);
+                    slide.TargetOffset = new float3(0f, 1f, 0f);
+                    turn.TargetAngle = 0.5f;
+                    solver.Step();
+                    Assert.IsTrue(slide.IsDone && turn.IsDone);
+                    Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler);
+
+                    // Told to stay where they are (what a flight that is switched off does): no work, and the solver is free of the handler.
+                    slide.TargetOffset = new float3(0f, 2f, 0f);
+                    turn.TargetAngle = 1f;
+                    Assert.IsTrue(solver.HasBeforeVelocityUpdateHandler);
+                    slide.TargetOffset = slide.Offset;
+                    turn.TargetAngle = turn.Angle;
+                    Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler, "nothing left to move: not listening");
+                    Snapshot before = Read(buffers);
+                    int refreshes = connectivity.RefreshCount;
+                    solver.Step();
+                    Assert.AreEqual(refreshes, connectivity.RefreshCount, "no Refresh while every drive is at its target");
+                    Assert.AreEqual(0f, MaxDiff(before.State[h[3].Slot].position, Read(buffers).State[h[3].Slot].position), 1e-5f, "nothing moved the plate");
+
+                    // Restart: both count from here.
+                    slide.Restart();
+                    turn.Restart();
+                    Assert.AreEqual(float3.zero, slide.Offset);
+                    Assert.AreEqual(float3.zero, slide.TargetOffset);
+                    Assert.AreEqual(0f, turn.Angle);
+                    Assert.AreEqual(0f, turn.TargetAngle);
+                    Assert.IsTrue(slide.IsDone && turn.IsDone);
+                    slide.TargetOffset = new float3(0f, 0.5f, 0f);
+                    solver.Step();
+                    Assert.AreEqual(0.5f, slide.Offset.y, 1e-6f, "the new target is relative to where the group is");
+                    Snapshot moved = Read(buffers);
+                    Assert.AreEqual(before.State[h[3].Slot].position.y + 0.5f, moved.State[h[3].Slot].position.y, 2e-3f);
+                }
+            }
+        }
+
+        [Test]
         public void Translate_RejectsBadInput()
         {
             RequireCompute();

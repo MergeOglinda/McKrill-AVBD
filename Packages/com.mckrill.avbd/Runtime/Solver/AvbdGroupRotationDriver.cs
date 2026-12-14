@@ -33,6 +33,12 @@ namespace McKrill.Avbd
         /// <summary>True when there is nothing left to move: the amount asked for so far is the target.</summary>
         public abstract bool IsDone { get; }
 
+        /// <summary>
+        /// Counts from here: the amount asked for so far and the target both become 0, so the drive has nothing to do until a new target is set, and the new target is relative to where the group is now.
+        /// For a group that has been moved by other means since (it fell, it was thrown) or a flight that starts again; the group itself is not moved.
+        /// </summary>
+        public abstract void Restart();
+
         // Decides what this step moves (and counts it as asked for): true if the drive has something to apply in this step.
         internal abstract bool Plan(float dt, AvbdGroupRotator rotator);
 
@@ -138,6 +144,14 @@ namespace McKrill.Avbd
         /// <summary>True when <see cref="Angle"/> is <see cref="TargetAngle"/>: the steps have nothing left to turn.</summary>
         public override bool IsDone => Angle == targetAngle;
 
+        /// <summary>See <see cref="GroupDrive.Restart"/>: <see cref="Angle"/> and <see cref="TargetAngle"/> become 0.</summary>
+        public override void Restart()
+        {
+            Angle = 0f;
+            targetAngle = 0f;
+            Changed();
+        }
+
         /// <summary>The pivot body of the rotation.</summary>
         public BodyHandle PivotBody => pivotBody;
     }
@@ -196,6 +210,14 @@ namespace McKrill.Avbd
 
         /// <summary>True when <see cref="Offset"/> is <see cref="TargetOffset"/>.</summary>
         public override bool IsDone => math.all(Offset == targetOffset);
+
+        /// <summary>See <see cref="GroupDrive.Restart"/>: <see cref="Offset"/> and <see cref="TargetOffset"/> become 0.</summary>
+        public override void Restart()
+        {
+            Offset = float3.zero;
+            targetOffset = float3.zero;
+            Changed();
+        }
 
         /// <summary>The body whose frame the offset is given in; <see cref="BodyHandle.Invalid"/>: world space.</summary>
         public BodyHandle FrameBody => frameBody;
