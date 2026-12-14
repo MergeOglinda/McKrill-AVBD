@@ -662,6 +662,8 @@ namespace McKrill.Avbd
             });
             if (index >= 0 && plastic)
                 plasticReserved++;
+            if (index >= 0)
+                WakeEnds(bodyA, bodyB);
             return index;
         }
 
@@ -681,7 +683,7 @@ namespace McKrill.Avbd
             if (!(stiffness >= 0f) || !math.isfinite(stiffness)) throw new ArgumentException("stiffness must be finite and not negative.", nameof(stiffness));
             if (!math.isfinite(rest)) throw new ArgumentException("rest must be finite.", nameof(rest));
 
-            return Enqueue(new Spec
+            int springIndex = Enqueue(new Spec
             {
                 kind = ConstraintKind.Spring,
                 slotA = (uint)bodyA.Slot,
@@ -696,6 +698,19 @@ namespace McKrill.Avbd
                 yieldLinear = float.PositiveInfinity,
                 stretchLimit = float.PositiveInfinity,
             });
+            if (springIndex >= 0)
+                WakeEnds(bodyA, bodyB);
+            return springIndex;
+        }
+
+        // A joint or spring added to a sleeping body wakes it (with sleeping on; the request is applied before the predict of the next step). Without sleeping nothing is queued.
+        void WakeEnds(BodyHandle bodyA, BodyHandle bodyB)
+        {
+            if (!bodies.SleepingEnabled)
+                return;
+            if (bodyA.IsValid)
+                bodies.Wake(bodyA);
+            bodies.Wake(bodyB);
         }
 
         // Adds a finished record (the warm-start state included). For tests, which build records with the CPU oracle.

@@ -27,6 +27,7 @@ namespace McKrill.Avbd
         [SerializeField] ComputeShader groupLabel;
         [SerializeField] ComputeShader groupMove;
         [SerializeField] ComputeShader groupRotate;
+        [SerializeField] ComputeShader sleep;
         [SerializeField] Shader instancedBoxes;
         [SerializeField] Shader blockChunks;
 
@@ -71,6 +72,9 @@ namespace McKrill.Avbd
 
         /// <summary>Rotates the bodies of a group about a point, with the joints that cross the border of the group (<see cref="AvbdGroupRotator"/>).</summary>
         public ComputeShader GroupRotate => groupRotate;
+
+        /// <summary>Stage Z: bodies fall asleep and wake (<c>AvbdSleep.compute</c>, used when <see cref="AvbdSolverSettings.enableSleeping"/> is on).</summary>
+        public ComputeShader Sleep => sleep;
 
         /// <summary>
         /// Draw shader for boxes read straight from the body state buffer, one instance per box (<c>Shaders/Rendering/AvbdInstancedBoxes.shader</c>).

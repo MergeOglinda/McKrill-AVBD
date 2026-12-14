@@ -202,6 +202,10 @@ void ApplySet(uint slot, EditCommand c)
 
     if (fields & AVBD_EDIT_FIELD_KINEMATIC)
         _BodyFlags[slot] = (_BodyFlags[slot] & ~AVBD_BODY_FLAG_KINEMATIC) | (c.meta.x & AVBD_BODY_FLAG_KINEMATIC);
+
+    // An edit of a sleeping body, other than of its appearance, asks it to wake (stage Z does it before the predict of the next step). Nothing changes when nothing sleeps.
+    if ((fields & ~AVBD_EDIT_FIELD_APPEARANCE) != 0u && (_BodyFlags[slot] & AVBD_BODY_FLAG_ASLEEP))
+        _BodyFlags[slot] |= AVBD_BODY_FLAG_WAKE;
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]

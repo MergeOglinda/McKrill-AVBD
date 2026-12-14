@@ -143,7 +143,7 @@ void ColorInit(uint3 id : SV_DispatchThreadID)
     if (slot >= _Count)
         return;
 
-    bool solved = !(_BodyFlags[slot] & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_KINEMATIC)) && _BodyMass[slot].momentMass.w > 0.0;
+    bool solved = AvbdIsSolved(_BodyFlags[slot], _BodyMass[slot].momentMass.w);
     _BodyColor[slot] = solved ? AVBD_COLOR_PENDING : AVBD_INVALID;
 }
 
@@ -155,7 +155,7 @@ void ColorKeep(uint3 id : SV_DispatchThreadID)
     if (slot >= _Count)
         return;
 
-    bool solved = !(_BodyFlags[slot] & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_KINEMATIC)) && _BodyMass[slot].momentMass.w > 0.0;
+    bool solved = AvbdIsSolved(_BodyFlags[slot], _BodyMass[slot].momentMass.w);
     uint color = _BodyColor[slot];
     _BodyColor[slot] = !solved ? AVBD_INVALID : (color < _ColorCap ? color : AVBD_COLOR_PENDING);
 }

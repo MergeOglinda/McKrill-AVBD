@@ -72,7 +72,7 @@ uint _SlotCapacity; // manifold slots
 
 bool IsSolved(uint slot)
 {
-    return (_BodyFlags[slot] & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_KINEMATIC)) == 0u && _BodyMass[slot].momentMass.w > 0.0;
+    return AvbdIsSolved(_BodyFlags[slot], _BodyMass[slot].momentMass.w);
 }
 
 bool IsBroken(ConstraintRecord r)

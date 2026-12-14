@@ -39,6 +39,8 @@
 
 StructuredBuffer<BodyStateRecord>      _BodyState;
 StructuredBuffer<BodyPoseRecord>       _BodyPose;      // the current pose of every body, 32 B per body (a copy of the pose in _BodyState)
+StructuredBuffer<uint>                 _BodyFlags;     // only read with sleeping on, to find the constraints that are frozen (see ConstraintFrozen)
+StructuredBuffer<BodyMassRecord>       _BodyMass;
 RWStructuredBuffer<ConstraintRecord>   _Constraints;
 #if defined(AVBD_PLASTIC_JOINTS)
 RWStructuredBuffer<PlasticHotRecord>   _PlasticHot;    // rest rotation and limits of every joint, by the joint's index (read with its record; the rest rotation is written by the dual update)
@@ -85,6 +87,22 @@ void LoadPose(uint id, bool atStart, out float3 pos, out float4 rot)
     }
 }
 
+// A constraint is frozen while it has no solved body and a sleeping one: nothing moves its bodies, so its start-of-step values, its multipliers and its penalties
+// stay as they are (a warm start decay or a dual update would bleed the multiplier that holds the sleeper up). Without sleeping, and for any constraint with
+// a solved body or with no sleeping one, it is false, so such a scene is updated as before. A body of AVBD_INVALID is the world.
+bool ConstraintFrozen(uint bodyA, uint bodyB)
+{
+    if (!AVBD_SLEEP_ENABLED)
+        return false;
+    uint flagsA = bodyA == AVBD_INVALID ? AVBD_BODY_FLAG_KINEMATIC : _BodyFlags[bodyA];
+    uint flagsB = bodyB == AVBD_INVALID ? AVBD_BODY_FLAG_KINEMATIC : _BodyFlags[bodyB];
+    if (!((flagsA | flagsB) & AVBD_BODY_FLAG_ASLEEP))
+        return false;
+    float massA = bodyA == AVBD_INVALID ? 0.0 : _BodyMass[bodyA].momentMass.w;
+    float massB = bodyB == AVBD_INVALID ? 0.0 : _BodyMass[bodyB].momentMass.w;
+    return !AvbdIsSolved(flagsA, massA) && !AvbdIsSolved(flagsB, massB);
+}
+
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void ConstraintInit(uint3 id : SV_DispatchThreadID)
 {
@@ -98,7 +116,7 @@ void ConstraintInit(uint3 id : SV_DispatchThreadID)
 #endif
     uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
-    if (kind != AVBD_CONSTRAINT_KIND_JOINT || (flags & AVBD_CONSTRAINT_FLAG_BROKEN))
+    if (kind != AVBD_CONSTRAINT_KIND_JOINT || (flags & AVBD_CONSTRAINT_FLAG_BROKEN) || ConstraintFrozen(c.ident.x, c.ident.y))
         return;
 
     bool hasA = c.ident.x != AVBD_INVALID;
@@ -176,8 +194,8 @@ void Dual(uint3 id : SV_DispatchThreadID)
 
     uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
-    if (kind != AVBD_CONSTRAINT_KIND_JOINT || (flags & AVBD_CONSTRAINT_FLAG_BROKEN))
-        return;
+    if (kind != AVBD_CONSTRAINT_KIND_JOINT || (flags & AVBD_CONSTRAINT_FLAG_BROKEN) || ConstraintFrozen(c.ident.x, c.ident.y))
+        return; // (a frozen joint has no mark to clear: no sweep touched it)
 
     float3 posA, posB;
     float4 rotA, rotB;
@@ -216,7 +234,7 @@ void DualContact(uint3 id : SV_DispatchThreadID)
 
     ContactPairRecord pair = _ContactPairs[slot];
     uint count = min(pair.ident.z, AVBD_MAX_CONTACTS);
-    if (pair.ident.x == AVBD_INVALID || count == 0u)
+    if (pair.ident.x == AVBD_INVALID || count == 0u || ConstraintFrozen(pair.ident.x, pair.ident.y))
         return;
 
     uint stick = pair.ident.w & AVBD_CONTACT_STICK_MASK;

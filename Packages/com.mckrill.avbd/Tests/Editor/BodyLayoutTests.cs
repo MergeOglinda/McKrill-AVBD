@@ -94,7 +94,7 @@ namespace McKrill.Avbd.Tests
         [Test]
         public void Flags_AreDistinctSingleBitsInTheLow24()
         {
-            BodyFlags[] flags = { BodyFlags.Free, BodyFlags.Kinematic, BodyFlags.Asleep };
+            BodyFlags[] flags = { BodyFlags.Free, BodyFlags.Kinematic, BodyFlags.Asleep, BodyFlags.Driven, BodyFlags.Wake };
             uint seen = 0;
             foreach (BodyFlags flag in flags)
             {
@@ -136,6 +136,8 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)BodyFlags.Free, d["AVBD_BODY_FLAG_FREE"]);
             Assert.AreEqual((uint)BodyFlags.Kinematic, d["AVBD_BODY_FLAG_KINEMATIC"]);
             Assert.AreEqual((uint)BodyFlags.Asleep, d["AVBD_BODY_FLAG_ASLEEP"]);
+            Assert.AreEqual((uint)BodyFlags.Driven, d["AVBD_BODY_FLAG_DRIVEN"]);
+            Assert.AreEqual((uint)BodyFlags.Wake, d["AVBD_BODY_FLAG_WAKE"]);
             Assert.AreEqual(BodyFlagLayout.FlagsMask, d["AVBD_BODY_FLAGS_MASK"]);
             Assert.AreEqual((uint)BodyFlagLayout.KindShift, d["AVBD_BODY_KIND_SHIFT"]);
             Assert.AreEqual((uint)ShapeKind.Box, d["AVBD_KIND_BOX"]);
@@ -152,6 +154,7 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)EditFields.GroupMask, d["AVBD_EDIT_FIELD_GROUPMASK"]);
             Assert.AreEqual((uint)EditFields.Appearance, d["AVBD_EDIT_FIELD_APPEARANCE"]);
             Assert.AreEqual((uint)EditFields.Kinematic, d["AVBD_EDIT_FIELD_KINEMATIC"]);
+            Assert.AreEqual((uint)EditFields.Wake, d["AVBD_EDIT_FIELD_WAKE"]);
         }
 
         [Test]
