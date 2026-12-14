@@ -50,6 +50,15 @@ namespace McKrill.Avbd.Samples
             public float4 startRotation;
         }
 
+        // Mirror of the package's motion record (three float4: linear velocity, angular velocity, previous linear velocity; the package keeps its own struct internal): the velocity words that the last step left.
+        // Only read back, once, when a flight starts; the stride of the public buffer is checked against this copy.
+        struct MotionRecord
+        {
+            public float4 linearVel;
+            public float4 angularVel;
+            public float4 prevLinearVel;
+        }
+
         // What the shader reads for each box (32 B, mirrors Instance in AvbdInstancedBoxes.shader): the body slot, the size and the color.
         struct InstanceData
         {
@@ -824,6 +833,8 @@ namespace McKrill.Avbd.Samples
             bodies = new AvbdBodyBuffers(capacity);
             if (bodies.State.stride != UnsafeUtility.SizeOf<BodyStateRecord>())
                 throw new System.InvalidOperationException("The package's body state record changed; update BodyStateRecord in JsonMeshImportDemo.");
+            if (bodies.Motion.stride != UnsafeUtility.SizeOf<MotionRecord>())
+                throw new System.InvalidOperationException("The package's body motion record changed; update MotionRecord in JsonMeshImportDemo.");
             staticInstances.Clear();
 
             AvbdSolverSettings settings = AvbdSolverSettings.Default; // 60 Hz, gravity (0, -10, 0): Unity's y-up
@@ -1119,7 +1130,7 @@ namespace McKrill.Avbd.Samples
                 var state = new BodyStateRecord[bodies.Capacity];
                 bodies.WaitForAsyncWork(); // the step may be running on the compute queue
                 bodies.State.GetData(state);
-                var motion = new BodyMotionRecord[bodies.Capacity];
+                var motion = new MotionRecord[bodies.Capacity];
                 bodies.Motion.GetData(motion);
                 BodyStateRecord master = state[masterHandle.Slot];
                 float dtStart = solver.Settings.dt;
