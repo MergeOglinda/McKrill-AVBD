@@ -193,7 +193,7 @@ void WakeFields(uint3 id : SV_DispatchThreadID)
     }
 }
 
-// A sleeping body and an awake solved body that is not quiet (its counter is 0: it moves, or a force acts on it) on the two ends of a joint or a spring.
+// A sleeping body and an awake solved body that is not quiet (its counter is 0: it moves) on the two ends of a joint or a spring.
 void WakeEdge(uint a, uint b)
 {
     if (a == AVBD_INVALID || b == AVBD_INVALID)

@@ -135,8 +135,6 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(1)] int sleepMinSteps = 30;
         [Tooltip("How far in meters a voxel may move (or turn, as the way a point of its surface moves) within those steps and still be quiet (AvbdSolverSettings.sleepDistance).")]
         [SerializeField, Min(0f)] float sleepDistance = 0.01f;
-        [Tooltip("Unbalanced force below which a voxel is quiet, as the speed in m/s that it would give the voxel in one step (AvbdSolverSettings.sleepForce).")]
-        [SerializeField, Min(0f)] float sleepForce = 0.05f;
         [Tooltip("The most steps run in one frame; a frame that needs more runs slower than real time.")]
         [SerializeField, Range(1, 4)] int maxStepsPerFrame = 1;
         [Tooltip("Run the dual update of the joints and the contacts inside the primal sweeps and once more after the last one (AvbdSolver.FuseDualUpdate), instead of a dispatch after every sweep. The same result; compare the frame time of both.")]
@@ -1421,7 +1419,6 @@ namespace McKrill.Avbd.Samples
                 enableSleeping = enableSleeping,
                 sleepMinSteps = Mathf.Max(sleepMinSteps, 1),
                 sleepDistance = Mathf.Max(sleepDistance, 0f),
-                sleepForce = Mathf.Max(sleepForce, 0f),
                 sleepCheckInterval = AvbdSolverSettings.Default.sleepCheckInterval,
                 sleepWakeRounds = AvbdSolverSettings.Default.sleepWakeRounds,
             };
@@ -2307,7 +2304,6 @@ namespace McKrill.Avbd.Samples
                 enableSleeping = d.enableSleeping;
                 sleepMinSteps = d.sleepMinSteps;
                 sleepDistance = d.sleepDistance;
-                sleepForce = d.sleepForce;
                 maxStepsPerFrame = 2;
                 fuseDualUpdate = true;
             }
@@ -2509,8 +2505,6 @@ namespace McKrill.Avbd.Samples
             sleepMinSteps = Mathf.Max(1, Mathf.RoundToInt(GUILayout.HorizontalSlider(sleepMinSteps, 1f, 120f)));
             GUILayout.Label("Moves less than " + sleepDistance.ToString("0.####") + " m");
             sleepDistance = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(Mathf.Max(sleepDistance, 1e-4f)), -4f, 1f)), 1e-4f, 10f);
-            GUILayout.Label("Unbalanced force below " + sleepForce.ToString("0.###") + " m/s per step");
-            sleepForce = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(Mathf.Max(sleepForce, 1e-3f)), -3f, 6f)), 1e-3f, 1e6f);
             GUI.enabled = sleepEnabled;
 
             // Air drag: the controls are always drawn (greyed out when it is off).

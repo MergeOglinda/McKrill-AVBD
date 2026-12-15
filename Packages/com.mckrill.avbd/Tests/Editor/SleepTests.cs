@@ -30,9 +30,6 @@ namespace McKrill.Avbd.Tests
             s.sleepDistance = -1f;
             Assert.Throws<ArgumentException>(s.Validate);
             s.sleepDistance = 0.01f;
-            s.sleepForce = float.NaN;
-            Assert.Throws<ArgumentException>(s.Validate);
-            s.sleepForce = 0.05f;
             s.sleepCheckInterval = 0;
             Assert.Throws<ArgumentException>(s.Validate);
             s.sleepCheckInterval = 1;
