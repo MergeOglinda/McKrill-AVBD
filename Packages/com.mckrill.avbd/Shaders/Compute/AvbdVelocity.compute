@@ -20,6 +20,8 @@ StructuredBuffer<uint>               _BodyFlags;
 StructuredBuffer<BodyShapeRecord>   _BodyShape;
 RWStructuredBuffer<BodyMetaRecord>  _BodyMeta;
 StructuredBuffer<float2>            _BodyResidual;
+// Two float4 per body (AvbdSleep.Anchor): the position and the rotation that the sleep test compares the body with. Written when the body is not quiet.
+RWStructuredBuffer<float4>          _SleepAnchor;
 
 uint _Base;
 uint _Count; // slots to process: [0, _Count)
@@ -50,19 +52,33 @@ void UpdateVelocity(uint slot)
 
     _BodyMotion[slot] = v;
 
-    // The sleep counter (stage Z): the steps in a row that the body was quiet. Quiet is a small speed (the larger of the linear speed and the angular speed times the
-    // bounding radius) and a small unbalanced force (the residual of the last sweep, which is already a speed: what the force would give the body in one step). A body that a
-    // driver moves (DRIVEN) only needs the force test. Only a body the solver moves counts: kinematic and static bodies never sleep.
+    // The sleep counter (stage Z): the steps in a row that the body was quiet. Quiet is not having moved further than a distance from a reference pose (the anchor) and a
+    // small unbalanced force (the residual of the last sweep, which is already a speed: what the force would give the body in one step). The distance counts the turn of the body
+    // as well, as the way that a point of its bounding sphere moves. A body that moves further, or is not quiet, makes its current pose the anchor and starts counting again; the
+    // anchor of a body that was never seen is not a pose (its rotation has no length), so it is replaced at once. A body that a driver moves (DRIVEN) only needs the force test.
+    // Only a body the solver moves counts: kinematic and static bodies never sleep.
     if (AVBD_SLEEP_ENABLED && !(flags & AVBD_BODY_FLAG_KINEMATIC) && _BodyMass[slot].momentMass.w > 0.0)
     {
+        BodyStateRecord pose = _BodyState[slot];
         float4 size = _BodyShape[slot].sizeFriction;
         float radius = AvbdBodyKind(flags) == AVBD_KIND_SPHERE ? 0.5 * size.x : 0.5 * length(size.xyz);
         float2 residual = _BodyResidual[slot];
         bool forceOk = residual.x <= AVBD_SLEEP_FORCE && residual.y * radius <= AVBD_SLEEP_FORCE; // false for a NaN
-        float speed = max(length(v.linearVel.xyz), length(v.angularVel.xyz) * radius);
-        bool quiet = forceOk && ((flags & AVBD_BODY_FLAG_DRIVEN) != 0u || speed <= AVBD_SLEEP_SPEED);
+
+        float4 anchorPosition = _SleepAnchor[2u * slot];
+        float4 anchorRotation = _SleepAnchor[2u * slot + 1u];
+        float moved = length(pose.position.xyz - anchorPosition.xyz);
+        float turned = length(AvbdQuatDifference(pose.rotation, anchorRotation)) * radius;
+        bool still = dot(anchorRotation, anchorRotation) > 0.5 && moved <= AVBD_SLEEP_DISTANCE && turned <= AVBD_SLEEP_DISTANCE; // false for a NaN
+
+        bool quiet = forceOk && ((flags & AVBD_BODY_FLAG_DRIVEN) != 0u || still);
         uint counter = _BodyMeta[slot].state.y;
         _BodyMeta[slot].state.y = quiet ? min(counter + 1u, 65535u) : 0u;
+        if (!quiet)
+        {
+            _SleepAnchor[2u * slot] = float4(pose.position.xyz, 0.0);
+            _SleepAnchor[2u * slot + 1u] = pose.rotation;
+        }
     }
 }
 
