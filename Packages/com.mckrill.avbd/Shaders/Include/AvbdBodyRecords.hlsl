@@ -10,7 +10,7 @@
 #define AVBD_BODY_FLAG_FREE      (1u << 0) // slot holds no body. Owner: E
 #define AVBD_BODY_FLAG_KINEMATIC (1u << 1) // moved by the user, not solved. Owner: E
 #define AVBD_BODY_FLAG_ASLEEP    (1u << 2) // resting, left out of the solve and collided as a fixed body. Owner: Z (stage E may set it on a removed slot, see AvbdBodyEdits.compute)
-#define AVBD_BODY_FLAG_DRIVEN    (1u << 3) // moved by a driver (the group mover): the sleep test skips the speed of the body. Owner: the driver (AvbdGroupMover.SetDriven)
+#define AVBD_BODY_FLAG_DRIVEN    (1u << 3) // moved by a driver (the group mover): no effect on the sleep test for now. Owner: the driver (AvbdGroupMover.SetDriven)
 #define AVBD_BODY_FLAG_WAKE      (1u << 4) // request to wake a sleeping body, ORed by stage B and E and by the wake pass of stage Z, cleared by Z. Only ever set on an ASLEEP body
 
 #define AVBD_BODY_FLAGS_MASK 0x00FFFFFFu

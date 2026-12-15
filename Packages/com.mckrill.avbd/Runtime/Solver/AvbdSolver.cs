@@ -133,8 +133,6 @@ namespace McKrill.Avbd
         static readonly int LastSweepId = Shader.PropertyToID("_LastSweep");
         static readonly int FinalUpdatesId = Shader.PropertyToID("_FinalUpdates");
         static readonly int StatusId = Shader.PropertyToID("_Status");
-        static readonly int BodyResidualId = Shader.PropertyToID("_BodyResidual");
-        static readonly int ResidualWriteId = Shader.PropertyToID("_ResidualWrite");
         static readonly int SleepAnchorId = Shader.PropertyToID("_SleepAnchor");
         static readonly int ContactPairsId = Shader.PropertyToID("_ContactPairs");
         static readonly int ContactPointsId = Shader.PropertyToID("_ContactPoints");
@@ -417,7 +415,7 @@ namespace McKrill.Avbd
             {
                 if (it == 0)
                     BindPrimalSweep(fused); // once for all the sweeps of the step
-                DispatchBoundPrimalSweep(fused && it > 0, it == settings.iterations - 1); // the first sweep has no dual update before it
+                DispatchBoundPrimalSweep(fused && it > 0); // the first sweep has no dual update before it
                 if (!fused)
                 {
                     DispatchDual();
@@ -715,11 +713,11 @@ namespace McKrill.Avbd
             ownsConstraints = false;
         }
 
-        // The residual buffer for the kernels that declare it: made here if sleeping is on and it does not exist yet (a dispatch alone, outside Step), a dummy otherwise.
-        GraphicsBuffer ResidualBuffer()
+        // The anchor buffer for the kernels that declare it: made here if sleeping is on and it does not exist yet (a dispatch alone, outside Step), a dummy otherwise.
+        GraphicsBuffer AnchorBuffer()
         {
             sleep.Prepare(settings.enableSleeping, bodies.Capacity);
-            return sleep.Residual;
+            return sleep.Anchor;
         }
 
         // Stage Z, after the velocity update: the sleep test. Does nothing without sleeping.
@@ -840,8 +838,7 @@ namespace McKrill.Avbd
             bool damping = settings.sphereContactAngularDamping > 0f && constraints != null && constraints.HasContacts;
             int kernel = damping ? velocityContactKernel : velocityKernel;
             bodies.BindTo(shader, kernel);
-            shader.SetBuffer(kernel, BodyResidualId, ResidualBuffer()); // read with sleeping on only, bound always
-            shader.SetBuffer(kernel, SleepAnchorId, sleep.Anchor);      // (made by the call above)
+            shader.SetBuffer(kernel, SleepAnchorId, AnchorBuffer()); // written with sleeping on only, bound always
             if (damping)
             {
                 shader.SetBuffer(kernel, ListId, constraints.List);
@@ -911,11 +908,10 @@ namespace McKrill.Avbd
             shader.SetBuffer(primalKernel, ColorBodiesId, constraints.ColorBodies);
             shader.SetBuffer(primalKernel, ColorWorkId, constraints.ColorWork);
             shader.SetBuffer(primalKernel, StatusId, constraints.Status);
-            shader.SetBuffer(primalKernel, BodyResidualId, ResidualBuffer()); // written by the last sweep of a step with sleeping on, bound always
         }
 
         // One sweep with what BindPrimalSweep set: only the id of the sweep and the color change. `runsDual` is only for the fused variant.
-        void DispatchBoundPrimalSweep(bool runsDual, bool lastSweep = false)
+        void DispatchBoundPrimalSweep(bool runsDual)
         {
             if (constraints == null)
                 return;
@@ -932,7 +928,6 @@ namespace McKrill.Avbd
                 lastDualSweep = sweepId;
             }
             shader.SetInt(DualSweepId, (int)sweepId);
-            shader.SetInt(ResidualWriteId, settings.enableSleeping && lastSweep ? 1 : 0); // the sleep test's measure of the force on a body: from the last sweep only
             for (int color = 0; color < constraints.ColorCount; color++)
             {
                 shader.SetInt(ColorId, color);

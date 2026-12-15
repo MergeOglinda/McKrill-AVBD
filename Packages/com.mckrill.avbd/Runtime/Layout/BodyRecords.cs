@@ -31,7 +31,7 @@ namespace McKrill.Avbd
         /// <summary>Resting, skipped by the solver and collided as a fixed body. Owner: stage Z (stage E only keeps it on a removed slot that was asleep).</summary>
         Asleep = 1u << 2,
 
-        /// <summary>Moved by a driver: the sleep test does not look at the speed of the body. Owner: the driver (<c>AvbdGroupMover.SetDriven</c>).</summary>
+        /// <summary>Moved by a driver: no effect on the sleep test for now. Owner: the driver (<c>AvbdGroupMover.SetDriven</c>).</summary>
         Driven = 1u << 3,
 
         /// <summary>Request to wake a sleeping body (set on an asleep body only, cleared by stage Z).</summary>
