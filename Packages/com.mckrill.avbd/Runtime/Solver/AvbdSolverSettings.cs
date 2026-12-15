@@ -46,24 +46,28 @@ namespace McKrill.Avbd
         public float sphereContactAngularDamping;
 
         /// <summary>
-        /// Lets bodies fall asleep (off by default: every other stage then runs exactly as without sleeping). A body is quiet in a step if its speed and its unbalanced force are
-        /// below <see cref="sleepSpeed"/> and <see cref="sleepForce"/> (a driven body, see <c>AvbdGroupMover.SetDriven</c>, only needs the force test). A body that has been quiet
-        /// for <see cref="sleepMinSteps"/> steps in a row, and whose neighbors (its joints and its contacts) that are awake are all as quiet, goes to sleep: it leaves the solve and
-        /// is a fixed body to the others. It wakes when an awake body touches it, when a joint neighbor that is not quiet pulls on it, by an edit, an explosion, a force field, or
-        /// a joint added to or removed from it. Moving a body with the group mover does not wake it.
+        /// Lets bodies fall asleep (off by default: every other stage then runs exactly as without sleeping). A body is quiet in a step if it has not moved further than
+        /// <see cref="sleepDistance"/> from where it was <c>n</c> steps ago, where <c>n</c> counts the steps since it last was further, and if the unbalanced force on it is below
+        /// <see cref="sleepForce"/> (a driven body, see <c>AvbdGroupMover.SetDriven</c>, only needs the force test). A body that has been quiet for <see cref="sleepMinSteps"/> steps
+        /// in a row, and whose neighbors (its joints and its contacts) that are awake are all as quiet, goes to sleep: it leaves the solve and is a fixed body to the others.
+        /// It wakes when an awake body touches it, when a joint neighbor that is not quiet pulls on it, by an edit, an explosion, a force field, or a joint added to it.
+        /// Moving a body with the group mover does not wake it.
         /// </summary>
         public bool enableSleeping;
 
-        /// <summary>Steps a body has to be quiet in a row before it can sleep (the flicker guard: a body at the top of a throw is slow for a moment only).</summary>
+        /// <summary>Steps a body has to be quiet in a row before it can sleep: the length of the window in which it must not move further than <see cref="sleepDistance"/>.</summary>
         public int sleepMinSteps;
 
-        /// <summary>Speed below which a body is quiet, in m/s: the larger of its linear speed and its angular speed times its bounding radius.</summary>
-        public float sleepSpeed;
+        /// <summary>
+        /// How far a body may move, in meters, in <see cref="sleepMinSteps"/> steps and still be quiet. The position is compared with a reference position that is set when the body
+        /// is first seen and every time it has moved further or is not quiet; the turn of the body counts too, as the distance that a point of its bounding sphere moves.
+        /// </summary>
+        public float sleepDistance;
 
         /// <summary>
         /// Unbalanced force below which a body is quiet, as the speed (m/s) that the force would give the body in one step: the size of the primal stage's right-hand side
         /// (the inertia term plus the forces of the constraints) times dt over the mass, and the angular part times the bounding radius. A body at rest on a floor has
-        /// balanced forces, a body that rolls has none: so the speed test is needed too, except for a body that a driver moves.
+        /// balanced forces, a body that rolls has none: so the distance test is needed too, except for a body that a driver moves.
         /// </summary>
         public float sleepForce;
 
@@ -91,7 +95,7 @@ namespace McKrill.Avbd
             sphereContactAngularDamping = 0f,
             enableSleeping = false,
             sleepMinSteps = 30,
-            sleepSpeed = 0.05f,
+            sleepDistance = 0.01f,
             sleepForce = 0.05f,
             sleepCheckInterval = 2,
             sleepWakeRounds = 2,
@@ -124,8 +128,8 @@ namespace McKrill.Avbd
             {
                 if (sleepMinSteps < 1)
                     throw new ArgumentException("sleepMinSteps must be at least 1.", nameof(sleepMinSteps));
-                if (!(sleepSpeed >= 0f) || !math.isfinite(sleepSpeed))
-                    throw new ArgumentException("sleepSpeed must be finite and not negative.", nameof(sleepSpeed));
+                if (!(sleepDistance >= 0f) || !math.isfinite(sleepDistance))
+                    throw new ArgumentException("sleepDistance must be finite and not negative.", nameof(sleepDistance));
                 if (!(sleepForce >= 0f) || !math.isfinite(sleepForce))
                     throw new ArgumentException("sleepForce must be finite and not negative.", nameof(sleepForce));
                 if (sleepCheckInterval < 1)
