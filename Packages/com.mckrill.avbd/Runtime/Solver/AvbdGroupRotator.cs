@@ -23,6 +23,14 @@ namespace McKrill.Avbd
         /// Without it the start pose follows the rotation, so the rotation is a jump that no velocity records. Selects the kernel <c>RotateBodiesWithVelocity</c> in place of <c>RotateBodies</c>.
         /// </summary>
         KeepStart = 1u << 3,
+
+        /// <summary>
+        /// The start pose of the bodies moves with them, by the same amount (the position, and the rotation in such a way that the difference between the pose and the start pose is what it was): the move gives the bodies
+        /// no velocity and takes none away, and a body that was moving when the step was solved leaves the step moving the same way. For a move between the solve and the velocity update that is not to change the
+        /// velocity: a part that is turned about a hinge of a body that flies, say. Without it the start pose is set to the new pose, which discards the motion of the whole step (the bodies leave it at rest);
+        /// with <see cref="KeepStart"/> the move is added to the motion. Selects the kernel <c>RotateBodiesShiftStart</c> (<c>TranslateBodiesShiftStart</c>). Not together with <see cref="KeepStart"/>.
+        /// </summary>
+        ShiftStart = 1u << 4,
     }
 
     /// <summary>
@@ -115,15 +123,32 @@ namespace McKrill.Avbd
         readonly AvbdConstraintBuffers constraints;
         readonly GroupBitAllocator bits;
         readonly Cs shader; // the calls are recorded into the step while the solver records one (AvbdRecording)
+        const GroupRotateOptions StartPoseOptions = GroupRotateOptions.KeepStart | GroupRotateOptions.ShiftStart;
+
+        // The kernel that moves the bodies, by how the start pose is handled: reset to the new pose (the default), left alone (KeepStart), or moved with the body (ShiftStart).
+        static int MoveKernel(GroupRotateOptions options, int reset, int keep, int shift)
+        {
+            return (options & GroupRotateOptions.KeepStart) != 0 ? keep : (options & GroupRotateOptions.ShiftStart) != 0 ? shift : reset;
+        }
+
+        // Before anything is submitted: the two ways of leaving the start pose alone or moving it exclude each other.
+        static void CheckStartPose(GroupRotateOptions options)
+        {
+            if ((options & StartPoseOptions) == StartPoseOptions)
+                throw new ArgumentException("KeepStart and ShiftStart cannot be used together.", nameof(options));
+        }
+
         readonly int selectKernel;
         readonly int resolveKernel;
         readonly int patchKernel;
         readonly int rotateKernel;
         readonly int rotateKeepStartKernel; // RotateBodiesWithVelocity: the same move, the start pose left alone
+        readonly int rotateShiftStartKernel; // RotateBodiesShiftStart: the same move, the start pose moved by the same amount
         readonly int resolveOffsetKernel;
         readonly int patchTranslateKernel;
         readonly int translateKernel;
         readonly int translateKeepStartKernel; // TranslateBodiesWithVelocity: the same move, the start pose left alone
+        readonly int translateShiftStartKernel; // TranslateBodiesShiftStart: the same move, the start pose moved by the same amount
         readonly int clearKernel;
         readonly HashSet<int> listed = new HashSet<int>();
         GraphicsBuffer bitmap;     // the selection, one bit per body slot
@@ -165,10 +190,12 @@ namespace McKrill.Avbd
             patchKernel = shader.FindKernel("PatchJoints");
             rotateKernel = shader.FindKernel("RotateBodies");
             rotateKeepStartKernel = shader.FindKernel("RotateBodiesWithVelocity");
+            rotateShiftStartKernel = shader.FindKernel("RotateBodiesShiftStart");
             resolveOffsetKernel = shader.FindKernel("ResolveOffset");
             patchTranslateKernel = shader.FindKernel("PatchJointsTranslate");
             translateKernel = shader.FindKernel("TranslateBodies");
             translateKeepStartKernel = shader.FindKernel("TranslateBodiesWithVelocity");
+            translateShiftStartKernel = shader.FindKernel("TranslateBodiesShiftStart");
             clearKernel = shader.FindKernel("ClearBit");
         }
 
@@ -253,6 +280,7 @@ namespace McKrill.Avbd
         {
             if (disposed)
                 throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            CheckStartPose(options);
             if (group == null)
                 throw new ArgumentNullException(nameof(group));
             if (group.Capacity != bodies.Capacity)
@@ -313,7 +341,7 @@ namespace McKrill.Avbd
             if (disposed)
                 throw new ObjectDisposedException(nameof(AvbdGroupRotator));
             CheckTranslateInput(group, offset, BodyHandle.Invalid, nameof(offset));
-            TranslateCore(group, null, BodyHandle.Invalid, offset, joints, options & GroupRotateOptions.KeepStart, null);
+            TranslateCore(group, null, BodyHandle.Invalid, offset, joints, options & StartPoseOptions, null);
         }
 
         /// <summary>
@@ -329,7 +357,7 @@ namespace McKrill.Avbd
                 throw new ObjectDisposedException(nameof(AvbdGroupRotator));
             CheckConnectivity(connectivity);
             CheckTranslateInput(group, offsetLocal, frameBody, nameof(offsetLocal));
-            TranslateCore(group, null, frameBody, offsetLocal, joints, options & GroupRotateOptions.KeepStart, connectivity);
+            TranslateCore(group, null, frameBody, offsetLocal, joints, options & StartPoseOptions, connectivity);
         }
 
         /// <summary>
@@ -349,7 +377,7 @@ namespace McKrill.Avbd
             CheckOffset(offsetLocal, frameBody, nameof(offsetLocal));
             if (set.isEmpty)
                 return;
-            TranslateCore(null, set, frameBody, offsetLocal, null, options & GroupRotateOptions.KeepStart, connectivity);
+            TranslateCore(null, set, frameBody, offsetLocal, null, options & StartPoseOptions, connectivity);
         }
 
         void CheckConnectivity(AvbdConnectivity connectivity)
@@ -382,6 +410,7 @@ namespace McKrill.Avbd
         // Either `group` (uploaded with the joints) or `set` (on the GPU already) is given. An invalid frame body: the offset is in world space.
         void TranslateCore(BodySelection group, GroupRotateSet set, BodyHandle frameBody, float3 offset, IReadOnlyList<int> joints, GroupRotateOptions options, AvbdConnectivity connectivity)
         {
+            CheckStartPose(options);
             int jointCount = set != null ? set.jointCount : (joints != null ? joints.Count : 0);
             if (set == null)
             {
@@ -432,7 +461,7 @@ namespace McKrill.Avbd
             bodies.BindTo(shader, resolveOffsetKernel);
             shader.SetBuffer(resolveOffsetKernel, PivotId, pivot);
             shader.SetBuffer(resolveOffsetKernel, MarksId, marks);
-            int moveKernel = (options & GroupRotateOptions.KeepStart) != 0 ? translateKeepStartKernel : translateKernel;
+            int moveKernel = MoveKernel(options, translateKernel, translateKeepStartKernel, translateShiftStartKernel);
             bodies.BindTo(shader, moveKernel);
             shader.SetBuffer(moveKernel, PivotId, pivot);
             bodies.BindTo(shader, clearKernel);
@@ -498,6 +527,7 @@ namespace McKrill.Avbd
         {
             if (disposed)
                 throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            CheckStartPose(options);
             if (!math.all(math.isfinite(axisLocal)) || !(math.lengthsq(axisLocal) > 0f))
                 throw new ArgumentException("The axis must be finite and not zero.", nameof(axisLocal));
             if (!math.isfinite(angle))
@@ -594,8 +624,8 @@ namespace McKrill.Avbd
             bodies.BindTo(shader, resolveKernel);
             shader.SetBuffer(resolveKernel, PivotId, pivot);
             shader.SetBuffer(resolveKernel, MarksId, marks);
-            // KeepStart picks the kernel: a copy of RotateBodies that does not reset the start pose, so no kernel tests a flag for it.
-            int moveKernel = (options & GroupRotateOptions.KeepStart) != 0 ? rotateKeepStartKernel : rotateKernel;
+            // KeepStart and ShiftStart pick the kernel: copies of RotateBodies that leave the start pose alone, or move it with the body, so no kernel tests a flag for it.
+            int moveKernel = MoveKernel(options, rotateKernel, rotateKeepStartKernel, rotateShiftStartKernel);
             bodies.BindTo(shader, moveKernel);
             shader.SetBuffer(moveKernel, PivotId, pivot);
             bodies.BindTo(shader, clearKernel);

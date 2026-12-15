@@ -1012,9 +1012,9 @@ namespace McKrill.Avbd.Tests
                 using (var driver = new AvbdGroupRotationDriver(solver, rotator))
                 {
                     GroupRotationDrive withVelocity = driver.AddDrive(connectivityA, setA, a[1], local, axis, 3f);
-                    GroupRotationDrive jump = driver.AddDrive(connectivityB, setB, b[1], local, axis, 3f, keepStart: false);
-                    Assert.IsTrue(withVelocity.KeepStart, "the default");
-                    Assert.IsFalse(jump.KeepStart);
+                    GroupRotationDrive jump = driver.AddDrive(connectivityB, setB, b[1], local, axis, 3f, startPose: GroupStartPose.Reset);
+                    Assert.AreEqual(GroupStartPose.Keep, withVelocity.StartPose, "the default");
+                    Assert.AreEqual(GroupStartPose.Reset, jump.StartPose);
                     withVelocity.TargetAngle = 0.6f;
                     jump.TargetAngle = 0.6f;
 
@@ -1475,9 +1475,9 @@ namespace McKrill.Avbd.Tests
                 using (var driver = new AvbdGroupRotationDriver(solver, rotator))
                 {
                     GroupTranslationDrive withVelocity = driver.AddTranslationDrive(connectivityA, setA, BodyHandle.Invalid, 3f);
-                    GroupTranslationDrive jump = driver.AddTranslationDrive(connectivityB, setB, BodyHandle.Invalid, 3f, keepStart: false);
-                    Assert.IsTrue(withVelocity.KeepStart, "the default");
-                    Assert.IsFalse(jump.KeepStart);
+                    GroupTranslationDrive jump = driver.AddTranslationDrive(connectivityB, setB, BodyHandle.Invalid, 3f, startPose: GroupStartPose.Reset);
+                    Assert.AreEqual(GroupStartPose.Keep, withVelocity.StartPose, "the default");
+                    Assert.AreEqual(GroupStartPose.Reset, jump.StartPose);
                     Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler, "at its target (0) a drive has nothing to move");
                     withVelocity.TargetOffset = new float3(0f, 0.6f, 0f);
                     jump.TargetOffset = new float3(0f, 0.6f, 0f);
@@ -1534,7 +1534,7 @@ namespace McKrill.Avbd.Tests
                 using (GroupRotateSet plateB = rotator.CreateSet(Plate(buffers, b), new[] { jointsB[0] }))
                 using (var driver = new AvbdGroupRotationDriver(solver, rotator))
                 {
-                    GroupTranslationDrive liftA = driver.AddTranslationDrive(connectivityA, wholeA, BodyHandle.Invalid, float.PositiveInfinity, keepStart: false);
+                    GroupTranslationDrive liftA = driver.AddTranslationDrive(connectivityA, wholeA, BodyHandle.Invalid, float.PositiveInfinity, startPose: GroupStartPose.Reset);
                     GroupRotationDrive turnA = driver.AddDrive(connectivityA, plateA, a[1], new float3(0.25f, 0f, 0f), axis, 3f);
                     GroupTranslationDrive slideA = driver.AddTranslationDrive(connectivityA, plateA, BodyHandle.Invalid, 3f);
                     GroupTranslationDrive slideB = driver.AddTranslationDrive(connectivityB, plateB, BodyHandle.Invalid, 3f);
@@ -1582,8 +1582,8 @@ namespace McKrill.Avbd.Tests
                 using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
                 using (var driver = new AvbdGroupRotationDriver(solver, rotator))
                 {
-                    GroupTranslationDrive slide = driver.AddTranslationDrive(connectivity, set, BodyHandle.Invalid, float.PositiveInfinity, keepStart: false);
-                    GroupRotationDrive turn = driver.AddDrive(connectivity, set, h[1], new float3(0.25f, 0f, 0f), new float3(0f, 0f, 1f), float.PositiveInfinity, keepStart: false);
+                    GroupTranslationDrive slide = driver.AddTranslationDrive(connectivity, set, BodyHandle.Invalid, float.PositiveInfinity, startPose: GroupStartPose.Reset);
+                    GroupRotationDrive turn = driver.AddDrive(connectivity, set, h[1], new float3(0.25f, 0f, 0f), new float3(0f, 0f, 1f), float.PositiveInfinity, startPose: GroupStartPose.Reset);
                     slide.TargetOffset = new float3(0f, 1f, 0f);
                     turn.TargetAngle = 0.5f;
                     solver.Step();
@@ -1740,6 +1740,96 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(t, world, "no frame body: world space");
             Assert.IsTrue(CpuGroupTranslate.ResolveOffset(bodies, 0, t, out world));
             Assert.AreEqual(t, world, "a frame body with the identity rotation");
+        }
+
+        // A rotation and a translation with ShiftStart move the start pose with the bodies: the difference that the velocity update turns into the velocity (position - start position, and
+        // rotation * inverse(start rotation)) is what it was. Reset would make it zero, KeepStart would add the move to it.
+        [Test]
+        public void ShiftStart_KeepsTheVelocityOfTheStep_ForARotationAndATranslation()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                connectivity.Refresh();
+                BodySelection plate = Plate(buffers, h);
+                var up = new float3(0f, 0.5f, 0f);
+                var z = new float3(0f, 0f, 1f);
+                using (GroupRotateSet set = rotator.CreateSet(plate, new[] { joints[0] }))
+                {
+                    // The plate has moved and turned in this step (KeepStart leaves the start pose behind): the difference is not zero.
+                    rotator.TranslateConnectedSet(connectivity, set, BodyHandle.Invalid, up, GroupRotateOptions.KeepStart);
+                    rotator.RotateConnectedSetAboutLocalAxis(connectivity, set, h[1], new float3(0.25f, 0f, 0f), z, 0.2f, GroupRotateOptions.KeepStart);
+                    Snapshot before = Read(buffers);
+
+                    rotator.TranslateConnectedSet(connectivity, set, BodyHandle.Invalid, new float3(1f, 0f, 0f), GroupRotateOptions.ShiftStart);
+                    rotator.RotateConnectedSetAboutLocalAxis(connectivity, set, h[1], new float3(0.25f, 0f, 0f), z, 0.3f, GroupRotateOptions.ShiftStart);
+                    Snapshot after = Read(buffers);
+
+                    for (int i = 1; i < 5; i++)
+                    {
+                        int slot = h[i].Slot;
+                        Assert.Greater(MaxDiff(before.State[slot].position, after.State[slot].position), 1e-3f, "body " + i + " has moved");
+                        AssertNear(before.State[slot].position.xyz - before.State[slot].startPosition.xyz, after.State[slot].position.xyz - after.State[slot].startPosition.xyz, "position - start position of body " + i, 1e-4f);
+                        quaternion diffBefore = math.mul(new quaternion(before.State[slot].rotation), math.inverse(new quaternion(before.State[slot].startRotation)));
+                        quaternion diffAfter = math.mul(new quaternion(after.State[slot].rotation), math.inverse(new quaternion(after.State[slot].startRotation)));
+                        Assert.Less(MaxDiff(diffBefore.value, diffAfter.value), 1e-4f, "rotation * inverse(start rotation) of body " + i);
+                    }
+                    Assert.AreEqual(0f, MaxDiff(before.State[h[0].Slot], after.State[h[0].Slot]), "the master is not a candidate");
+                    Assert.AreEqual(0f, MaxDiff(before.Motion[h[3].Slot], after.Motion[h[3].Slot]), "the velocities are not touched");
+
+                    // The same two moves with Reset leave nothing of it.
+                    rotator.TranslateConnectedSet(connectivity, set, BodyHandle.Invalid, up);
+                    Snapshot reset = Read(buffers);
+                    Assert.AreEqual(0f, MaxDiff(reset.State[h[3].Slot].position, reset.State[h[3].Slot].startPosition), "Reset: the start position follows");
+                }
+            }
+        }
+
+        [Test]
+        public void Oracle_ShiftStart_KeepsPositionAndRotationDifferences()
+        {
+            var rng = new System.Random(5);
+            for (int trial = 0; trial < 100; trial++)
+            {
+                var bodies = new CpuBodyArrays(2);
+                PutBody(bodies, 0, RandomPoint(rng, 4f), RandomRotation(rng), 1f);
+                BodyStateRecord s = bodies.State[0];
+                s.startPosition = new float4(RandomPoint(rng, 4f), 0f);
+                s.startRotation = RandomRotation(rng).value;
+                bodies.State[0] = s;
+                var group = new BodySelection(2);
+                group.Set(0);
+
+                float3 dPos = s.position.xyz - s.startPosition.xyz;
+                float4 dRot = math.mul(new quaternion(s.rotation), math.inverse(new quaternion(s.startRotation))).value;
+                CpuGroupRotate.RotateBodies(bodies, 2, group, RandomPoint(rng, 3f), RandomRotation(rng), GroupRotateOptions.ShiftStart);
+                CpuGroupTranslate.TranslateBodies(bodies, 2, group, RandomPoint(rng, 3f), GroupRotateOptions.ShiftStart);
+                BodyStateRecord t = bodies.State[0];
+                AssertNear(dPos, t.position.xyz - t.startPosition.xyz, "position difference", 1e-4f);
+                float4 dRotAfter = math.mul(new quaternion(t.rotation), math.inverse(new quaternion(t.startRotation))).value;
+                Assert.Less(MaxDiff(dRot, dRotAfter), 1e-4f, "rotation difference");
+            }
+        }
+
+        [Test]
+        public void KeepStartAndShiftStartTogether_AreRejected_BeforeAnythingIsSubmitted()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                BodySelection plate = Plate(buffers, h);
+                GroupRotateOptions both = GroupRotateOptions.KeepStart | GroupRotateOptions.ShiftStart;
+                Assert.Throws<ArgumentException>(() => rotator.Translate(plate, new float3(0f, 1f, 0f), null, both));
+                Assert.Throws<ArgumentException>(() => rotator.Rotate(plate, h[1], float3.zero, quaternion.RotateZ(0.1f), null, both));
+            }
         }
 
         [Test]

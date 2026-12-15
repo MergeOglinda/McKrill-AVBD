@@ -299,17 +299,16 @@ namespace McKrill.Avbd.Samples
         //   yaw    (rotation about the vertical through the middle of the airplane) the turn of this step: the nose points along the direction of travel. A rotation about the middle of the
         //                                      airplane and the chord of the circle together are the rigid motion about the center of the circle, the circle itself
         //   elevators (two rotations, the plates)   sweep between +ElevatorMaxDegrees and -ElevatorMaxDegrees at ElevatorDegreesPerSecond, for as long as the toggle is on
-        // The drives of the airplane as a whole keep the start pose (keepStart: true), so the velocity update gives every voxel the velocity of the whole move of the step, and the airplane leaves each step flying (the pieces
+        // The drives of the airplane as a whole keep the start pose (startPose: GroupStartPose.Keep), so the velocity update gives every voxel the velocity of the whole move of the step, and the airplane leaves each step flying (the pieces
         // that break off fly on with it; with the toggle off nothing holds it, and it goes on as it was moving). Because the velocity is carried to the next step, the drives of the airplane as a whole
         // must not ask for the whole motion of a step again (inertia has made that part already, and asking for it every step would make the velocity grow every step). The solver's step brings a free airplane to
         // pos + vel dt + g dt^2, so a step's move only has to be what is missing: the change of the wanted displacement per step since the step before, plus g dt^2 upwards. A drive's target is the sum of
         // those moves: lift target = (wanted climb per step - what the plane was climbing per step when the flight began) + what gravity has taken so far, and the same for the circle (the change of
         // the chord from step to step: the centripetal part) and for the yaw (its rate changes once, from the spin the plane had to the turn of the circle, and then the solver's own angular velocity turns it).
-        // The elevators do not keep it (keepStart: false), and are applied first. A plate that left the step with the velocity of its own turn would pull the fuselage along through the joints in the next step
-        // (inertia carries every voxel straight on at the velocity it was given). Each elevator drive resets the start pose of its voxels to the pose they have after the turn; the drives of the airplane then move
-        // every voxel, plates included, and leave the start pose alone, so a plate leaves the step with the velocity of the airplane's move and none of its own turn. In the other order the reset would
-        // come after the airplane's move, and the plates would leave the step with no velocity at all, while the fuselage flies at OrbitSpeed: they would be left behind. The CPU does not read the pose back
-        // during a flight (only once, on the toggle), so it is a flight by dead reckoning: the pose is what the solver makes of the moves it was asked for, and an error does not correct itself.
+        // The elevators shift the start pose (GroupStartPose.Shift): the start pose of a plate voxel moves with it, so the turn gives the plate no velocity of its own and takes none away, and the plate leaves
+        // the step with the velocity that the solve gave it, which is the airplane's. A plate that left the step with the velocity of its own turn would pull the fuselage along through the joints (inertia carries every
+        // voxel straight on at the velocity it was given). Resetting the start pose instead (GroupStartPose.Reset) does not do: it forgets the whole motion of the step, not only the turn, so the plates leave the step at rest while
+        // the fuselage flies at OrbitSpeed, and are left behind. The airplane's drives (Keep) then add their moves to every voxel, plates included. The order of the drives does not matter. The CPU does not read the pose back
         // The toggle is the switch of all of them: off, every drive is told to stay where it is, so nothing runs (the driver stops listening to the solver), the elevators stop where they are, and the
         // airplane flies on as it was (and falls). On again, a new flight starts from where the airplane is and how it is moving: the height, the direction of the nose and the velocity are read from the master
         // voxel once, the airplane's drives are restarted (GroupDrive.Restart: their offset and angle count from here), it climbs what is left to OrbitHeight above where it stood, and the elevators go on from
@@ -1104,8 +1103,7 @@ namespace McKrill.Avbd.Samples
                 return;
             connectivity.SetObject(masterHandle, objectJoints);
 
-            // The drives, in the order in which they are applied in a step: the plates first, the whole airplane after them (see the comment at the fields: the order is what gives the plates the velocity of
-            // the airplane and not their own). No joint crosses the border of the whole airplane (the file's joints never join two objects), so its set has no joints to patch.
+            // The drives, in the order in which they are applied in a step (with the start poses as they are set here the order does not matter: see the comment at the fields). No joint crosses the border of the whole airplane (the file's joints never join two objects), so its set has no joints to patch.
             flightDriver = new AvbdGroupRotationDriver(solver, rotator);
             bodySet = rotator.CreateSet(airplane);
             for (int s = 0; s < 2; s++)
@@ -1113,11 +1111,11 @@ namespace McKrill.Avbd.Samples
                 if (!elevatorPivot[s].IsValid)
                     continue;
                 plateSets[s] = rotator.CreateSet(plateSelection[s], elevatorJoints[s]);
-                elevatorDrives[s] = flightDriver.AddDrive(connectivity, plateSets[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, ElevatorDegreesPerSecond * Mathf.Deg2Rad, keepStart: false);
+                elevatorDrives[s] = flightDriver.AddDrive(connectivity, plateSets[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, ElevatorDegreesPerSecond * Mathf.Deg2Rad, startPose: GroupStartPose.Shift);
             }
-            liftDrive = flightDriver.AddTranslationDrive(connectivity, bodySet, BodyHandle.Invalid, float.PositiveInfinity, keepStart: true); // the target is the next step's: no limit
-            orbitDrive = flightDriver.AddTranslationDrive(connectivity, bodySet, BodyHandle.Invalid, float.PositiveInfinity, keepStart: true);
-            yawDrive = flightDriver.AddDrive(connectivity, bodySet, masterHandle, yawPivotLocal, new float3(0f, 1f, 0f), float.PositiveInfinity, keepStart: true);
+            liftDrive = flightDriver.AddTranslationDrive(connectivity, bodySet, BodyHandle.Invalid, float.PositiveInfinity, startPose: GroupStartPose.Keep); // the target is the next step's: no limit
+            orbitDrive = flightDriver.AddTranslationDrive(connectivity, bodySet, BodyHandle.Invalid, float.PositiveInfinity, startPose: GroupStartPose.Keep);
+            yawDrive = flightDriver.AddDrive(connectivity, bodySet, masterHandle, yawPivotLocal, new float3(0f, 1f, 0f), float.PositiveInfinity, startPose: GroupStartPose.Keep);
             hasFlyer = true;
         }
 

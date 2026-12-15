@@ -129,9 +129,16 @@ namespace McKrill.Avbd.Reference
 
                 BodyStateRecord s = bodies.State[slot];
                 MovedPose(s.position.xyz, new quaternion(s.rotation), pivot, r, out float3 position2, out quaternion rotation2);
+                if ((options & GroupRotateOptions.ShiftStart) != 0)
+                {
+                    // The start pose moves with the body: position - startPosition and rotation * inverse(startRotation) are what they were.
+                    quaternion shifted = math.mul(math.mul(new quaternion(s.startRotation), math.conjugate(new quaternion(s.rotation))), rotation2);
+                    s.startPosition = new float4(s.startPosition.xyz + (position2 - s.position.xyz), s.startPosition.w);
+                    s.startRotation = math.normalize(shifted).value;
+                }
                 s.position = new float4(position2, s.position.w);
                 s.rotation = rotation2.value;
-                if ((options & GroupRotateOptions.KeepStart) == 0)
+                if ((options & (GroupRotateOptions.KeepStart | GroupRotateOptions.ShiftStart)) == 0)
                 {
                     s.startPosition = s.position;
                     s.startRotation = s.rotation;

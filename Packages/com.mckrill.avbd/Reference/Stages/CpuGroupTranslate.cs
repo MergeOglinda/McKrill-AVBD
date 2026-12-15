@@ -46,7 +46,9 @@ namespace McKrill.Avbd.Reference
                     continue;
                 BodyStateRecord s = bodies.State[slot];
                 s.position = new float4(s.position.xyz + t, s.position.w);
-                if ((options & GroupRotateOptions.KeepStart) == 0)
+                if ((options & GroupRotateOptions.ShiftStart) != 0)
+                    s.startPosition = new float4(s.startPosition.xyz + t, s.startPosition.w); // position - startPosition is what it was
+                if ((options & (GroupRotateOptions.KeepStart | GroupRotateOptions.ShiftStart)) == 0)
                 {
                     s.startPosition = s.position;
                     s.startRotation = s.rotation;

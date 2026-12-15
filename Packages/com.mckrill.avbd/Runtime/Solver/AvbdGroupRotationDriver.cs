@@ -4,6 +4,25 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd
 {
+    /// <summary>What a drive does with the step-start pose of the bodies it moves, which the velocity update turns into their velocity (velocity = (pose - start pose) / dt).</summary>
+    public enum GroupStartPose
+    {
+        /// <summary>
+        /// The start pose is set to the new pose (<see cref="GroupRotateOptions.None"/>): the move is a jump that no velocity records, and the bodies leave the step at rest: the motion that the solve gave them
+        /// in this step is thrown away too, not only the move's. For a group that is moved like a kinematic body, with every step's pose given.
+        /// </summary>
+        Reset,
+
+        /// <summary>The start pose is left alone (<see cref="GroupRotateOptions.KeepStart"/>): the velocity update gives the bodies the velocity of the whole step, the move included. For a group that is to leave moving the way it was moved.</summary>
+        Keep,
+
+        /// <summary>
+        /// The start pose moves with the bodies (<see cref="GroupRotateOptions.ShiftStart"/>): the move gives them no velocity and takes none away. For a group that is moved by the drive but is to keep the velocity that the
+        /// solve gave it, because it moves with something else (a plate that turns on a hinge of an airplane that flies: the turn is not to pull the airplane along, and the flight is not to be lost).
+        /// </summary>
+        Shift,
+    }
+
     /// <summary>
     /// What <see cref="AvbdGroupRotationDriver"/> carries out a little in every step: a rotation (<see cref="GroupRotationDrive"/>) or a translation (<see cref="GroupTranslationDrive"/>) of a group of bodies
     /// (a <see cref="GroupRotateSet"/>, the plate of a wing or a landing gear, say) of an object whose <see cref="AvbdConnectivity"/> says which of them are still joined to its master.
@@ -12,23 +31,20 @@ namespace McKrill.Avbd
     {
         internal readonly AvbdConnectivity connectivity;
         internal readonly GroupRotateSet set;
-        readonly bool keepStart;
+        readonly GroupStartPose startPose;
         internal bool removed;
         internal AvbdGroupRotationDriver owner;
 
-        internal GroupDrive(AvbdConnectivity connectivity, GroupRotateSet set, bool keepStart)
+        internal GroupDrive(AvbdConnectivity connectivity, GroupRotateSet set, GroupStartPose startPose)
         {
             this.connectivity = connectivity;
             this.set = set;
-            this.keepStart = keepStart;
+            this.startPose = startPose;
         }
 
-        /// <summary>
-        /// True (the default): the steps leave the start pose of the moved bodies alone (<see cref="GroupRotateOptions.KeepStart"/>, the kernels <c>RotateBodiesWithVelocity</c> and <c>TranslateBodiesWithVelocity</c>),
-        /// so the velocity update gives them the velocity of the move. False: the start pose follows the move (a jump that no velocity records), and the bodies leave the step with the velocity the solve gave them.
-        /// Fixed when the drive is made; drives of both kinds, rotations and translations, can be driven by one driver.
-        /// </summary>
-        public bool KeepStart => keepStart;
+        /// <summary>What the steps do with the start pose of the moved bodies (see <see cref="GroupStartPose"/>). Fixed when the drive is made; drives of every kind can be driven by one driver, and the ones that
+        /// <see cref="GroupStartPose.Reset"/> must come before the ones that keep the start pose for the same bodies (the order they were added in).</summary>
+        public GroupStartPose StartPose => startPose;
 
         /// <summary>True when there is nothing left to move: the amount asked for so far is the target.</summary>
         public abstract bool IsDone { get; }
@@ -51,7 +67,7 @@ namespace McKrill.Avbd
                 owner.UpdateSubscription();
         }
 
-        internal GroupRotateOptions Options => keepStart ? GroupRotateOptions.KeepStart : GroupRotateOptions.None;
+        internal GroupRotateOptions Options => startPose == GroupStartPose.Keep ? GroupRotateOptions.KeepStart : startPose == GroupStartPose.Shift ? GroupRotateOptions.ShiftStart : GroupRotateOptions.None;
     }
 
     /// <summary>
@@ -67,8 +83,8 @@ namespace McKrill.Avbd
         float maxAngularSpeed;
         float stepAngle;
 
-        internal GroupRotationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float maxAngularSpeed, bool keepStart)
-            : base(connectivity, set, keepStart)
+        internal GroupRotationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float maxAngularSpeed, GroupStartPose startPose)
+            : base(connectivity, set, startPose)
         {
             this.pivotBody = pivotBody;
             this.pivotLocal = pivotLocal;
@@ -167,8 +183,8 @@ namespace McKrill.Avbd
         float maxSpeed;
         float3 stepOffset;
 
-        internal GroupTranslationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle frameBody, float maxSpeed, bool keepStart)
-            : base(connectivity, set, keepStart)
+        internal GroupTranslationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle frameBody, float maxSpeed, GroupStartPose startPose)
+            : base(connectivity, set, startPose)
         {
             this.frameBody = frameBody;
             this.maxSpeed = maxSpeed;
@@ -257,7 +273,7 @@ namespace McKrill.Avbd
 
     /// <summary>
     /// Turns and moves groups of bodies a little in every step of an <see cref="AvbdSolver"/>, inside the step: between the last solve and the velocity update (<see cref="AvbdSolver.BeforeVelocityUpdate"/>),
-    /// with the start pose of the bodies left alone (<see cref="GroupRotateOptions.KeepStart"/>). The velocity update then derives the linear and angular velocity of every turned body from the
+    /// with the start pose of the bodies handled as each drive says (<see cref="GroupStartPose"/>, <see cref="GroupStartPose.Keep"/> by default). With it left alone the velocity update derives the linear and angular velocity of every turned body from the
     /// whole move of the step, the turn included, so the voxels of a plate leave the step moving the way they turned, and the next step carries that motion on (inertia), pushes on what the plate
     /// touches and loads the joints that hold it.
     /// <para>
@@ -303,8 +319,8 @@ namespace McKrill.Avbd
         /// airplane stays where it is), and nothing turns while the pivot body is not marked. The drive starts at angle 0 with target 0: set <see cref="GroupRotationDrive.TargetAngle"/>.
         /// </summary>
         /// <param name="maxAngularSpeed">Radians per second at most; above zero, <see cref="float.PositiveInfinity"/> for no limit.</param>
-        /// <param name="keepStart">True: the turn gives the bodies velocity (the start pose is left alone, see <see cref="GroupRotationDrive.KeepStart"/>). False: the turn is a jump without velocity.</param>
-        public GroupRotationDrive AddDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float maxAngularSpeed, bool keepStart = true)
+        /// <param name="startPose">What the turn does with the start pose of the bodies: <see cref="GroupStartPose.Keep"/> (the default): the turn gives them velocity; <see cref="GroupStartPose.Reset"/>: a jump, and they leave the step at rest; <see cref="GroupStartPose.Shift"/>: no velocity from the turn, none taken away.</param>
+        public GroupRotationDrive AddDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float3 axisLocal, float maxAngularSpeed, GroupStartPose startPose = GroupStartPose.Keep)
         {
             if (disposed)
                 throw new ObjectDisposedException(nameof(AvbdGroupRotationDriver));
@@ -323,7 +339,7 @@ namespace McKrill.Avbd
             if (!(maxAngularSpeed > 0f))
                 throw new ArgumentException("The speed must be above zero (infinity is allowed).", nameof(maxAngularSpeed));
 
-            var drive = new GroupRotationDrive(connectivity, set, pivotBody, pivotLocal, math.normalize(axisLocal), maxAngularSpeed, keepStart) { owner = this };
+            var drive = new GroupRotationDrive(connectivity, set, pivotBody, pivotLocal, math.normalize(axisLocal), maxAngularSpeed, startPose) { owner = this };
             drives.Add(drive);
             return drive;
         }
@@ -334,8 +350,8 @@ namespace McKrill.Avbd
         /// marks as joined to its master move, and nothing moves while the frame body is not marked. The drive starts at offset 0 with target 0: set <see cref="GroupTranslationDrive.TargetOffset"/>.
         /// </summary>
         /// <param name="maxSpeed">Meters per second at most; above zero, <see cref="float.PositiveInfinity"/> for no limit.</param>
-        /// <param name="keepStart">True: the move gives the bodies velocity (see <see cref="GroupDrive.KeepStart"/>). False: the move is a jump without velocity.</param>
-        public GroupTranslationDrive AddTranslationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle frameBody, float maxSpeed, bool keepStart = true)
+        /// <param name="startPose">What the move does with the start pose of the bodies (see <see cref="GroupStartPose"/>); <see cref="GroupStartPose.Keep"/> by default: the move gives them velocity.</param>
+        public GroupTranslationDrive AddTranslationDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle frameBody, float maxSpeed, GroupStartPose startPose = GroupStartPose.Keep)
         {
             if (disposed)
                 throw new ObjectDisposedException(nameof(AvbdGroupRotationDriver));
@@ -350,7 +366,7 @@ namespace McKrill.Avbd
             if (!(maxSpeed > 0f))
                 throw new ArgumentException("The speed must be above zero (infinity is allowed).", nameof(maxSpeed));
 
-            var drive = new GroupTranslationDrive(connectivity, set, frameBody, maxSpeed, keepStart) { owner = this };
+            var drive = new GroupTranslationDrive(connectivity, set, frameBody, maxSpeed, startPose) { owner = this };
             drives.Add(drive);
             return drive;
         }

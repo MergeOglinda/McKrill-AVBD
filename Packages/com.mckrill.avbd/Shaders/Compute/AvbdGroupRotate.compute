@@ -33,6 +33,10 @@
 //                 The velocities are not touched.
 //   RotateBodiesWithVelocity  the same move, but the step-start pose is left alone: for a rotation between the solve and the velocity update of a step, whose velocity update then derives
 //                 the velocity of the turn from (pose - step-start pose). The code of RotateBodies minus the two lines that reset the step-start pose, copied, so that neither kernel has a branch for it.
+//   RotateBodiesShiftStart  the same move, and the step-start pose moves with it by the same amount (position' - position added to the start position; the start rotation is changed so that
+//                 the difference rotation - startRotation, which the velocity update turns into the angular velocity, is what it was): the move gives no velocity and takes none away. For a body that
+//                 is moved between the solve and the velocity update and is to leave the step with the velocity that the solve gave it (a plate that is turned about a hinge while the aircraft
+//                 flies): RotateBodies would throw away the whole motion of the step, RotateBodiesWithVelocity would add the turn to it.
 //   ClearBit      takes the scratch bit off every body.
 //
 // Translating (AvbdGroupRotator.Translate*): the same call shape with an offset in place of the rotation and no pivot point.
@@ -64,10 +68,12 @@
 #pragma kernel PatchJoints
 #pragma kernel RotateBodies
 #pragma kernel RotateBodiesWithVelocity
+#pragma kernel RotateBodiesShiftStart
 #pragma kernel ResolveOffset
 #pragma kernel PatchJointsTranslate
 #pragma kernel TranslateBodies
 #pragma kernel TranslateBodiesWithVelocity
+#pragma kernel TranslateBodiesShiftStart
 #pragma kernel ClearBit
 #pragma kernel MarkBegin
 #pragma kernel MarkCountDead
@@ -290,6 +296,30 @@ void RotateBodies(uint3 id : SV_DispatchThreadID)
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void RotateBodiesShiftStart(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+
+    float4 pivotWord = _RotatePivot[0];
+    if (pivotWord.w == 0.0 || !IsMember(slot))
+        return;
+
+    float4 r = _RotatePivot[1];
+    BodyStateRecord s = _BodyState[slot];
+    float3 position2;
+    float4 rotation2;
+    MovedPose(s.position.xyz, s.rotation, pivotWord.xyz, r, position2, rotation2);
+    s.startPosition.xyz += position2 - s.position.xyz;                                                                    // position - startPosition is what it was
+    s.startRotation = normalize(AvbdQuatMul(AvbdQuatMul(s.startRotation, AvbdQuatConjugate(s.rotation)), rotation2));    // rotation * inverse(startRotation) is what it was
+    s.position.xyz = position2;
+    s.rotation = rotation2;
+    _BodyState[slot] = s;
+    WritePose(slot, s);
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void RotateBodiesWithVelocity(uint3 id : SV_DispatchThreadID)
 {
     uint slot = _Base + id.x;
@@ -398,6 +428,24 @@ void TranslateBodies(uint3 id : SV_DispatchThreadID)
     s.position.xyz = s.position.xyz + offsetWord.xyz;
     s.startPosition = s.position; // the step-start pose follows the move
     s.startRotation = s.rotation;
+    _BodyState[slot] = s;
+    WritePose(slot, s);
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void TranslateBodiesShiftStart(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+
+    float4 offsetWord = _RotatePivot[0];
+    if (offsetWord.w == 0.0 || !IsMember(slot))
+        return;
+
+    BodyStateRecord s = _BodyState[slot];
+    s.position.xyz = s.position.xyz + offsetWord.xyz;
+    s.startPosition.xyz = s.startPosition.xyz + offsetWord.xyz; // position - startPosition is what it was: the move gives no velocity and takes none away
     _BodyState[slot] = s;
     WritePose(slot, s);
 }
