@@ -135,6 +135,7 @@ namespace McKrill.Avbd
         static readonly int StatusId = Shader.PropertyToID("_Status");
         static readonly int BodyResidualId = Shader.PropertyToID("_BodyResidual");
         static readonly int ResidualWriteId = Shader.PropertyToID("_ResidualWrite");
+        static readonly int SleepAnchorId = Shader.PropertyToID("_SleepAnchor");
         static readonly int ContactPairsId = Shader.PropertyToID("_ContactPairs");
         static readonly int ContactPointsId = Shader.PropertyToID("_ContactPoints");
         static readonly int PairTableId = Shader.PropertyToID("_PairTable");
@@ -840,6 +841,7 @@ namespace McKrill.Avbd
             int kernel = damping ? velocityContactKernel : velocityKernel;
             bodies.BindTo(shader, kernel);
             shader.SetBuffer(kernel, BodyResidualId, ResidualBuffer()); // read with sleeping on only, bound always
+            shader.SetBuffer(kernel, SleepAnchorId, sleep.Anchor);      // (made by the call above)
             if (damping)
             {
                 shader.SetBuffer(kernel, ListId, constraints.List);

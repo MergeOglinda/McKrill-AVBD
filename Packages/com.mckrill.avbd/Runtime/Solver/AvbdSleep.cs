@@ -6,7 +6,7 @@ namespace McKrill.Avbd
     /// <summary>
     /// Stage Z: sleeping, per body (<c>AvbdSleep.compute</c>; the rules are in its header). Owns what the stage needs besides the body arrays: the residual of the last primal
     /// sweep (the measure of the unbalanced force on a body, written by <c>AvbdPrimal.compute</c> and read by the velocity update, which counts the steps a body is quiet) and the
-    /// taint flags of the sleep test. Both only exist with <see cref="AvbdSolverSettings.enableSleeping"/>; without it the residual is a one-element buffer that the
+    /// taint flags of the sleep test, and the reference poses (anchors) of the quiet test. Both only exist with <see cref="AvbdSolverSettings.enableSleeping"/>; without it the residual is a one-element buffer that the
     /// kernels need bound and never touch. Every dispatch is recordable (<see cref="Cs"/>) and needs no readback.
     /// </summary>
     internal sealed class AvbdSleep : IDisposable
@@ -34,7 +34,9 @@ namespace McKrill.Avbd
 
         GraphicsBuffer residual;      // float2 per body: x = linear (m/s), y = angular (rad/s)
         GraphicsBuffer taint;         // uint per body
+        GraphicsBuffer anchor;        // two float4 per body: the position and the rotation that the sleep test compares the body with (zeros until the body is first seen)
         readonly GraphicsBuffer dummyResidual;
+        readonly GraphicsBuffer dummyAnchor;
         int capacity;
         bool disposed;
 
@@ -43,6 +45,8 @@ namespace McKrill.Avbd
             shader = sleepShader;
             dummyResidual = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 2 * sizeof(float));
             dummyResidual.SetData(new float[2]);
+            dummyAnchor = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2, 4 * sizeof(float));
+            dummyAnchor.SetData(new float[8]);
             if (shader == null)
                 return;
             taintClearKernel = shader.FindKernel("TaintClear");
@@ -58,6 +62,9 @@ namespace McKrill.Avbd
         /// <summary>The buffer the primal sweep writes and the velocity update reads: the real one with sleeping on, a dummy otherwise.</summary>
         public GraphicsBuffer Residual => residual ?? dummyResidual;
 
+        /// <summary>The buffer of reference poses that the velocity update writes (see <c>AvbdVelocity.compute</c>): the real one with sleeping on, a dummy otherwise.</summary>
+        public GraphicsBuffer Anchor => anchor ?? dummyAnchor;
+
         /// <summary>Makes the buffers for <paramref name="bodyCapacity"/> bodies when sleeping is on (zeroed: a new buffer is never assumed to be). Does nothing once they exist.</summary>
         public void Prepare(bool enabled, int bodyCapacity)
         {
@@ -72,11 +79,14 @@ namespace McKrill.Avbd
 
             residual?.Release();
             taint?.Release();
+            anchor?.Release();
             capacity = bodyCapacity;
             residual = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, 2 * sizeof(float));
             residual.SetData(new float[2 * bodyCapacity]);
             taint = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, sizeof(uint));
             taint.SetData(new uint[bodyCapacity]);
+            anchor = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2 * bodyCapacity, 4 * sizeof(float));
+            anchor.SetData(new float[8 * bodyCapacity]);
         }
 
         // Everything a kernel of this shader reads: the solver constants (with the thresholds of the sleep test) and the body arrays.
@@ -179,7 +189,10 @@ namespace McKrill.Avbd
             residual = null;
             taint?.Release();
             taint = null;
+            anchor?.Release();
+            anchor = null;
             dummyResidual.Release();
+            dummyAnchor.Release();
         }
     }
 }
