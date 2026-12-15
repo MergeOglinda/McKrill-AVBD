@@ -129,6 +129,14 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(1e-3f)] float penaltyMax = 1e10f;
         [Tooltip("Rolling resistance of spheres (AvbdSolverSettings.sphereContactAngularDamping), in 1/s: the spin of a sphere that touches something decays at this rate, so a ball comes to rest instead of rolling for a long time; a rolling ball slows down at about a third of it. Only a sphere that is not joined to anything is damped (the voxels of an object are not, until they break off), and only with Spheres instead of boxes. 0 is off.")]
         [SerializeField, Min(0f)] float sphereRollingDamping = 5f;
+        [Tooltip("Lets quiet voxels fall asleep (AvbdSolverSettings.enableSleeping): a sleeping voxel leaves the solve and is a fixed body to the others until something wakes it. The demo builds the settings from these fields every frame, so set the sleeping values here or in the panel, not on the solver.")]
+        [SerializeField] bool enableSleeping;
+        [Tooltip("Steps in a row that a voxel has to be quiet before it can sleep (AvbdSolverSettings.sleepMinSteps).")]
+        [SerializeField, Min(1)] int sleepMinSteps = 30;
+        [Tooltip("Speed in m/s below which a voxel is quiet (AvbdSolverSettings.sleepSpeed).")]
+        [SerializeField, Min(0f)] float sleepSpeed = 0.05f;
+        [Tooltip("Unbalanced force below which a voxel is quiet, as the speed in m/s that it would give the voxel in one step (AvbdSolverSettings.sleepForce).")]
+        [SerializeField, Min(0f)] float sleepForce = 0.05f;
         [Tooltip("The most steps run in one frame; a frame that needs more runs slower than real time.")]
         [SerializeField, Range(1, 4)] int maxStepsPerFrame = 1;
         [Tooltip("Run the dual update of the joints and the contacts inside the primal sweeps and once more after the last one (AvbdSolver.FuseDualUpdate), instead of a dispatch after every sweep. The same result; compare the frame time of both.")]
@@ -1409,6 +1417,13 @@ namespace McKrill.Avbd.Samples
                 penaltyMin = lowest,
                 penaltyMax = Mathf.Max(penaltyMax, lowest),
                 sphereContactAngularDamping = Mathf.Max(sphereRollingDamping, 0f),
+                // The other sleeping values are the solver's defaults: this struct is built from zeros, so every field has to be given.
+                enableSleeping = enableSleeping,
+                sleepMinSteps = Mathf.Max(sleepMinSteps, 1),
+                sleepSpeed = Mathf.Max(sleepSpeed, 0f),
+                sleepForce = Mathf.Max(sleepForce, 0f),
+                sleepCheckInterval = AvbdSolverSettings.Default.sleepCheckInterval,
+                sleepWakeRounds = AvbdSolverSettings.Default.sleepWakeRounds,
             };
         }
 
@@ -2289,6 +2304,10 @@ namespace McKrill.Avbd.Samples
                 penaltyMin = 2000f; // the demo's own lowest penalty
                 penaltyMax = d.penaltyMax;
                 sphereRollingDamping = 5f; // the demo's own default (the solver's is off)
+                enableSleeping = d.enableSleeping;
+                sleepMinSteps = d.sleepMinSteps;
+                sleepSpeed = d.sleepSpeed;
+                sleepForce = d.sleepForce;
                 maxStepsPerFrame = 2;
                 fuseDualUpdate = true;
             }
@@ -2480,6 +2499,19 @@ namespace McKrill.Avbd.Samples
 
             GUILayout.Label("Sphere rolling damping: " + sphereRollingDamping.ToString("0.0") + " /s   (spin decay of a free sphere that touches something; 0 is off)");
             sphereRollingDamping = GUILayout.HorizontalSlider(sphereRollingDamping, 0f, 20f);
+
+            // Sleeping: the thresholds are on a log scale, 0.001 to 1,000,000.
+            GUILayout.Space(4f);
+            enableSleeping = GUILayout.Toggle(enableSleeping, "Sleeping voxels");
+            bool sleepEnabled = GUI.enabled;
+            GUI.enabled = sleepEnabled && enableSleeping;
+            GUILayout.Label("Quiet for " + sleepMinSteps + " steps");
+            sleepMinSteps = Mathf.Max(1, Mathf.RoundToInt(GUILayout.HorizontalSlider(sleepMinSteps, 1f, 120f)));
+            GUILayout.Label("Speed below " + sleepSpeed.ToString("0.###") + " m/s");
+            sleepSpeed = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(Mathf.Max(sleepSpeed, 1e-3f)), -3f, 6f)), 1e-3f, 1e6f);
+            GUILayout.Label("Unbalanced force below " + sleepForce.ToString("0.###") + " m/s per step");
+            sleepForce = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(Mathf.Max(sleepForce, 1e-3f)), -3f, 6f)), 1e-3f, 1e6f);
+            GUI.enabled = sleepEnabled;
 
             // Air drag: the controls are always drawn (greyed out when it is off).
             GUILayout.Space(4f);
