@@ -5,6 +5,14 @@ using UnityEngine;
 
 namespace McKrill.Avbd.Samples
 {
+    /// <summary>A named set of voxels of a voxel file (the optional <c>labels</c> key, see <see cref="VoxelMeshData.labels"/>).</summary>
+    [Serializable]
+    public sealed class VoxelLabelData
+    {
+        public string name;
+        public int[] voxels; // voxel numbers: positions in the file's voxel array, as in the joints
+    }
+
     /// <summary>
     /// The contents of a voxel file written by <c>Tools/Voxelize/voxelize_stl.py</c> (format <c>mckrill-avbd-voxels</c>, version 1; the file format is
     /// described in <c>Tools/Voxelize/README.md</c>). The field names are the JSON keys, so <see cref="JsonUtility"/> fills the object directly.
@@ -34,6 +42,9 @@ namespace McKrill.Avbd.Samples
         public int[] voxels;
         public int[] joints;
 
+        // Optional: named sets of voxels (the Voxel Object Editor Demo writes them). Null when the file has none.
+        public VoxelLabelData[] labels;
+
         // Optional (the voxelizer's --smooth): chunk c belongs to voxel chunkVoxels[c], has the vertices chunkVertexStart[c] to chunkVertexStart[c + 1] - 1 (three
         // floats each in chunkPositions and chunkNormals, relative to the center of the voxel, in the units of the file) and the triangles chunkTriangleStart[c]
         // to chunkTriangleStart[c + 1] - 1 (three indices each in chunkTriangles, counted from the chunk's first vertex).
@@ -44,6 +55,17 @@ namespace McKrill.Avbd.Samples
         public float[] chunkPositions;
         public float[] chunkNormals;
         public int[] chunkTriangles;
+
+        /// <summary>The voxel numbers of the first label called <paramref name="name"/> (an exact match), or null if the file has no such label.</summary>
+        public int[] FindLabel(string name)
+        {
+            if (labels == null)
+                return null;
+            foreach (VoxelLabelData label in labels)
+                if (label != null && label.name == name)
+                    return label.voxels;
+            return null;
+        }
 
         /// <summary>True when the file carries the smooth surface of the blocks on the surface of the object.</summary>
         public bool HasChunks => chunkCount > 0;
@@ -175,7 +197,27 @@ namespace McKrill.Avbd.Samples
             for (int m = 0; m < jointCount; m++)
                 if (joints[2 * m] == joints[2 * m + 1])
                     return "joint " + m + " joins a voxel to itself"; // any two different voxels can be joined, neighbors or not
-            return ValidateChunks();
+            string labelError = ValidateLabels();
+            return labelError ?? ValidateChunks();
+        }
+
+        // The labels are optional; a label that names a voxel that does not exist is an error, so that the users of a label can index with its numbers.
+        string ValidateLabels()
+        {
+            if (labels == null)
+                return null;
+            for (int l = 0; l < labels.Length; l++)
+            {
+                VoxelLabelData label = labels[l];
+                if (label == null || string.IsNullOrEmpty(label.name))
+                    return "label " + l + " has no name";
+                if (label.voxels == null)
+                    return "label \"" + label.name + "\" has no voxels";
+                foreach (int number in label.voxels)
+                    if (number < 0 || number >= voxelCount)
+                        return "label \"" + label.name + "\" refers to voxel " + number + ", which does not exist";
+            }
+            return null;
         }
 
         // The chunk arrays are optional. A file that has some of them but not all, or inconsistent ones, is an error (it is not silently shown as cubes).

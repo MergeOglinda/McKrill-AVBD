@@ -277,11 +277,10 @@ namespace McKrill.Avbd.Samples
         AvbdGroupLabeler labeler;
         AvbdGroupMover mover;
 
-        // The F-18 orbit ("Toggle F18 orbit"). The F-18 file (f18.json) has a master voxel, the voxel nearest to the cell of the cockpit (MasterCell), and two elevators (the horizontal
-        // stabilators, colored red and green): the left plate and the right plate (side 0 and 1), found by their cells (the tail plates are single layers of voxels (j = 4) in the cells from
-        // i = ElevatorFirstI on, and nothing else of the airplane is beyond it and outside the fuselage, cells 26 to 48 of k; the nose of the shipped file points to -x, the model is y-up and the
-        // pilot's left is -z). If several F-18 files are spawned, only the first one (in the order of the files) can fly: it is the one that gets a master, a connectivity, the sets and the drives
-        // below; the others are ordinary objects (their elevators are colored as well).
+        // The F-18 orbit ("Toggle F18 orbit"). The F-18 file (f18.json) has three labels (the optional "labels" key of the voxel files): "master" (one voxel, in the cockpit), and "left_elevator" and
+        // "right_elevator" (the horizontal stabilators, colored red and green: the left plate and the right plate, side 0 and 1). The nose of the shipped file points to -x, the model is y-up and the
+        // pilot's left is -z. A file with the master label (one voxel) and both elevator labels can fly; if several such files are spawned, only the first one (in the order of the files) can fly: it is
+        // the one that gets a master, a connectivity, the sets and the drives below; the others are ordinary objects (their elevators are colored as well, a file with only elevator labels too).
         // While the toggle is on, an AvbdGroupRotationDriver moves the airplane in every step, inside the step (after the solve, before the velocity update), with four drives on one
         // connectivity, so the single AvbdConnectivity.Refresh of that step (from the master over the intact joints, after the solve) serves all of them, and only the voxels that are still joined to
         // the master move (a piece that has broken off stays where it is):
@@ -297,11 +296,9 @@ namespace McKrill.Avbd.Samples
         // the solve gave it, which is the airplane's. A plate that was reset instead would stand still in the velocity update, and the fuselage (flying at OrbitSpeed) would leave it behind; one
         // that kept the start would get a velocity of its own move and pull the rest of the airplane. The order of the drives in a step does not matter.
         // The toggle is the switch of all of them: off, the two absolute drives are disabled and the elevators are told to stay where they are (the driver stops listening to the solver).
-        // The center of rotation of a plate is a point in the frame of one voxel of its root row (the row next to the fuselage), the axis is fixed to that voxel's frame, and the joints between the plate
+        // The center of rotation of a plate is a point in the frame of one voxel of its root row (the row of the plate next to the fuselage: its voxels that are joined to a voxel outside the plate, at the span position nearest the master), the axis is fixed to that voxel's frame, and the joints between the plate
         // and the fuselage are patched with the rotation.
-        const string ElevatorFile = "f18";
-        const int ElevatorFirstI = 84, LeftElevatorLastK = 25, RightElevatorFirstK = 49;
-        static readonly Vector3Int MasterCell = new Vector3Int(30, 10, 37); // the cockpit: on the center line of the fuselage (k = 37), between the nose and the wings
+        const string MasterLabel = "master", LeftElevatorLabel = "left_elevator", RightElevatorLabel = "right_elevator";
         const float LeftElevatorHue = 0f, RightElevatorHue = 1f / 3f, ElevatorSaturation = 0.85f;
         static readonly Vector3 ElevatorAxisLocal = new Vector3(0f, 0f, 1f); // the span axis, in the frame of the pivot voxel (the voxels start unrotated, so it is the world z axis then)
         const float ElevatorPivotChord = 1f / 3f; // the axis is this far from the leading edge, as a fraction of the chord
@@ -338,25 +335,72 @@ namespace McKrill.Avbd.Samples
         GroupRotateToDrive turnDrive;                                   // the airplane to the target orientation
         readonly GroupRotationDrive[] elevatorDrives = new GroupRotationDrive[2];
 
-        // 0 for a voxel of the left elevator, 1 for the right one, -1 for any other voxel (and for any other file). (The color of a plate; the root row has its own test below.)
-        static bool IsElevatorFile(VoxelMeshData data)
+        // 0 for a voxel of the left elevator, 1 for the right one, -1 for any other voxel, by voxel number, from the labels of the file; null for a file with neither elevator label.
+        // (The color of a plate; the root row is found by MarkRootRows.)
+        static sbyte[] ElevatorSides(VoxelMeshData data)
         {
-            return !string.IsNullOrEmpty(data.source) && string.Equals(System.IO.Path.GetFileNameWithoutExtension(data.source), ElevatorFile, System.StringComparison.OrdinalIgnoreCase);
+            int[] left = data.FindLabel(LeftElevatorLabel);
+            int[] right = data.FindLabel(RightElevatorLabel);
+            if (left == null && right == null)
+                return null;
+            var sides = new sbyte[data.voxelCount];
+            for (int n = 0; n < sides.Length; n++)
+                sides[n] = -1;
+            if (left != null)
+                foreach (int n in left)
+                    sides[n] = 0;
+            if (right != null)
+                foreach (int n in right)
+                    sides[n] = 1;
+            return sides;
         }
 
-        static int ElevatorSide(VoxelMeshData data, int number)
+        // The number of the master voxel of a file that can fly (the master label names exactly one voxel, and both elevator labels name at least one), else -1.
+        static int FlyerMaster(VoxelMeshData data)
         {
-            if (!IsElevatorFile(data))
+            int[] master = data.FindLabel(MasterLabel);
+            int[] left = data.FindLabel(LeftElevatorLabel);
+            int[] right = data.FindLabel(RightElevatorLabel);
+            if (master == null || master.Length != 1 || left == null || left.Length == 0 || right == null || right.Length == 0)
                 return -1;
-            if (data.voxels[3 * number] < ElevatorFirstI)
-                return -1;
-            int k = data.voxels[3 * number + 2];
-            if (k <= LeftElevatorLastK)
-                return 0;
-            if (k >= RightElevatorFirstK)
-                return 1;
-            return -1;
+            return master[0];
         }
+
+        // The root row of each plate of the flying airplane (rootRow[first + n] = true): the voxels of the plate that are joined to a voxel that is not in it (the fuselage), and of those
+        // the ones at the span position (z) nearest the master voxel: the row of the plate next to the fuselage. `positions` are the voxels' world positions in the scene's numbering.
+        static void MarkRootRows(VoxelMeshData data, sbyte[] sides, float3[] positions, int first, int masterNumber, bool[] rootRow)
+        {
+            var joined = new bool[data.voxelCount];
+            for (int m = 0; m < data.jointCount; m++)
+            {
+                int a = data.joints[2 * m], b = data.joints[2 * m + 1];
+                if ((sides[a] >= 0) != (sides[b] >= 0))
+                    joined[sides[a] >= 0 ? a : b] = true;
+            }
+            float masterZ = positions[first + masterNumber].z;
+            for (int side = 0; side < 2; side++)
+            {
+                float rootZ = float.NaN;
+                float best = float.MaxValue;
+                for (int n = 0; n < data.voxelCount; n++)
+                {
+                    if (!joined[n] || sides[n] != side)
+                        continue;
+                    float d = Mathf.Abs(positions[first + n].z - masterZ);
+                    if (d < best)
+                    {
+                        best = d;
+                        rootZ = positions[first + n].z;
+                    }
+                }
+                if (float.IsNaN(rootZ))
+                    continue;
+                for (int n = 0; n < data.voxelCount; n++)
+                    if (joined[n] && sides[n] == side && Mathf.Abs(positions[first + n].z - rootZ) < 0.5f * data.voxelSize)
+                        rootRow[first + n] = true;
+            }
+        }
+
         int requestGrabDirect = -1;    // 1 or 0 to switch the grab style, or -1 (applied in Update, like the mode)
         bool grabIsDirect;             // the style of the grab that is active (the setting can change while it is held: it ends the grab)
         float3 grabLastTarget;         // direct grab: where the held point was at the last frame
@@ -853,20 +897,18 @@ namespace McKrill.Avbd.Samples
             instanceColors.Add(new Color(0.30f, 0.33f, 0.36f));
 
             int first = 0; // index in positions of the first voxel of the object
-            int masterVoxel = -1, masterObjectFirst = 0, masterObjectCount = 0; // the master voxel of the F-18 (in the cell of the cockpit) and the range of the voxels of that object
+            int masterVoxel = -1, masterObjectFirst = 0, masterObjectCount = 0; // the master voxel of the F-18 (the voxel of the label master) and the range of the voxels of that object
             for (int i = 0; i < objects.Count; i++)
             {
                 VoxelObject o = objects[i];
                 VoxelMeshData data = o.data;
-                if (IsElevatorFile(data) && masterVoxel < 0) // the first F-18 is the one that can fly
+                sbyte[] sides = ElevatorSides(data); // null: no elevators in this file
+                int flyerMaster = masterVoxel < 0 ? FlyerMaster(data) : -1; // the first F-18 is the one that can fly
+                if (flyerMaster >= 0)
                 {
-                    int nearest = NearestVoxel(data, MasterCell);
-                    if (nearest >= 0)
-                    {
-                        masterVoxel = first + nearest;
-                        masterObjectFirst = first;
-                        masterObjectCount = data.voxelCount;
-                    }
+                    masterVoxel = first + flyerMaster;
+                    masterObjectFirst = first;
+                    masterObjectCount = data.voxelCount;
                 }
                 // The box is a little smaller than the cell: neighbors that are not joined (those that touch along an edge or at a corner) start apart.
                 float edge = data.voxelSize - Mathf.Min(VoxelGap, MaxGapFraction * data.voxelSize);
@@ -879,15 +921,15 @@ namespace McKrill.Avbd.Samples
                 {
                     float3 position = data.VoxelCenter(n) + o.offset;
                     positions[first + n] = position;
-                    elevatorSide[first + n] = (sbyte)ElevatorSide(data, n);
-                    rootRow[first + n] = (elevatorSide[first + n] == 0 && data.voxels[3 * n + 2] == LeftElevatorLastK)
-                        || (elevatorSide[first + n] == 1 && data.voxels[3 * n + 2] == RightElevatorFirstK);
+                    elevatorSide[first + n] = sides != null ? sides[n] : (sbyte)-1;
                     descriptors.Add(sphereVoxels ? DemoSphere(0.5f * edge, density, position) : DemoBox(size, density, position));
                     instanceSizes.Add(size);
                     instanceColors.Add(elevatorSide[first + n] >= 0
                         ? Color.HSVToRGB(elevatorSide[first + n] == 0 ? LeftElevatorHue : RightElevatorHue, ElevatorSaturation, SurfaceBrightness)
                         : VoxelColor(i, depths[n], deepest));
                 }
+                if (flyerMaster >= 0)
+                    MarkRootRows(data, sides, positions, first, flyerMaster, rootRow);
                 first += data.voxelCount;
             }
             var spawned = new BodyHandle[descriptors.Count];
@@ -976,24 +1018,6 @@ namespace McKrill.Avbd.Samples
 
             accumulator = 0f;
             stepMs = 0f;
-        }
-
-        // The grid cell of a voxel file that is nearest to a cell (the voxel numbers are those of the file), or -1 if the file has no voxel.
-        static int NearestVoxel(VoxelMeshData data, Vector3Int cell)
-        {
-            int best = -1;
-            long bestDistance = long.MaxValue;
-            for (int n = 0; n < data.voxelCount; n++)
-            {
-                long di = data.voxels[3 * n] - cell.x, dj = data.voxels[3 * n + 1] - cell.y, dk = data.voxels[3 * n + 2] - cell.z;
-                long d = di * di + dj * dj + dk * dk;
-                if (d < bestDistance)
-                {
-                    bestDistance = d;
-                    best = n;
-                }
-            }
-            return best;
         }
 
         // The flying airplane: the first F-18 (its voxels are bodyFirst to bodyFirst + bodyCount - 1 in the scene's numbering). Its master voxel, the candidates (all of its voxels, and the voxels of each
