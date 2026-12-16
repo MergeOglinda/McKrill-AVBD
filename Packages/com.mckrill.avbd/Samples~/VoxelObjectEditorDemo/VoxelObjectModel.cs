@@ -1113,6 +1113,144 @@ namespace McKrill.Avbd.Samples
         /// <summary>Moves the selected voxels, see <see cref="MoveVoxels"/>. They stay selected.</summary>
         public int MoveSelection(VoxelCell offset, bool keepOuterJoints, bool joinAtTarget) => MoveVoxels(new List<VoxelCell>(selection), offset, keepOuterJoints, joinAtTarget);
 
+        // ---- mirroring -----------------------------------------------------------------------------------
+
+        /// <summary>
+        /// The cell that a cell goes to when mirrored in the plane of <paramref name="axis"/> (0 = x, 1 = y, 2 = z) at <paramref name="planeTwice"/> / 2 cells from the grid's zero: an even
+        /// number puts the plane on the boundary between two cells, an odd number through the middle of a row of cells (those cells stay where they are).
+        /// </summary>
+        public static VoxelCell MirrorCell(VoxelCell cell, int axis, int planeTwice)
+        {
+            return axis == 0 ? new VoxelCell(planeTwice - 1 - cell.i, cell.j, cell.k)
+                 : axis == 1 ? new VoxelCell(cell.i, planeTwice - 1 - cell.j, cell.k)
+                 : new VoxelCell(cell.i, cell.j, planeTwice - 1 - cell.k);
+        }
+
+        // The smooth surface of a mirrored voxel: the positions and normals are relative to the center of the voxel, so the axis component changes its sign, and the triangles turn
+        // their winding so that they still face outwards.
+        static VoxelChunk MirrorChunk(VoxelChunk chunk, int axis)
+        {
+            var positions = (float[])chunk.positions.Clone();
+            var normals = (float[])chunk.normals.Clone();
+            for (int n = axis; n < positions.Length; n += 3)
+                positions[n] = -positions[n];
+            for (int n = axis; n < normals.Length; n += 3)
+                normals[n] = -normals[n];
+            var triangles = (int[])chunk.triangles.Clone();
+            for (int n = 0; n + 2 < triangles.Length; n += 3)
+            {
+                int swap = triangles[n + 1];
+                triangles[n + 1] = triangles[n + 2];
+                triangles[n + 2] = swap;
+            }
+            return new VoxelChunk(positions, normals, triangles);
+        }
+
+        /// <summary>
+        /// Makes mirrored copies of voxels, as one edit: each voxel among <paramref name="cells"/> gets a copy at the cell it would have in a mirror (see <see cref="MirrorCell"/>). The copy
+        /// has the labels of the voxel and its smooth surface mirrored. A joint between two voxels that were copied is copied between their copies (so is a joint between voxels that are not
+        /// neighbors); joints to voxels that were not copied are not. With <paramref name="joinTouching"/> each copy is also joined to the voxels of the object next to it that are not copies,
+        /// for the <see cref="connectivity"/> (the copies that touch the mirror meet the originals that way). A cell that already has a voxel keeps it: no copy is made there.
+        /// <paramref name="added"/> gets the cells of the copies. Returns the number of copies made (0 when there was nothing to copy or every target cell was taken); <paramref name="skipped"/> is
+        /// the number of voxels that got no copy because their target cell already had a voxel.
+        /// </summary>
+        public int MirrorVoxels(IEnumerable<VoxelCell> cells, int axis, int planeTwice, bool joinTouching, List<VoxelCell> added, out int skipped)
+        {
+            added.Clear();
+            skipped = 0;
+            if (axis < 0 || axis > 2)
+                return 0;
+
+            var source = new HashSet<VoxelCell>();
+            foreach (VoxelCell cell in cells)
+                if (voxels.Contains(cell))
+                    source.Add(cell);
+            var order = new List<VoxelCell>(source);
+            order.Sort();
+
+            var landed = new Dictionary<VoxelCell, VoxelCell>(order.Count); // a voxel that was copied -> its copy
+            foreach (VoxelCell cell in order)
+            {
+                VoxelCell target = MirrorCell(cell, axis, planeTwice);
+                if (voxels.Contains(target))
+                    skipped++;
+                else
+                    landed[cell] = target;
+            }
+            if (landed.Count == 0)
+                return 0;
+
+            BeginGroup();
+            foreach (VoxelCell cell in order)
+                if (landed.TryGetValue(cell, out VoxelCell target))
+                {
+                    AddVoxelRaw(target);
+                    Record(new Op { kind = OpKind.AddVoxel, a = target });
+                    added.Add(target);
+                }
+
+            // The joints between two copied voxels.
+            var copiedLinks = new List<VoxelLink>();
+            foreach (VoxelCell cell in order)
+                if (landed.ContainsKey(cell) && partners.TryGetValue(cell, out HashSet<VoxelCell> joined))
+                    foreach (VoxelCell other in joined)
+                        if (landed.ContainsKey(other) && cell.CompareTo(other) < 0)
+                            copiedLinks.Add(new VoxelLink(cell, other));
+            copiedLinks.Sort((x, y) => x.a.CompareTo(y.a) != 0 ? x.a.CompareTo(y.a) : x.b.CompareTo(y.b));
+            foreach (VoxelLink link in copiedLinks)
+            {
+                var mirrored = new VoxelLink(landed[link.a], landed[link.b]);
+                if (AddLinkRaw(mirrored))
+                    Record(new Op { kind = OpKind.AddLink, a = mirrored.a, b = mirrored.b });
+            }
+
+            if (joinTouching)
+            {
+                var copies = new HashSet<VoxelCell>(added);
+                foreach (VoxelCell target in added)
+                    foreach (VoxelCell step in AllOffsets(connectivity))
+                    {
+                        VoxelCell neighbor = target + step;
+                        if (!voxels.Contains(neighbor) || copies.Contains(neighbor))
+                            continue;
+                        var link = new VoxelLink(target, neighbor);
+                        if (AddLinkRaw(link))
+                            Record(new Op { kind = OpKind.AddLink, a = link.a, b = link.b });
+                    }
+            }
+
+            foreach (string label in labelNames)
+            {
+                var labelled = new List<VoxelCell>();
+                foreach (VoxelCell cell in order)
+                    if (landed.TryGetValue(cell, out VoxelCell target) && labelCells[label].Contains(cell))
+                        labelled.Add(target);
+                if (labelled.Count == 0)
+                    continue;
+                labelled.Sort();
+                VoxelCell[] array = labelled.ToArray();
+                LabelCellsRaw(label, array, true);
+                Record(new Op { kind = OpKind.LabelCells, label = label, cells = array, flag = true });
+            }
+
+            var chunkCells = new List<VoxelCell>();
+            var chunkValues = new List<VoxelChunk>();
+            foreach (VoxelCell cell in order)
+                if (landed.TryGetValue(cell, out VoxelCell target) && chunks.TryGetValue(cell, out VoxelChunk chunk))
+                {
+                    chunkCells.Add(target);
+                    chunkValues.Add(MirrorChunk(chunk, axis));
+                }
+            if (chunkCells.Count > 0)
+            {
+                var chunkOp = new Op { kind = OpKind.SetChunks, cells = chunkCells.ToArray(), chunkValues = chunkValues.ToArray(), move = new MoveRecord() };
+                Apply(chunkOp, true);
+                Record(chunkOp);
+            }
+            EndGroup();
+            return added.Count;
+        }
+
         // ---- merging -------------------------------------------------------------------------------------
 
         /// <summary>Where <see cref="MergeIn"/> puts the other object.</summary>

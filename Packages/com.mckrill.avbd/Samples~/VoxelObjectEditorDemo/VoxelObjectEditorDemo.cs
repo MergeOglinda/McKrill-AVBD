@@ -82,6 +82,7 @@ namespace McKrill.Avbd.Samples
         {
             ToolOptions,
             Selection,
+            Mirror,
             Labels,
             Joints,
             View,
@@ -127,6 +128,7 @@ namespace McKrill.Avbd.Samples
         static readonly Color HoverColor = new Color(1.0f, 0.92f, 0.25f);
         static readonly Color SelectedColor = new Color(0.25f, 0.85f, 0.95f);
         static readonly Color VolumeColor = new Color(0.78f, 0.55f, 1.0f);
+        static readonly Color MirrorColor = new Color(1.0f, 0.78f, 0.20f);
         static readonly Color PathColor = new Color(1.0f, 0.45f, 0.62f);
 
         // ---- state -------------------------------------------------------------------------------------
@@ -185,6 +187,13 @@ namespace McKrill.Avbd.Samples
         bool moveJoinAtTarget;        // the moved voxels are joined to the voxels they land next to
         bool volumeFollows = true;    // the volume moves with the selected voxels
 
+        // Mirroring the selected voxels (the Mirror group): the axis (0 = x, 1 = y, 2 = z) and the plane, in half cells from the grid's zero (VoxelObjectModel.MirrorCell).
+        int mirrorAxis;
+        int mirrorPlane;
+        bool mirrorPlaneSet;
+        bool mirrorJoin = true;
+        readonly List<VoxelCell> mirrorCells = new List<VoxelCell>();
+
         // Merging: the object lists and Load this path add an object to the current one instead of replacing it.
         bool mergeMode;
         VoxelObjectModel.MergePlacement mergePlacement = VoxelObjectModel.MergePlacement.Beside;
@@ -237,7 +246,7 @@ namespace McKrill.Avbd.Samples
         readonly HashSet<KeyCode> held = new HashSet<KeyCode>();
         Rect panelRect;
         Vector2 panelScroll;
-        readonly bool[] foldOpen = { true, true, true, false, false, true, false, false };
+        readonly bool[] foldOpen = { true, true, true, true, false, false, true, false, false };
         readonly Queue<Action> requests = new Queue<Action>(); // what the panel asks for; done in Update, so the controls never change between Layout and Repaint
         string discardKey, overwriteKey;
         GUIStyle boldLabel, foldoutStyle, wrapLabel;
@@ -1757,6 +1766,9 @@ namespace McKrill.Avbd.Samples
             Vector3 drawn = Vector3.one * (size * voxelScale);
             Vector3 enlarged = drawn * 1.08f;
 
+            if (MirrorPreviewActive)
+                AddMirrorOverlay(enlarged);
+
             if (tool == Tool.AddVoxel)
             {
                 if (showGrid)
@@ -1959,6 +1971,8 @@ namespace McKrill.Avbd.Samples
             bool overPanel = panelRect.Contains(e.mousePosition);
             if (e.type == EventType.Repaint && cam != null && VolumeActive)
                 DrawVolumeGizmo(); // under the panel
+            if (e.type == EventType.Repaint && cam != null && MirrorPreviewActive)
+                DrawMirrorPlane();
             DrawPanel();
             string focused = GUI.GetNameOfFocusedControl();
             typingInText = focused == PathControl || focused == LabelControl || focused == MeshPathControl || focused == MeshScaleControl || focused == CreaseControl || focused == ReachControl || focused == ThreadsControl;
@@ -2164,6 +2178,8 @@ namespace McKrill.Avbd.Samples
                 DrawToolOptions();
             if (Foldout(Fold.Selection, "Selection"))
                 DrawSelectionOptions();
+            if (Foldout(Fold.Mirror, "Mirror the selected voxels"))
+                DrawMirrorOptions();
             if (Foldout(Fold.Labels, "Labels"))
                 DrawLabelOptions();
             if (Foldout(Fold.Joints, "Joints of the whole object"))
@@ -2354,6 +2370,160 @@ namespace McKrill.Avbd.Samples
             if (GUILayout.Button("Remove the selected voxels (Delete)")) Request(RemoveSelected);
             GUI.enabled = true;
             GUILayout.Label("Grow adds the voxels that share a face with the selection, Shrink takes out those on its edge. The selection is not saved and undo does not change it; removing the selected voxels can be undone.", wrapLabel);
+        }
+
+        // ---- mirroring the selected voxels ------------------------------------------------------------------
+
+        // The plane and the copies are drawn while the Mirror group is open and something is selected.
+        bool MirrorPreviewActive => model != null && foldOpen[(int)Fold.Mirror] && mirrorPlaneSet && model.SelectedCount > 0;
+
+        static readonly string[] AxisNames = { "X", "Y", "Z" };
+
+        static int AxisOf(VoxelCell cell, int axis) => axis == 0 ? cell.i : axis == 1 ? cell.j : cell.k;
+
+        float MirrorPlaneWorld() => (AxisOrigin(mirrorAxis)) + 0.5f * mirrorPlane * model.voxelSize;
+
+        float AxisOrigin(int axis) => axis == 0 ? model.originX : axis == 1 ? model.originY : model.originZ;
+
+        // Puts the plane at a face or the middle of the selection (or of the object when nothing is selected): 0 = the lowest face, 1 = the middle, 2 = the highest face.
+        void SnapMirrorPlane(int where, bool wholeObject)
+        {
+            int lo = int.MaxValue, hi = int.MinValue;
+            if (wholeObject || model.SelectedCount == 0)
+            {
+                if (model.TryGetBounds(out VoxelCell min, out VoxelCell max))
+                {
+                    lo = AxisOf(min, mirrorAxis);
+                    hi = AxisOf(max, mirrorAxis);
+                }
+            }
+            else
+            {
+                foreach (VoxelCell cell in model.Selection)
+                {
+                    int c = AxisOf(cell, mirrorAxis);
+                    if (c < lo) lo = c;
+                    if (c > hi) hi = c;
+                }
+            }
+            if (lo > hi)
+                return;
+            mirrorPlane = where == 0 ? 2 * lo : where == 1 ? lo + hi + 1 : 2 * (hi + 1);
+            mirrorPlaneSet = true;
+        }
+
+        void SetMirrorAxis(int axis)
+        {
+            mirrorAxis = axis;
+            SnapMirrorPlane(2, false); // the coordinate of one axis means nothing on another: start at the far face of the selection
+        }
+
+        // The copies that Mirror would make (green) and the voxels that already sit on their cells (red: no copy is made there).
+        void AddMirrorOverlay(Vector3 enlarged)
+        {
+            int shown = 0;
+            foreach (VoxelCell cell in model.Selection)
+            {
+                if (shown++ >= PreviewMax)
+                    break;
+                VoxelCell target = VoxelObjectModel.MirrorCell(cell, mirrorAxis, mirrorPlane);
+                AddOverlay(CellCenter(target), Quaternion.identity, enlarged, model.Contains(target) ? RemoveColor : GhostColor);
+            }
+        }
+
+        // The mirror plane as a rectangle a cell wider than the object on both sides, with its diagonals.
+        void DrawMirrorPlane()
+        {
+            if (!model.TryGetBounds(out VoxelCell min, out VoxelCell max))
+                return;
+            int a = (mirrorAxis + 1) % 3, b = (mirrorAxis + 2) % 3;
+            float[] lo = new float[3], hi = new float[3];
+            for (int axis = 0; axis < 3; axis++)
+            {
+                lo[axis] = AxisOrigin(axis) + (AxisOf(min, axis) - 1) * model.voxelSize;
+                hi[axis] = AxisOrigin(axis) + (AxisOf(max, axis) + 2) * model.voxelSize;
+            }
+            float at = MirrorPlaneWorld();
+            Vector3 Corner(float u, float v)
+            {
+                var point = new Vector3();
+                point[mirrorAxis] = at;
+                point[a] = u;
+                point[b] = v;
+                return point;
+            }
+            Vector3 c00 = Corner(lo[a], lo[b]), c10 = Corner(hi[a], lo[b]), c11 = Corner(hi[a], hi[b]), c01 = Corner(lo[a], hi[b]);
+            Color line = new Color(MirrorColor.r, MirrorColor.g, MirrorColor.b, 0.95f);
+            DrawWorldLine(c00, c10, line, 2f);
+            DrawWorldLine(c10, c11, line, 2f);
+            DrawWorldLine(c11, c01, line, 2f);
+            DrawWorldLine(c01, c00, line, 2f);
+            DrawWorldLine(c00, c11, line, 1f);
+            DrawWorldLine(c10, c01, line, 1f);
+        }
+
+        void DoMirror()
+        {
+            EndStroke();
+            if (model.SelectedCount == 0)
+            {
+                status = "mirror: nothing is selected";
+                return;
+            }
+            var chosen = new List<VoxelCell>(model.Selection);
+            int made = model.MirrorVoxels(chosen, mirrorAxis, mirrorPlane, mirrorJoin, mirrorCells, out int skipped);
+            if (made == 0)
+            {
+                status = skipped > 0 ? "mirror: no copy was made, every target cell already has a voxel" : "mirror: nothing to copy";
+                return;
+            }
+            model.ApplySelection(mirrorCells, SelectionOp.Replace);
+            partsText = "";
+            status = "mirrored " + made + " voxels in the " + AxisNames[mirrorAxis] + " plane at " + MirrorPlaneWorld().ToString("0.###") + " m; the copies are selected (" + model.VoxelCount + " voxels, " + model.LinkCount + " joints; Ctrl+Z undoes it)"
+                + (skipped > 0 ? "; " + skipped + " voxels got no copy because their target cell already had a voxel" : "");
+        }
+
+        void DrawMirrorOptions()
+        {
+            GUILayout.Label(model.SelectedCount + " voxels selected. Mirror makes a copy of them on the other side of a plane (the originals stay), as one undo step.", wrapLabel);
+            GUILayout.BeginHorizontal();
+            GUILayout.Label("Axis (the plane is across it):");
+            for (int axis = 0; axis < 3; axis++)
+                if (GUILayout.Toggle(mirrorAxis == axis, AxisNames[axis], GUI.skin.button) && mirrorAxis != axis)
+                {
+                    int chosenAxis = axis;
+                    Request(() => SetMirrorAxis(chosenAxis));
+                }
+            GUILayout.EndHorizontal();
+
+            if (!mirrorPlaneSet && model.SelectedCount > 0)
+                SnapMirrorPlane(2, false);
+            if (!mirrorPlaneSet)
+            {
+                GUILayout.Label("Select some voxels to place the plane.", wrapLabel);
+                return;
+            }
+
+            GUILayout.Label("Plane at " + AxisNames[mirrorAxis].ToLowerInvariant() + " = " + MirrorPlaneWorld().ToString("0.###") + " m  (" + (0.5f * mirrorPlane).ToString("0.#") + " cells)", boldLabel);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("-1")) Request(() => mirrorPlane -= 2);
+            if (GUILayout.Button("-1/2")) Request(() => mirrorPlane -= 1);
+            if (GUILayout.Button("+1/2")) Request(() => mirrorPlane += 1);
+            if (GUILayout.Button("+1")) Request(() => mirrorPlane += 2);
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Low face")) Request(() => SnapMirrorPlane(0, false));
+            if (GUILayout.Button("Middle")) Request(() => SnapMirrorPlane(1, false));
+            if (GUILayout.Button("High face")) Request(() => SnapMirrorPlane(2, false));
+            GUILayout.EndHorizontal();
+            if (GUILayout.Button("Middle of the object")) Request(() => SnapMirrorPlane(1, true));
+
+            mirrorJoin = GUILayout.Toggle(mirrorJoin, "Join the copies to the voxels they touch (connectivity " + model.connectivity + ")");
+            GUI.enabled = model.SelectedCount > 0;
+            if (GUILayout.Button("Mirror the selected voxels")) Request(DoMirror);
+            GUI.enabled = true;
+            GUILayout.Label("The plane is drawn in gold and the copies are shown in green (red where a voxel is already: no copy is made there). Low face and High face put the copies beside the selection, touching it. Middle mirrors the selection onto itself (only the cells that are free get a copy), and Middle of the object, with half of an object selected, fills in the other half. A plane through the middle of a row of cells (the half steps) leaves that row where it is. The copies are selected afterwards.", wrapLabel);
+            GUILayout.Label("A copy keeps the joints between the copied voxels, their labels and a mirrored smooth surface; it is not joined to anything that was not copied unless the box above is on.", wrapLabel);
         }
 
         void DrawLabelOptions()
