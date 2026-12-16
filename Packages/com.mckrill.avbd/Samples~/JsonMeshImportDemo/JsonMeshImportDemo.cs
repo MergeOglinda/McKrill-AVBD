@@ -14,8 +14,8 @@ namespace McKrill.Avbd.Samples
     /// or blow them up.
     ///
     /// The files are not listed anywhere. In the editor every text asset in a <c>Resources/JsonMeshImportDemo</c> folder is spawned, in the order of their names. A built player
-    /// spawns every <c>.json</c> file of a folder on disk instead (by default the <c>Objects</c> folder next to the application, made if it is missing; see <c>objectFolder</c>), and
-    /// falls back to the files that were built in when that folder has none. Reset reads them again.
+    /// spawns every <c>.json</c> file of a folder on disk instead (by default the <c>Objects</c> folder next to the application; see <c>objectFolder</c>) and nothing else: an empty folder
+    /// is an empty scene. The folder is made at the first start with the files that were built in. Reset reads it again.
     ///
     /// The simulation runs entirely through the package's public API (<see cref="AvbdBodyBuffers"/>, <see cref="AvbdConstraintBuffers"/>,
     /// <see cref="AvbdSolver.Step"/>), and drawing is one instanced draw call that reads the poses from the solver's buffer, as in the Fracture Wall Demo.
@@ -135,7 +135,7 @@ namespace McKrill.Avbd.Samples
         [SerializeField] bool fuseDualUpdate = true;
 
         [Header("Objects")]
-        [Tooltip("A folder on disk whose .json voxel files are spawned (one object each, in the order of the file names), read again on Reset. Also typed in the Objects panel. Empty: a built player uses the Objects folder next to the application (made if it is missing), the editor uses the files of the Resources/JsonMeshImportDemo folder. A folder without .json files falls back to the files built in (Resources).")]
+        [Tooltip("A folder on disk whose .json voxel files are spawned (one object each, in the order of the file names), read again on Reset. Also typed in the Objects panel. Empty: a built player uses the Objects folder next to the application (made at the first start with the objects that came with the build in it), the editor uses the files of the Resources/JsonMeshImportDemo folder. A player never reads anything else: a folder without .json files is an empty scene.")]
         [SerializeField] string objectFolder = "";
 
         [Header("Throw")]
@@ -549,66 +549,105 @@ namespace McKrill.Avbd.Samples
             return Application.isEditor ? null : DefaultPlayerFolder();
         }
 
-        // The voxel files to spawn, in the order of their names: the .json files of the chosen folder on disk, or, when there is none or it has no such file, the text assets of the
-        // Resources folder VoxelFolder. A file that cannot be read is reported (log and panel) and left out.
-        void GatherSources(List<VoxelSource> into)
+        // The text assets of the Resources folder VoxelFolder (the files that come with the sample), in the order of their names.
+        static TextAsset[] BundledFiles()
         {
-            string folder = ChosenFolder(out bool typed);
-            if (folder != null)
+            TextAsset[] files = Resources.LoadAll<TextAsset>(VoxelFolder);
+            System.Array.Sort(files, (a, b) => string.CompareOrdinal(a.name, b.name));
+            return files;
+        }
+
+        // Writes the files that were built in into a folder that was just made, so that a player starts with them there. Returns how many were written; a file that cannot be written
+        // is reported and skipped.
+        int WriteBundledFiles(string folder)
+        {
+            int written = 0;
+            foreach (TextAsset file in BundledFiles())
             {
+                string path = System.IO.Path.Combine(folder, file.name + ".json");
                 try
                 {
-                    if (!System.IO.Directory.Exists(folder) && !typed)
-                    {
-                        System.IO.Directory.CreateDirectory(folder); // so that a player shows where the files go
-                        objectLines.Add("made the folder " + folder + " for your voxel files (.json)");
-                    }
-                    if (System.IO.Directory.Exists(folder))
-                    {
-                        string[] paths = System.IO.Directory.GetFiles(folder, "*.json", System.IO.SearchOption.TopDirectoryOnly);
-                        System.Array.Sort(paths, System.StringComparer.Ordinal);
-                        foreach (string path in paths)
-                        {
-                            string name = System.IO.Path.GetFileNameWithoutExtension(path);
-                            try
-                            {
-                                into.Add(new VoxelSource { name = name, text = System.IO.File.ReadAllText(path), location = path });
-                            }
-                            catch (System.Exception ex)
-                            {
-                                Debug.LogError("JSON Mesh Import Demo: \"" + path + "\" could not be read: " + ex.Message);
-                                objectLines.Add(DisplayName(name) + ": could not be read, " + ex.Message);
-                            }
-                        }
-                    }
-                    else
-                    {
-                        objectLines.Add("the folder " + folder + " does not exist");
-                    }
+                    System.IO.File.WriteAllText(path, file.text);
+                    written++;
                 }
                 catch (System.Exception ex)
                 {
-                    Debug.LogError("JSON Mesh Import Demo: the folder \"" + folder + "\" could not be read: " + ex.Message);
-                    objectLines.Add("could not read the folder " + folder + ": " + ex.Message);
+                    Debug.LogError("JSON Mesh Import Demo: \"" + path + "\" could not be written: " + ex.Message);
+                    objectLines.Add(DisplayName(file.name) + ": could not be written to the folder, " + ex.Message);
                 }
-
-                if (into.Count > 0)
-                {
-                    objectLines.Insert(0, "objects from the folder " + folder);
-                    return;
-                }
-                objectLines.Add("no voxel files to spawn from " + folder + ": the objects that are built in are spawned instead");
             }
+            return written;
+        }
 
-            TextAsset[] files = Resources.LoadAll<TextAsset>(VoxelFolder);
-            System.Array.Sort(files, (a, b) => string.CompareOrdinal(a.name, b.name));
-            if (files.Length == 0)
+        // The voxel files to spawn, in the order of their names. A built player reads the .json files of a folder on disk and nothing else: an empty folder is an empty scene. The folder
+        // that is made at the first start gets the files that were built in; one that exists is never filled again, so a file that is deleted stays deleted. The editor with no folder
+        // typed reads the sample's own Resources files instead. A file that cannot be read is reported (log and panel) and left out.
+        void GatherSources(List<VoxelSource> into)
+        {
+            string folder = ChosenFolder(out bool typed);
+            if (folder == null)
             {
-                Debug.LogError("JSON Mesh Import Demo: there are no voxel files in a Resources/" + VoxelFolder + " folder, so there is nothing to spawn.");
-                objectLines.Add("no voxel files in Resources/" + VoxelFolder);
+                TextAsset[] files = BundledFiles();
+                if (files.Length == 0)
+                {
+                    Debug.LogError("JSON Mesh Import Demo: there are no voxel files in a Resources/" + VoxelFolder + " folder, so there is nothing to spawn.");
+                    objectLines.Add("no voxel files in Resources/" + VoxelFolder);
+                }
+                foreach (TextAsset file in files)
+                    into.Add(new VoxelSource { name = file.name, text = file.text, location = "Resources/" + VoxelFolder + "/" + file.name });
+                return;
             }
-            foreach (TextAsset file in files)
-                into.Add(new VoxelSource { name = file.name, text = file.text, location = "Resources/" + VoxelFolder + "/" + file.name });
+
+            bool exists = false;
+            try
+            {
+                if (!System.IO.Directory.Exists(folder) && !typed)
+                {
+                    System.IO.Directory.CreateDirectory(folder);
+                    int written = WriteBundledFiles(folder);
+                    objectLines.Add("made the folder " + folder + " and put the " + written + " objects that came with the build in it");
+                }
+                exists = System.IO.Directory.Exists(folder);
+                if (exists)
+                {
+                    string[] paths = System.IO.Directory.GetFiles(folder, "*.json", System.IO.SearchOption.TopDirectoryOnly);
+                    System.Array.Sort(paths, System.StringComparer.Ordinal);
+                    foreach (string path in paths)
+                    {
+                        string name = System.IO.Path.GetFileNameWithoutExtension(path);
+                        try
+                        {
+                            into.Add(new VoxelSource { name = name, text = System.IO.File.ReadAllText(path), location = path });
+                        }
+                        catch (System.Exception ex)
+                        {
+                            Debug.LogError("JSON Mesh Import Demo: \"" + path + "\" could not be read: " + ex.Message);
+                            objectLines.Add(DisplayName(name) + ": could not be read, " + ex.Message);
+                        }
+                    }
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogError("JSON Mesh Import Demo: the folder \"" + folder + "\" could not be read: " + ex.Message);
+                objectLines.Add("could not read the folder " + folder + ": " + ex.Message);
+                return;
+            }
+
+            if (!exists)
+            {
+                Debug.LogWarning("JSON Mesh Import Demo: the folder \"" + folder + "\" does not exist, so there is nothing to spawn.");
+                objectLines.Add("the folder " + folder + " does not exist: nothing to spawn");
+            }
+            else if (into.Count == 0)
+            {
+                Debug.LogWarning("JSON Mesh Import Demo: the folder \"" + folder + "\" has no .json files, so there is nothing to spawn.");
+                objectLines.Add("no .json files in " + folder + ": nothing to spawn");
+            }
+            else
+            {
+                objectLines.Insert(0, "objects from the folder " + folder);
+            }
         }
 
         // Reads every voxel file that GatherSources finds, in the order of their names. A file that cannot be parsed is reported (log and panel) and left out; the rest is still spawned.
@@ -1876,7 +1915,7 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("running slower than real time");
             if (Foldout(Fold.Objects, "Objects (Reset reads the files again)"))
             {
-                GUILayout.Label("Folder of voxel files (.json); empty: " + (Application.isEditor ? "the files built in" : "the Objects folder next to the application"));
+                GUILayout.Label("Folder of voxel files (.json); empty: " + (Application.isEditor ? "the sample's own files" : "the Objects folder next to the application"));
                 GUI.SetNextControlName(FolderControl);
                 objectFolder = GUILayout.TextField(objectFolder ?? "");
                 if (GUILayout.Button("Spawn the objects of this folder (Reset, R)"))
