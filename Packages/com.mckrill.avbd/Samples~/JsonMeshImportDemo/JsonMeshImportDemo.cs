@@ -8,11 +8,14 @@ namespace McKrill.Avbd.Samples
 {
     /// <summary>
     /// Spawns the objects of every voxel file in the <c>JsonMeshImportDemo</c> folder under <c>Resources</c> (JSON written by <c>Tools/Voxelize/voxelize_stl.py</c> from an STL mesh) on the GPU solver. Every voxel is a box
-    /// body and every joint of the file is a ball-socket joint with a hard angle lock between two neighboring boxes, at the middle between their centers, that
+    /// body and every joint of the file is a ball-socket joint with a hard angle lock between two boxes, at the middle between their centers (the two are
+    /// neighbors in a file from the voxelizer, but any two voxels can be joined: a joint of the Voxel Object Editor Demo may reach across the object), that
     /// fractures like the joints of the GPU Fracture Wall Demo. The objects stand on the ground 5 m apart (center to center, along x); you shoot boxes at them
     /// or blow them up.
     ///
-    /// The files are not listed anywhere: every text asset in a <c>Resources/JsonMeshImportDemo</c> folder is spawned, in the order of their names. Reset reads them again.
+    /// The files are not listed anywhere. In the editor every text asset in a <c>Resources/JsonMeshImportDemo</c> folder is spawned, in the order of their names. A built player
+    /// spawns every <c>.json</c> file of a folder on disk instead (by default the <c>Objects</c> folder next to the application; see <c>objectFolder</c>) and nothing else: an empty folder
+    /// is an empty scene. The folder is made at the first start with the files that were built in. Reset reads it again.
     ///
     /// The simulation runs entirely through the package's public API (<see cref="AvbdBodyBuffers"/>, <see cref="AvbdConstraintBuffers"/>,
     /// <see cref="AvbdSolver.Step"/>), and drawing is one instanced draw call that reads the poses from the solver's buffer, as in the Fracture Wall Demo.
@@ -131,6 +134,10 @@ namespace McKrill.Avbd.Samples
         [Tooltip("Run the dual update of the joints and the contacts inside the primal sweeps and once more after the last one (AvbdSolver.FuseDualUpdate), instead of a dispatch after every sweep. The same result; compare the frame time of both.")]
         [SerializeField] bool fuseDualUpdate = true;
 
+        [Header("Objects")]
+        [Tooltip("A folder on disk whose .json voxel files are spawned (one object each, in the order of the file names), read again on Reset. Also typed in the Objects panel. Empty: a built player uses the Objects folder next to the application (made at the first start with the objects that came with the build in it), the editor uses the files of the Resources/JsonMeshImportDemo folder. A player never reads anything else: a folder without .json files is an empty scene.")]
+        [SerializeField] string objectFolder = "";
+
         [Header("Throw")]
         [Tooltip("Speed in meters per second of the voxels that Throw lets fly.")]
         [SerializeField, Range(5f, 200f)] float throwSpeed = 30f;
@@ -170,7 +177,7 @@ namespace McKrill.Avbd.Samples
         [SerializeField] bool shieldBuriedVoxels = true;
 
         [Header("View")]
-        [Tooltip("Fly camera: right drag to look, W A S D to move, Q and E for down and up, Shift for faster, mouse wheel to dolly.")]
+        [Tooltip("Fly camera: right drag to look, W A S D to move, Q and E for down and up (relative to the view, like W A S D), Shift for faster, mouse wheel for the speed.")]
         [SerializeField] bool controlCamera = true;
         [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade. With shadows on, the last two dispatches of a step (the final dual update and the velocity update) run on the async compute queue, overlapping the shadow pass, where the GPU supports it (AvbdSolver.OverlapTailWithRendering).")]
         [SerializeField] bool shadows = true;
@@ -305,6 +312,9 @@ namespace McKrill.Avbd.Samples
 
         // The categories of the panels that fold away. A click on a header only asks (requestFold); the section opens or closes in Update, like the other
         // requests, because a section that comes or goes in the middle of an event changes the IMGUI control count between its Layout and its Repaint.
+        const string FolderControl = "JsonMeshImportObjectFolder";
+        bool typingInText;            // the text field of the folder has the keyboard: the keys are not controls
+
         enum Fold
         {
             ClickOptions, Blocks, Joints, Plastic, Linear, Help,     // the left panel
@@ -509,28 +519,153 @@ namespace McKrill.Avbd.Samples
 
         // ---- loading -----------------------------------------------------------------------------------
 
-        // Reads every file of the Resources folder VoxelFolder, in the order of their names (Resources.LoadAll does not promise an order). A file that cannot be read
-        // is reported (log and panel) and left out; the rest is still spawned.
+        // One voxel file to spawn: the name of the file without its extension, its text, and where it was read from (for the messages).
+        struct VoxelSource
+        {
+            public string name, text, location;
+        }
+
+        // The folder on disk that a built player reads by default: "Objects" next to the application (next to the .app on macOS), or in the persistent data folder on platforms
+        // where the application's own folder cannot be written.
+        static string DefaultPlayerFolder()
+        {
+#if UNITY_STANDALONE_WIN || UNITY_STANDALONE_LINUX
+            return System.IO.Path.Combine(System.IO.Path.GetDirectoryName(Application.dataPath), "Objects");
+#elif UNITY_STANDALONE_OSX
+            return System.IO.Path.Combine(System.IO.Path.GetDirectoryName(System.IO.Path.GetDirectoryName(Application.dataPath)), "Objects");
+#else
+            return System.IO.Path.Combine(Application.persistentDataPath, "Objects");
+#endif
+        }
+
+        // The folder on disk that the objects are read from, or null for the files that are built in: the one typed in the panel (quotes around a pasted path are dropped), else
+        // the default folder of a built player (the editor has none: it reads the Resources folder).
+        string ChosenFolder(out bool typed)
+        {
+            string text = objectFolder == null ? "" : objectFolder.Trim().Trim('"').Trim();
+            typed = text.Length > 0;
+            if (typed)
+                return text;
+            return Application.isEditor ? null : DefaultPlayerFolder();
+        }
+
+        // The text assets of the Resources folder VoxelFolder (the files that come with the sample), in the order of their names.
+        static TextAsset[] BundledFiles()
+        {
+            TextAsset[] files = Resources.LoadAll<TextAsset>(VoxelFolder);
+            System.Array.Sort(files, (a, b) => string.CompareOrdinal(a.name, b.name));
+            return files;
+        }
+
+        // Writes the files that were built in into a folder that was just made, so that a player starts with them there. Returns how many were written; a file that cannot be written
+        // is reported and skipped.
+        int WriteBundledFiles(string folder)
+        {
+            int written = 0;
+            foreach (TextAsset file in BundledFiles())
+            {
+                string path = System.IO.Path.Combine(folder, file.name + ".json");
+                try
+                {
+                    System.IO.File.WriteAllText(path, file.text);
+                    written++;
+                }
+                catch (System.Exception ex)
+                {
+                    Debug.LogError("JSON Mesh Import Demo: \"" + path + "\" could not be written: " + ex.Message);
+                    objectLines.Add(DisplayName(file.name) + ": could not be written to the folder, " + ex.Message);
+                }
+            }
+            return written;
+        }
+
+        // The voxel files to spawn, in the order of their names. A built player reads the .json files of a folder on disk and nothing else: an empty folder is an empty scene. The folder
+        // that is made at the first start gets the files that were built in; one that exists is never filled again, so a file that is deleted stays deleted. The editor with no folder
+        // typed reads the sample's own Resources files instead. A file that cannot be read is reported (log and panel) and left out.
+        void GatherSources(List<VoxelSource> into)
+        {
+            string folder = ChosenFolder(out bool typed);
+            if (folder == null)
+            {
+                TextAsset[] files = BundledFiles();
+                if (files.Length == 0)
+                {
+                    Debug.LogError("JSON Mesh Import Demo: there are no voxel files in a Resources/" + VoxelFolder + " folder, so there is nothing to spawn.");
+                    objectLines.Add("no voxel files in Resources/" + VoxelFolder);
+                }
+                foreach (TextAsset file in files)
+                    into.Add(new VoxelSource { name = file.name, text = file.text, location = "Resources/" + VoxelFolder + "/" + file.name });
+                return;
+            }
+
+            bool exists = false;
+            try
+            {
+                if (!System.IO.Directory.Exists(folder) && !typed)
+                {
+                    System.IO.Directory.CreateDirectory(folder);
+                    int written = WriteBundledFiles(folder);
+                    objectLines.Add("made the folder " + folder + " and put the " + written + " objects that came with the build in it");
+                }
+                exists = System.IO.Directory.Exists(folder);
+                if (exists)
+                {
+                    string[] paths = System.IO.Directory.GetFiles(folder, "*.json", System.IO.SearchOption.TopDirectoryOnly);
+                    System.Array.Sort(paths, System.StringComparer.Ordinal);
+                    foreach (string path in paths)
+                    {
+                        string name = System.IO.Path.GetFileNameWithoutExtension(path);
+                        try
+                        {
+                            into.Add(new VoxelSource { name = name, text = System.IO.File.ReadAllText(path), location = path });
+                        }
+                        catch (System.Exception ex)
+                        {
+                            Debug.LogError("JSON Mesh Import Demo: \"" + path + "\" could not be read: " + ex.Message);
+                            objectLines.Add(DisplayName(name) + ": could not be read, " + ex.Message);
+                        }
+                    }
+                }
+            }
+            catch (System.Exception ex)
+            {
+                Debug.LogError("JSON Mesh Import Demo: the folder \"" + folder + "\" could not be read: " + ex.Message);
+                objectLines.Add("could not read the folder " + folder + ": " + ex.Message);
+                return;
+            }
+
+            if (!exists)
+            {
+                Debug.LogWarning("JSON Mesh Import Demo: the folder \"" + folder + "\" does not exist, so there is nothing to spawn.");
+                objectLines.Add("the folder " + folder + " does not exist: nothing to spawn");
+            }
+            else if (into.Count == 0)
+            {
+                Debug.LogWarning("JSON Mesh Import Demo: the folder \"" + folder + "\" has no .json files, so there is nothing to spawn.");
+                objectLines.Add("no .json files in " + folder + ": nothing to spawn");
+            }
+            else
+            {
+                objectLines.Insert(0, "objects from the folder " + folder);
+            }
+        }
+
+        // Reads every voxel file that GatherSources finds, in the order of their names. A file that cannot be parsed is reported (log and panel) and left out; the rest is still spawned.
         void LoadObjects()
         {
             objects.Clear();
             objectLines.Clear();
             voxelTotal = 0;
 
-            TextAsset[] files = Resources.LoadAll<TextAsset>(VoxelFolder);
-            System.Array.Sort(files, (a, b) => string.CompareOrdinal(a.name, b.name));
-            if (files.Length == 0)
-            {
-                Debug.LogError("JSON Mesh Import Demo: there are no voxel files in a Resources/" + VoxelFolder + " folder, so there is nothing to spawn.");
-                objectLines.Add("no voxel files in Resources/" + VoxelFolder);
-            }
+            var sources = new List<VoxelSource>();
+            GatherSources(sources);
 
-            foreach (TextAsset file in files)
+            foreach (VoxelSource file in sources)
             {
                 string name = DisplayName(file.name);
                 if (!VoxelMeshData.TryParse(file.text, out VoxelMeshData data, out string error))
                 {
-                    Debug.LogError("JSON Mesh Import Demo: \"" + file.name + "\" in Resources/" + VoxelFolder + " was not loaded: " + error);
+                    Debug.LogError("JSON Mesh Import Demo: \"" + file.location + "\" was not loaded: " + error);
                     objectLines.Add(name + ": not loaded, " + error);
                     continue;
                 }
@@ -558,7 +693,9 @@ namespace McKrill.Avbd.Samples
                 };
                 objects.Add(item);
                 voxelTotal += data.voxelCount;
-                objectLines.Add(name + ": " + data.voxelCount + " voxels, " + data.jointCount + " joints, "
+                int longJoints = data.CountLongJoints();
+                objectLines.Add(name + ": " + data.voxelCount + " voxels, " + data.jointCount + " joints"
+                    + (longJoints > 0 ? " (" + longJoints + " between voxels that are not neighbors)" : "") + ", "
                     + item.extent.x.ToString("0.0") + " x " + item.extent.y.ToString("0.0") + " x " + item.extent.z.ToString("0.0") + " m"
                     + (data.HasChunks ? ", " + data.chunkCount + " smooth blocks" : ", no smooth surface in the file"));
                 if (item.extent.x > ObjectSpacing || item.extent.z > ObjectSpacing)
@@ -792,7 +929,8 @@ namespace McKrill.Avbd.Samples
             chunkMaterial.SetBuffer("_Instances", chunkInstanceBuffer);
         }
 
-        // A ball-socket joint at the middle between the two voxels (the middle of the face they share, for neighbors by a face), with a rigid angle lock.
+        // A ball-socket joint at the middle between the two voxels (the middle of the face they share, for neighbors by a face; for two voxels that are far apart
+        // the middle of the line between them), with a rigid angle lock.
         // Both anchors are that point, so the joint starts satisfied.
         void Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB)
         {
@@ -1655,8 +1793,8 @@ namespace McKrill.Avbd.Samples
             if (held.Contains(KeyCode.S)) move -= rotation * Vector3.forward;
             if (held.Contains(KeyCode.D)) move += rotation * Vector3.right;
             if (held.Contains(KeyCode.A)) move -= rotation * Vector3.right;
-            if (held.Contains(KeyCode.E)) move += Vector3.up;
-            if (held.Contains(KeyCode.Q)) move -= Vector3.up;
+            if (held.Contains(KeyCode.E)) move += rotation * Vector3.up;
+            if (held.Contains(KeyCode.Q)) move -= rotation * Vector3.up;
 
             float speed = moveSpeed * (held.Contains(KeyCode.LeftShift) || held.Contains(KeyCode.RightShift) ? 3f : 1f);
             camPosition += move * (speed * Time.unscaledDeltaTime);
@@ -1683,6 +1821,9 @@ namespace McKrill.Avbd.Samples
 
             DrawObjectsPanel();
             DrawPanel();
+            typingInText = GUI.GetNameOfFocusedControl() == FolderControl;
+            if (typingInText)
+                held.Clear();
             HandleInput(e);
         }
 
@@ -1745,7 +1886,7 @@ namespace McKrill.Avbd.Samples
 
             GUILayout.Space(4f);
             if (Foldout(Fold.Help, "Controls"))
-                GUILayout.Label("Left click: shoot, explode, click to select and click again to throw, or hold to grab (the mode buttons)\nSpace: pause   R: reset\nRight drag: look   W A S D Q E: move (Shift: faster)\nMouse wheel: move forward and back");
+                GUILayout.Label("Left click: shoot, explode, click to select and click again to throw, or hold to grab (the mode buttons)\nSpace: pause   R: reset\nRight drag: look   W A S D Q E: move (Shift: faster)\nMouse wheel: camera speed (" + moveSpeed.ToString("0.#") + " m/s)");
 
             GUILayout.EndVertical();
             Rect used = GUILayoutUtility.GetLastRect();
@@ -1774,6 +1915,11 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("running slower than real time");
             if (Foldout(Fold.Objects, "Objects (Reset reads the files again)"))
             {
+                GUILayout.Label("Folder of voxel files (.json); empty: " + (Application.isEditor ? "the sample's own files" : "the Objects folder next to the application"));
+                GUI.SetNextControlName(FolderControl);
+                objectFolder = GUILayout.TextField(objectFolder ?? "");
+                if (GUILayout.Button("Spawn the objects of this folder (Reset, R)"))
+                    requestReset = true;
                 foreach (string line in objectLines)
                     GUILayout.Label(line);
             }
@@ -2028,6 +2174,8 @@ namespace McKrill.Avbd.Samples
             switch (e.type)
             {
                 case EventType.KeyDown:
+                    if (typingInText)
+                        return; // the text field has it
                     held.Add(e.keyCode);
                     if (e.keyCode == KeyCode.Space) { paused = !paused; e.Use(); }
                     else if (e.keyCode == KeyCode.R) { requestReset = true; e.Use(); }
@@ -2045,6 +2193,7 @@ namespace McKrill.Avbd.Samples
 
             if (e.type == EventType.MouseDown && e.button == 0)
             {
+                GUI.FocusControl(""); // a click on the scene takes the keyboard back from the text field
                 if (clickMode == ClickMode.Explode)
                     requestExplode = true;
                 else if (clickMode == ClickMode.Throw)
@@ -2066,7 +2215,9 @@ namespace McKrill.Avbd.Samples
             }
             else if (controlCamera && e.type == EventType.ScrollWheel)
             {
-                camPosition -= Quaternion.Euler(pitch, yaw, 0f) * Vector3.forward * (e.delta.y * 0.5f);
+                // The wheel sets the speed of the camera: up is faster. IMGUI gives it as a delta of a few units per notch, negative when scrolled up.
+                if (e.delta.y != 0f)
+                    moveSpeed = Mathf.Clamp(moveSpeed * (e.delta.y < 0f ? 1.2f : 1f / 1.2f), 0.1f, 1000f);
                 e.Use();
             }
         }

@@ -29,6 +29,8 @@ python3 Tools/Voxelize/voxelize_stl.py engine.stl -o engine.voxels.json --voxel-
 
 To leave an object out, remove its file from the folder (or move it out of any `Resources` folder). There is nothing to edit in the code.
 
+**In a built player the objects come from a folder on disk**, so a build can spawn objects that were not in it when it was made, and the objects it spawns are the files of that folder and nothing else. The player reads every `.json` file of the **`Objects` folder next to the application** (next to the `.app` on macOS; in the persistent data folder on platforms where the application's folder cannot be written, e.g. Android), in the order of the file names. At the first start, when the folder does not exist, the player makes it and writes the objects that came with the build in it (the sphere, the torus and the cube), and the panel says so; after that the folder is never filled again, so a file you delete stays deleted, and **an empty folder is an empty scene** (only the ground). Drop the files of the Voxel Object Editor Demo or of `voxelize_stl.py` in it and press **Reset** (`R`) to spawn them; nothing needs to be built again. Another folder can be typed in the *Folder of voxel files* field of the Objects panel (or set in the `objectFolder` field of the component) and spawned with the button below it; a folder that does not exist is reported, and nothing is spawned. A file that cannot be read is reported and left out, as above. In the editor the field is empty by default and the `Resources` files of the sample are used, so a folder is only read there when you type one. The files are read as they are on disk, so a file saved by the editor demo spawns with its smooth surface if it has one.
+
 Every text asset in the folder is read as a voxel file, so keep other text files out of it. A file that cannot be read (not a voxel file, wrong version, inconsistent arrays) is reported in the console and in the panel and is left out; the other files are still spawned. If the folder has no files, the console says so and the scene has only the ground. **Reset** reads the folder again, so a file you changed or added while playing is picked up with `R` (in the editor the asset must be imported first, which happens when the editor window regains focus). Objects are placed 5 m apart along x, centered on x = 0.
 
 An object wider than 5 m in x or z overlaps its neighbor: the demo warns in the console, and the two objects then collide.
@@ -41,8 +43,8 @@ The same as in the *GPU Fracture Wall Demo*, except for the volley (there is no 
 | --- | --- |
 | Left click (outside the panels) | Shoot a box in the direction the camera looks; in explosion mode, set off an explosion where the camera ray hits (the ray cast on the GPU answers a few frames later, so the explosion is placed relative to the block that was hit and goes off at that point of the block, where it is when the step applies it); in throw mode, click to select a voxel and every voxel joined to it, click again to throw them; in grab mode, **hold** to grab the blocks around the point the ray hits and move them (the point stays at the center of the screen at the distance where it was grabbed) |
 | Right drag | Look around |
-| `W` `A` `S` `D`, `Q` `E` | Move, down and up. `Shift` is three times faster |
-| Mouse wheel | Move forward and back |
+| `W` `A` `S` `D`, `Q` `E` | Move, and down and up relative to the view (like `W` `A` `S` `D`, so when you look up, `E` also moves you forward). `Shift` is three times faster |
+| Mouse wheel | Camera speed: up is faster (the panel shows it) |
 | `Space`, `N` | Pause / play, single step |
 | `R` | Read the files again, rebuild the objects with the panel's settings and remove the shots |
 
@@ -68,7 +70,7 @@ The click mode buttons (Shot, Explosion, Throw and Grab) and their shot, explosi
 ## Voxels and joints
 
 - A voxel is a box of the file's `voxelSize` less a gap of 1 cm (at most 5% of the voxel size): neighbors start a little apart, so that voxels that touch only along an edge or at a corner (they are not joined at the default connectivity) do not start inside each other. Joint anchors are the middle between the two voxel centers, as in the file format.
-- A joint holds two voxels together: while it holds they do not collide with each other. Voxels that are not joined collide like any other pair. At the default connectivity of 6 only face neighbors are joined, so an object is as stiff as a lattice of ball-socket joints with an angle lock can make it; `--connectivity 18` or `26` in the script gives it more joints per voxel.
+- A joint holds two voxels together: while it holds they do not collide with each other. Voxels that are not joined collide like any other pair. At the default connectivity of 6 only face neighbors are joined, so an object is as stiff as a lattice of ball-socket joints with an angle lock can make it; `--connectivity 18` or `26` in the script gives it more joints per voxel. A file can also join two voxels that are **not neighbors** (the *Voxel Object Editor Demo* makes such joints): the demo spawns them like any other, a ball-socket joint with an angle lock at the middle between the two voxel centers, so the two are held at their distance like the ends of a rigid rod, they do not collide with each other, and the joint breaks or yields with the same thresholds. The list of objects counts them. A voxel with more joints counts as more buried for the air drag shielding (*Shield buried voxels*), which counts the joints of a voxel. A joint from a voxel to itself is an error in the file.
 - The scene is y-up. A mesh from a z-up tool needs `--zup-to-yup` in the script, or it lies on its side.
 
 ## Limits

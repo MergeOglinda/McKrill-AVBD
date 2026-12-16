@@ -1,0 +1,16 @@
+{
+    "name": "McKrill.Avbd.Samples.VoxelObjectEditorDemo",
+    "rootNamespace": "McKrill.Avbd.Samples",
+    "references": [
+        "McKrill.Avbd.Runtime"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

@@ -136,7 +136,7 @@ namespace McKrill.Avbd.Samples
         [SerializeField] bool grabDirect = false;
 
         [Header("View")]
-        [Tooltip("Fly camera: right drag to look, W A S D to move, Q and E for down and up, Shift for faster, mouse wheel to dolly.")]
+        [Tooltip("Fly camera: right drag to look, W A S D to move, Q and E for down and up (relative to the view, like W A S D), Shift for faster, mouse wheel for the speed.")]
         [SerializeField] bool controlCamera = true;
         [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade. With shadows on, the last two dispatches of a step (the final dual update and the velocity update) run on the async compute queue, overlapping the shadow pass, where the GPU supports it (AvbdSolver.OverlapTailWithRendering).")]
         [SerializeField] bool shadows = true;
@@ -1206,8 +1206,8 @@ namespace McKrill.Avbd.Samples
             if (held.Contains(KeyCode.S)) move -= rotation * Vector3.forward;
             if (held.Contains(KeyCode.D)) move += rotation * Vector3.right;
             if (held.Contains(KeyCode.A)) move -= rotation * Vector3.right;
-            if (held.Contains(KeyCode.E)) move += Vector3.up;
-            if (held.Contains(KeyCode.Q)) move -= Vector3.up;
+            if (held.Contains(KeyCode.E)) move += rotation * Vector3.up;
+            if (held.Contains(KeyCode.Q)) move -= rotation * Vector3.up;
 
             float speed = moveSpeed * (held.Contains(KeyCode.LeftShift) || held.Contains(KeyCode.RightShift) ? 3f : 1f);
             camPosition += move * (speed * Time.unscaledDeltaTime);
@@ -1409,7 +1409,7 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("running slower than real time");
 
             GUILayout.Space(4f);
-            GUILayout.Label("Left click: explosion, shot, hold to grab, or click to select and click again to throw (the mode buttons)   V: volley\nSpace: pause   R: reset\nRight drag: look   W A S D Q E: move (Shift: faster)\nMouse wheel: move forward and back");
+            GUILayout.Label("Left click: explosion, shot, hold to grab, or click to select and click again to throw (the mode buttons)   V: volley\nSpace: pause   R: reset\nRight drag: look   W A S D Q E: move (Shift: faster)\nMouse wheel: camera speed (" + moveSpeed.ToString("0.#") + " m/s)");
 
             GUILayout.EndVertical();
             Rect used = GUILayoutUtility.GetLastRect();
@@ -1471,7 +1471,9 @@ namespace McKrill.Avbd.Samples
             }
             else if (controlCamera && e.type == EventType.ScrollWheel)
             {
-                camPosition -= Quaternion.Euler(pitch, yaw, 0f) * Vector3.forward * (e.delta.y * 0.5f);
+                // The wheel sets the speed of the camera: up is faster. IMGUI gives it as a delta of a few units per notch, negative when scrolled up.
+                if (e.delta.y != 0f)
+                    moveSpeed = Mathf.Clamp(moveSpeed * (e.delta.y < 0f ? 1.2f : 1f / 1.2f), 0.1f, 1000f);
                 e.Use();
             }
         }
