@@ -1890,6 +1890,36 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // The reference point is a point in the frame of the reference body: with the body turned, it is somewhere else than position + local. (A move that took the point from the wrong place landed
+        // the airplane of the demo twice the offset of its middle from the master voxel away from the target, and by a different offset at every heading.)
+        [Test]
+        public void MoveTo_ReferencePointFollowsTheRotationOfTheReferenceBody()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                connectivity.Refresh();
+                var local = new float3(3f, 1f, 0f);
+                using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
+                {
+                    foreach (float angle in new[] { 0f, 0.7f, 2.5f })
+                    {
+                        rotator.RotateToConnectedSet(connectivity, whole, h[0], float3.zero, quaternion.AxisAngle(new float3(0f, 1f, 0f), angle));
+                        var target = new float3(-2f, 5f, 4f + angle);
+                        rotator.MoveToConnectedSet(connectivity, whole, h[0], local, target);
+                        Snapshot s = Read(buffers);
+                        float3 point = s.State[h[0].Slot].position.xyz + math.mul(new quaternion(s.State[h[0].Slot].rotation), local);
+                        AssertNear(target, point, "the point (3, 1, 0) of body 0 is at the target, heading " + angle, 1e-3f);
+                    }
+                }
+            }
+        }
+
         [Test]
         public void MoveTo_LimitsTheDistance_AndAReferenceThatIsNotConnectedMovesNothing()
         {
