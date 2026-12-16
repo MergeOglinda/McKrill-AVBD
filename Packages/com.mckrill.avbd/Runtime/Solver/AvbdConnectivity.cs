@@ -71,7 +71,7 @@ namespace McKrill.Avbd
             get => maxIterations;
             set => maxIterations = Math.Max(1, value);
         }
-        int maxIterations = 32;
+        int maxIterations = 3;
 
         /// <summary>
         /// How many passes of pointer jumping follow each hook. A pass halves the depth of every tree, so 4 take a chain of 16 to a single step; the next hook sees parents that are mostly roots. More is
