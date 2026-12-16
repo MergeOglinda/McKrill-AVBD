@@ -1832,6 +1832,321 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // ---- absolute targets (MoveTo, RotateTo): no oracle on the CPU, the results are checked against what the target says -----------------------------------------
+
+        static BodySelection WholeRow(AvbdBodyBuffers buffers, BodyHandle[] h)
+        {
+            var all = new BodySelection(buffers.Capacity);
+            for (int i = 0; i < h.Length; i++)
+                all.Set(h[i]);
+            return all;
+        }
+
+        // The reference point of body 0 (at the origin, its local point 0.25 m along x) goes to the target; the whole row follows rigidly, so every body moves by the same offset, and nothing turns.
+        [Test]
+        public void MoveTo_BringsTheReferencePointToTheTarget_AndTheGroupMovesRigidly()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                connectivity.Refresh();
+                var local = new float3(0.25f, 0f, 0f);
+                var target = new float3(3f, 2f, -1f);
+                using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
+                using (GroupRotateSet plate = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
+                {
+                    Snapshot start = Read(buffers);
+                    rotator.MoveToConnectedSet(connectivity, whole, h[0], local, target);
+                    Snapshot moved = Read(buffers);
+                    float3 offset = target - (start.State[h[0].Slot].position.xyz + local); // the rotation of body 0 is the identity
+                    for (int i = 0; i < 5; i++)
+                    {
+                        AssertNear(start.State[h[i].Slot].position.xyz + offset, moved.State[h[i].Slot].position.xyz, "body " + i);
+                        Assert.AreEqual(0f, MaxDiff(start.State[h[i].Slot].rotation, moved.State[h[i].Slot].rotation), "nothing turns");
+                        Assert.AreEqual(0f, MaxDiff(moved.State[h[i].Slot].position, moved.State[h[i].Slot].startPosition), "the start pose follows (a teleport)");
+                    }
+                    AssertNear(target, moved.State[h[0].Slot].position.xyz + local, "the reference point is at the target");
+
+                    // Asked again with the target where the point is, nothing moves; and the reference may be outside the set: the plate moves by the offset that the master's point needs.
+                    rotator.MoveToConnectedSet(connectivity, whole, h[0], local, target);
+                    Snapshot same = Read(buffers);
+                    for (int i = 0; i < 5; i++)
+                        AssertNear(moved.State[h[i].Slot].position.xyz, same.State[h[i].Slot].position.xyz, "body " + i + " already there");
+
+                    rotator.MoveToConnectedSet(connectivity, plate, h[0], local, target + new float3(0f, 1f, 0f), options: GroupRotateOptions.KeepStart);
+                    Snapshot lifted = Read(buffers);
+                    AssertNear(same.State[h[0].Slot].position.xyz, lifted.State[h[0].Slot].position.xyz, "the master is not in the set: it stays");
+                    for (int i = 1; i < 5; i++)
+                    {
+                        AssertNear(same.State[h[i].Slot].position.xyz + new float3(0f, 1f, 0f), lifted.State[h[i].Slot].position.xyz, "plate body " + i);
+                        Assert.AreEqual(0f, MaxDiff(same.State[h[i].Slot].startPosition, lifted.State[h[i].Slot].startPosition), "KeepStart: the start pose is as it was");
+                    }
+                }
+            }
+        }
+
+        [Test]
+        public void MoveTo_LimitsTheDistance_AndAReferenceThatIsNotConnectedMovesNothing()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                connectivity.Refresh();
+                using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
+                using (GroupRotateSet plate = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
+                {
+                    Snapshot start = Read(buffers);
+                    rotator.MoveToConnectedSet(connectivity, whole, h[0], float3.zero, new float3(3f, 4f, 0f), 1f); // 5 m away: 1 m of it
+                    Snapshot limited = Read(buffers);
+                    AssertNear(new float3(0.6f, 0.8f, 0f), limited.State[h[0].Slot].position.xyz - start.State[h[0].Slot].position.xyz, "one meter towards the target");
+                    rotator.MoveToConnectedSet(connectivity, whole, h[0], float3.zero, new float3(0.9f, 0.8f, 0f), 1f); // 0.3 m away: it arrives
+                    AssertNear(new float3(0.9f, 0.8f, 0f), Read(buffers).State[h[0].Slot].position.xyz, "within the limit the target is reached");
+
+                    // The joint between body 0 and body 1 breaks: the plate is cut off from the master, and a reference body that is not connected to it blocks the move.
+                    var records = new ConstraintRecord[constraints.Count];
+                    constraints.ReadRecords(records);
+                    records[joints[0]].ident.z |= (uint)ConstraintFlags.Broken;
+                    constraints.WriteRecords(records);
+                    connectivity.Refresh();
+                    Snapshot before = Read(buffers);
+                    rotator.MoveToConnectedSet(connectivity, plate, h[2], float3.zero, new float3(5f, 5f, 5f));
+                    Snapshot after = Read(buffers);
+                    for (int i = 0; i < 5; i++)
+                        Assert.AreEqual(0f, MaxDiff(before.State[h[i].Slot], after.State[h[i].Slot]), "nothing moved: body " + i);
+                }
+            }
+        }
+
+        // The orientation of body 0 is the target after the call, the pivot (a point of body 0) stays where it was, and the rest of the row turns with it. The limit is on the short way round.
+        [Test]
+        public void RotateTo_TurnsTheReferenceToTheTarget_AboutAPivotThatStays_AndLimitsTheAngle()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                connectivity.Refresh();
+                var local = new float3(0.25f, 0f, 0f);
+                var z = new float3(0f, 0f, 1f);
+                using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
+                {
+                    Snapshot start = Read(buffers);
+                    float3 pivot = start.State[h[0].Slot].position.xyz + local;
+                    quaternion target = quaternion.AxisAngle(z, 0.5f);
+                    rotator.RotateToConnectedSet(connectivity, whole, h[0], local, target);
+                    Snapshot turned = Read(buffers);
+                    AssertQuaternionNear(target.value, turned.State[h[0].Slot].rotation, "the reference has the target orientation");
+                    for (int i = 0; i < 5; i++)
+                    {
+                        AssertQuaternionNear(target.value, turned.State[h[i].Slot].rotation, "body " + i + " turned with it");
+                        AssertNear(pivot + math.mul(target, start.State[h[i].Slot].position.xyz - pivot), turned.State[h[i].Slot].position.xyz, "body " + i + " about the pivot");
+                    }
+                    AssertNear(pivot, turned.State[h[0].Slot].position.xyz + math.mul(new quaternion(turned.State[h[0].Slot].rotation), local), "the pivot stays");
+
+                    // 1.0 rad is wanted, 0.5 are left: at most 0.3 of them (to 0.8 rad).
+                    rotator.RotateToConnectedSet(connectivity, whole, h[0], local, quaternion.AxisAngle(z, 1f), 0.3f);
+                    Snapshot limited = Read(buffers);
+                    AssertQuaternionNear(quaternion.AxisAngle(z, 0.8f).value, limited.State[h[0].Slot].rotation, "the angle is limited");
+                    AssertNear(pivot, limited.State[h[0].Slot].position.xyz + math.mul(new quaternion(limited.State[h[0].Slot].rotation), local), "the pivot stays", 1e-3f);
+
+                    // The same target as the negated quaternion (the same rotation): the short way is taken, the same 0.1 rad up.
+                    rotator.RotateToConnectedSet(connectivity, whole, h[0], local, new quaternion(-quaternion.AxisAngle(z, 1f).value), 0.1f);
+                    AssertQuaternionNear(quaternion.AxisAngle(z, 0.9f).value, Read(buffers).State[h[0].Slot].rotation, "short way, whichever sign");
+
+                    // A target 2 pi - 0.2 about z is -0.2 rad: 1.1 rad back, the short way, and no limit: it arrives.
+                    quaternion back = quaternion.AxisAngle(z, 2f * Mathf.PI - 0.2f);
+                    rotator.RotateToConnectedSet(connectivity, whole, h[0], local, back);
+                    Snapshot arrived = Read(buffers);
+                    AssertQuaternionNear(back.value, arrived.State[h[0].Slot].rotation, "the target is reached", 1e-3f);
+                    AssertNear(pivot, arrived.State[h[0].Slot].position.xyz + math.mul(new quaternion(arrived.State[h[0].Slot].rotation), local), "the pivot stays", 1e-3f);
+                }
+            }
+        }
+
+        [Test]
+        public void MoveToAndRotateTo_RejectBadInput()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                connectivity.Refresh();
+                using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
+                {
+                    float3 ok = new float3(1f, 0f, 0f);
+                    float nan = float.NaN;
+                    Snapshot before = Read(buffers);
+                    Assert.Throws<ArgumentException>(() => rotator.MoveToConnectedSet(connectivity, whole, BodyHandle.Invalid, float3.zero, ok), "invalid reference");
+                    Assert.Throws<ArgumentException>(() => rotator.MoveToConnectedSet(connectivity, whole, h[0], float3.zero, new float3(nan, 0f, 0f)), "target not finite");
+                    Assert.Throws<ArgumentException>(() => rotator.MoveToConnectedSet(connectivity, whole, h[0], new float3(0f, nan, 0f), ok), "reference point not finite");
+                    Assert.Throws<ArgumentException>(() => rotator.MoveToConnectedSet(connectivity, whole, h[0], float3.zero, ok, -1f), "negative limit");
+                    Assert.Throws<ArgumentException>(() => rotator.MoveToConnectedSet(connectivity, whole, h[0], float3.zero, ok, nan), "limit not a number");
+                    Assert.Throws<ArgumentException>(() => rotator.MoveToConnectedSet(connectivity, whole, h[0], float3.zero, ok, 1f, GroupRotateOptions.KeepStart | GroupRotateOptions.ShiftStart), "Keep and Shift");
+                    Assert.Throws<ArgumentNullException>(() => rotator.MoveToConnectedSet(connectivity, null, h[0], float3.zero, ok));
+                    Assert.Throws<ArgumentException>(() => rotator.RotateToConnectedSet(connectivity, whole, BodyHandle.Invalid, float3.zero, quaternion.identity), "invalid reference");
+                    Assert.Throws<ArgumentException>(() => rotator.RotateToConnectedSet(connectivity, whole, h[0], new float3(nan, 0f, 0f), quaternion.identity), "pivot not finite");
+                    Assert.Throws<ArgumentException>(() => rotator.RotateToConnectedSet(connectivity, whole, h[0], float3.zero, new quaternion(0f, 0f, 0f, 0f)), "zero orientation");
+                    Assert.Throws<ArgumentException>(() => rotator.RotateToConnectedSet(connectivity, whole, h[0], float3.zero, new quaternion(nan, 0f, 0f, 1f)), "orientation not finite");
+                    Assert.Throws<ArgumentException>(() => rotator.RotateToConnectedSet(connectivity, whole, h[0], float3.zero, quaternion.identity, -0.1f), "negative angle");
+                    Assert.Throws<ArgumentException>(() => rotator.RotateToConnectedSet(connectivity, whole, h[0], float3.zero, quaternion.identity, 1f, GroupRotateOptions.KeepStart | GroupRotateOptions.ShiftStart), "Keep and Shift");
+                    Snapshot after = Read(buffers);
+                    for (int i = 0; i < 5; i++)
+                        Assert.AreEqual(0f, MaxDiff(before.State[h[i].Slot], after.State[h[i].Slot]), "nothing was submitted: body " + i);
+                }
+            }
+        }
+
+        // The absolute drives start disabled and the driver does not listen for them. Enabled, each step brings the group a little nearer to the target (by the speed limit) and, with the start pose
+        // kept, leaves the step moving the way it went; at the target the velocity is nothing. There is no IsDone: an enabled drive goes on listening, and disabling it stops it.
+        [Test]
+        public void Driver_AbsoluteDrives_StartDisabled_MoveByTheSpeedLimit_AndHaveNoEnd()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(32))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 32, null, 0, 32))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
+                using (var driver = new AvbdGroupRotationDriver(solver, rotator))
+                {
+                    GroupMoveToDrive move = driver.AddMoveToDrive(connectivity, whole, h[0], float3.zero, 3f);
+                    GroupRotateToDrive turn = driver.AddRotateToDrive(connectivity, whole, h[0], float3.zero, 3f);
+                    Assert.IsFalse(move.Enabled);
+                    Assert.IsFalse(turn.Enabled);
+                    Assert.AreEqual(GroupStartPose.Keep, move.StartPose, "the default");
+                    move.TargetPosition = new float3(0f, 0.6f, 0f);
+                    turn.TargetRotation = quaternion.AxisAngle(new float3(0f, 0f, 1f), 0.6f);
+                    Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler, "disabled: nothing to do, whatever the targets");
+
+                    move.Enabled = true;
+                    Assert.IsTrue(solver.HasBeforeVelocityUpdateHandler);
+                    solver.Step();
+                    float dt = solver.Settings.dt;
+                    Snapshot first = Read(buffers);
+                    Assert.AreEqual(3f * dt, first.State[h[0].Slot].position.y, 1e-5f, "one step moves by speed x dt (the turn is not enabled)");
+                    Assert.That(first.Motion[h[0].Slot].linearVel.y, Is.InRange(2f, 4f), "with the start pose kept the step leaves it moving at about 3 m/s");
+                    Assert.AreEqual(0f, MaxDiff(first.State[h[0].Slot].rotation, new float4(0f, 0f, 0f, 1f)), 1e-6f, "no turn");
+
+                    turn.Enabled = true;
+                    for (int i = 0; i < 20; i++)
+                        solver.Step();
+                    Snapshot there = Read(buffers);
+                    AssertNear(new float3(0f, 0.6f, 0f), there.State[h[0].Slot].position.xyz, "the target is reached", 1e-4f);
+                    AssertQuaternionNear(turn.TargetRotation.value, there.State[h[0].Slot].rotation, "the orientation is reached");
+                    Assert.Less(math.length(there.Motion[h[0].Slot].linearVel.xyz), 0.1f, "at the target the velocity is nothing");
+                    Assert.IsTrue(solver.HasBeforeVelocityUpdateHandler, "no IsDone: an enabled drive goes on");
+
+                    // Where the target moves, the group follows.
+                    move.TargetPosition = new float3(0f, 0.6f, 1f);
+                    solver.Step();
+                    Assert.AreEqual(3f * dt, Read(buffers).State[h[0].Slot].position.z, 1e-4f, "it follows a target that moves");
+
+                    move.Enabled = false;
+                    turn.Enabled = false;
+                    Assert.IsFalse(solver.HasBeforeVelocityUpdateHandler, "both disabled: the driver stops listening");
+                    Snapshot stopped = Read(buffers);
+                    solver.Step();
+                    float movedZ = Read(buffers).State[h[0].Slot].position.z - stopped.State[h[0].Slot].position.z;
+                    Assert.That(movedZ, Is.InRange(0.03f, 0.07f), "free: it goes on with the velocity the last step gave it (3 m/s in z, 0.05 m in a step)");
+                }
+            }
+        }
+
+        // Absolute and relative drives together: one Refresh of the object per step.
+        [Test]
+        public void Driver_AbsoluteDrives_ShareTheRefreshOfTheStep_WithTheRelativeOnes()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(32))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 32, null, 0, 32))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
+                using (GroupRotateSet plate = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
+                using (var driver = new AvbdGroupRotationDriver(solver, rotator))
+                {
+                    GroupMoveToDrive move = driver.AddMoveToDrive(connectivity, whole, h[0], float3.zero, float.PositiveInfinity, GroupStartPose.Reset);
+                    GroupRotateToDrive turn = driver.AddRotateToDrive(connectivity, whole, h[0], float3.zero, float.PositiveInfinity, GroupStartPose.Reset);
+                    GroupRotationDrive flap = driver.AddDrive(connectivity, plate, h[1], new float3(0.25f, 0f, 0f), new float3(0f, 0f, 1f), 3f, startPose: GroupStartPose.Shift);
+                    move.TargetPosition = new float3(0f, 5f, 0f);
+                    turn.TargetRotation = quaternion.AxisAngle(new float3(0f, 0f, 1f), 0.4f);
+                    flap.TargetAngle = 0.3f;
+                    move.Enabled = true;
+                    turn.Enabled = true;
+                    int refreshes = connectivity.RefreshCount;
+                    solver.Step();
+                    Assert.AreEqual(refreshes + 1, connectivity.RefreshCount, "three drives on one object: one Refresh");
+                    Snapshot after = Read(buffers);
+                    AssertNear(new float3(0f, 5f, 0f), after.State[h[0].Slot].position.xyz, "no limit: the target is reached in the step", 1e-3f);
+                    AssertQuaternionNear(turn.TargetRotation.value, after.State[h[0].Slot].rotation, "and the orientation");
+                    Assert.IsFalse(flap.IsDone, "the relative drive still has its end ahead");
+                    for (int i = 0; i < 6; i++)
+                        solver.Step();
+                    Assert.IsTrue(flap.IsDone);
+                    refreshes = connectivity.RefreshCount;
+                    solver.Step();
+                    Assert.AreEqual(refreshes + 1, connectivity.RefreshCount, "the absolute drives are still enabled: a Refresh in every step");
+                }
+            }
+        }
+
+        [Test]
+        public void Driver_AbsoluteDrives_RejectBadInput()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            using (var rotator = new AvbdGroupRotator(buffers, constraints))
+            using (var connectivity = new AvbdConnectivity(buffers, constraints))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
+                connectivity.SetObject(h[0], joints);
+                using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
+                using (var driver = new AvbdGroupRotationDriver(solver, rotator))
+                {
+                    Assert.Throws<ArgumentNullException>(() => driver.AddMoveToDrive(null, whole, h[0], float3.zero, 1f));
+                    Assert.Throws<ArgumentNullException>(() => driver.AddRotateToDrive(connectivity, null, h[0], float3.zero, 1f));
+                    Assert.Throws<ArgumentException>(() => driver.AddMoveToDrive(connectivity, whole, BodyHandle.Invalid, float3.zero, 1f), "invalid reference");
+                    Assert.Throws<ArgumentException>(() => driver.AddMoveToDrive(connectivity, whole, h[0], float3.zero, 0f), "speed zero");
+                    Assert.Throws<ArgumentException>(() => driver.AddRotateToDrive(connectivity, whole, h[0], float3.zero, -1f), "speed negative");
+                    Assert.AreEqual(0, driver.DriveCount, "nothing was added");
+                    GroupMoveToDrive move = driver.AddMoveToDrive(connectivity, whole, h[0], float3.zero, 1f);
+                    GroupRotateToDrive turn = driver.AddRotateToDrive(connectivity, whole, h[0], float3.zero, 1f);
+                    Assert.Throws<ArgumentException>(() => move.TargetPosition = new float3(float.NaN, 0f, 0f));
+                    Assert.Throws<ArgumentException>(() => move.MaxSpeed = 0f);
+                    Assert.Throws<ArgumentException>(() => turn.TargetRotation = new quaternion(0f, 0f, 0f, 0f));
+                    Assert.Throws<ArgumentException>(() => turn.MaxAngularSpeed = float.NaN);
+                }
+            }
+        }
+
         [Test]
         public void Rotate_RejectsBadInput()
         {
@@ -1990,10 +2305,10 @@ namespace McKrill.Avbd.Tests
         }
 
         // Equal as rotations: q and -q are the same.
-        static void AssertQuaternionNear(float4 expected, float4 actual, string what)
+        static void AssertQuaternionNear(float4 expected, float4 actual, string what, float tolerance = 1e-4f)
         {
             float4 sign = math.dot(expected, actual) < 0f ? -actual : actual;
-            Assert.IsTrue(math.all(math.abs(expected - sign) < 1e-4f), what + ": expected " + expected + " but was " + actual);
+            Assert.IsTrue(math.all(math.abs(expected - sign) < tolerance), what + ": expected " + expected + " but was " + actual);
         }
 
         static void RequireCompute()

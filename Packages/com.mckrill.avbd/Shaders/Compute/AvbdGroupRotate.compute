@@ -52,6 +52,16 @@
 //   ClearBit      as above.
 // The CPU oracle is Reference/Stages/CpuGroupTranslate.cs.
 //
+// Absolute targets (AvbdGroupRotator.MoveTo*, RotateTo*): the same dispatches with another resolve kernel. A reference body (the voxel that the target is for, a master) and a point in its frame are
+// given with a target; the kernel reads the pose the reference body has NOW and computes the move that takes it to the target, so no state is kept on the CPU and nothing is read back. The rest of
+// the call (Select, PatchJoints*, the *Bodies kernel of the start-pose mode, ClearBit) is as for a relative move, because the resolve kernels write the same words.
+//   ResolveOffsetTo  _RotateQuat.xyz = the target position of the point, _RotateLocal.xyz = the point in the frame of the reference body (_RotateControl.z), _RotateLocal.w = the longest move (the length
+//                 of the offset is clamped to it, the direction kept: infinite is passed as a very large number). Writes _RotatePivot[0] = (target - point, 1) as ResolveOffset does. Nothing moves (w = 0) if the
+//                 reference body is free or, in marked mode, not marked.
+//   ResolvePivotTo   _RotateQuat = the target orientation of the reference body, _RotateLocal.xyz = the center of the rotation in its frame (the reference point stays where it is), _RotateLocal.w = the
+//                 largest angle in radians. R = target * conj(rotation), the short way (the sign is chosen so that w >= 0), turned only as far as the largest angle if it is more. Writes _RotatePivot[0]
+//                 (the center, 1) and [1] (R) as ResolvePivot does; blocked in the same cases.
+//
 // The group: bodies that are not free, have the scratch bit and have mass (static bodies are never moved; kinematic bodies are), like the bodies AvbdGroupMove.compute moves.
 //
 // Joints. A joint (or spring) with both bodies in the group moves as a whole and is left alone; one with no body in the group too. A joint with exactly one body in the group is
@@ -65,11 +75,13 @@
 
 #pragma kernel Select
 #pragma kernel ResolvePivot
+#pragma kernel ResolvePivotTo
 #pragma kernel PatchJoints
 #pragma kernel RotateBodies
 #pragma kernel RotateBodiesWithVelocity
 #pragma kernel RotateBodiesShiftStart
 #pragma kernel ResolveOffset
+#pragma kernel ResolveOffsetTo
 #pragma kernel PatchJointsTranslate
 #pragma kernel TranslateBodies
 #pragma kernel TranslateBodiesWithVelocity
@@ -185,6 +197,37 @@ void ResolvePivot(uint3 id : SV_DispatchThreadID)
             float3 axis = AvbdQuatRotate(pose.rotation, _RotateQuat.xyz);
             float half = 0.5 * _RotateQuat.w;
             r = float4(axis * sin(half), cos(half));
+        }
+    }
+    _RotatePivot[0] = pivot;
+    _RotatePivot[1] = normalize(r);
+}
+
+// The rotation that takes the reference body to the target orientation (see the header: absolute targets). The other kernels of the call are the ones of a relative rotation.
+[numthreads(1, 1, 1)]
+void ResolvePivotTo(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _RotateControl.z;
+    float4 pivot = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r = float4(0.0, 0.0, 0.0, 1.0);
+    bool blocked = (_RotateControl.y & AVBD_ROTATE_MARKED) != 0u && slot < _RotateControl.w && ((_RotateMarks[slot >> 5] >> (slot & 31u)) & 1u) == 0u;
+    if (!blocked && slot < _RotateControl.w && !(_BodyFlags[slot] & AVBD_BODY_FLAG_FREE))
+    {
+        BodyPoseRecord pose = _BodyPose[slot];
+        pivot = float4(pose.position.xyz + AvbdQuatRotate(pose.rotation, _RotateLocal.xyz), 1.0);
+        float4 d = AvbdQuatMul(normalize(_RotateQuat), AvbdQuatConjugate(pose.rotation));
+        if (d.w < 0.0)
+            d = -d; // the short way round
+        float s = length(d.xyz);
+        if (s > 1e-7)
+        {
+            float angle = 2.0 * atan2(s, d.w);
+            if (angle > _RotateLocal.w)
+            {
+                float half = 0.5 * _RotateLocal.w;
+                d = float4(d.xyz * (sin(half) / s), cos(half));
+            }
+            r = d;
         }
     }
     _RotatePivot[0] = pivot;
@@ -339,6 +382,26 @@ void RotateBodiesWithVelocity(uint3 id : SV_DispatchThreadID)
     s.rotation = rotation2;
     _BodyState[slot] = s; // the step-start pose is left alone
     WritePose(slot, s);
+}
+
+// The offset that takes a point of the reference body to the target position (see the header: absolute targets). The other kernels of the call are the ones of a relative translation.
+[numthreads(1, 1, 1)]
+void ResolveOffsetTo(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _RotateControl.z;
+    float4 word = float4(0.0, 0.0, 0.0, 0.0);
+    bool blocked = (_RotateControl.y & AVBD_ROTATE_MARKED) != 0u && slot < _RotateControl.w && ((_RotateMarks[slot >> 5] >> (slot & 31u)) & 1u) == 0u;
+    if (!blocked && slot < _RotateControl.w && !(_BodyFlags[slot] & AVBD_BODY_FLAG_FREE))
+    {
+        BodyPoseRecord pose = _BodyPose[slot];
+        float3 point = pose.position.xyz + AvbdQuatRotate(pose.rotation, _RotateLocal.xyz);
+        float3 offset = _RotateQuat.xyz - point;
+        float len = length(offset);
+        if (len > _RotateLocal.w)
+            offset *= _RotateLocal.w / len;
+        word = float4(offset, 1.0);
+    }
+    _RotatePivot[0] = word;
 }
 
 // The offset of a translation in world space. One thread, before any body moves. _RotateControl.z is the slot of the frame body (>= the capacity: none, the offset is in world space).

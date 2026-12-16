@@ -131,6 +131,9 @@ namespace McKrill.Avbd
             return (options & GroupRotateOptions.KeepStart) != 0 ? keep : (options & GroupRotateOptions.ShiftStart) != 0 ? shift : reset;
         }
 
+        // The shader gets a very large number for an infinite limit (an infinity in a constant buffer is not safe in every compiler).
+        static float Finite(float limit) => float.IsPositiveInfinity(limit) || limit > 1e30f ? 1e30f : limit;
+
         // Before anything is submitted: the two ways of leaving the start pose alone or moving it exclude each other.
         static void CheckStartPose(GroupRotateOptions options)
         {
@@ -140,11 +143,13 @@ namespace McKrill.Avbd
 
         readonly int selectKernel;
         readonly int resolveKernel;
+        readonly int resolveToKernel;       // ResolvePivotTo: the rotation that takes a reference body to a target orientation
         readonly int patchKernel;
         readonly int rotateKernel;
         readonly int rotateKeepStartKernel; // RotateBodiesWithVelocity: the same move, the start pose left alone
         readonly int rotateShiftStartKernel; // RotateBodiesShiftStart: the same move, the start pose moved by the same amount
         readonly int resolveOffsetKernel;
+        readonly int resolveOffsetToKernel; // ResolveOffsetTo: the offset that takes a point of a reference body to a target position
         readonly int patchTranslateKernel;
         readonly int translateKernel;
         readonly int translateKeepStartKernel; // TranslateBodiesWithVelocity: the same move, the start pose left alone
@@ -187,11 +192,13 @@ namespace McKrill.Avbd
             shader = shaders.GroupRotate != null ? shaders.GroupRotate : throw new InvalidOperationException("The AvbdShaderSet has no group rotate shader.");
             selectKernel = shader.FindKernel("Select");
             resolveKernel = shader.FindKernel("ResolvePivot");
+            resolveToKernel = shader.FindKernel("ResolvePivotTo");
             patchKernel = shader.FindKernel("PatchJoints");
             rotateKernel = shader.FindKernel("RotateBodies");
             rotateKeepStartKernel = shader.FindKernel("RotateBodiesWithVelocity");
             rotateShiftStartKernel = shader.FindKernel("RotateBodiesShiftStart");
             resolveOffsetKernel = shader.FindKernel("ResolveOffset");
+            resolveOffsetToKernel = shader.FindKernel("ResolveOffsetTo");
             patchTranslateKernel = shader.FindKernel("PatchJointsTranslate");
             translateKernel = shader.FindKernel("TranslateBodies");
             translateKeepStartKernel = shader.FindKernel("TranslateBodiesWithVelocity");
@@ -276,7 +283,7 @@ namespace McKrill.Avbd
         }
 
         // quatOrAxisAngle: a unit quaternion in world space, or with AxisInPivotFrame the unit axis in the pivot body's frame (xyz) and the angle (w).
-        void RotateCore(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float4 quatOrAxisAngle, IReadOnlyList<int> joints, GroupRotateOptions options, AvbdConnectivity connectivity)
+        void RotateCore(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float4 quatOrAxisAngle, IReadOnlyList<int> joints, GroupRotateOptions options, AvbdConnectivity connectivity, bool absolute = false, float limit = 0f)
         {
             if (disposed)
                 throw new ObjectDisposedException(nameof(AvbdGroupRotator));
@@ -305,7 +312,7 @@ namespace McKrill.Avbd
             uint bit = bits.Acquire();
             try
             {
-                Submit(group, pivotBody, pivotLocal, q, joints, jointCount, options, bit, count, connectivity);
+                Submit(group, pivotBody, pivotLocal, q, joints, jointCount, options, bit, count, connectivity, absolute, limit);
             }
             finally
             {
@@ -380,6 +387,106 @@ namespace McKrill.Avbd
             TranslateCore(null, set, frameBody, offsetLocal, null, options & StartPoseOptions, connectivity);
         }
 
+        // ------------------------------------------------------------------------------------------------------------------------------------------------------------------
+        // Absolute targets: move or turn a group so that one of its bodies (the reference body) gets a target position or orientation in the world, from the pose that body has when the call runs.
+        // The same dispatches as the relative calls, with another resolve kernel (ResolveOffsetTo, ResolvePivotTo): nothing is kept on the CPU and nothing is read back, so a body that was pushed
+        // away is brought back to the target (at most `maxDistance` or `maxAngle` per call), and the CPU needs no idea of where the group is.
+        // ------------------------------------------------------------------------------------------------------------------------------------------------------------------
+
+        /// <summary>
+        /// Moves the group by the offset that takes a point of <paramref name="referenceBody"/> (<paramref name="referenceLocal"/> in its frame) to <paramref name="target"/> in world space. The whole group moves by that
+        /// offset, as a translation (<see cref="Translate"/>: the joints that cross its border are patched, the start pose is handled as <paramref name="options"/> says), so the group keeps its shape; the reference
+        /// body need not be in the group. The offset is clamped to <paramref name="maxDistance"/> meters (the direction kept; infinity: the whole move). A reference body that is free moves nothing. With a
+        /// <paramref name="connectivity"/> (<see cref="AvbdConnectivity"/>, marks made by <see cref="AvbdConnectivity.Refresh"/>) only the marked bodies of the group move, and nothing moves when the reference body is not marked.
+        /// </summary>
+        public void MoveTo(BodySelection group, BodyHandle referenceBody, float3 referenceLocal, float3 target, float maxDistance = float.PositiveInfinity, IReadOnlyList<int> joints = null,
+            GroupRotateOptions options = GroupRotateOptions.None, AvbdConnectivity connectivity = null)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            if (group == null)
+                throw new ArgumentNullException(nameof(group));
+            if (group.Capacity != bodies.Capacity)
+                throw new ArgumentException("The selection is for " + group.Capacity + " slots, the body buffers have " + bodies.Capacity + ".", nameof(group));
+            CheckMoveTo(referenceBody, referenceLocal, target, maxDistance);
+            if (connectivity != null)
+                CheckConnectivity(connectivity);
+            TranslateCore(group, null, referenceBody, referenceLocal, joints, options & StartPoseOptions, connectivity, true, target, maxDistance);
+        }
+
+        /// <summary><see cref="MoveTo"/> for a set that is on the GPU already (<see cref="CreateSet"/>), limited to the bodies that the connectivity marks: no upload and no validation of the lists in the call.</summary>
+        public void MoveToConnectedSet(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle referenceBody, float3 referenceLocal, float3 target, float maxDistance = float.PositiveInfinity,
+            GroupRotateOptions options = GroupRotateOptions.None)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            if (set == null)
+                throw new ArgumentNullException(nameof(set));
+            CheckConnectivity(connectivity);
+            if (!ReferenceEquals(set.owner, this) || set.bitmap == null)
+                throw new ArgumentException("The set is for another rotator, or was disposed.", nameof(set));
+            if (set.capacity != bodies.Capacity)
+                throw new ArgumentException("The set is for " + set.capacity + " slots, the body buffers have " + bodies.Capacity + ".", nameof(set));
+            CheckMoveTo(referenceBody, referenceLocal, target, maxDistance);
+            if (set.isEmpty)
+                return;
+            TranslateCore(null, set, referenceBody, referenceLocal, null, options & StartPoseOptions, connectivity, true, target, maxDistance);
+        }
+
+        /// <summary>
+        /// Turns the group about <paramref name="pivotLocal"/> (a point in the frame of <paramref name="referenceBody"/>, which stays where it is) by the rotation that takes the orientation the reference body
+        /// has now to <paramref name="target"/> in world space, the short way round, and the joints that cross the border of the group with it, as <see cref="Rotate(BodySelection, BodyHandle, float3, quaternion, IReadOnlyList{int}, GroupRotateOptions)"/>.
+        /// The angle is clamped to <paramref name="maxAngle"/> radians (infinity: the whole turn). The other rules are those of <see cref="MoveTo"/>.
+        /// </summary>
+        public void RotateTo(BodySelection group, BodyHandle referenceBody, float3 pivotLocal, quaternion target, float maxAngle = float.PositiveInfinity, IReadOnlyList<int> joints = null,
+            GroupRotateOptions options = GroupRotateOptions.None, AvbdConnectivity connectivity = null)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            CheckRotateTo(referenceBody, pivotLocal, target, maxAngle);
+            if (connectivity != null)
+                CheckConnectivity(connectivity);
+            GroupRotateOptions o = options & StartPoseOptions;
+            if (connectivity != null)
+                o |= GroupRotateOptions.OnlyConnected;
+            RotateCore(group, referenceBody, pivotLocal, math.normalize(target).value, joints, o, connectivity, true, maxAngle);
+        }
+
+        /// <summary><see cref="RotateTo"/> for a set that is on the GPU already (<see cref="CreateSet"/>), limited to the bodies that the connectivity marks.</summary>
+        public void RotateToConnectedSet(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle referenceBody, float3 pivotLocal, quaternion target, float maxAngle = float.PositiveInfinity,
+            GroupRotateOptions options = GroupRotateOptions.None)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotator));
+            CheckStartPose(options);
+            CheckRotateTo(referenceBody, pivotLocal, target, maxAngle);
+            RotateSetCore(connectivity, set, referenceBody, pivotLocal, math.normalize(target).value, (options & StartPoseOptions) | GroupRotateOptions.OnlyConnected, true, maxAngle);
+        }
+
+        void CheckMoveTo(BodyHandle referenceBody, float3 referenceLocal, float3 target, float maxDistance)
+        {
+            if (!math.all(math.isfinite(referenceLocal)))
+                throw new ArgumentException("The reference point must be finite.", nameof(referenceLocal));
+            if (!math.all(math.isfinite(target)))
+                throw new ArgumentException("The target must be finite.", nameof(target));
+            if (!(maxDistance >= 0f))
+                throw new ArgumentException("The longest move must not be negative.", nameof(maxDistance));
+            if (!referenceBody.IsValid || !bodies.IsAlive(referenceBody))
+                throw new ArgumentException("The reference body is invalid or stale.", nameof(referenceBody));
+        }
+
+        void CheckRotateTo(BodyHandle referenceBody, float3 pivotLocal, quaternion target, float maxAngle)
+        {
+            if (!math.all(math.isfinite(pivotLocal)))
+                throw new ArgumentException("The pivot point must be finite.", nameof(pivotLocal));
+            if (!math.all(math.isfinite(target.value)) || !(math.lengthsq(target.value) > 0f))
+                throw new ArgumentException("The target orientation must be finite and not zero.", nameof(target));
+            if (!(maxAngle >= 0f))
+                throw new ArgumentException("The largest angle must not be negative.", nameof(maxAngle));
+            if (!referenceBody.IsValid || !bodies.IsAlive(referenceBody))
+                throw new ArgumentException("The reference body is invalid or stale.", nameof(referenceBody));
+        }
+
         void CheckConnectivity(AvbdConnectivity connectivity)
         {
             if (connectivity == null)
@@ -408,7 +515,7 @@ namespace McKrill.Avbd
         }
 
         // Either `group` (uploaded with the joints) or `set` (on the GPU already) is given. An invalid frame body: the offset is in world space.
-        void TranslateCore(BodySelection group, GroupRotateSet set, BodyHandle frameBody, float3 offset, IReadOnlyList<int> joints, GroupRotateOptions options, AvbdConnectivity connectivity)
+        void TranslateCore(BodySelection group, GroupRotateSet set, BodyHandle frameBody, float3 offset, IReadOnlyList<int> joints, GroupRotateOptions options, AvbdConnectivity connectivity, bool absolute = false, float3 target = default, float limit = 0f)
         {
             CheckStartPose(options);
             int jointCount = set != null ? set.jointCount : (joints != null ? joints.Count : 0);
@@ -430,14 +537,14 @@ namespace McKrill.Avbd
             else
                 UploadCall(group, joints, jointCount);
 
-            if (frameBody.IsValid)
+            if (frameBody.IsValid && !absolute)
                 options |= GroupRotateOptions.AxisInPivotFrame; // the offset is in the frame of the frame body
             if (connectivity != null)
                 options |= GroupRotateOptions.OnlyConnected;
             uint bit = bits.Acquire();
             try
             {
-                SubmitTranslate(set != null ? set.bitmap : bitmap, set != null ? set.joints : jointList, frameBody, offset, jointCount, options, bit, count, connectivity);
+                SubmitTranslate(set != null ? set.bitmap : bitmap, set != null ? set.joints : jointList, frameBody, offset, jointCount, options, bit, count, connectivity, absolute, target, limit);
             }
             finally
             {
@@ -446,10 +553,11 @@ namespace McKrill.Avbd
         }
 
         // The dispatches of one translation, from a candidate bitmap and a list of joints on the GPU already.
-        void SubmitTranslate(GraphicsBuffer bitmap, GraphicsBuffer jointList, BodyHandle frameBody, float3 offset, int jointCount, GroupRotateOptions options, uint bit, int count, AvbdConnectivity connectivity)
+        void SubmitTranslate(GraphicsBuffer bitmap, GraphicsBuffer jointList, BodyHandle frameBody, float3 offset, int jointCount, GroupRotateOptions options, uint bit, int count, AvbdConnectivity connectivity, bool absolute = false, float3 target = default, float limit = 0f)
         {
-            shader.SetVector(QuatId, new Vector4(0f, 0f, 0f, 1f));
-            shader.SetVector(LocalId, new Vector4(offset.x, offset.y, offset.z, 0f));
+            // An absolute target: the target position in _RotateQuat.xyz, the reference point (in `offset`) and the longest move in _RotateLocal.
+            shader.SetVector(QuatId, absolute ? new Vector4(target.x, target.y, target.z, 0f) : new Vector4(0f, 0f, 0f, 1f));
+            shader.SetVector(LocalId, new Vector4(offset.x, offset.y, offset.z, absolute ? Finite(limit) : 0f));
             shader.SetInts(ControlId, (int)bit, (int)options, frameBody.IsValid ? frameBody.Slot : bodies.Capacity, bodies.Capacity);
             bool plastic = constraints != null && constraints.PlasticHotBuffer != null;
             shader.SetInts(JointControlId, jointCount, plastic ? 1 : 0, constraints != null ? constraints.RecordCount : 0, 0);
@@ -458,16 +566,17 @@ namespace McKrill.Avbd
             bodies.BindTo(shader, selectKernel);
             shader.SetBuffer(selectKernel, BitmapId, bitmap);
             shader.SetBuffer(selectKernel, MarksId, marks);
-            bodies.BindTo(shader, resolveOffsetKernel);
-            shader.SetBuffer(resolveOffsetKernel, PivotId, pivot);
-            shader.SetBuffer(resolveOffsetKernel, MarksId, marks);
+            int resolveOffset = absolute ? resolveOffsetToKernel : resolveOffsetKernel;
+            bodies.BindTo(shader, resolveOffset);
+            shader.SetBuffer(resolveOffset, PivotId, pivot);
+            shader.SetBuffer(resolveOffset, MarksId, marks);
             int moveKernel = MoveKernel(options, translateKernel, translateKeepStartKernel, translateShiftStartKernel);
             bodies.BindTo(shader, moveKernel);
             shader.SetBuffer(moveKernel, PivotId, pivot);
             bodies.BindTo(shader, clearKernel);
 
             AvbdDispatch.Linear(shader, selectKernel, count);
-            shader.Dispatch(resolveOffsetKernel, 1, 1, 1);
+            shader.Dispatch(resolveOffset, 1, 1, 1);
             if (jointCount > 0)
             {
                 bodies.BindTo(shader, patchTranslateKernel);
@@ -532,6 +641,13 @@ namespace McKrill.Avbd
                 throw new ArgumentException("The axis must be finite and not zero.", nameof(axisLocal));
             if (!math.isfinite(angle))
                 throw new ArgumentException("The angle must be finite.", nameof(angle));
+            float3 axis = math.normalize(axisLocal);
+            RotateSetCore(connectivity, set, pivotBody, pivotLocal, new float4(axis, angle), options | GroupRotateOptions.AxisInPivotFrame | GroupRotateOptions.OnlyConnected, false, 0f);
+        }
+
+        // A rotation of a set, connected mode: relative (q = axis in the frame of the pivot body and angle) or absolute (q = the target orientation, limit = the largest angle).
+        void RotateSetCore(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle pivotBody, float3 pivotLocal, float4 q, GroupRotateOptions options, bool absolute, float limit)
+        {
             if (connectivity == null)
                 throw new ArgumentNullException(nameof(connectivity));
             if (set == null)
@@ -558,12 +674,11 @@ namespace McKrill.Avbd
                 return;
 
             EnsureBuffers(0);
-            float3 axis = math.normalize(axisLocal);
             uint bit = bits.Acquire();
             try
             {
-                SubmitBuffers(set.bitmap, set.joints, pivotBody, pivotLocal, new float4(axis, angle), set.jointCount,
-                    options | GroupRotateOptions.AxisInPivotFrame | GroupRotateOptions.OnlyConnected, bit, count, connectivity);
+                SubmitBuffers(set.bitmap, set.joints, pivotBody, pivotLocal, q, set.jointCount,
+                    options, bit, count, connectivity, absolute, limit);
             }
             finally
             {
@@ -586,10 +701,10 @@ namespace McKrill.Avbd
             }
         }
 
-        void Submit(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float4 q, IReadOnlyList<int> joints, int jointCount, GroupRotateOptions options, uint bit, int count, AvbdConnectivity connectivity)
+        void Submit(BodySelection group, BodyHandle pivotBody, float3 pivotLocal, float4 q, IReadOnlyList<int> joints, int jointCount, GroupRotateOptions options, uint bit, int count, AvbdConnectivity connectivity, bool absolute, float limit)
         {
             UploadCall(group, joints, jointCount);
-            SubmitBuffers(bitmap, jointList, pivotBody, pivotLocal, q, jointCount, options, bit, count, connectivity);
+            SubmitBuffers(bitmap, jointList, pivotBody, pivotLocal, q, jointCount, options, bit, count, connectivity, absolute, limit);
         }
 
         // The candidates and the joints to patch of a call that does not use a set: into the rotator's own buffers.
@@ -608,22 +723,23 @@ namespace McKrill.Avbd
         }
 
         // The dispatches of one call, from a candidate bitmap and a list of the joints to patch that are on the GPU already (the call's own buffers, or the ones of a GroupRotateSet).
-        void SubmitBuffers(GraphicsBuffer bitmap, GraphicsBuffer jointList, BodyHandle pivotBody, float3 pivotLocal, float4 q, int jointCount, GroupRotateOptions options, uint bit, int count, AvbdConnectivity connectivity)
+        void SubmitBuffers(GraphicsBuffer bitmap, GraphicsBuffer jointList, BodyHandle pivotBody, float3 pivotLocal, float4 q, int jointCount, GroupRotateOptions options, uint bit, int count, AvbdConnectivity connectivity, bool absolute = false, float limit = 0f)
         {
             shader.SetVector(QuatId, new Vector4(q.x, q.y, q.z, q.w));
-            shader.SetVector(LocalId, new Vector4(pivotLocal.x, pivotLocal.y, pivotLocal.z, 0f));
+            shader.SetVector(LocalId, new Vector4(pivotLocal.x, pivotLocal.y, pivotLocal.z, absolute ? Finite(limit) : 0f)); // an absolute target: q is the target orientation, w of the local vector the largest angle
             shader.SetInts(ControlId, (int)bit, (int)options, pivotBody.Slot, bodies.Capacity);
             bool plastic = constraints != null && constraints.PlasticHotBuffer != null;
             shader.SetInts(JointControlId, jointCount, plastic ? 1 : 0, constraints != null ? constraints.RecordCount : 0, 0);
+            int resolve = absolute ? resolveToKernel : resolveKernel;
 
             // The marks are read by Select and ResolvePivot in marked mode only, but a kernel needs the buffer bound either way.
             GraphicsBuffer marks = connectivity != null ? connectivity.Marks : noMarks;
             bodies.BindTo(shader, selectKernel);
             shader.SetBuffer(selectKernel, BitmapId, bitmap);
             shader.SetBuffer(selectKernel, MarksId, marks);
-            bodies.BindTo(shader, resolveKernel);
-            shader.SetBuffer(resolveKernel, PivotId, pivot);
-            shader.SetBuffer(resolveKernel, MarksId, marks);
+            bodies.BindTo(shader, resolve);
+            shader.SetBuffer(resolve, PivotId, pivot);
+            shader.SetBuffer(resolve, MarksId, marks);
             // KeepStart and ShiftStart pick the kernel: copies of RotateBodies that leave the start pose alone, or move it with the body, so no kernel tests a flag for it.
             int moveKernel = MoveKernel(options, rotateKernel, rotateKeepStartKernel, rotateShiftStartKernel);
             bodies.BindTo(shader, moveKernel);
@@ -631,7 +747,7 @@ namespace McKrill.Avbd
             bodies.BindTo(shader, clearKernel);
 
             AvbdDispatch.Linear(shader, selectKernel, count);
-            shader.Dispatch(resolveKernel, 1, 1, 1);
+            shader.Dispatch(resolve, 1, 1, 1);
             if (jointCount > 0)
             {
                 bodies.BindTo(shader, patchKernel);

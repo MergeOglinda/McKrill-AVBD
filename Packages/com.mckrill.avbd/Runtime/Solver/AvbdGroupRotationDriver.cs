@@ -46,14 +46,8 @@ namespace McKrill.Avbd
         /// <see cref="GroupStartPose.Reset"/> must come before the ones that keep the start pose for the same bodies (the order they were added in).</summary>
         public GroupStartPose StartPose => startPose;
 
-        /// <summary>True when there is nothing left to move: the amount asked for so far is the target.</summary>
-        public abstract bool IsDone { get; }
-
-        /// <summary>
-        /// Counts from here: the amount asked for so far and the target both become 0, so the drive has nothing to do until a new target is set, and the new target is relative to where the group is now.
-        /// For a group that has been moved by other means since (it fell, it was thrown) or a flight that starts again; the group itself is not moved.
-        /// </summary>
-        public abstract void Restart();
+        // True while the drive has something to do in the steps: a drive towards a relative target until it has asked for all of it, a drive towards an absolute target while it is enabled.
+        internal abstract bool HasWork { get; }
 
         // Decides what this step moves (and counts it as asked for): true if the drive has something to apply in this step.
         internal abstract bool Plan(float dt, AvbdGroupRotator rotator);
@@ -158,10 +152,12 @@ namespace McKrill.Avbd
         }
 
         /// <summary>True when <see cref="Angle"/> is <see cref="TargetAngle"/>: the steps have nothing left to turn.</summary>
-        public override bool IsDone => Angle == targetAngle;
+        public bool IsDone => Angle == targetAngle;
 
-        /// <summary>See <see cref="GroupDrive.Restart"/>: <see cref="Angle"/> and <see cref="TargetAngle"/> become 0.</summary>
-        public override void Restart()
+        internal override bool HasWork => !IsDone;
+
+        /// <summary>Counts from here: <see cref="Angle"/> and <see cref="TargetAngle"/> become 0, so the next target is relative to where the group is now (the group is not moved).</summary>
+        public void Restart()
         {
             Angle = 0f;
             targetAngle = 0f;
@@ -225,10 +221,12 @@ namespace McKrill.Avbd
         }
 
         /// <summary>True when <see cref="Offset"/> is <see cref="TargetOffset"/>.</summary>
-        public override bool IsDone => math.all(Offset == targetOffset);
+        public bool IsDone => math.all(Offset == targetOffset);
 
-        /// <summary>See <see cref="GroupDrive.Restart"/>: <see cref="Offset"/> and <see cref="TargetOffset"/> become 0.</summary>
-        public override void Restart()
+        internal override bool HasWork => !IsDone;
+
+        /// <summary>Counts from here: <see cref="Offset"/> and <see cref="TargetOffset"/> become 0, so the next target is relative to where the group is now (the group is not moved).</summary>
+        public void Restart()
         {
             Offset = float3.zero;
             targetOffset = float3.zero;
@@ -269,6 +267,155 @@ namespace McKrill.Avbd
         {
             rotator.TranslateConnectedSet(connectivity, set, frameBody, stepOffset, Options);
         }
+    }
+
+    /// <summary>
+    /// A move of a group to an absolute position that <see cref="AvbdGroupRotationDriver"/> carries out in every step while it is <see cref="Enabled"/>: the group is moved by the offset that takes a point of a
+    /// reference body (a master voxel) to <see cref="TargetPosition"/> in world space, from the pose the body has then (<see cref="AvbdGroupRotator.MoveToConnectedSet"/>), at most <see cref="MaxSpeed"/> meters per second.
+    /// There is no "done": the target is a position, not an amount, and the GPU knows where the body is, not the CPU, so the drive does the same every step (nothing to do when the body is there) until it is
+    /// disabled. A body that something pushed away is brought back. Made by <see cref="AvbdGroupRotationDriver.AddMoveToDrive"/>; it starts disabled.
+    /// </summary>
+    public sealed class GroupMoveToDrive : GroupDrive
+    {
+        internal readonly BodyHandle referenceBody;
+        internal readonly float3 referenceLocal;
+        float3 targetPosition;
+        float maxSpeed;
+        bool enabled;
+        float stepLimit;
+
+        internal GroupMoveToDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle referenceBody, float3 referenceLocal, float maxSpeed, GroupStartPose startPose)
+            : base(connectivity, set, startPose)
+        {
+            this.referenceBody = referenceBody;
+            this.referenceLocal = referenceLocal;
+            this.maxSpeed = maxSpeed;
+        }
+
+        internal override bool HasWork => enabled;
+
+        internal override bool Plan(float dt, AvbdGroupRotator rotator)
+        {
+            stepLimit = maxSpeed * dt; // infinity stays infinity
+            return enabled && connectivity.HasObject && rotator.IsAlive(referenceBody);
+        }
+
+        internal override void Apply(AvbdGroupRotator rotator)
+        {
+            rotator.MoveToConnectedSet(connectivity, set, referenceBody, referenceLocal, targetPosition, stepLimit, Options);
+        }
+
+        /// <summary>Where the reference point of the reference body should be, in world space. Set it before the step: it is read when the step moves the group.</summary>
+        public float3 TargetPosition
+        {
+            get => targetPosition;
+            set
+            {
+                if (!math.all(math.isfinite(value)))
+                    throw new ArgumentException("The target must be finite.", nameof(value));
+                targetPosition = value;
+            }
+        }
+
+        /// <summary>The most the group is moved per second, in meters; above zero, infinity allowed (the whole way in one step). A step moves it by at most <c>MaxSpeed * dt</c>.</summary>
+        public float MaxSpeed
+        {
+            get => maxSpeed;
+            set
+            {
+                if (!(value > 0f))
+                    throw new ArgumentException("The speed must be above zero (infinity is allowed).", nameof(value));
+                maxSpeed = value;
+            }
+        }
+
+        /// <summary>Whether the steps move the group to the target. False (the default): they do nothing, and the driver does not listen to the solver for this drive.</summary>
+        public bool Enabled
+        {
+            get => enabled;
+            set
+            {
+                enabled = value;
+                Changed();
+            }
+        }
+
+        /// <summary>The body whose point is brought to the target.</summary>
+        public BodyHandle ReferenceBody => referenceBody;
+    }
+
+    /// <summary>
+    /// A turn of a group to an absolute orientation, as <see cref="GroupMoveToDrive"/> is a move: while <see cref="Enabled"/> every step turns the group about a point of a reference body (a master voxel, which stays where it is)
+    /// by the rotation that takes the orientation the body has then to <see cref="TargetRotation"/> in world space, the short way round, at most <see cref="MaxAngularSpeed"/> radians per second
+    /// (<see cref="AvbdGroupRotator.RotateToConnectedSet"/>). No "done". Made by <see cref="AvbdGroupRotationDriver.AddRotateToDrive"/>; it starts disabled.
+    /// </summary>
+    public sealed class GroupRotateToDrive : GroupDrive
+    {
+        internal readonly BodyHandle referenceBody;
+        internal readonly float3 pivotLocal;
+        quaternion targetRotation = quaternion.identity;
+        float maxAngularSpeed;
+        bool enabled;
+        float stepLimit;
+
+        internal GroupRotateToDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle referenceBody, float3 pivotLocal, float maxAngularSpeed, GroupStartPose startPose)
+            : base(connectivity, set, startPose)
+        {
+            this.referenceBody = referenceBody;
+            this.pivotLocal = pivotLocal;
+            this.maxAngularSpeed = maxAngularSpeed;
+        }
+
+        internal override bool HasWork => enabled;
+
+        internal override bool Plan(float dt, AvbdGroupRotator rotator)
+        {
+            stepLimit = maxAngularSpeed * dt;
+            return enabled && connectivity.HasObject && rotator.IsAlive(referenceBody);
+        }
+
+        internal override void Apply(AvbdGroupRotator rotator)
+        {
+            rotator.RotateToConnectedSet(connectivity, set, referenceBody, pivotLocal, targetRotation, stepLimit, Options);
+        }
+
+        /// <summary>The orientation the reference body should have, in world space (normalized when it is used).</summary>
+        public quaternion TargetRotation
+        {
+            get => targetRotation;
+            set
+            {
+                if (!math.all(math.isfinite(value.value)) || !(math.lengthsq(value.value) > 0f))
+                    throw new ArgumentException("The target orientation must be finite and not zero.", nameof(value));
+                targetRotation = value;
+            }
+        }
+
+        /// <summary>The most the group is turned per second, in radians; above zero, infinity allowed.</summary>
+        public float MaxAngularSpeed
+        {
+            get => maxAngularSpeed;
+            set
+            {
+                if (!(value > 0f))
+                    throw new ArgumentException("The speed must be above zero (infinity is allowed).", nameof(value));
+                maxAngularSpeed = value;
+            }
+        }
+
+        /// <summary>Whether the steps turn the group to the target. False (the default): they do nothing.</summary>
+        public bool Enabled
+        {
+            get => enabled;
+            set
+            {
+                enabled = value;
+                Changed();
+            }
+        }
+
+        /// <summary>The body whose orientation is brought to the target, and whose point is the center of the turn.</summary>
+        public BodyHandle ReferenceBody => referenceBody;
     }
 
     /// <summary>
@@ -371,6 +518,51 @@ namespace McKrill.Avbd
             return drive;
         }
 
+        /// <summary>
+        /// Adds a move of the bodies of a set to an absolute position: while the drive is <see cref="GroupMoveToDrive.Enabled"/>, every step moves the set by the offset that takes the point
+        /// <paramref name="referenceLocal"/> of <paramref name="referenceBody"/> to <see cref="GroupMoveToDrive.TargetPosition"/> (see <see cref="AvbdGroupRotator.MoveToConnectedSet"/>). Only the bodies of the set that the connectivity
+        /// marks move, and nothing moves while the reference body is not marked. Starts disabled, with the target at the origin: set the target, then enable it.
+        /// </summary>
+        /// <param name="maxSpeed">Meters per second at most; above zero, <see cref="float.PositiveInfinity"/> for no limit.</param>
+        public GroupMoveToDrive AddMoveToDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle referenceBody, float3 referenceLocal, float maxSpeed, GroupStartPose startPose = GroupStartPose.Keep)
+        {
+            CheckAbsolute(connectivity, set, referenceBody, referenceLocal, maxSpeed, nameof(maxSpeed));
+            var drive = new GroupMoveToDrive(connectivity, set, referenceBody, referenceLocal, maxSpeed, startPose) { owner = this };
+            drives.Add(drive);
+            return drive;
+        }
+
+        /// <summary>
+        /// Adds a turn of the bodies of a set to an absolute orientation of the reference body, about the point <paramref name="pivotLocal"/> of its frame (see <see cref="AvbdGroupRotator.RotateToConnectedSet"/>);
+        /// otherwise as <see cref="AddMoveToDrive"/>. Starts disabled, with the target at the identity.
+        /// </summary>
+        /// <param name="maxAngularSpeed">Radians per second at most; above zero, <see cref="float.PositiveInfinity"/> for no limit.</param>
+        public GroupRotateToDrive AddRotateToDrive(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle referenceBody, float3 pivotLocal, float maxAngularSpeed, GroupStartPose startPose = GroupStartPose.Keep)
+        {
+            CheckAbsolute(connectivity, set, referenceBody, pivotLocal, maxAngularSpeed, nameof(maxAngularSpeed));
+            var drive = new GroupRotateToDrive(connectivity, set, referenceBody, pivotLocal, maxAngularSpeed, startPose) { owner = this };
+            drives.Add(drive);
+            return drive;
+        }
+
+        void CheckAbsolute(AvbdConnectivity connectivity, GroupRotateSet set, BodyHandle referenceBody, float3 local, float speed, string speedName)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdGroupRotationDriver));
+            if (connectivity == null)
+                throw new ArgumentNullException(nameof(connectivity));
+            if (set == null)
+                throw new ArgumentNullException(nameof(set));
+            if (!ReferenceEquals(set.owner, rotator))
+                throw new ArgumentException("The set is for another rotator.", nameof(set));
+            if (!math.all(math.isfinite(local)))
+                throw new ArgumentException("The reference point must be finite.");
+            if (!referenceBody.IsValid || !rotator.IsAlive(referenceBody))
+                throw new ArgumentException("The reference body is invalid or stale.", nameof(referenceBody));
+            if (!(speed > 0f))
+                throw new ArgumentException("The speed must be above zero (infinity is allowed).", speedName);
+        }
+
         /// <summary>Stops a drive: the group stays where it is. Safe to call more than once, and for a drive of another driver (nothing happens).</summary>
         public void RemoveDrive(GroupDrive drive)
         {
@@ -392,7 +584,7 @@ namespace McKrill.Avbd
                 return;
             bool needed = false;
             for (int i = 0; i < drives.Count && !needed; i++)
-                needed = !drives[i].IsDone;
+                needed = drives[i].HasWork;
             if (needed == subscribed)
                 return;
             subscribed = needed;
