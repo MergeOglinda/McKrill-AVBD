@@ -195,6 +195,7 @@ namespace McKrill.Avbd.URP
         public override void SetBuffer(ComputeShader shader, int kernel, int id, GraphicsBuffer buffer) => cmd.SetComputeBufferParam(shader, kernel, id, buffer);
         public override void SetInt(ComputeShader shader, int id, int value) => cmd.SetComputeIntParam(shader, id, value);
         public override void SetVector(ComputeShader shader, int id, Vector4 value) => cmd.SetComputeVectorParam(shader, id, value);
+        public override void SetInts(ComputeShader shader, int id, int x, int y, int z, int w) => cmd.SetComputeIntParams(shader, id, x, y, z, w);
         public override void Dispatch(ComputeShader shader, int kernel, int groupsX, int groupsY, int groupsZ) => cmd.DispatchCompute(shader, kernel, groupsX, groupsY, groupsZ);
         public override void DispatchIndirect(ComputeShader shader, int kernel, GraphicsBuffer arguments, uint offset) => cmd.DispatchCompute(shader, kernel, arguments, offset);
         public override void EnableKeyword(ComputeShader shader, LocalKeyword keyword) => cmd.EnableKeyword(shader, keyword);

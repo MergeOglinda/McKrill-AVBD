@@ -287,7 +287,8 @@ namespace McKrill.Avbd
             }
             if (delayedRendering)
                 RenderStateReady?.Invoke(); // a step that runs inline: the copy is made, the stages are still to be issued
-            RunStages(false, OverlapTailWithRendering && AsyncComputeSupported);
+            // A handler of BeforeVelocityUpdate moves bodies (writes poses) in the tail, which the renderer reads while the tail runs on the async queue: with a handler the tail runs inline.
+            RunStages(false, OverlapTailWithRendering && AsyncComputeSupported && BeforeVelocityUpdate == null);
         }
 
         /// <summary>
@@ -420,7 +421,14 @@ namespace McKrill.Avbd
             }
             if (finalDual)
                 DispatchFinalDual(); // the update of the last sweep, which no sweep follows, and the marks of the sweeps
-            DispatchVelocity();
+            try
+            {
+                BeforeVelocityUpdate?.Invoke();
+            }
+            finally
+            {
+                DispatchVelocity(); // runs even if a handler threw, so the step is never left without its velocity update
+            }
         }
 
         // The whole step on the async compute queue (OverlapStepWithRendering). What has to be done on the CPU, or by commands on the graphics queue, comes first; a fence
@@ -472,6 +480,24 @@ namespace McKrill.Avbd
             Graphics.ExecuteCommandBufferAsync(cmd, ComputeQueueType.Default);
             bodies.SetAsyncWork(done, afterWait);
         }
+
+        /// <summary>
+        /// Raised in every <see cref="Step"/> after the last sweep and the last dual update (the constraints have been solved and the fractures of the step are in the joint flags) and before the velocity
+        /// update (stage U). A handler may move bodies here, with the start pose left alone (<see cref="GroupRotateOptions.KeepStart"/>): the velocity update then derives each body's velocity from
+        /// the whole move of the step, the handler's move included (<see cref="AvbdGroupRotationDriver"/> turns groups of bodies this way). Handlers run on the main thread, in the step; they must not
+        /// call <see cref="Step"/>, and a handler that adds or removes bodies or constraints finds them applied at the start of the next step, not in this one. If a handler throws, the velocity update
+        /// still runs and the exception then leaves <see cref="Step"/>.
+        /// <para>
+        /// With <see cref="OverlapStepWithRendering"/> (and in the URP render graph) the step is recorded, and the handler runs while it is recorded, not in <see cref="Step"/> (the render graph feature records it
+        /// when a camera renders, or <see cref="AvbdBodyBuffers.WaitForAsyncWork"/> flushes it): what it issues has to be recorded too. The dispatches of the group rotator and of
+        /// <see cref="AvbdConnectivity"/> do that by themselves; a handler must not wait for the GPU, read anything back, upload, or call what waits for the step (<see cref="AvbdBodyBuffers.ApplyEdits()"/>). While the event
+        /// has a handler, <see cref="OverlapTailWithRendering"/> is not used (the tail runs inline): the tail would write poses that the renderer is drawing. Subscribe only while there is something to do.
+        /// </para>
+        /// </summary>
+        public event System.Action BeforeVelocityUpdate;
+
+        /// <summary>True while <see cref="BeforeVelocityUpdate"/> has a handler.</summary>
+        internal bool HasBeforeVelocityUpdateHandler => BeforeVelocityUpdate != null;
 
         /// <summary>
         /// Queues an explosion for the next <see cref="Step"/>: a one-shot radial impulse. In that step's predict stage every solved body (not
@@ -657,6 +683,7 @@ namespace McKrill.Avbd
             bodies.WaitForAsyncWork(); // the tail may still use the buffers that are released below
             asyncCommands?.Release();
             asyncCommands = null;
+            BeforeVelocityUpdate = null;
             broadphase?.Dispose();
             broadphase = null;
             explosionBuffer?.Release();
