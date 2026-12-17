@@ -123,6 +123,9 @@ namespace McKrill.Avbd
         /// <summary>Number of body slots.</summary>
         public int Capacity => queue.Capacity;
 
+        /// <summary>The largest <see cref="BodyDescriptor.island"/> that a spawn used so far (0 if none did).</summary>
+        internal uint LargestIslandId => queue.LargestIslandId;
+
         /// <summary>Bodies alive, counting edits that have not been applied yet.</summary>
         public int AliveCount => queue.AliveCount;
 

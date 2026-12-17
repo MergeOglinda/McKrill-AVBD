@@ -76,8 +76,10 @@ StructuredBuffer<uint>                 _ConstraintList; // entries, grouped per 
 StructuredBuffer<uint>                 _ColorBodies;    // solved body slots, grouped per color
 StructuredBuffer<uint>                 _ColorWork;      // stage C's work buffer: the size and the start of every color
 RWStructuredBuffer<uint>               _Status;         // x = number of failed solves
+RWStructuredBuffer<float2>             _BodyResidual;   // the sleep test's measure of the unbalanced force on a body (AvbdSleep.Residual), written by the last sweep of a step only
 
 uint _Color; // the graph color this dispatch solves. The dispatch is indirect: its size comes from the arguments ColorPlan wrote
+uint _ResidualWrite; // nonzero in the last sweep of a step with sleeping on: the sweep writes _BodyResidual
 uint _DualSweep; // AVBD_FUSED_DUAL: the id of this sweep (above 0) if it runs the dual update of the sweep before, 0 if it does not
 
 #if defined(AVBD_FUSED_DUAL)
@@ -739,6 +741,14 @@ void WaveReduceTerms(inout float terms[AVBD_PRIMAL_TERMS], uint lanes, uint lane
 // the body's list into its own partial system; the partial systems are added up (in the wave, or in groupshared memory), and the sum is solved (by every lane in registers
 // with the wave reduction, by lane 0 in groupshared memory without it) and lane 0 writes
 // the pose. The lanes of a body are adjacent threads of a group, so a group of AVBD_GROUP_SIZE threads solves AVBD_GROUP_SIZE / lanes bodies.
+// The unbalanced force on a body as the speed it would give the body in one step: the summed right-hand side (the inertia term and the forces of the constraints:
+// zero when the body is at its optimum, whatever the forces that cancel) times dt over the mass, and the angular part over the moments, in m/s and rad/s.
+float2 ResidualOf(float3 rhsLin, float3 rhsAng, float mass, float3 moments)
+{
+    float3 angular = abs(rhsAng) * (AVBD_DT / moments);
+    return float2(length(rhsLin) * (AVBD_DT / mass), max(angular.x, max(angular.y, angular.z)));
+}
+
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
 {
@@ -915,10 +925,16 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
 
     // Every lane of the body holds the same sums, so each factorizes them in registers (the same instructions run whether one lane or all of them are active,
     // and no step waits for groupshared memory); lane 0 alone writes the pose. The lanes are not synchronized again after this, there is no barrier below.
+    float2 residual = float2(0.0, 0.0);
+    if (_ResidualWrite != 0u)
+        residual = ResidualOf(float3(terms[AVBD_TERM_RHS], terms[AVBD_TERM_RHS + 1], terms[AVBD_TERM_RHS + 2]),
+                              float3(terms[AVBD_TERM_RHS + 3], terms[AVBD_TERM_RHS + 4], terms[AVBD_TERM_RHS + 5]), mass, momentMass.xyz);
     bool solved = SolveLdlt6Regs(terms);
 
     if (lane != 0u)
         return;
+    if (_ResidualWrite != 0u)
+        _BodyResidual[slot] = residual;
 #define AVBD_SOLUTION(i) terms[AVBD_TERM_RHS + (i)]
 #else
     // Add up the partial systems of the body's lanes in two steps (see the comment of gsTerms), then into the body's column of gsSums. The order of the
@@ -959,6 +975,8 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     if (!active || lane != 0u)
         return;
 
+    if (_ResidualWrite != 0u)
+        _BodyResidual[slot] = ResidualOf(float3(AVBD_SOLVE_Y(0), AVBD_SOLVE_Y(1), AVBD_SOLVE_Y(2)), float3(AVBD_SOLVE_Y(3), AVBD_SOLVE_Y(4), AVBD_SOLVE_Y(5)), mass, momentMass.xyz);
     bool solved = SolveLdlt6(body);
 #define AVBD_SOLUTION(i) AVBD_SOLVE_Y(i)
 #endif

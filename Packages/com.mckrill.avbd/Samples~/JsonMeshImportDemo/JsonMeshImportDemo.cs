@@ -129,12 +129,14 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(1e-3f)] float penaltyMax = 1e10f;
         [Tooltip("Rolling resistance of spheres (AvbdSolverSettings.sphereContactAngularDamping), in 1/s: the spin of every sphere decays at this rate, so a ball comes to rest instead of rolling for a long time; a rolling ball slows down at about a third of it. Every sphere is damped, in the air or not, also the voxels of an object (which brakes its rotation), and only with Spheres instead of boxes. 0 is off.")]
         [SerializeField, Min(0f)] float sphereRollingDamping = 5f;
-        [Tooltip("Lets quiet voxels fall asleep (AvbdSolverSettings.enableSleeping): a sleeping voxel leaves the solve and is a fixed body to the others until something wakes it. The demo builds the settings from these fields every frame, so set the sleeping values here or in the panel, not on the solver.")]
+        [Tooltip("Lets quiet objects fall asleep (AvbdSolverSettings.enableSleeping): an object is one island, so all its voxels sleep together, when every awake one of them is quiet, and wake together. A sleeping voxel leaves the solve and is a fixed body to the others until something wakes it. The demo builds the settings from these fields every frame, so set the sleeping values here or in the panel, not on the solver.")]
         [SerializeField] bool enableSleeping;
         [Tooltip("Steps in a row that a voxel has to be quiet before it can sleep (AvbdSolverSettings.sleepMinSteps).")]
         [SerializeField, Min(1)] int sleepMinSteps = 30;
         [Tooltip("How far in meters a voxel may move (or turn, as the way a point of its surface moves) within those steps and still be quiet (AvbdSolverSettings.sleepDistance).")]
         [SerializeField, Min(0f)] float sleepDistance = 0.01f;
+        [Tooltip("Unbalanced force below which a driven voxel (one that a group drive of the airplane moves) is quiet, as the speed in m/s that it would give the voxel in one step (AvbdSolverSettings.sleepForce). The other voxels only have the distance test.")]
+        [SerializeField, Min(0f)] float sleepForce = 0.05f;
         [Tooltip("The most steps run in one frame; a frame that needs more runs slower than real time.")]
         [SerializeField, Range(1, 4)] int maxStepsPerFrame = 1;
         [Tooltip("Run the dual update of the joints and the contacts inside the primal sweeps and once more after the last one (AvbdSolver.FuseDualUpdate), instead of a dispatch after every sweep. The same result; compare the frame time of both.")]
@@ -1063,6 +1065,7 @@ namespace McKrill.Avbd.Samples
                     BodyDescriptor voxelBody = sphereVoxels ? DemoSphere(0.5f * edge, voxelDensity, position) : DemoBox(size, voxelDensity, position);
                     if (voxelFriction.HasValue)
                         voxelBody.friction = voxelFriction.Value;
+                    voxelBody.island = (uint)(i + 1); // every object is an island for sleeping: its voxels sleep and wake together (the ground and the shots are no island)
                     descriptors.Add(voxelBody);
                     instanceSizes.Add(size);
                     instanceColors.Add(elevatorSide[first + n] >= 0
@@ -1735,6 +1738,7 @@ namespace McKrill.Avbd.Samples
                 enableSleeping = enableSleeping,
                 sleepMinSteps = Mathf.Max(sleepMinSteps, 1),
                 sleepDistance = Mathf.Max(sleepDistance, 0f),
+                sleepForce = Mathf.Max(sleepForce, 0f),
                 sleepCheckInterval = AvbdSolverSettings.Default.sleepCheckInterval,
                 sleepWakeRounds = AvbdSolverSettings.Default.sleepWakeRounds,
             };
@@ -2642,6 +2646,7 @@ namespace McKrill.Avbd.Samples
                 enableSleeping = d.enableSleeping;
                 sleepMinSteps = d.sleepMinSteps;
                 sleepDistance = d.sleepDistance;
+                sleepForce = d.sleepForce;
                 maxStepsPerFrame = 2;
                 fuseDualUpdate = true;
             }
@@ -2845,13 +2850,15 @@ namespace McKrill.Avbd.Samples
 
             // Sleeping: the thresholds are on a log scale (the distance 0.0001 to 10 m, the force 0.001 to 1,000,000).
             GUILayout.Space(4f);
-            enableSleeping = GUILayout.Toggle(enableSleeping, "Sleeping voxels");
+            enableSleeping = GUILayout.Toggle(enableSleeping, "Sleeping objects (an object sleeps whole)");
             bool sleepEnabled = GUI.enabled;
             GUI.enabled = sleepEnabled && enableSleeping;
             GUILayout.Label("Quiet for " + sleepMinSteps + " steps");
             sleepMinSteps = Mathf.Max(1, Mathf.RoundToInt(GUILayout.HorizontalSlider(sleepMinSteps, 1f, 120f)));
             GUILayout.Label("Moves less than " + sleepDistance.ToString("0.####") + " m");
             sleepDistance = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(Mathf.Max(sleepDistance, 1e-4f)), -4f, 1f)), 1e-4f, 10f);
+            GUILayout.Label("Driven voxels: unbalanced force below " + sleepForce.ToString("0.###") + " m/s per step");
+            sleepForce = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(Mathf.Max(sleepForce, 1e-3f)), -3f, 6f)), 1e-3f, 1e6f);
             GUI.enabled = sleepEnabled;
 
             // Air drag: the controls are always drawn (greyed out when it is off).
