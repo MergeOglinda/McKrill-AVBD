@@ -89,7 +89,7 @@ namespace McKrill.Avbd.Reference
             Shape[slot] = new BodyShapeRecord { sizeFriction = c.sizeFriction };
             Flags[slot] = c.meta.x & ~(uint)BodyFlags.Free;
             Color[slot] = AvbdConst.Invalid;
-            Meta[slot] = new BodyMetaRecord { ident = new uint4(0u, c.meta.y, c.meta.z, 0u), state = uint4.zero };
+            Meta[slot] = new BodyMetaRecord { ident = new uint4(0u, c.meta.y, c.meta.z, c.meta.w), state = uint4.zero };
             Range[slot] = new BodyRangeRecord { range = uint4.zero };
         }
 

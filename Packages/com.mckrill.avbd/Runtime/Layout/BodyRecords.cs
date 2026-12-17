@@ -31,7 +31,7 @@ namespace McKrill.Avbd
         /// <summary>Resting, skipped by the solver and collided as a fixed body. Owner: stage Z (stage E only keeps it on a removed slot that was asleep).</summary>
         Asleep = 1u << 2,
 
-        /// <summary>Moved by a driver: no effect on the sleep test for now. Owner: the driver (<c>AvbdGroupMover.SetDriven</c>).</summary>
+        /// <summary>Driven for good: the sleep test of the body is the force test, not the distance test. (A body that the group rotator moves in a step is driven for that step without the flag.) Owner: the caller (<c>AvbdGroupMover.SetDriven</c>).</summary>
         Driven = 1u << 3,
 
         /// <summary>Request to wake a sleeping body (set on an asleep body only, cleared by stage Z).</summary>
@@ -167,10 +167,10 @@ namespace McKrill.Avbd
     [StructLayout(LayoutKind.Sequential)]
     internal struct BodyMetaRecord
     {
-        /// <summary>x = unused (always 0: the flags word is in <c>_BodyFlags</c>), y = group mask, z = appearance id, w unused.</summary>
+        /// <summary>x = unused (always 0: the flags word is in <c>_BodyFlags</c>), y = group mask, z = appearance id, w = island number for sleeping (0 = none; set at the spawn, <see cref="BodyDescriptor.island"/>).</summary>
         public uint4 ident;
 
-        /// <summary>x = unused (always 0: the graph color is in <c>_BodyColor</c>), y = sleep counter, zw unused. Written by stage Z.</summary>
+        /// <summary>x = unused (always 0: the graph color is in <c>_BodyColor</c>), y = sleep counter, z = whether the body was driven at the last velocity update, w = 1 if a driver moved it since then (set by the group rotator, taken off by the velocity update). Written by stage Z.</summary>
         public uint4 state;
     }
 
