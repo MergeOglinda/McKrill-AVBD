@@ -37,6 +37,12 @@ namespace McKrill.Avbd
 
         public int Capacity => allocator.Capacity;
 
+        /// <summary>The largest island number a descriptor may have (<see cref="BodyDescriptor.island"/>).</summary>
+        public const uint MaxIslandId = 1u << 20;
+
+        /// <summary>The largest island number that a spawn used so far (0 if none did); never goes down.</summary>
+        public uint LargestIslandId { get; private set; }
+
         public int AliveCount => allocator.AliveCount;
 
         public int HighWaterMark => allocator.HighWaterMark;
@@ -73,6 +79,8 @@ namespace McKrill.Avbd
             p.finalAlive = true;
             p.respawned = true;
             p.command = EncodeSpawn(handle.Slot, d);
+            if (d.island > LargestIslandId)
+                LargestIslandId = d.island;
             return handle;
         }
 
@@ -310,7 +318,7 @@ namespace McKrill.Avbd
                 angularVel = new float4(d.angularVelocity, 0f),
                 momentMass = d.sphere ? SphereMassProperties.Compute(d.size.x * 0.5f, d.density) : BoxMassProperties.Compute(size, d.density),
                 sizeFriction = new float4(size, d.friction),
-                meta = new uint4(BodyFlagLayout.Pack(flags, d.sphere ? ShapeKind.Sphere : ShapeKind.Box), d.groupMask, d.appearanceId, 0u),
+                meta = new uint4(BodyFlagLayout.Pack(flags, d.sphere ? ShapeKind.Sphere : ShapeKind.Box), d.groupMask, d.appearanceId, d.island),
             };
         }
 
@@ -334,6 +342,8 @@ namespace McKrill.Avbd
             RequireNonNegative(d.density, nameof(d.density));
             RequireNonNegative(d.friction, nameof(d.friction));
             RequireAppearance(d.appearanceId);
+            if (d.island > MaxIslandId)
+                throw new ArgumentException("island must be at most " + MaxIslandId + ".", nameof(d.island));
         }
 
         static float4 NormalizeRotation(quaternion rotation)

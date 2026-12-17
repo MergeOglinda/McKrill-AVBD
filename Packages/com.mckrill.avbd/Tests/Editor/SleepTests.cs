@@ -30,6 +30,9 @@ namespace McKrill.Avbd.Tests
             s.sleepDistance = -1f;
             Assert.Throws<ArgumentException>(s.Validate);
             s.sleepDistance = 0.01f;
+            s.sleepForce = float.NaN;
+            Assert.Throws<ArgumentException>(s.Validate);
+            s.sleepForce = 0.05f;
             s.sleepCheckInterval = 0;
             Assert.Throws<ArgumentException>(s.Validate);
             s.sleepCheckInterval = 1;
@@ -65,6 +68,41 @@ namespace McKrill.Avbd.Tests
             queue.Drain(new List<EditCommand>());
 
             Assert.IsFalse(queue.Wake(handle));
+        }
+
+        [Test]
+        public void Island_IsInTheSpawnCommandAndTheMirrorOfTheEditKernelKeepsIt()
+        {
+            var queue = new BodyEditQueue(8);
+            BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, float3.zero);
+            d.island = 7u;
+            BodyHandle handle = queue.Spawn(d);
+            BodyHandle alone = queue.Spawn(BodyDescriptor.Box(new float3(1f), 1f, float3.zero));
+            var commands = new List<EditCommand>();
+            queue.Drain(commands);
+
+            Assert.AreEqual(2, commands.Count);
+            Assert.AreEqual(7u, commands[0].meta.w);
+            Assert.AreEqual(0u, commands[1].meta.w, "no island by default");
+            Assert.AreEqual(7u, queue.LargestIslandId);
+
+            var mirror = new CpuBodyArrays(8);
+            mirror.Apply(commands);
+            Assert.AreEqual(7u, mirror.Meta[handle.Slot].ident.w);
+            Assert.AreEqual(0u, mirror.Meta[alone.Slot].ident.w);
+        }
+
+        [Test]
+        public void Island_NumberAboveTheLimitIsRefusedAndUsesNoSlot()
+        {
+            var queue = new BodyEditQueue(8);
+            BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, float3.zero);
+            d.island = BodyEditQueue.MaxIslandId;
+            Assert.DoesNotThrow(() => queue.Spawn(d));
+            d.island = BodyEditQueue.MaxIslandId + 1u;
+            Assert.Throws<ArgumentException>(() => queue.Spawn(d));
+            Assert.AreEqual(1, queue.AliveCount);
+            Assert.AreEqual(BodyEditQueue.MaxIslandId, queue.LargestIslandId);
         }
 
         [Test]

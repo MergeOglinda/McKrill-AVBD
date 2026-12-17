@@ -26,9 +26,11 @@ RWStructuredBuffer<BodyMotionRecord> _BodyMotion;
 StructuredBuffer<BodyMassRecord>    _BodyMass;
 StructuredBuffer<uint>               _BodyFlags;
 // Sleeping (read and written only with sleeping on, but always bound): the shape for the bounding radius, the meta record for the sleep counter in state.y, and the
-// anchor poses (AvbdSleep.Anchor: two float4 per body, the position and the rotation that the sleep test compares the body with).
+// residual of the last primal sweep (AvbdSleep.Residual: x = linear in m/s, y = angular in rad/s, written by AvbdPrimal.compute).
 StructuredBuffer<BodyShapeRecord>   _BodyShape;
 RWStructuredBuffer<BodyMetaRecord>  _BodyMeta;
+StructuredBuffer<float2>            _BodyResidual;
+// Two float4 per body (AvbdSleep.Anchor): the position and the rotation that the sleep test compares the body with. Written when the body is not quiet.
 RWStructuredBuffer<float4>          _SleepAnchor;
 #ifdef AVBD_VELOCITY_CONTACT
 StructuredBuffer<BodyRangeRecord>   _BodyRange;      // y = entries of the body's list, z = the contacts among them (the first z)
@@ -43,7 +45,19 @@ void UpdateVelocity(uint slot)
 {
     // Free slots hold no body and stay cleared.
     uint flags = _BodyFlags[slot];
-    if (flags & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_ASLEEP))
+    if (flags & AVBD_BODY_FLAG_FREE)
+        return;
+
+    // Driven: a driver (the group rotator, between the last solve and this update) moved the body in this step, which it marks in state.w and this update consumes, or the body
+    // carries the DRIVEN flag (AvbdGroupMover.SetDriven). A sleeping body is moved by a driver as well and has the mark taken off here too.
+    bool driven = false;
+    if (AVBD_SLEEP_ENABLED)
+    {
+        driven = (flags & AVBD_BODY_FLAG_DRIVEN) != 0u || _BodyMeta[slot].state.w != 0u;
+        if (_BodyMeta[slot].state.w != 0u)
+            _BodyMeta[slot].state.w = 0u;
+    }
+    if (flags & AVBD_BODY_FLAG_ASLEEP)
         return; // a sleeping body has no velocity and keeps its zero one
 
     BodyMotionRecord v = _BodyMotion[slot];
@@ -79,15 +93,19 @@ void UpdateVelocity(uint slot)
 
     _BodyMotion[slot] = v;
 
-    // The sleep counter (stage Z): the steps in a row that the body was quiet. Quiet is not having moved further than a distance from a reference pose (the anchor). The
-    // distance counts the turn of the body as well, as the way that a point of its bounding sphere moves. A body that moves further makes its current pose the anchor and
-    // starts counting again; the anchor of a body that was never seen is not a pose (its rotation has no length), so it is replaced at once. Only a body the solver moves
-    // counts: kinematic and static bodies never sleep.
+    // The sleep counter (stage Z): the steps in a row that the body was quiet. A body that nothing drives is quiet when it has not moved further than a distance from a reference pose
+    // (the anchor; the distance counts the turn of the body as well, as the way that a point of its bounding sphere moves). It does not look at forces. A body that is driven moves by
+    // the driver, so the distance says nothing about it: it is quiet when the unbalanced force on it is small (the residual of the last sweep, which is already a speed: what the force
+    // would give the body in one step). A body that moves further, or is not quiet, makes its current pose the anchor and starts counting again, and so does every step of a driven body, so the
+    // distance test of a body whose driving stops starts from where it is; the anchor of a body that was never seen is not a pose (its rotation has no length) and is replaced at once.
+    // The counter also starts again when the body starts or stops being driven (state.z remembers whether it was). Only a body the solver moves counts: kinematic and static bodies never sleep.
     if (AVBD_SLEEP_ENABLED && !(flags & AVBD_BODY_FLAG_KINEMATIC) && _BodyMass[slot].momentMass.w > 0.0)
     {
         BodyStateRecord pose = _BodyState[slot];
         float4 size = _BodyShape[slot].sizeFriction;
         float radius = AvbdBodyKind(flags) == AVBD_KIND_SPHERE ? 0.5 * size.x : 0.5 * length(size.xyz);
+        float2 residual = _BodyResidual[slot];
+        bool forceOk = residual.x <= AVBD_SLEEP_FORCE && residual.y * radius <= AVBD_SLEEP_FORCE; // false for a NaN
 
         float4 anchorPosition = _SleepAnchor[2u * slot];
         float4 anchorRotation = _SleepAnchor[2u * slot + 1u];
@@ -95,9 +113,13 @@ void UpdateVelocity(uint slot)
         float turned = length(AvbdQuatDifference(pose.rotation, anchorRotation)) * radius;
         bool still = dot(anchorRotation, anchorRotation) > 0.5 && moved <= AVBD_SLEEP_DISTANCE && turned <= AVBD_SLEEP_DISTANCE; // false for a NaN
 
+        bool quiet = driven ? forceOk : still;
         uint counter = _BodyMeta[slot].state.y;
-        _BodyMeta[slot].state.y = still ? min(counter + 1u, 65535u) : 0u;
-        if (!still)
+        if (driven != (_BodyMeta[slot].state.z != 0u))
+            counter = 0u;
+        _BodyMeta[slot].state.y = quiet ? min(counter + 1u, 65535u) : 0u;
+        _BodyMeta[slot].state.z = driven ? 1u : 0u;
+        if (!quiet || driven)
         {
             _SleepAnchor[2u * slot] = float4(pose.position.xyz, 0.0);
             _SleepAnchor[2u * slot + 1u] = pose.rotation;

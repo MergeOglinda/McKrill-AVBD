@@ -336,6 +336,7 @@ void RotateBodies(uint3 id : SV_DispatchThreadID)
     s.startRotation = s.rotation;
     _BodyState[slot] = s;
     WritePose(slot, s);
+    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -360,6 +361,7 @@ void RotateBodiesShiftStart(uint3 id : SV_DispatchThreadID)
     s.rotation = rotation2;
     _BodyState[slot] = s;
     WritePose(slot, s);
+    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -382,6 +384,7 @@ void RotateBodiesWithVelocity(uint3 id : SV_DispatchThreadID)
     s.rotation = rotation2;
     _BodyState[slot] = s; // the step-start pose is left alone
     WritePose(slot, s);
+    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
 }
 
 // The offset that takes a point of the reference body to the target position (see the header: absolute targets). The other kernels of the call are the ones of a relative translation.
@@ -492,6 +495,7 @@ void TranslateBodies(uint3 id : SV_DispatchThreadID)
     s.startRotation = s.rotation;
     _BodyState[slot] = s;
     WritePose(slot, s);
+    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -510,6 +514,7 @@ void TranslateBodiesShiftStart(uint3 id : SV_DispatchThreadID)
     s.startPosition.xyz = s.startPosition.xyz + offsetWord.xyz; // position - startPosition is what it was: the move gives no velocity and takes none away
     _BodyState[slot] = s;
     WritePose(slot, s);
+    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -527,6 +532,7 @@ void TranslateBodiesWithVelocity(uint3 id : SV_DispatchThreadID)
     s.position.xyz = s.position.xyz + offsetWord.xyz;
     _BodyState[slot] = s; // the step-start pose is left alone
     WritePose(slot, s);
+    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]

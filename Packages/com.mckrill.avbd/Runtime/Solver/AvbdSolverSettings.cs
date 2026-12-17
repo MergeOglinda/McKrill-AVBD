@@ -47,10 +47,15 @@ namespace McKrill.Avbd
 
         /// <summary>
         /// Lets bodies fall asleep (off by default: every other stage then runs exactly as without sleeping). A body is quiet in a step if it has not moved further than
-        /// <see cref="sleepDistance"/> from where it was <c>n</c> steps ago, where <c>n</c> counts the steps since it last was further,. A body that has been quiet for <see cref="sleepMinSteps"/> steps
-        /// in a row, and whose neighbors (its joints and its contacts) that are awake are all as quiet, goes to sleep: it leaves the solve and is a fixed body to the others.
-        /// It wakes when an awake body touches it, when a joint neighbor that is not quiet pulls on it, by an edit, an explosion, a force field, or a joint added to it.
-        /// Moving a body with the group mover does not wake it.
+        /// <see cref="sleepDistance"/> from where it was <c>n</c> steps ago, where <c>n</c> counts the steps since it last was further. A driven body (one that the group rotator
+        /// moved in this step, or that has the flag set by <c>AvbdGroupMover.SetDriven</c>) moves by the driver, so for it the test is the unbalanced force instead: it is quiet if
+        /// the force on it is below <see cref="sleepForce"/>. A body that has been quiet for <see cref="sleepMinSteps"/> steps in a row, and whose neighbors (its joints and its
+        /// contacts) that are awake in other islands are all as quiet, goes to sleep: it leaves the solve and is a fixed body to the others.
+        /// <para>
+        /// Sleeping is per island: the bodies of a <see cref="BodyDescriptor.island"/> (the voxels of an object) fall asleep together, when every awake one of them is quiet, and wake together
+        /// when any of them wakes. A body without island (0) sleeps and wakes alone. It wakes when an awake body touches it, when a joint neighbor that is not quiet pulls on it, by an edit,
+        /// an explosion, a force field, or a joint added to it. Moving a body with the group mover or the group rotator does not wake it.
+        /// </para>
         /// </summary>
         public bool enableSleeping;
 
@@ -62,6 +67,13 @@ namespace McKrill.Avbd
         /// is first seen and every time it has moved further or is not quiet; the turn of the body counts too, as the distance that a point of its bounding sphere moves.
         /// </summary>
         public float sleepDistance;
+
+        /// <summary>
+        /// Unbalanced force below which a driven body is quiet, as the speed (m/s) that the force would give the body in one step: the size of the primal stage's right-hand side
+        /// (the inertia term plus the forces of the constraints) times dt over the mass, and the angular part times the bounding radius. Only a driven body is tested with it: a driver
+        /// moves such a body, so the distance it moved says nothing about whether it is at rest, and the force on it does. Every other body only has the distance test.
+        /// </summary>
+        public float sleepForce;
 
         /// <summary>The sleep test (which bodies fall asleep) runs every this many steps. The quiet counters are updated every step.</summary>
         public int sleepCheckInterval;
@@ -88,6 +100,7 @@ namespace McKrill.Avbd
             enableSleeping = false,
             sleepMinSteps = 30,
             sleepDistance = 0.01f,
+            sleepForce = 0.05f,
             sleepCheckInterval = 2,
             sleepWakeRounds = 2,
         };
@@ -121,6 +134,8 @@ namespace McKrill.Avbd
                     throw new ArgumentException("sleepMinSteps must be at least 1.", nameof(sleepMinSteps));
                 if (!(sleepDistance >= 0f) || !math.isfinite(sleepDistance))
                     throw new ArgumentException("sleepDistance must be finite and not negative.", nameof(sleepDistance));
+                if (!(sleepForce >= 0f) || !math.isfinite(sleepForce))
+                    throw new ArgumentException("sleepForce must be finite and not negative.", nameof(sleepForce));
                 if (sleepCheckInterval < 1)
                     throw new ArgumentException("sleepCheckInterval must be at least 1.", nameof(sleepCheckInterval));
                 if (sleepWakeRounds < 0)

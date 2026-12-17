@@ -10,7 +10,7 @@
 #define AVBD_BODY_FLAG_FREE      (1u << 0) // slot holds no body. Owner: E
 #define AVBD_BODY_FLAG_KINEMATIC (1u << 1) // moved by the user, not solved. Owner: E
 #define AVBD_BODY_FLAG_ASLEEP    (1u << 2) // resting, left out of the solve and collided as a fixed body. Owner: Z (stage E may set it on a removed slot, see AvbdBodyEdits.compute)
-#define AVBD_BODY_FLAG_DRIVEN    (1u << 3) // moved by a driver (the group mover): no effect on the sleep test for now. Owner: the driver (AvbdGroupMover.SetDriven)
+#define AVBD_BODY_FLAG_DRIVEN    (1u << 3) // driven for good (AvbdGroupMover.SetDriven): the sleep test of the body is the force test. A body that the group rotator moves in a step is driven for that step without it (Meta.state.w). Owner: the caller
 #define AVBD_BODY_FLAG_WAKE      (1u << 4) // request to wake a sleeping body, ORed by stage B and E and by the wake pass of stage Z, cleared by Z. Only ever set on an ASLEEP body
 
 #define AVBD_BODY_FLAGS_MASK 0x00FFFFFFu
@@ -79,8 +79,8 @@ struct BodyShapeRecord
 // state.y is the sleep counter: the number of consecutive steps the body has been quiet (stage Z, written by the velocity update).
 struct BodyMetaRecord
 {
-    uint4 ident; // x = unused (the flags word is _BodyFlags), y = group mask, z = appearance id, w unused
-    uint4 state; // x = unused (the graph color is _BodyColor), y = sleep counter, zw unused
+    uint4 ident; // x = unused (the flags word is _BodyFlags), y = group mask, z = appearance id, w = island number for sleeping (0 = none; set at the spawn)
+    uint4 state; // x = unused (the graph color is _BodyColor), y = sleep counter, z = was driven at the last velocity update, w = moved by a driver since then (1)
 };
 
 // 16 B, hot. Range in the constraint list.

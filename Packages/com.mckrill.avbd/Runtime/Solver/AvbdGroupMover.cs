@@ -96,9 +96,10 @@ namespace McKrill.Avbd
         }
 
         /// <summary>
-        /// Marks the bodies of the group as driven (or not): with <see cref="AvbdSolverSettings.enableSleeping"/>, a driven body only needs a small unbalanced force to count as quiet,
-        /// not a small speed too, because a driver moves it. Moving bodies with this class never wakes a sleeping one. The mark is not changed by anything else; clear it when the
-        /// driver lets go, and the body needs both tests again. (The group rotation of branch group-rotate-components is not wired to it yet.)
+        /// Marks the bodies of the group as driven (or not) for good: with <see cref="AvbdSolverSettings.enableSleeping"/>, a driven body is quiet when the unbalanced force on it is
+        /// below <see cref="AvbdSolverSettings.sleepForce"/> (the distance test says nothing about a body a driver moves). Moving bodies with this class never wakes a sleeping one.
+        /// The group rotator and translator need no mark: a body they move is driven for that step by itself. The mark is not changed by anything else; clear it when the
+        /// driver lets go, and the body is judged by its distance again.
         /// </summary>
         public void SetDriven(uint groupMask, bool driven)
         {
