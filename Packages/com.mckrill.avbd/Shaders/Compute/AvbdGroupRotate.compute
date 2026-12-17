@@ -394,8 +394,7 @@ void ResolveOffsetTo(uint3 id : SV_DispatchThreadID)
     if (!blocked && slot < _RotateControl.w && !(_BodyFlags[slot] & AVBD_BODY_FLAG_FREE))
     {
         BodyPoseRecord pose = _BodyPose[slot];
-        float3 point = pose.position.xyz + AvbdQuatRotate(pose.rotation, _RotateLocal.xyz); // the reference point, where it is now
-        float3 offset = _RotateQuat.xyz - point;
+        float3 offset = _RotateQuat.xyz - (pose.position.xyz + AvbdQuatRotate(pose.rotation, _RotateLocal.xyz));
         float len = length(offset);
         if (len > _RotateLocal.w)
             offset *= _RotateLocal.w / len;
