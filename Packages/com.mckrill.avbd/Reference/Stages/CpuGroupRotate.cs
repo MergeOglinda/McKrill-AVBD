@@ -144,6 +144,9 @@ namespace McKrill.Avbd.Reference
                     s.startRotation = s.rotation;
                 }
                 bodies.State[slot] = s;
+                BodyMetaRecord meta = bodies.Meta[slot];
+                meta.state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
+                bodies.Meta[slot] = meta;
             }
         }
 

@@ -119,7 +119,7 @@ void ApplySpawn(uint slot, EditCommand c)
     _BodyColor[slot] = AVBD_INVALID;
 
     BodyMetaRecord meta;
-    meta.ident = uint4(0, c.meta.y, c.meta.z, 0);
+    meta.ident = uint4(0, c.meta.y, c.meta.z, c.meta.w);
     meta.state = uint4(0, 0, 0, 0);
     _BodyMeta[slot] = meta;
 

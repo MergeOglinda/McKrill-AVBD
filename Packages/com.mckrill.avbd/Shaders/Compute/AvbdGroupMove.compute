@@ -136,8 +136,8 @@ void HoldApply(uint3 id : SV_DispatchThreadID)
     _BodyMotion[slot] = v;
 }
 
-// Sets (_MoveControl.y = 1) or clears (0) the DRIVEN flag of the bodies of the group (_MoveControl.x): the flag has no effect on the sleep test now (a driven body follows the
-// distance test like any other, stage Z), and is kept for the later driver integration. Free slots are skipped. Moving a body with Move or a hold never wakes a sleeping one: driving does not wake.
+// Sets (_MoveControl.y = 1) or clears (0) the DRIVEN flag of the bodies of the group (_MoveControl.x): the sleep test does not look at the speed of a driven body, only at the
+// unbalanced force on it (stage Z, AvbdSleep.compute). Free slots are skipped. Moving a body with Move or a hold never wakes a sleeping one: driving does not wake.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void SetDriven(uint3 id : SV_DispatchThreadID)
 {

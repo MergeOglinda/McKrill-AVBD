@@ -18,7 +18,7 @@ namespace McKrill.Avbd
             shader.SetVector(Params0Id, new Vector4(s.dt, s.alpha, s.betaLin, s.betaAng));
             shader.SetVector(Params1Id, new Vector4(s.gamma, s.penaltyMin, s.penaltyMax, s.sphereContactAngularDamping));
             shader.SetVector(GravityId, new Vector4(s.gravity.x, s.gravity.y, s.gravity.z, 0f));
-            shader.SetVector(SleepId, new Vector4(s.enableSleeping ? 1f : 0f, s.sleepDistance, s.sleepMinSteps, 0f));
+            shader.SetVector(SleepId, new Vector4(s.enableSleeping ? 1f : 0f, s.sleepDistance, s.sleepForce, s.sleepMinSteps));
         }
     }
 }
