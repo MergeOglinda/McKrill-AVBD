@@ -127,7 +127,7 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Range(0f, 1f)] float gamma = 0.999f;
         [SerializeField, Min(1e-3f)] float penaltyMin = 2000f;
         [SerializeField, Min(1e-3f)] float penaltyMax = 1e10f;
-        [Tooltip("Rolling resistance of spheres (AvbdSolverSettings.sphereContactAngularDamping), in 1/s: the spin of a sphere that touches something decays at this rate, so a ball comes to rest instead of rolling for a long time; a rolling ball slows down at about a third of it. Only a sphere that is not joined to anything is damped (the voxels of an object are not, until they break off), and only with Spheres instead of boxes. 0 is off.")]
+        [Tooltip("Rolling resistance of spheres (AvbdSolverSettings.sphereContactAngularDamping), in 1/s: the spin of a sphere that touches something decays at this rate, so a ball comes to rest instead of rolling for a long time; a rolling ball slows down at about a third of it. A sphere with joints is damped too while it touches a voxel it is not joined to (the ground, another object, a neighbor it has no joint to), and only with Spheres instead of boxes. 0 is off.")]
         [SerializeField, Min(0f)] float sphereRollingDamping = 5f;
         [Tooltip("Lets quiet objects fall asleep (AvbdSolverSettings.enableSleeping): an object is one island, so all its voxels sleep together, when every awake one of them is quiet, and wake together. A sleeping voxel leaves the solve and is a fixed body to the others until something wakes it. The demo builds the settings from these fields every frame, so set the sleeping values here or in the panel, not on the solver.")]
         [SerializeField] bool enableSleeping;

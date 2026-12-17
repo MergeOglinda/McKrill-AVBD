@@ -38,8 +38,8 @@ namespace McKrill.Avbd
 
         /// <summary>
         /// Rolling resistance of spheres: the rate in 1/s at which the angular velocity of a sphere body decays while the sphere touches another body (a manifold
-        /// with at least one contact point in its constraint list) and is not joined to anything: a sphere with a joint or a spring is part of a structure, and
-        /// its spin is the structure's, so the voxels of an object, which touch their neighbors all the time, are not damped until they break off. At the end of each step the angular velocity is multiplied by exp(-rate dt). A rolling sphere
+        /// with at least one contact point in its constraint list), whether or not it has joints or springs (a pair that a joint joins makes no manifold, so only a contact with
+        /// a body it is not joined to counts). At the end of each step the angular velocity is multiplied by exp(-rate dt). A rolling sphere
         /// then slips a little against the ground, friction takes the slip out of its linear velocity, and it comes to rest instead of rolling on. 0 is off (the
         /// default: the velocity update is then exactly the plain stage U). Boxes, and spheres in the air, are not damped.
         /// </summary>

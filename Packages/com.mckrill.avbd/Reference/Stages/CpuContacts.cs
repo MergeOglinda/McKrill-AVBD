@@ -56,11 +56,11 @@ namespace McKrill.Avbd.Reference
         }
 
         /// <summary>
-        /// For every body slot below <paramref name="bodyCount"/>: is it free to roll, that is, does it have a manifold with at least one contact point and no joint or
-        /// spring left in its list (a body that is joined to others is part of a structure, and its spin is the structure's)? What the velocity kernel finds in the
-        /// constraint lists and the pairs (<c>VelocityContact</c>), for the rolling resistance of spheres.
+        /// For every body slot below <paramref name="bodyCount"/>: does it have a manifold with at least one contact point? Joints and springs do not matter (a pair that
+        /// a joint joins has no manifold, so only a contact with a body it is not joined to counts). What the velocity kernel finds in the constraint lists and the pairs
+        /// (<c>VelocityContact</c>), for the rolling resistance of spheres.
         /// </summary>
-        public bool[] Touching(int bodyCount, ConstraintTopology topology)
+        public bool[] Touching(int bodyCount)
         {
             var touching = new bool[bodyCount];
             for (int a = 0; a < bodyCount && a < ContactBodies; a++)
@@ -70,9 +70,6 @@ namespace McKrill.Avbd.Reference
                         touching[a] = true;
                         touching[b] = true;
                     }
-            for (int s = 0; s < bodyCount; s++)
-                if (touching[s] && topology.Ranges[s].range.y != topology.Ranges[s].range.z)
-                    touching[s] = false; // joints or springs among its entries
             return touching;
         }
 

@@ -60,7 +60,7 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
-        public void Oracle_Touching_IsASphereWithAContactAndNoJoint()
+        public void Oracle_Touching_IsABodyWithAContact()
         {
             // A sphere on the ground and one in the air.
             CpuContacts contacts = Narrowphase(new[]
@@ -69,9 +69,8 @@ namespace McKrill.Avbd.Tests
                 BodyDescriptor.Sphere(0.5f, 1f, new float3(0f, 0.45f, 0f)),
                 BodyDescriptor.Sphere(0.5f, 1f, new float3(5f, 3f, 0f)),
             }, out SceneArrays arrays, out ConstraintRecord[] records);
-            ConstraintTopology topology = contacts.BuildTopology(arrays.bodies, records, 0, arrays.bodyCount);
 
-            bool[] touching = contacts.Touching(arrays.bodyCount, topology);
+            bool[] touching = contacts.Touching(arrays.bodyCount);
 
             Assert.IsTrue(touching[1], "the sphere on the ground");
             Assert.IsFalse(touching[2], "the sphere in the air");

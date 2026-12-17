@@ -5,9 +5,9 @@
 // Two kernels, the same arithmetic:
 //   Velocity         the plain update. Needs only the body arrays.
 //   VelocityContact  the same, and then the angular velocity of a sphere that touches another body (a manifold of its list with at least one contact point)
-//                    and has no joint or spring in its list is multiplied by exp(-rate dt), the rate being sphereContactAngularDamping of the solver settings:
-//                    the rolling resistance that lets a ball come to rest. (A sphere that is joined to others is part of a structure, and its spin is the
-//                    structure's: the voxels of an object touch their neighbors all the time, and damping them would brake the object's rotation in the air.)
+//                    is multiplied by exp(-rate dt), the rate being sphereContactAngularDamping of the solver settings: the rolling resistance that lets a ball
+//                    come to rest. Joints and springs do not matter: a sphere that has some is damped as well (a joint excludes the pair from collision, so
+//                    only a contact with a body it is not joined to counts).
 //                    The host picks it only with a rate above 0 and a manifold pool, because it also reads the constraint lists and the pairs.
 
 #pragma kernel Velocity
@@ -33,7 +33,7 @@ StructuredBuffer<float2>            _BodyResidual;
 // Two float4 per body (AvbdSleep.Anchor): the position and the rotation that the sleep test compares the body with. Written when the body is not quiet.
 RWStructuredBuffer<float4>          _SleepAnchor;
 #ifdef AVBD_VELOCITY_CONTACT
-StructuredBuffer<BodyRangeRecord>   _BodyRange;      // y = entries of the body's list, z = the contacts among them (the first z)
+StructuredBuffer<BodyRangeRecord>   _BodyRange;      // x = first entry, z = the contacts among the entries of the body's list (the first z)
 StructuredBuffer<uint>               _ConstraintList; // the list entries, grouped per body
 StructuredBuffer<ContactPairRecord> _ContactPairs;   // ident.z = number of points of a manifold
 #endif
@@ -76,11 +76,11 @@ void UpdateVelocity(uint slot)
 #ifdef AVBD_VELOCITY_CONTACT
         if (AvbdBodyKind(flags) == AVBD_KIND_SPHERE)
         {
-            // The sphere is free (no entry of its list but contacts: range.y == range.z) and touches something if one of its manifolds has points.
-            // Its contacts are the first entries of its list.
+            // The sphere touches something if one of its manifolds has points, whatever joints or springs it has as well.
+            // Its contacts are the first entries of its list (range.z of them).
             uint4 range = _BodyRange[slot].range;
             bool touching = false;
-            for (uint e = 0u; range.y == range.z && e < range.z && !touching; e++)
+            for (uint e = 0u; e < range.z && !touching; e++)
             {
                 uint entry = _ConstraintList[range.x + e];
                 touching = (entry & AVBD_LIST_CONTACT_FLAG) != 0u && _ContactPairs[entry & ~AVBD_LIST_CONTACT_FLAG].ident.z > 0u;
