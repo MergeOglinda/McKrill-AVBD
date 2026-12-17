@@ -122,6 +122,46 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // A box hangs from a static one on a hinge about the z axis through the point between them (the weight is 10, mass 1 and gravity 10, shared by the two joints). With no fracture value the
+        // joints hold it; with a linear fracture value far below the load both joints break (each is tested on its own), which is how a hinged plate is torn off.
+        static bool[] HangingOnHinge(float fractureLinear)
+        {
+            using (var buffers = new AvbdBodyBuffers(8))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 4, null, 0, 0))
+            {
+                BodyHandle a = buffers.Spawn(BodyDescriptor.Box(new float3(1f), 0f, new float3(0f, 5f, 0f)));
+                BodyHandle b = buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, new float3(0f, 3f, 0f)));
+                buffers.ApplyEdits();
+                HingeJoints hinge = constraints.AddHinge(a, new float3(0f, 5f, 0f), quaternion.identity, b, new float3(0f, 3f, 0f), quaternion.identity,
+                    new float3(0f, 4f, -1f), new float3(0f, 4f, 1f), float.PositiveInfinity, fractureLinear);
+                Assert.IsTrue(hinge.IsValid);
+                constraints.Rebuild();
+                using (var solver = new AvbdSolver(buffers, AvbdSolverSettings.Default, null, constraints)) // y is up
+                {
+                    for (int i = 0; i < 60; i++)
+                        solver.Step();
+                }
+                var records = new ConstraintRecord[4];
+                constraints.ReadRecords(records);
+                return new[]
+                {
+                    (ConstraintFlagLayout.FlagsOf(records[hinge.First].ident.z) & ConstraintFlags.Broken) != 0,
+                    (ConstraintFlagLayout.FlagsOf(records[hinge.Second].ident.z) & ConstraintFlags.Broken) != 0,
+                };
+            }
+        }
+
+        [Test]
+        public void Hinge_FractureLinearBreaksBothJoints_AndNoValueMeansNeverBreaks()
+        {
+            RequireCompute();
+            bool[] holds = HangingOnHinge(float.PositiveInfinity);
+            Assert.IsFalse(holds[0] || holds[1], "no fracture value: nothing breaks");
+            bool[] breaks = HangingOnHinge(0.01f);
+            Assert.IsTrue(breaks[0], "the first joint breaks under a load far above its fracture value");
+            Assert.IsTrue(breaks[1], "and so does the second");
+        }
+
         [Test]
         public void Hinge_RejectsBadInput_AndReturnsInvalidWhenThereIsNoRoom()
         {

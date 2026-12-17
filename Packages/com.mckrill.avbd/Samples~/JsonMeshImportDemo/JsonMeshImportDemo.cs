@@ -1063,7 +1063,13 @@ namespace McKrill.Avbd.Samples
                     BodyHandle plate = spawned[1 + plateVoxel], fuselage = spawned[1 + fuselageVoxel];
                     if (plate.IsValid && fuselage.IsValid)
                     {
-                        HingeJoints hinge = constraints.AddHinge(plate, positions[plateVoxel], quaternion.identity, fuselage, positions[fuselageVoxel], quaternion.identity, axis.p1, axis.p2);
+                        // The same linear options as the other joints (a hinge has no angular row: the angular fracture, yield and bend limit do not apply, and the soft joint has no multiplier to test).
+                        float hingeStiffness = rigidJoints ? float.PositiveInfinity : jointStiffness;
+                        float hingeFracture = rigidJoints && linearFracture ? linearFractureThreshold : float.PositiveInfinity;
+                        float hingeYield = rigidJoints && linearYield ? linearYieldThreshold : float.PositiveInfinity;
+                        float hingeStretch = rigidJoints && linearYield && stretchBreak ? stretchBreakMeters : float.PositiveInfinity;
+                        HingeJoints hinge = constraints.AddHinge(plate, positions[plateVoxel], quaternion.identity, fuselage, positions[fuselageVoxel], quaternion.identity, axis.p1, axis.p2,
+                            hingeStiffness, hingeFracture, hingeYield, hingeStretch);
                         if (hinge.IsValid)
                             jointCount += 2;
                     }

@@ -676,10 +676,13 @@ namespace McKrill.Avbd
         /// they share the load (a plate that hangs on a whole row of voxels, say). Needs room for two joints; returns an invalid <see cref="HingeJoints"/> (and adds nothing) if there is not.
         /// </summary>
         /// <param name="stiffness">Stiffness of the two linear rows, or +infinity for hard.</param>
-        /// <param name="fractureLinear">Norm of the linear multiplier above which a joint of the hinge breaks (+infinity: never); needs hard rows. A broken joint leaves the other one, which is a ball joint.</param>
+        /// <param name="fractureLinear">Norm of the linear multiplier above which a joint of the hinge breaks (+infinity: never); needs hard rows. Each of the two joints is tested on its own; a broken joint leaves the other one, which is a ball joint. A hinge has no angular row, so there is no angular fracture, yield or bend limit.</param>
+        /// <param name="yieldLinear">As in <see cref="AddJoint"/>: norm of the linear multiplier above which each joint stretches (plastic); needs hard rows and buffers made with a plastic capacity.</param>
+        /// <param name="stretchLimit">As in <see cref="AddJoint"/>: distance a plastically stretched joint may be pulled apart before it breaks; needs a finite <paramref name="yieldLinear"/>.</param>
         public HingeJoints AddHinge(
             BodyHandle bodyA, float3 positionA, quaternion rotationA, BodyHandle bodyB, float3 positionB, quaternion rotationB,
-            float3 axisPoint1, float3 axisPoint2, float stiffness = float.PositiveInfinity, float fractureLinear = float.PositiveInfinity)
+            float3 axisPoint1, float3 axisPoint2, float stiffness = float.PositiveInfinity, float fractureLinear = float.PositiveInfinity,
+            float yieldLinear = float.PositiveInfinity, float stretchLimit = float.PositiveInfinity)
         {
             ThrowIfDisposed();
             RequireFinite(positionA, nameof(positionA));
@@ -699,11 +702,11 @@ namespace McKrill.Avbd
             }
 
             int first = AddJoint(bodyA, bodyB, InFrame(bodyA, positionA, rotationA, axisPoint1), InFrame(bodyB, positionB, rotationB, axisPoint1), stiffness, 0f,
-                fractureLinear: fractureLinear);
+                fractureLinear: fractureLinear, yieldLinear: yieldLinear, stretchLimit: stretchLimit);
             if (first < 0)
                 return HingeJoints.None;
             int second = AddJoint(bodyA, bodyB, InFrame(bodyA, positionA, rotationA, axisPoint2), InFrame(bodyB, positionB, rotationB, axisPoint2), stiffness, 0f,
-                fractureLinear: fractureLinear);
+                fractureLinear: fractureLinear, yieldLinear: yieldLinear, stretchLimit: stretchLimit);
             return second < 0 ? HingeJoints.None : new HingeJoints(first, second); // (not reached: the room was checked above)
         }
 
