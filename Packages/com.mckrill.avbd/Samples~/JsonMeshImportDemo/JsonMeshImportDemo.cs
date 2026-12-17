@@ -401,6 +401,41 @@ namespace McKrill.Avbd.Samples
             }
         }
 
+        // The hinge of each plate of an airplane that does not fly (the plate swings free about its axis): the axis is the line along the span (z) through the plate's layer at ElevatorPivotChord of the
+        // chord from its leading edge (the smaller x). Its two points are at the two ends of the plate's span, as far apart as the plate is long (at least one voxel), so that the hinge is stiff about
+        // the other axes. hingeOf[first + n] = the index of the axis in `axes` for every voxel of a plate (the pairs between the plate and the fuselage then become hinges, in the pair loop).
+        void AddHingeAxes(VoxelMeshData data, sbyte[] sides, float3[] positions, int first, int[] hingeOf, List<(float3 p1, float3 p2)> axes)
+        {
+            for (int side = 0; side < 2; side++)
+            {
+                float3 low = new float3(float.MaxValue), high = new float3(float.MinValue);
+                bool any = false;
+                for (int n = 0; n < data.voxelCount; n++)
+                {
+                    if (sides[n] != side)
+                        continue;
+                    low = math.min(low, positions[first + n]);
+                    high = math.max(high, positions[first + n]);
+                    any = true;
+                }
+                if (!any)
+                    continue;
+                float x = Mathf.Lerp(low.x, high.x, ElevatorPivotChord);
+                float y = 0.5f * (low.y + high.y);
+                float zLow = low.z, zHigh = high.z;
+                if (zHigh - zLow < data.voxelSize)
+                {
+                    float mid = 0.5f * (zLow + zHigh);
+                    zLow = mid - 0.5f * data.voxelSize;
+                    zHigh = mid + 0.5f * data.voxelSize;
+                }
+                axes.Add((new float3(x, y, zLow), new float3(x, y, zHigh)));
+                for (int n = 0; n < data.voxelCount; n++)
+                    if (sides[n] == side)
+                        hingeOf[first + n] = axes.Count - 1;
+            }
+        }
+
         int requestGrabDirect = -1;    // 1 or 0 to switch the grab style, or -1 (applied in Update, like the mode)
         bool grabIsDirect;             // the style of the grab that is active (the setting can change while it is held: it ends the grab)
         float3 grabLastTarget;         // direct grab: where the held point was at the last frame
@@ -868,7 +903,19 @@ namespace McKrill.Avbd.Samples
             // inside a dozen. A pair that finds no slot just gets no contacts until one is free.
             int manifoldSlots = Mathf.Min(voxelTotal * 8 + maxShots * 16 + 256, AvbdConstraintBuffers.MaxContactManifolds);
             // The plastic array only exists if the joints can be plastic: without it the solver runs the joint kernels with no plastic code at all.
-            int jointCapacity = jointsInFiles + 8;
+            // A plate that is hinged (every F-18 after the first) has two joints where the file has one between the plate and the fuselage: room for one more for each such pair.
+            // (Counted for every file with elevators, the flying one too: a few more records than needed.)
+            int hingeExtra = 0;
+            foreach (VoxelObject o in objects)
+            {
+                sbyte[] elevators = ElevatorSides(o.data);
+                if (elevators == null)
+                    continue;
+                for (int m = 0; m < o.data.jointCount; m++)
+                    if ((elevators[o.data.joints[2 * m]] >= 0) != (elevators[o.data.joints[2 * m + 1]] >= 0))
+                        hingeExtra++;
+            }
+            int jointCapacity = jointsInFiles + hingeExtra + 8;
             constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, (plasticJoints || (linearYield && rigidJoints)) ? jointCapacity : 0);
             constraints.ColoringReductionPasses = colorReductionPasses;
             solver = new AvbdSolver(bodies, settings, null, constraints);
@@ -889,6 +936,10 @@ namespace McKrill.Avbd.Samples
             var positions = new float3[voxelTotal]; // world position of every voxel, in the same order
             var elevatorSide = new sbyte[voxelTotal]; // 0 or 1 for the voxels of an elevator, else -1
             var rootRow = new bool[voxelTotal];       // true for the voxels of the root row of an elevator (the row next to the fuselage): the pivot voxel is one of them
+            var hingeOf = new int[voxelTotal];        // for the voxels of a plate that hangs on a hinge: the index of its axis in hingeAxes, else -1
+            for (int n = 0; n < hingeOf.Length; n++)
+                hingeOf[n] = -1;
+            var hingeAxes = new List<(float3 p1, float3 p2)>();
 
             // Ground: a static slab whose top face is the plane y = 0.
             var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);
@@ -930,6 +981,8 @@ namespace McKrill.Avbd.Samples
                 }
                 if (flyerMaster >= 0)
                     MarkRootRows(data, sides, positions, first, flyerMaster, rootRow);
+                else if (sides != null)
+                    AddHingeAxes(data, sides, positions, first, hingeOf, hingeAxes); // any other airplane: its elevators swing free
                 first += data.voxelCount;
             }
             var spawned = new BodyHandle[descriptors.Count];
@@ -1001,6 +1054,21 @@ namespace McKrill.Avbd.Samples
             {
                 int a = pairA[pairIds[m]];
                 int b = pairB[pairIds[m]];
+                // A pair of a hinged plate and the fuselage is not a joint of its own: the hinge takes its place (two ball joints on the axis of the plate, between the same two voxels).
+                int plateVoxel = hingeOf[a] >= 0 ? a : (hingeOf[b] >= 0 ? b : -1);
+                if (plateVoxel >= 0 && (elevatorSide[a] >= 0) != (elevatorSide[b] >= 0))
+                {
+                    int fuselageVoxel = plateVoxel == a ? b : a;
+                    (float3 p1, float3 p2) axis = hingeAxes[hingeOf[plateVoxel]];
+                    BodyHandle plate = spawned[1 + plateVoxel], fuselage = spawned[1 + fuselageVoxel];
+                    if (plate.IsValid && fuselage.IsValid)
+                    {
+                        HingeJoints hinge = constraints.AddHinge(plate, positions[plateVoxel], quaternion.identity, fuselage, positions[fuselageVoxel], quaternion.identity, axis.p1, axis.p2);
+                        if (hinge.IsValid)
+                            jointCount += 2;
+                    }
+                    continue;
+                }
                 int joint = Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b]);
                 if (joint < 0)
                     continue;
