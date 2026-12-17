@@ -903,7 +903,7 @@ namespace McKrill.Avbd.Samples
                 {
                     name = name,
                     data = data,
-                    offset = new float3(-(boxMin.x + boxMax.x) * 0.5f, -boxMin.y, -(boxMin.z + boxMax.z) * 0.5f),
+                    offset = new float3(-(boxMin.x + boxMax.x) * 0.5f, -boxMin.y + 24.5f, -(boxMin.z + boxMax.z) * 0.5f),
                     extent = boxMax - boxMin,
                 };
                 objects.Add(item);
@@ -1019,7 +1019,7 @@ namespace McKrill.Avbd.Samples
             var jointSetParameters = new List<JointParameters>();
 
             // Ground: a static slab whose top face is the plane y = 0.
-            var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);
+            var ground = new float3(GroundHalfExtent * 2f, 50f, GroundHalfExtent * 2f);
             descriptors.Add(DemoBox(ground, 0f, new float3(0f, -0.5f, 0f)));
             instanceSizes.Add(ground);
             instanceColors.Add(new Color(0.30f, 0.33f, 0.36f));
@@ -2425,7 +2425,7 @@ namespace McKrill.Avbd.Samples
         // In front of the row of objects, far enough back to see all of it, at about half the height of the tallest. Reset leaves the camera where it is.
         void PlaceCameraInFrontOfObjects()
         {
-            float width = ObjectSpacing, height = 2f, depth = ObjectSpacing;
+            float width = ObjectSpacing, height = 52f, depth = ObjectSpacing;
             foreach (VoxelObject o in objects)
             {
                 width = Mathf.Max(width, o.extent.x);
