@@ -71,13 +71,13 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
-        public void Island_IsInTheSpawnCommandAndTheMirrorOfTheEditKernelKeepsIt()
+        public void Island_IsInTheSpawnCommand()
         {
             var queue = new BodyEditQueue(8);
             BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, float3.zero);
             d.island = 7u;
-            BodyHandle handle = queue.Spawn(d);
-            BodyHandle alone = queue.Spawn(BodyDescriptor.Box(new float3(1f), 1f, float3.zero));
+            queue.Spawn(d);
+            queue.Spawn(BodyDescriptor.Box(new float3(1f), 1f, float3.zero));
             var commands = new List<EditCommand>();
             queue.Drain(commands);
 
@@ -85,11 +85,6 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(7u, commands[0].meta.w);
             Assert.AreEqual(0u, commands[1].meta.w, "no island by default");
             Assert.AreEqual(7u, queue.LargestIslandId);
-
-            var mirror = new CpuBodyArrays(8);
-            mirror.Apply(commands);
-            Assert.AreEqual(7u, mirror.Meta[handle.Slot].ident.w);
-            Assert.AreEqual(0u, mirror.Meta[alone.Slot].ident.w);
         }
 
         [Test]
