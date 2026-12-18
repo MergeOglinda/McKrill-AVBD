@@ -43,6 +43,10 @@
 #define AVBD_BP_LARGE_FLAG  0x00000002u // a large body (in the large list, not in the grid)
 #define AVBD_BP_COARSE_FLAG 0x00000001u // a body of the coarse level
 #define AVBD_BP_SPHERE_FLAG 0x00000004u // a sphere body: the candidate loop reads the shape kind from the word it reads anyway, not from _BodyMeta
+// Bits 3 to 30 of the grid word of a grid body hold its rank in its cell: how many bodies of the same table index BpCount counted before it. BpScatter writes the
+// body at the start of the cell's range plus its rank, so it needs no atomic and no fill cursor. A large body has no rank.
+#define AVBD_BP_RANK_SHIFT  3
+#define AVBD_BP_RANK_MASK   0x0FFFFFFFu // the rank after the shift
 
 // The grid is a hash table of AVBD_BP_SCAN_GROUP-aligned size, counted into per-cell lists (counting sort) and scanned in blocks of this many cells.
 #define AVBD_BP_SCAN_GROUP 1024

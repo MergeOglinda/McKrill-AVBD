@@ -71,6 +71,10 @@ namespace McKrill.Avbd
         public const uint CoarseCellFlag = 1u;
         public const uint SphereCellFlag = 4u;
 
+        /// <summary>Mirrors AVBD_BP_RANK_SHIFT and AVBD_BP_RANK_MASK: the rank of a grid body in its cell is in bits 3 to 30 of its grid word.</summary>
+        public const int CellRankShift = 3;
+        public const uint CellRankMask = 0x0FFFFFFFu;
+
         /// <summary>Mirrors AVBD_PAIR_SPHERE_A and AVBD_PAIR_SPHERE_B: the bits of <c>PairRecord.pair.w</c>, set when body A (B) of the pair is a sphere.</summary>
         public const uint PairSphereA = 1u;
         public const uint PairSphereB = 2u;
@@ -92,7 +96,6 @@ namespace McKrill.Avbd
         readonly int gridCells;
         GraphicsBuffer control;
         GraphicsBuffer gridStart;
-        GraphicsBuffer gridCursor;
         GraphicsBuffer gridSorted;
         GraphicsBuffer gridBlocks;
         GraphicsBuffer bodySphere;
@@ -112,7 +115,6 @@ namespace McKrill.Avbd
         static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ControlId = Shader.PropertyToID("_BpControl");
         static readonly int GridStartId = Shader.PropertyToID("_GridStart");
-        static readonly int GridCursorId = Shader.PropertyToID("_GridCursor");
         static readonly int GridSortedId = Shader.PropertyToID("_GridSorted");
         static readonly int GridBlocksId = Shader.PropertyToID("_GridBlocks");
         static readonly int BodySphereId = Shader.PropertyToID("_BodySphere");
@@ -161,7 +163,6 @@ namespace McKrill.Avbd
 
             control = new GraphicsBuffer(GraphicsBuffer.Target.Structured, ControlWords, sizeof(uint));
             gridStart = new GraphicsBuffer(GraphicsBuffer.Target.Structured, gridCells + 1, sizeof(uint));
-            gridCursor = new GraphicsBuffer(GraphicsBuffer.Target.Structured, gridCells, sizeof(uint));
             gridSorted = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, sizeof(uint));
             gridBlocks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, gridCells / ScanGroup, sizeof(uint));
             bodySphere = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, SphereStride);
@@ -228,7 +229,6 @@ namespace McKrill.Avbd
                 bodies.BindTo(shader, kernel);
                 shader.SetBuffer(kernel, ControlId, control);
                 shader.SetBuffer(kernel, GridStartId, gridStart);
-                shader.SetBuffer(kernel, GridCursorId, gridCursor);
                 shader.SetBuffer(kernel, GridSortedId, gridSorted);
                 shader.SetBuffer(kernel, GridBlocksId, gridBlocks);
                 shader.SetBuffer(kernel, BodySphereId, bodySphere);
@@ -330,7 +330,6 @@ namespace McKrill.Avbd
             disposed = true;
             Release(ref control);
             Release(ref gridStart);
-            Release(ref gridCursor);
             Release(ref gridSorted);
             Release(ref gridBlocks);
             Release(ref bodySphere);

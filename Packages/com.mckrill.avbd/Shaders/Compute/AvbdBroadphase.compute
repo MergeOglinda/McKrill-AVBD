@@ -24,8 +24,9 @@
 //   radii           a bin holds a radius within a factor of 2^(1/16); the cell sizes use the upper edge of the bin of the largest body, so
 //                   they are at most 4.4% larger than twice that radius, and a body's class never depends on rounding between kernels.
 //
-// The grid is a counting sort, like three-avbd's: BpCount counts the bodies of every (hashed) cell, a scan turns the counts into the start of
-// every cell's range, BpScatter writes the bodies into a list ordered by cell, and the cell of every body is stored beside it (_BodyCell) so
+// The grid is a counting sort, like three-avbd's: BpCount counts the bodies of every (hashed) cell (the count it takes the body's rank in the cell from, which it stores
+// in the body's grid word), a scan turns the counts into the start of
+// every cell's range, BpScatter writes the bodies into a list ordered by cell (at the start of the range plus the rank), and the cell of every body is stored beside it (_BodyCell) so
 // that a probe can drop a hash collision without reading the body. The bounding sphere (position and radius, 16 B) is stored beside it too
 // (_BodySphere), so the sphere test of every candidate reads one record and not the state and the shape of the body; the box tests that follow
 // are only reached when the spheres overlap. A cell is the cell of the body's position at its level; the level is part
@@ -45,14 +46,14 @@
 //
 // Kernels, in the order the host runs them:
 //   BpReset          zeroes the control words and the histograms
-//   BpClearGrid      zeroes the cell counts and the fill cursors
+//   BpClearGrid      zeroes the cell counts
 //   BpHistogram      histograms of the radii of the live bodies and of the solved ones
 //   BpClassify       one thread: from the histograms, which bodies are large, whether there are two levels, and the cell sizes
-//   BpCount          the cell, level and flags of every body (_BodyCell) and its bounding sphere (_BodySphere); counts the bodies of every cell; puts the large bodies in the list
+//   BpCount          the cell, level, flags and rank in the cell of every body (_BodyCell) and its bounding sphere (_BodySphere); counts the bodies of every cell; puts the large bodies in the list
 //   BpScanBlock      scan of the counts, 1: every group scans AVBD_BP_SCAN_GROUP cells inside; writes the sum of the block
 //   BpScanTop        scan, 2: one group scans the block sums, and writes the total behind the last cell
 //   BpScanApply      scan, 3: adds the offset of the block
-//   BpScatter        writes every body into the range of its cell
+//   BpScatter        writes every body into the range of its cell, at its rank
 //   BpPairs          a solved body walks its cells and the large list
 //   BpPairsFixed     a small fixed body walks the coarse cells (two levels) and the large list for large solved bodies
 // Mirrored by Reference/Stages/CpuBroadphase.cs, which the tests compare against.
@@ -83,7 +84,6 @@ StructuredBuffer<uint>              _ConstraintOther; // per entry of the constr
 
 RWStructuredBuffer<uint>            _BpControl;
 RWStructuredBuffer<uint>            _GridStart;   // per hashed cell (table size + 1 words): the number of bodies, then the start of the cell's range in _GridSorted; the last word is the total
-RWStructuredBuffer<uint>            _GridCursor;  // per hashed cell: bodies written into the range so far
 RWStructuredBuffer<uint>            _GridSorted;  // the bodies of the grid, ordered by cell
 RWStructuredBuffer<uint>            _GridBlocks;  // sums of the scan blocks
 RWStructuredBuffer<float4>          _BodySphere;  // per body of the grid or the large list: xyz = position, w = radius of the bounding sphere (16 B; written by BpCount, read by the pair kernels)
@@ -415,8 +415,6 @@ void BpClearGrid(uint3 id : SV_DispatchThreadID)
     if (cell >= _Count)
         return;
     _GridStart[cell] = 0u;
-    if (cell <= _TableMask)
-        _GridCursor[cell] = 0u;
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -454,10 +452,11 @@ void BpCount(uint3 id : SV_DispatchThreadID)
 
     uint level = (grid.twoLevels && bin > grid.fineBin) ? 1u : 0u;
     int3 cell = CellOf(position, level == 1u ? grid.coarseCell : grid.fineCell);
-    _BodyCell[slot] = uint4(asuint(cell), flags | level);
 
-    uint previous;
-    InterlockedAdd(_GridStart[HashCell(cell, level)], 1u, previous);
+    // The count before this body is its rank among the bodies of the table index: BpScatter puts it at that place of the range, with no atomic of its own.
+    uint rank;
+    InterlockedAdd(_GridStart[HashCell(cell, level)], 1u, rank);
+    _BodyCell[slot] = uint4(asuint(cell), flags | level | ((rank & AVBD_BP_RANK_MASK) << AVBD_BP_RANK_SHIFT));
 }
 
 groupshared uint g_scan[AVBD_BP_SCAN_GROUP];
@@ -522,9 +521,8 @@ void BpScatter(uint3 id : SV_DispatchThreadID)
         return; // not in the grid
 
     uint cellIndex = HashCell(asint(slotCell.xyz), slotCell.w & AVBD_BP_COARSE_FLAG);
-    uint offset;
-    InterlockedAdd(_GridCursor[cellIndex], 1u, offset);
-    _GridSorted[_GridStart[cellIndex] + offset] = slot;
+    uint rank = (slotCell.w >> AVBD_BP_RANK_SHIFT) & AVBD_BP_RANK_MASK;
+    _GridSorted[_GridStart[cellIndex] + rank] = slot;
 }
 
 // ---- pairs -----------------------------------------------------------------------------------------------------------
