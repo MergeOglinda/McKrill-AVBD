@@ -151,8 +151,9 @@ namespace McKrill.Avbd
             DynamicPairCapacity = dynamicPairCapacity;
             StaticPairCapacity = staticPairCapacity;
 
-            // A power of two, at least twice the number of bodies, so that a cell holds few bodies on average (more bodies than half the
-            // largest table share cells, which costs time and not correctness: a probe drops the bodies of other cells).
+            // The largest table a run can use: a power of two, at least twice the number of body slots, so that a cell holds few bodies on average
+            // (more bodies than half the largest table share cells, which costs time and not correctness: a probe drops the bodies of other cells).
+            // A run uses a table that fits the slots in use, see GridCells.
             int cells = MinGridCells;
             while (cells < bodyCapacity * 2L && cells < MaxGridCells)
                 cells <<= 1;
@@ -168,6 +169,13 @@ namespace McKrill.Avbd
             largeList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, sizeof(uint));
             pairs = new GraphicsBuffer(GraphicsBuffer.Target.Structured, dynamicPairCapacity + staticPairCapacity, PairStride);
         }
+
+        /// <summary>
+        /// The number of cells of the hashed table that the last <see cref="Run"/> used: the smallest power of two, at least <c>MinGridCells</c>, that is at least twice the number of
+        /// body slots in use (the high-water mark), and at most the table the capacity allows. The table is cleared and scanned in every run, so a scene that uses a fraction of the
+        /// capacity pays for that fraction, not for the capacity.
+        /// </summary>
+        internal int GridCells { get; private set; }
 
         public int DynamicPairCapacity { get; }
         public int StaticPairCapacity { get; }
@@ -204,6 +212,12 @@ namespace McKrill.Avbd
             bodies.ApplyEdits();
             int count = bodies.HighWaterMark;
 
+            // The table follows the slots in use (the host knows the high-water mark without a readback); every kernel takes its size from _TableMask.
+            int cells = MinGridCells;
+            while (cells < count * 2L && cells < gridCells)
+                cells <<= 1;
+            GridCells = cells;
+
             // Without constraint buffers nothing is excluded. The body ranges are then all empty, so this is never read.
             if (constraints == null && emptyOther == null)
                 emptyOther = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint));
@@ -223,7 +237,7 @@ namespace McKrill.Avbd
                 shader.SetBuffer(kernel, PairsId, pairs);
                 shader.SetBuffer(kernel, OtherId, other);
             }
-            shader.SetInt(TableMaskId, gridCells - 1);
+            shader.SetInt(TableMaskId, cells - 1);
             shader.SetInt(DynamicCapacityId, DynamicPairCapacity);
             shader.SetInt(StaticCapacityId, StaticPairCapacity);
 
@@ -231,13 +245,13 @@ namespace McKrill.Avbd
             if (count <= 0)
                 return;
 
-            AvbdDispatch.Linear(shader, clearGridKernel, gridCells + 1);
+            AvbdDispatch.Linear(shader, clearGridKernel, cells + 1);
             AvbdDispatch.Linear(shader, histogramKernel, count);
             shader.Dispatch(classifyKernel, 1, 1, 1);
             AvbdDispatch.Linear(shader, countKernel, count);
-            shader.Dispatch(scanBlockKernel, gridCells / ScanGroup, 1, 1);
+            shader.Dispatch(scanBlockKernel, cells / ScanGroup, 1, 1);
             shader.Dispatch(scanTopKernel, 1, 1, 1);
-            AvbdDispatch.Linear(shader, scanApplyKernel, gridCells);
+            AvbdDispatch.Linear(shader, scanApplyKernel, cells);
             AvbdDispatch.Linear(shader, scatterKernel, count);
             AvbdDispatch.Linear(shader, pairsKernel, count);
             AvbdDispatch.Linear(shader, pairsFixedKernel, count);

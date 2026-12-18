@@ -721,6 +721,31 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // The table of a run fits the slots in use and not the capacity: the same pairs, and a table that grows and shrinks with the high-water mark.
+        [Test]
+        public void Gpu_TableFollowsTheSlotsInUse_NotTheCapacity()
+        {
+            RequireCompute();
+            const int capacity = 5000; // the largest table has 16384 cells
+            using (var buffers = new AvbdBodyBuffers(capacity))
+            using (var broadphase = new AvbdBroadphase(RequireShader(), capacity, 1 << 16, 1 << 16))
+            {
+                var rng = new System.Random(5);
+                for (int i = 0; i < 40; i++)
+                    buffers.Spawn(BodyDescriptor.Box(new float3(Range(rng, 0.8f, 1.2f)), i % 5 == 0 ? 0f : 1f, new float3(Range(rng, -4f, 4f), Range(rng, 0f, 4f), Range(rng, -4f, 4f))));
+
+                broadphase.Run(buffers, null);
+                Assert.AreEqual(1024, broadphase.GridCells, "40 bodies: the smallest table");
+                AssertSameSets(CpuBroadphase.Pairs(ReadBodies(buffers), buffers.HighWaterMark, new ConstraintRecord[0], 0), ToSet(broadphase.ReadPairs()), "few slots in use");
+
+                for (int i = 0; i < 1500; i++)
+                    buffers.Spawn(BodyDescriptor.Box(new float3(Range(rng, 0.8f, 1.2f)), i % 5 == 0 ? 0f : 1f, new float3(Range(rng, -30f, 30f), Range(rng, 0f, 20f), Range(rng, -30f, 30f))));
+                broadphase.Run(buffers, null);
+                Assert.AreEqual(4096, broadphase.GridCells, "1540 slots: a table of at least 3080 cells");
+                AssertSameSets(CpuBroadphase.Pairs(ReadBodies(buffers), buffers.HighWaterMark, new ConstraintRecord[0], 0), ToSet(broadphase.ReadPairs()), "more slots in use");
+            }
+        }
+
         // ---- the solver --------------------------------------------------------------------------------------------------
 
         [Test]
