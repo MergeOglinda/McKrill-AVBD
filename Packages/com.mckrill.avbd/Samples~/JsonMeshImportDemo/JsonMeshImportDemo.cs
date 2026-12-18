@@ -418,17 +418,13 @@ namespace McKrill.Avbd.Samples
         }
 
         // A hinge between two voxels about an axis (AvbdConstraintBuffers.AddHinge): the voxels are unrotated at the start, and the axis is given in the world. True if the two joints were made.
-        bool AddHingeJoints(BodyHandle bodyA, float3 positionA, BodyHandle bodyB, float3 positionB, (float3 p1, float3 p2) axis)
+        bool AddHingeJoints(BodyHandle bodyA, float3 positionA, BodyHandle bodyB, float3 positionB, (float3 p1, float3 p2) axis, JointParameters parameters)
         {
             if (!bodyA.IsValid || !bodyB.IsValid)
                 return false;
-            // The same linear options as the other joints (a hinge has no angular row: the angular fracture, yield and bend limit do not apply, and the soft joint has no multiplier to test).
-            float hingeStiffness = rigidJoints ? float.PositiveInfinity : jointStiffness;
-            float hingeFracture = rigidJoints && linearFracture ? linearFractureThreshold : float.PositiveInfinity;
-            float hingeYield = rigidJoints && linearYield ? linearYieldThreshold : float.PositiveInfinity;
-            float hingeStretch = rigidJoints && linearYield && stretchBreak ? stretchBreakMeters : float.PositiveInfinity;
+            // The linear options of the joint (a hinge has no angular row: the angular fracture, yield and bend limit do not apply, and a soft hinge has no multiplier to test).
             HingeJoints hinge = constraints.AddHinge(bodyA, positionA, quaternion.identity, bodyB, positionB, quaternion.identity, axis.p1, axis.p2,
-                hingeStiffness, hingeFracture, hingeYield, hingeStretch);
+                parameters.stiffness, parameters.fractureLinear, parameters.yieldLinear, parameters.stretchLimit);
             return hinge.IsValid;
         }
 
@@ -887,7 +883,9 @@ namespace McKrill.Avbd.Samples
                 int longJoints = data.CountLongJoints();
                 objectLines.Add(name + ": " + data.voxelCount + " voxels, " + data.jointCount + " joints"
                     + (longJoints > 0 ? " (" + longJoints + " between voxels that are not neighbors)" : "")
-                    + (data.CountHingeJoints() > 0 ? ", " + data.CountHingeJoints() + " of them hinge joints (" + data.hinges.Length + " hinges)" : "") + ", "
+                    + (data.CountHingeJoints() > 0 ? ", " + data.CountHingeJoints() + " of them hinge joints (" + data.hinges.Length + " hinges)" : "")
+                    + (data.voxelSets != null && data.voxelSets.Length > 0 ? ", " + data.voxelSets.Length + " voxel property sets" : "")
+                    + (data.jointSets != null && data.jointSets.Length > 0 ? ", " + data.jointSets.Length + " joint property sets" : "") + ", "
                     + item.extent.x.ToString("0.0") + " x " + item.extent.y.ToString("0.0") + " x " + item.extent.z.ToString("0.0") + " m"
                     + (data.HasChunks ? ", " + data.chunkCount + " smooth blocks" : ", no smooth surface in the file"));
                 if (item.extent.x > ObjectSpacing || item.extent.z > ObjectSpacing)
@@ -938,8 +936,17 @@ namespace McKrill.Avbd.Samples
             // A plate that is hinged (every F-18 after the first) has two joints where the file has one between the plate and the fuselage: room for one more for each such pair.
             // (Counted for every file with elevators, the flying one too: a few more records than needed.)
             int hingeExtra = 0;
+            bool setsPlastic = false; // a joint property set of a file lets its joints yield
             foreach (VoxelObject o in objects)
             {
+                hingeExtra += o.data.CountHingeJoints(); // a hinge pair of a file is two joints where the file has one
+                if (o.data.jointSets != null)
+                    foreach (JointSetData set in o.data.jointSets)
+                    {
+                        JointParameters resolved = ResolveJointSet(set);
+                        if (!float.IsPositiveInfinity(resolved.yield) || !float.IsPositiveInfinity(resolved.yieldLinear))
+                            setsPlastic = true;
+                    }
                 sbyte[] elevators = ElevatorSides(o.data);
                 if (elevators == null)
                     continue;
@@ -948,7 +955,7 @@ namespace McKrill.Avbd.Samples
                         hingeExtra++;
             }
             int jointCapacity = jointsInFiles + hingeExtra + 8;
-            constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, (plasticJoints || (linearYield && rigidJoints)) ? jointCapacity : 0);
+            constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, (plasticJoints || (linearYield && rigidJoints) || setsPlastic) ? jointCapacity : 0);
             constraints.ColoringReductionPasses = colorReductionPasses;
             solver = new AvbdSolver(bodies, settings, null, constraints);
             // With spheres for voxels the rays (the explosion, the selection of a throw and the grab) hit the cube that is drawn around each sphere: a ray that goes
@@ -975,6 +982,9 @@ namespace McKrill.Avbd.Samples
             // The hinges of the files (the hinges key, written by the Voxel Object Editor Demo): the pair of two voxels (scene numbers, smaller first) -> the index of its axis in hingeAxes. A hinge
             // joint is a joint of the file that is made as a hinge. The flying airplane's own hinges are not used (its plates are driven by the group rotation, which patches ordinary joints).
             var fileHingePairs = new Dictionary<long, int>();
+            // The joint property sets of the files: the pair of two voxels (scene numbers, smaller first) -> the index of its parameters in jointSetParameters (resolved against the demo's settings).
+            var jointSetOfPair = new Dictionary<long, int>();
+            var jointSetParameters = new List<JointParameters>();
 
             // Ground: a static slab whose top face is the plane y = 0.
             var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);
@@ -1002,13 +1012,28 @@ namespace McKrill.Avbd.Samples
                 // A sphere has the edge as its diameter and the same mass: the density follows from the volume. It is drawn as the box of that edge is.
                 float volume = sphereVoxels ? Mathf.PI / 6f * edge * edge * edge : edge * edge * edge;
                 float density = voxelMass / volume;
+                int[] voxelSetOf = VoxelSetIndices(data); // the voxel property set of each voxel of the file, or -1; null when the file has none
+                AddFileJointSets(data, first, jointSetParameters, jointSetOfPair);
                 int[] depths = VoxelDepths(data, out int deepest);
                 for (int n = 0; n < data.voxelCount; n++)
                 {
                     float3 position = data.VoxelCenter(n) + o.offset;
                     positions[first + n] = position;
                     elevatorSide[first + n] = sides != null ? sides[n] : (sbyte)-1;
-                    descriptors.Add(sphereVoxels ? DemoSphere(0.5f * edge, density, position) : DemoBox(size, density, position));
+                    float voxelDensity = density;
+                    float? voxelFriction = null;
+                    if (voxelSetOf != null && voxelSetOf[n] >= 0)
+                    {
+                        VoxelSetData voxelSet = data.voxelSets[voxelSetOf[n]];
+                        if (voxelSet.density != null && voxelSet.density.mode == 2)
+                            voxelDensity *= voxelSet.density.value;
+                        if (voxelSet.friction != null && voxelSet.friction.mode == 2)
+                            voxelFriction = voxelSet.friction.value;
+                    }
+                    BodyDescriptor voxelBody = sphereVoxels ? DemoSphere(0.5f * edge, voxelDensity, position) : DemoBox(size, voxelDensity, position);
+                    if (voxelFriction.HasValue)
+                        voxelBody.friction = voxelFriction.Value;
+                    descriptors.Add(voxelBody);
                     instanceSizes.Add(size);
                     instanceColors.Add(elevatorSide[first + n] >= 0
                         ? Color.HSVToRGB(elevatorSide[first + n] == 0 ? LeftElevatorHue : RightElevatorHue, ElevatorSaturation, SurfaceBrightness)
@@ -1088,14 +1113,19 @@ namespace McKrill.Avbd.Samples
             elevatorJoints[0].Clear();
             elevatorJoints[1].Clear();
             objectJoints.Clear();
+            JointParameters demoParameters = DemoJointParameters();
             for (int m = 0; m < pairCount; m++)
             {
                 int a = pairA[pairIds[m]];
                 int b = pairB[pairIds[m]];
+                // The properties of this joint: those of its property set if it has one, else the demo's settings.
+                JointParameters parameters = demoParameters;
+                if (jointSetOfPair.Count > 0 && jointSetOfPair.TryGetValue(HingePairKey(a, b), out int parameterSet))
+                    parameters = jointSetParameters[parameterSet];
                 // A pair that a hinge of the file lists: the hinge takes the place of the joint (two ball joints on the axis, between the same two voxels).
                 if (fileHingePairs.Count > 0 && fileHingePairs.TryGetValue(HingePairKey(a, b), out int fileAxis))
                 {
-                    if (AddHingeJoints(spawned[1 + a], positions[a], spawned[1 + b], positions[b], hingeAxes[fileAxis]))
+                    if (AddHingeJoints(spawned[1 + a], positions[a], spawned[1 + b], positions[b], hingeAxes[fileAxis], parameters))
                         jointCount += 2;
                     continue;
                 }
@@ -1105,11 +1135,11 @@ namespace McKrill.Avbd.Samples
                 {
                     int fuselageVoxel = plateVoxel == a ? b : a;
                     (float3 p1, float3 p2) axis = hingeAxes[hingeOf[plateVoxel]];
-                    if (AddHingeJoints(spawned[1 + plateVoxel], positions[plateVoxel], spawned[1 + fuselageVoxel], positions[fuselageVoxel], axis))
+                    if (AddHingeJoints(spawned[1 + plateVoxel], positions[plateVoxel], spawned[1 + fuselageVoxel], positions[fuselageVoxel], axis, parameters))
                         jointCount += 2;
                     continue;
                 }
-                int joint = Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b]);
+                int joint = Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b], parameters);
                 if (joint < 0)
                     continue;
                 // Every joint of the airplane is a link of the walk from its master voxel (the file's joints never join two objects).
@@ -1352,23 +1382,93 @@ namespace McKrill.Avbd.Samples
         // A ball-socket joint at the middle between the two voxels (the middle of the face they share, for neighbors by a face; for two voxels that are far apart
         // the middle of the line between them), with a rigid angle lock.
         // Both anchors are that point, so the joint starts satisfied.
-        int Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB)
+        int Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB, JointParameters p)
         {
             if (!a.IsValid || !b.IsValid)
                 return -1;
             float3 anchor = (positionA + positionB) * 0.5f;
-            float linear = rigidJoints ? float.PositiveInfinity : jointStiffness;
-            float yield = plasticJoints ? yieldThreshold : float.PositiveInfinity;
-            float bendLimit = plasticJoints && bendBreak ? Mathf.Min(bendBreakDegrees * Mathf.Deg2Rad, Mathf.PI) : float.PositiveInfinity;
-            // The linear options need a hard linear row (AddJoint throws otherwise), so they apply to rigid joints only.
-            float fractureLinear = rigidJoints && linearFracture ? linearFractureThreshold : float.PositiveInfinity;
-            float yieldLinear = rigidJoints && linearYield ? linearYieldThreshold : float.PositiveInfinity;
-            float stretchLimit = rigidJoints && linearYield && stretchBreak ? stretchBreakMeters : float.PositiveInfinity;
-            int index = constraints.AddJoint(a, b, anchor - positionA, anchor - positionB, linear, float.PositiveInfinity, fractureThreshold, yield, bendLimit,
-                fractureLinear, yieldLinear, stretchLimit);
+            int index = constraints.AddJoint(a, b, anchor - positionA, anchor - positionB, p.stiffness, float.PositiveInfinity, p.fracture, p.yield, p.bendLimit,
+                p.fractureLinear, p.yieldLinear, p.stretchLimit);
             if (index >= 0)
                 jointCount++;
             return index;
+        }
+
+        // What AddJoint takes for a joint: the demo's settings (the sliders), or those of a joint property set of the file on top of them.
+        struct JointParameters
+        {
+            public float stiffness, fracture, yield, bendLimit, fractureLinear, yieldLinear, stretchLimit;
+        }
+
+        JointParameters DemoJointParameters()
+        {
+            // The linear options need a hard linear row (AddJoint throws otherwise), so they apply to rigid joints only.
+            return new JointParameters
+            {
+                stiffness = rigidJoints ? float.PositiveInfinity : jointStiffness,
+                fracture = fractureThreshold,
+                yield = plasticJoints ? yieldThreshold : float.PositiveInfinity,
+                bendLimit = plasticJoints && bendBreak ? Mathf.Min(bendBreakDegrees * Mathf.Deg2Rad, Mathf.PI) : float.PositiveInfinity,
+                fractureLinear = rigidJoints && linearFracture ? linearFractureThreshold : float.PositiveInfinity,
+                yieldLinear = rigidJoints && linearYield ? linearYieldThreshold : float.PositiveInfinity,
+                stretchLimit = rigidJoints && linearYield && stretchBreak ? stretchBreakMeters : float.PositiveInfinity,
+            };
+        }
+
+        // A property of a set on top of the demo's value: mode 0 or none leaves it, 1 is infinite, 2 is the number (times `scale`, for the bend limit's degrees).
+        static float Overridden(VoxelPropertyData property, float demoValue, float scale = 1f)
+        {
+            if (property == null || property.mode == 0)
+                return demoValue;
+            return property.mode == 1 ? float.PositiveInfinity : property.value * scale;
+        }
+
+        // The parameters of a joint property set. The rules of AddJoint are kept whatever the set and the sliders say: a soft joint has no linear fracture, yield or stretch limit, a bend limit needs a
+        // yield limit, and a stretch limit needs a linear yield limit (the one that is missing wins).
+        JointParameters ResolveJointSet(JointSetData set)
+        {
+            JointParameters p = DemoJointParameters();
+            p.stiffness = Overridden(set.stiffness, p.stiffness);
+            p.fracture = Overridden(set.fracture, p.fracture);
+            p.yield = Overridden(set.yield, p.yield);
+            p.bendLimit = set.bendLimit != null && set.bendLimit.mode == 2 ? Mathf.Min(set.bendLimit.value * Mathf.Deg2Rad, Mathf.PI) : Overridden(set.bendLimit, p.bendLimit);
+            p.fractureLinear = Overridden(set.linearFracture, p.fractureLinear);
+            p.yieldLinear = Overridden(set.linearYield, p.yieldLinear);
+            p.stretchLimit = Overridden(set.stretchLimit, p.stretchLimit);
+            if (!float.IsPositiveInfinity(p.stiffness))
+                p.fractureLinear = p.yieldLinear = p.stretchLimit = float.PositiveInfinity;
+            if (float.IsPositiveInfinity(p.yield))
+                p.bendLimit = float.PositiveInfinity;
+            if (float.IsPositiveInfinity(p.yieldLinear))
+                p.stretchLimit = float.PositiveInfinity;
+            return p;
+        }
+
+        // The index in data.voxelSets of the set of each voxel (-1: none), or null for a file without voxel sets.
+        static int[] VoxelSetIndices(VoxelMeshData data)
+        {
+            if (data.voxelSets == null || data.voxelSets.Length == 0)
+                return null;
+            var of = new int[data.voxelCount];
+            for (int n = 0; n < of.Length; n++)
+                of[n] = -1;
+            for (int s = 0; s < data.voxelSets.Length; s++)
+                foreach (int n in data.voxelSets[s].voxels)
+                    of[n] = s;
+            return of;
+        }
+
+        // The joint property sets of a file: the parameters of each go to `parameters`, and each pair of voxels of the set (scene numbers: `first` + the file's number) to `pairs`, with the index of its parameters.
+        void AddFileJointSets(VoxelMeshData data, int first, List<JointParameters> parameters, Dictionary<long, int> pairs)
+        {
+            if (data.jointSets == null)
+                return;
+            foreach (JointSetData set in data.jointSets)
+            {
+                parameters.Add(ResolveJointSet(set));
+                for (int m = 0; m < set.pairs.Length; m += 2)
+                    pairs[HingePairKey(first + set.pairs[m], first + set.pairs[m + 1])] = parameters.Count - 1;
+            }
         }
 
         // Brightness of a block on the surface of an object, and of the blocks deepest inside it (an object that is one block thick is all surface).

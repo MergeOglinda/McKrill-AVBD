@@ -23,6 +23,10 @@ namespace McKrill.Avbd.Samples
     /// the name, the two labels and the axis and finds the hinge's joints again from the joints and the labels; the JSON Mesh Import Demo reads the points of the axis and the pairs of voxels
     /// and makes a hinge (<c>AvbdConstraintBuffers.AddHinge</c>) of each pair instead of an ordinary joint. The pairs are written for the joints that cross the frontier of the piece
     /// (<see cref="VoxelObjectModel.ResolveHinge"/>); a hinge whose labels are missing or whose center label does not hold exactly one voxel is not written (<see cref="HingeProblems"/>).
+    ///
+    /// The optional <c>voxelSets</c> and <c>jointSets</c> arrays hold the property sets (labels that carry properties, see the properties section of <see cref="VoxelObjectModel"/>): each entry has
+    /// the name of its label, its properties and the voxels (or the pairs of voxels of the joints) that take them, which are what the JSON Mesh Import Demo reads. A property that an entry does
+    /// not have is as the program has it. See <see cref="VoxelSetData"/> and <see cref="JointSetData"/>.
     /// </summary>
     public static class VoxelObjectFile
     {
@@ -47,6 +51,8 @@ namespace McKrill.Avbd.Samples
             public int[] joints;
             public LabelData[] labels; // optional
             public HingeData[] hinges; // optional
+            public VoxelSetData[] voxelSets; // optional
+            public JointSetData[] jointSets; // optional
 
             // Optional (the voxelizer's --smooth), as in VoxelMeshData: chunk c belongs to voxel chunkVoxels[c], has the vertices chunkVertexStart[c] to chunkVertexStart[c + 1] - 1
             // (three floats each in chunkPositions and chunkNormals) and the triangles chunkTriangleStart[c] to chunkTriangleStart[c + 1] - 1 (three vertex numbers each in
@@ -73,6 +79,37 @@ namespace McKrill.Avbd.Samples
             public string center;
             public float[] axis;
             public float[] axisPoints;
+            public int[] pairs;
+        }
+
+        /// <summary>A property: <c>mode</c> 0 as the program has it, 1 off (infinite), 2 the number in <c>value</c> (see <see cref="PropertyValue"/>). Left out of the file when it is mode 0.</summary>
+        [Serializable]
+        public sealed class PropertyData
+        {
+            public int mode;
+            public float value;
+        }
+
+        /// <summary>A voxel property set: the label's name, the density (a multiple of the program's) and the friction, and the numbers of the voxels that take them.</summary>
+        [Serializable]
+        public sealed class VoxelSetData
+        {
+            public string name;
+            public PropertyData density;
+            public PropertyData friction;
+            public int[] voxels;
+        }
+
+        /// <summary>
+        /// A joint property set: the label's name and the scope (<c>inside</c>, <c>touching</c> or <c>border</c>, for the editor), the properties and the pairs of voxel numbers (two for each joint,
+        /// each also in <c>joints</c>) that take them.
+        /// </summary>
+        [Serializable]
+        public sealed class JointSetData
+        {
+            public string name;
+            public string scope;
+            public PropertyData stiffness, fracture, yield, bendLimit, linearFracture, linearYield, stretchLimit;
             public int[] pairs;
         }
 
@@ -268,6 +305,7 @@ namespace McKrill.Avbd.Samples
                 if (left > 0 && warnings.Count > 3)
                     warnings.RemoveRange(3, warnings.Count - 3); // the first few say enough
             }
+            ReadPropertySets(data, result, warnings);
             if (HasChunkArrays(data))
             {
                 string chunkError = CheckChunks(data);
@@ -461,9 +499,58 @@ namespace McKrill.Avbd.Samples
             }
 
             AppendHinges(text, model, number);
+            AppendPropertySets(text, model, number);
             AppendChunks(text, model, cells);
             text.Append("\n}\n");
             return text.ToString();
+        }
+
+        static PropertyValue ReadProperty(PropertyData p) => p == null ? default : new PropertyValue { mode = p.mode, value = p.value };
+
+        // The property sets of the file: each goes to the label of its name (the label must be in the file). One that is not usable is left out, with a warning.
+        static void ReadPropertySets(Data data, VoxelObjectModel model, List<string> warnings)
+        {
+            if (data.voxelSets != null)
+                foreach (VoxelSetData entry in data.voxelSets)
+                {
+                    string name = entry == null ? null : entry.name;
+                    var props = entry == null ? null : new VoxelProps { density = ReadProperty(entry.density), friction = ReadProperty(entry.friction) };
+                    string why = entry == null ? "it is empty" : !model.HasLabel(name) ? "there is no label \"" + name + "\"" : props.Check();
+                    if (why == null)
+                    {
+                        JointProps joint = model.GetJointProps(name);
+                        VoxelProps voxel = props.IsEmpty ? null : props;
+                        if (voxel != null && !model.SetLabelPropertiesUnrecorded(name, voxel, joint))
+                            why = "the properties are not usable";
+                    }
+                    if (why != null && warnings.Count < 6)
+                        warnings.Add("a voxel property set was left out (" + (string.IsNullOrEmpty(name) ? "no name" : "\"" + name + "\"") + "): " + why);
+                }
+            if (data.jointSets != null)
+                foreach (JointSetData entry in data.jointSets)
+                {
+                    string name = entry == null ? null : entry.name;
+                    string why = null;
+                    JointProps props = null;
+                    if (entry == null)
+                        why = "it is empty";
+                    else if (!model.HasLabel(name))
+                        why = "there is no label \"" + name + "\"";
+                    else
+                    {
+                        props = new JointProps
+                        {
+                            scope = entry.scope == "touching" ? JointScope.Touching : entry.scope == "border" ? JointScope.Border : JointScope.Inside,
+                            stiffness = ReadProperty(entry.stiffness), fracture = ReadProperty(entry.fracture), yield = ReadProperty(entry.yield), bendLimit = ReadProperty(entry.bendLimit),
+                            linearFracture = ReadProperty(entry.linearFracture), linearYield = ReadProperty(entry.linearYield), stretchLimit = ReadProperty(entry.stretchLimit),
+                        };
+                        why = props.Check();
+                        if (why == null && !props.IsEmpty && !model.SetLabelPropertiesUnrecorded(name, model.GetVoxelProps(name), props))
+                            why = "the properties are not usable";
+                    }
+                    if (why != null && warnings.Count < 6)
+                        warnings.Add("a joint property set was left out (" + (string.IsNullOrEmpty(name) ? "no name" : "\"" + name + "\"") + "): " + why);
+                }
         }
 
         /// <summary>
@@ -475,6 +562,71 @@ namespace McKrill.Avbd.Samples
             var problems = new List<string>();
             model.ResolveHinges(new List<KeyValuePair<VoxelHinge, VoxelObjectModel.HingeGeometry>>(), problems);
             return problems;
+        }
+
+        static void AppendProperty(StringBuilder text, string key, PropertyValue p)
+        {
+            if (p.mode == PropertyValue.AsDemo)
+                return;
+            text.Append(", \"").Append(key).Append("\": {\"mode\": ").Append(p.mode).Append(", \"value\": ").Append(Number(p.mode == PropertyValue.Number ? p.value : 0f)).Append('}');
+        }
+
+        // The property sets that have voxels or joints, as resolved now (a voxel or a joint is in the first set that has it). `voxelSets` first, then `jointSets`.
+        static void AppendPropertySets(StringBuilder text, VoxelObjectModel model, Dictionary<VoxelCell, int> number)
+        {
+            List<VoxelObjectModel.ResolvedVoxelSet> voxelSets = model.ResolveVoxelSets();
+            if (voxelSets.Count > 0)
+            {
+                text.Append(",\n  \"voxelSets\": [");
+                for (int i = 0; i < voxelSets.Count; i++)
+                {
+                    VoxelObjectModel.ResolvedVoxelSet set = voxelSets[i];
+                    var numbers = new List<int>(set.cells.Count);
+                    foreach (VoxelCell cell in set.cells)
+                        if (number.TryGetValue(cell, out int n))
+                            numbers.Add(n);
+                    numbers.Sort();
+                    text.Append(i > 0 ? ",\n    " : "\n    ");
+                    text.Append("{\"name\": ").Append(Quote(set.label));
+                    AppendProperty(text, "density", set.props.density);
+                    AppendProperty(text, "friction", set.props.friction);
+                    text.Append(", \"voxels\": [").Append(string.Join(",", numbers)).Append("]}");
+                }
+                text.Append("\n  ]");
+            }
+
+            List<VoxelObjectModel.ResolvedJointSet> jointSets = model.ResolveJointSets();
+            if (jointSets.Count > 0)
+            {
+                text.Append(",\n  \"jointSets\": [");
+                for (int i = 0; i < jointSets.Count; i++)
+                {
+                    VoxelObjectModel.ResolvedJointSet set = jointSets[i];
+                    var pairs = new List<long>(set.links.Count);
+                    foreach (VoxelLink link in set.links)
+                        if (number.TryGetValue(link.a, out int a) && number.TryGetValue(link.b, out int b))
+                            pairs.Add(a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a);
+                    pairs.Sort();
+                    text.Append(i > 0 ? ",\n    " : "\n    ");
+                    text.Append("{\"name\": ").Append(Quote(set.label)).Append(", \"scope\": \"")
+                        .Append(set.props.scope == JointScope.Touching ? "touching" : set.props.scope == JointScope.Border ? "border" : "inside").Append('"');
+                    AppendProperty(text, "stiffness", set.props.stiffness);
+                    AppendProperty(text, "fracture", set.props.fracture);
+                    AppendProperty(text, "yield", set.props.yield);
+                    AppendProperty(text, "bendLimit", set.props.bendLimit);
+                    AppendProperty(text, "linearFracture", set.props.linearFracture);
+                    AppendProperty(text, "linearYield", set.props.linearYield);
+                    AppendProperty(text, "stretchLimit", set.props.stretchLimit);
+                    text.Append(", \"pairs\": [");
+                    for (int m = 0; m < pairs.Count; m++)
+                    {
+                        if (m > 0) text.Append(',');
+                        text.Append((int)(pairs[m] >> 32)).Append(',').Append((int)(pairs[m] & 0xFFFFFFFFL));
+                    }
+                    text.Append("]}");
+                }
+                text.Append("\n  ]");
+            }
         }
 
         // The hinges that can be resolved, each with its axis, the two points of the axis and the pairs of voxels of its joints (smaller number first, increasing).

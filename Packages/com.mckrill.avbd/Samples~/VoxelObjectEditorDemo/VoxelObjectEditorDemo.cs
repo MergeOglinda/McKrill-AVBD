@@ -51,6 +51,7 @@ namespace McKrill.Avbd.Samples
             Select,
             PaintLabel,
             Hinge,
+            Properties,
         }
 
         // What a click or a drag does with the Select tool: paints the selection with a brush, selects what a rectangle on the screen covers, selects the part under the mouse,
@@ -92,7 +93,7 @@ namespace McKrill.Avbd.Samples
             Help,
         }
 
-        static readonly string[] ToolNames = { "1 Add voxel", "2 Remove voxel", "3 Joint", "4 Cut joint", "5 Select", "6 Label paint", "7 Hinge" };
+        static readonly string[] ToolNames = { "1 Add voxel", "2 Remove voxel", "3 Joint", "4 Cut joint", "5 Select", "6 Label paint", "7 Hinge", "8 Properties" };
         static readonly string[] SelectModeNames = { "Paint", "Rectangle", "Part", "Volume", "Path", "Move" };
 
         const string PathControl = "VoxelObjectEditorPath";
@@ -104,6 +105,8 @@ namespace McKrill.Avbd.Samples
         const string ThreadsControl = "VoxelObjectEditorThreads";
         const string HingeNameControl = "VoxelObjectEditorHingeName";
         const string HingeAxisControl = "VoxelObjectEditorHingeAxis"; // + 0, 1, 2
+        const string PropNameControl = "VoxelObjectEditorPropName";
+        const string PropFieldControl = "VoxelObjectEditorPropField"; // + the number of the property
         const string SaveFolderName = "VoxelObjectEditorDemo";
 
         // The room in the buffers for what is drawn besides the model (the grid, the highlights), and the most joints that are drawn (a joint is a box).
@@ -125,6 +128,7 @@ namespace McKrill.Avbd.Samples
         static readonly Color JointColor = new Color(0.95f, 0.60f, 0.12f);
         static readonly Color LongJointColor = new Color(0.15f, 0.85f, 0.90f); // a joint between voxels that are not neighbors
         static readonly Color HingeJointColor = new Color(0.60f, 0.95f, 0.15f); // a joint of a hinge (it crosses the frontier of the rotating piece)
+        static readonly Color PropertyJointColor = new Color(0.62f, 0.40f, 0.95f); // a joint that a joint property set changes
         static readonly Color HingeAxisColor = new Color(0.95f, 0.95f, 0.30f);
         static readonly Color GridColor = new Color(0.20f, 0.22f, 0.26f);
         static readonly Color GhostColor = new Color(0.25f, 0.90f, 0.35f);
@@ -167,6 +171,23 @@ namespace McKrill.Avbd.Samples
 
         // The Hinge tool: the fields of the hinge that is being made (the labels are picked from the list of the labels), what they mean in the object now (found again when the object or a field
         // changes), and the geometry of the hinges that the object has (for the axis lines in the scene).
+        // The Properties tool: a property set is a label that carries properties (see VoxelObjectModel). The fields are the definition of the set that the button gives to the label; a property
+        // that is "as the demo" is not changed by the set.
+        sealed class PropertyField
+        {
+            public int mode;   // PropertyValue.AsDemo, Off or Number
+            public string text;
+            public PropertyField(string text) { this.text = text; }
+        }
+
+        string propSet = "";                 // the name of the set (a label) in the text field
+        bool propVoxels = true, propJoints;  // which kinds of properties the set has
+        JointScope propScope = JointScope.Inside;
+        readonly PropertyField propDensity = new PropertyField("1"), propFriction = new PropertyField("0.5"), propStiffness = new PropertyField("5000"), propFracture = new PropertyField("600"),
+            propYield = new PropertyField("400"), propBend = new PropertyField("30"), propLinearFracture = new PropertyField("900"), propLinearYield = new PropertyField("400"), propStretch = new PropertyField("0.09");
+        string propPreviewKey;
+        string propPreviewText = "";
+
         string hingeName = "hinge";
         string hingePiece;            // the label of the rotating piece; null for none
         string hingeCenter;           // the label of the voxel that the axis goes through; null for none
@@ -563,6 +584,7 @@ namespace McKrill.Avbd.Samples
             activeLabel = null;
             hingePiece = hingeCenter = null;
             hingePreviewKey = null;
+            propPreviewKey = null;
             boxActive = false;
             partsText = "";
             builtVersion = -1;
@@ -1712,12 +1734,15 @@ namespace McKrill.Avbd.Samples
             {
                 float thickness = size * JointThickness;
                 HashSet<VoxelLink> hingeLinks = model.HingeCount > 0 ? model.HingeLinks() : null; // the joints of the hinges are drawn in their own color
+                model.CountPropertySets(out _, out int jointSetCount);
+                HashSet<VoxelLink> propertyLinks = jointSetCount > 0 ? model.LinksWithProperties() : null; // and the joints that a property set changes
                 foreach (VoxelLink link in model.Links)
                 {
                     Vector3 a = CellCenter(link.a), b = CellCenter(link.b);
                     Vector3 delta = b - a;
                     Put(n++, (a + b) * 0.5f, Quaternion.FromToRotation(Vector3.right, delta), new Vector3(delta.magnitude, thickness, thickness),
-                        hingeLinks != null && hingeLinks.Contains(link) ? HingeJointColor : link.a.IsNeighborOf(link.b) ? JointColor : LongJointColor);
+                        hingeLinks != null && hingeLinks.Contains(link) ? HingeJointColor : propertyLinks != null && propertyLinks.Contains(link) ? PropertyJointColor
+                        : link.a.IsNeighborOf(link.b) ? JointColor : LongJointColor);
                 }
             }
 
@@ -2016,7 +2041,7 @@ namespace McKrill.Avbd.Samples
                 DrawHingeGizmos();
             DrawPanel();
             string focused = GUI.GetNameOfFocusedControl();
-            typingInText = focused == PathControl || focused == LabelControl || focused == HingeNameControl || (focused != null && focused.StartsWith(HingeAxisControl, StringComparison.Ordinal)) || focused == MeshPathControl || focused == MeshScaleControl || focused == CreaseControl || focused == ReachControl || focused == ThreadsControl;
+            typingInText = focused == PathControl || focused == LabelControl || focused == HingeNameControl || focused == PropNameControl || (focused != null && focused.StartsWith(PropFieldControl, StringComparison.Ordinal)) || (focused != null && focused.StartsWith(HingeAxisControl, StringComparison.Ordinal)) || focused == MeshPathControl || focused == MeshScaleControl || focused == CreaseControl || focused == ReachControl || focused == ThreadsControl;
             if (e.type == EventType.Repaint && boxActive && leftHeld)
                 DrawBoxRectangle();
             if (typingInText)
@@ -2063,6 +2088,7 @@ namespace McKrill.Avbd.Samples
                     case KeyCode.Alpha5: Request(() => SetTool(Tool.Select)); break;
                     case KeyCode.Alpha6: Request(() => SetTool(Tool.PaintLabel)); break;
                     case KeyCode.Alpha7: Request(() => SetTool(Tool.Hinge)); break;
+                    case KeyCode.Alpha8: Request(() => SetTool(Tool.Properties)); break;
                     case KeyCode.G when !control:
                         Request(() =>
                         {
@@ -2369,6 +2395,10 @@ namespace McKrill.Avbd.Samples
             else if (tool == Tool.Hinge)
             {
                 DrawHingeOptions();
+            }
+            else if (tool == Tool.Properties)
+            {
+                DrawPropertyOptions();
             }
             else
             {
@@ -2715,6 +2745,238 @@ namespace McKrill.Avbd.Samples
             {
                 status = "not renamed: " + error;
             }
+        }
+
+        // ---- properties --------------------------------------------------------------------------------
+
+        static void SetPropertyField(PropertyField field, PropertyValue value)
+        {
+            field.mode = value.mode;
+            if (value.mode == PropertyValue.Number)
+                field.text = value.value.ToString("R", CultureInfo.InvariantCulture);
+        }
+
+        // Puts the properties of a label in the fields (a kind that the label does not have is switched off).
+        void LoadPropertyFields(string label)
+        {
+            propSet = label;
+            VoxelProps voxel = model.GetVoxelProps(label);
+            JointProps joint = model.GetJointProps(label);
+            propVoxels = voxel != null;
+            propJoints = joint != null;
+            if (voxel != null)
+            {
+                SetPropertyField(propDensity, voxel.density);
+                SetPropertyField(propFriction, voxel.friction);
+            }
+            if (joint != null)
+            {
+                propScope = joint.scope;
+                SetPropertyField(propStiffness, joint.stiffness);
+                SetPropertyField(propFracture, joint.fracture);
+                SetPropertyField(propYield, joint.yield);
+                SetPropertyField(propBend, joint.bendLimit);
+                SetPropertyField(propLinearFracture, joint.linearFracture);
+                SetPropertyField(propLinearYield, joint.linearYield);
+                SetPropertyField(propStretch, joint.stretchLimit);
+            }
+        }
+
+        static bool ReadPropertyField(PropertyField field, string what, out PropertyValue value, out string error)
+        {
+            value = new PropertyValue { mode = field.mode };
+            error = null;
+            if (field.mode != PropertyValue.Number)
+                return true;
+            if (!float.TryParse(field.text.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out value.value) || float.IsNaN(value.value) || float.IsInfinity(value.value))
+            {
+                error = "the " + what + " is not a number";
+                return false;
+            }
+            return true;
+        }
+
+        // The voxel and joint properties in the fields (null for a kind that is switched off), or false with the reason.
+        bool ReadPropertyFields(out VoxelProps voxel, out JointProps joint, out string error)
+        {
+            voxel = null;
+            joint = null;
+            error = null;
+            if (propVoxels)
+            {
+                voxel = new VoxelProps();
+                if (!ReadPropertyField(propDensity, "density", out voxel.density, out error) || !ReadPropertyField(propFriction, "friction", out voxel.friction, out error))
+                    return false;
+            }
+            if (propJoints)
+            {
+                joint = new JointProps { scope = propScope };
+                if (!ReadPropertyField(propStiffness, "stiffness", out joint.stiffness, out error) || !ReadPropertyField(propFracture, "fracture limit", out joint.fracture, out error)
+                    || !ReadPropertyField(propYield, "yield limit", out joint.yield, out error) || !ReadPropertyField(propBend, "bend limit", out joint.bendLimit, out error)
+                    || !ReadPropertyField(propLinearFracture, "linear fracture limit", out joint.linearFracture, out error)
+                    || !ReadPropertyField(propLinearYield, "linear yield limit", out joint.linearYield, out error) || !ReadPropertyField(propStretch, "stretch limit", out joint.stretchLimit, out error))
+                    return false;
+            }
+            error = voxel?.Check() ?? joint?.Check();
+            return error == null;
+        }
+
+        // One property: its caption, the three choices (as the demo has it, off, a number) and the number.
+        void DrawPropertyField(string caption, PropertyField field, int control, bool allowOff, string unit)
+        {
+            GUILayout.BeginHorizontal();
+            GUILayout.Label(caption, GUILayout.Width(120f));
+            if (GUILayout.Toggle(field.mode == PropertyValue.AsDemo, "demo", GUI.skin.button, GUILayout.Width(44f)) && field.mode != PropertyValue.AsDemo)
+                Request(() => field.mode = PropertyValue.AsDemo);
+            if (allowOff && GUILayout.Toggle(field.mode == PropertyValue.Off, "off", GUI.skin.button, GUILayout.Width(34f)) && field.mode != PropertyValue.Off)
+                Request(() => field.mode = PropertyValue.Off);
+            if (GUILayout.Toggle(field.mode == PropertyValue.Number, "set", GUI.skin.button, GUILayout.Width(34f)) && field.mode != PropertyValue.Number)
+                Request(() => field.mode = PropertyValue.Number);
+            if (field.mode == PropertyValue.Number)
+            {
+                GUI.SetNextControlName(PropFieldControl + control);
+                field.text = GUILayout.TextField(field.text, GUILayout.MinWidth(50f));
+                GUILayout.Label(unit, GUILayout.Width(36f));
+            }
+            GUILayout.EndHorizontal();
+        }
+
+        void DrawPropertyOptions()
+        {
+            GUILayout.Label("A property set is a label that carries properties. Select voxels, name the set, choose the properties and press Apply: the selected voxels get the label and the properties. A property left on \"demo\" is not changed: the JSON Mesh Import Demo's own settings apply to it. \"off\" means infinite: a rigid joint, a joint that never breaks, no limit.", wrapLabel);
+
+            GUILayout.Label("Set name (a label):");
+            GUI.SetNextControlName(PropNameControl);
+            propSet = GUILayout.TextField(propSet);
+
+            if (model.LabelNames.Count > 0)
+            {
+                GUILayout.Label("Labels (a star: it has properties)", boldLabel);
+                Color oldColor = GUI.contentColor;
+                for (int l = 0; l < model.LabelNames.Count; l++)
+                {
+                    string label = model.LabelNames[l];
+                    GUI.contentColor = LabelColor(label);
+                    bool has = model.GetVoxelProps(label) != null || model.GetJointProps(label) != null;
+                    bool chosen = label == propSet.Trim();
+                    if (GUILayout.Toggle(chosen, (has ? "* " : "") + label + "  (" + model.LabelVoxelCount(label) + ")", GUI.skin.button) && !chosen)
+                        Request(() => LoadPropertyFields(label));
+                }
+                GUI.contentColor = oldColor;
+            }
+
+            propVoxels = GUILayout.Toggle(propVoxels, "Voxel properties");
+            if (propVoxels)
+            {
+                DrawPropertyField("Density", propDensity, 0, false, "x");
+                DrawPropertyField("Friction", propFriction, 1, false, "");
+            }
+
+            propJoints = GUILayout.Toggle(propJoints, "Joint properties");
+            if (propJoints)
+            {
+                GUILayout.Label("Joints of the set's voxels that are:");
+                GUILayout.BeginHorizontal();
+                if (GUILayout.Toggle(propScope == JointScope.Inside, "inside", GUI.skin.button) && propScope != JointScope.Inside) Request(() => propScope = JointScope.Inside);
+                if (GUILayout.Toggle(propScope == JointScope.Touching, "touching", GUI.skin.button) && propScope != JointScope.Touching) Request(() => propScope = JointScope.Touching);
+                if (GUILayout.Toggle(propScope == JointScope.Border, "border", GUI.skin.button) && propScope != JointScope.Border) Request(() => propScope = JointScope.Border);
+                GUILayout.EndHorizontal();
+                GUILayout.Label(propScope == JointScope.Inside ? "Inside: both ends are voxels of the set." : propScope == JointScope.Touching ? "Touching: at least one end is a voxel of the set." : "Border: one end is a voxel of the set and the other is not.", wrapLabel);
+                DrawPropertyField("Stiffness", propStiffness, 2, true, "N/m");
+                GUILayout.Label("(off = a rigid joint; a number = a soft joint, which has no linear limits)", wrapLabel);
+                DrawPropertyField("Fracture", propFracture, 3, true, "");
+                DrawPropertyField("Yield", propYield, 4, true, "");
+                DrawPropertyField("Bend limit", propBend, 5, true, "deg");
+                DrawPropertyField("Lin. fracture", propLinearFracture, 6, true, "");
+                DrawPropertyField("Lin. yield", propLinearYield, 7, true, "");
+                DrawPropertyField("Stretch limit", propStretch, 8, true, "m");
+            }
+
+            RefreshPropertyPreview();
+            GUILayout.Label(propPreviewText, wrapLabel);
+
+            GUILayout.BeginHorizontal();
+            GUI.enabled = model.SelectedCount > 0 && (propVoxels || propJoints);
+            if (GUILayout.Button("Apply to the selection")) Request(() => ApplyProperties(true));
+            GUI.enabled = propVoxels || propJoints;
+            if (GUILayout.Button("Apply to the set")) Request(() => ApplyProperties(false));
+            GUI.enabled = true;
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            bool exists = model.HasLabel(propSet.Trim());
+            GUI.enabled = exists;
+            if (GUILayout.Button("Select its voxels")) Request(() => model.SelectLabel(propSet.Trim(), SelectionOp.Replace));
+            if (GUILayout.Button("Remove its properties"))
+                Request(() =>
+                {
+                    EndStroke();
+                    if (model.SetLabelProperties(propSet.Trim(), null, null, out string error))
+                        status = "properties removed from \"" + propSet.Trim() + "\" (the label and its voxels stay)";
+                    else
+                        status = "nothing removed: " + error;
+                });
+            GUI.enabled = true;
+            GUILayout.EndHorizontal();
+
+            model.CountPropertySets(out int voxelSets, out int jointSets);
+            GUILayout.Label("The object has " + voxelSets + " voxel property sets and " + jointSets + " joint property sets. Joints that a set changes are violet (hinge joints stay green).", wrapLabel);
+            GUILayout.Label("Apply to the selection gives the selected voxels the label and sets its properties, as one undo step; Apply to the set changes the properties only. The fields are the whole definition: a kind that is not ticked is removed from the set. The sets follow the label (a voxel that is added, moved, mirrored or removed keeps its set with its label); a voxel or a joint that two sets claim takes the first set in the order of the labels. The file keeps each set with the voxels and the pairs of voxels it applies to, and the JSON Mesh Import Demo applies them when it builds the object (a soft joint has no linear limits; a joint that has a hinge pair keeps the stiffness and the linear limits).", wrapLabel);
+        }
+
+        // What the name means now (found again when the object, the name or the scope changes: counting joints walks over all of them).
+        void RefreshPropertyPreview()
+        {
+            string name = propSet.Trim();
+            string key = model.Version + "|" + name + "|" + propScope + "|" + propJoints + "|" + model.SelectionVersion;
+            if (key == propPreviewKey)
+                return;
+            propPreviewKey = key;
+            if (!VoxelObjectModel.IsValidLabelName(name, out string error))
+            {
+                propPreviewText = "Name the set: " + error + ".";
+                return;
+            }
+            string text = model.HasLabel(name) ? "The label \"" + name + "\" has " + model.LabelVoxelCount(name) + " voxels." : "There is no label \"" + name + "\": Apply to the selection makes it from the " + model.SelectedCount + " selected voxels.";
+            if (model.HasLabel(name) && propJoints)
+                text += " " + model.CountJointsOfScope(name, propScope) + " joints match the scope now.";
+            propPreviewText = text + " " + model.SelectedCount + " voxels are selected.";
+        }
+
+        // Gives the label (made if it is not there) the properties of the fields, and the selected voxels if asked: one undo step.
+        void ApplyProperties(bool giveSelection)
+        {
+            EndStroke();
+            string name = propSet.Trim();
+            if (!VoxelObjectModel.IsValidLabelName(name, out string nameError))
+            {
+                status = "properties not set: " + nameError;
+                return;
+            }
+            if (!ReadPropertyFields(out VoxelProps voxel, out JointProps joint, out string error))
+            {
+                status = "properties not set: " + error;
+                return;
+            }
+            if (voxel == null && joint == null)
+            {
+                status = "properties not set: tick voxel properties or joint properties";
+                return;
+            }
+            if (giveSelection && model.SelectedCount == 0)
+            {
+                status = "properties not set: no voxel is selected";
+                return;
+            }
+            model.BeginGroup();
+            if (!model.HasLabel(name))
+                model.CreateLabel(name, out _);
+            int given = giveSelection ? model.AssignLabel(name, new List<VoxelCell>(model.Selection)) : 0;
+            model.SetLabelProperties(name, voxel, joint, out _);
+            model.EndGroup();
+            activeLabel = name;
+            status = "set \"" + name + "\": " + model.LabelVoxelCount(name) + " voxels" + (given > 0 ? " (" + given + " new in it)" : "") + (voxel != null ? ", voxel properties" : "")
+                + (joint != null ? ", joint properties for the joints " + (propScope == JointScope.Inside ? "inside" : propScope == JointScope.Touching ? "touching" : "on the border of") + " it" : "") + "; Ctrl+Z undoes it";
+            propPreviewKey = null;
         }
 
         // ---- hinges ------------------------------------------------------------------------------------
