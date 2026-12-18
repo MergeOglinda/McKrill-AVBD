@@ -525,8 +525,7 @@ Control words (`_BpControl`, `AVBD_BP_CONTROL_WORDS` = 1296): 0 upper bound of t
 
 | Kernel | What |
 | --- | --- |
-| `BpReset` | Zeroes the control words |
-| `BpClearGrid` | Zeroes the grid starts and cursors |
+| `BpClearGrid` | Zeroes the control words (counters, statistics, histograms) and the cell counts of the table, one item for each, in one dispatch |
 | `BpHistogram` | Counts the radii of live bodies and of solved bodies into the two histograms |
 | `BpClassify` | One thread: median, cut, small bin, fine bin, levels, cell sizes, large count; appends no pairs |
 | `BpCount` | Cell and level of every grid body (stored in `_BodyCell`), its bounding sphere (stored in `_BodySphere`), atomic count per table index; puts large bodies into the large list |

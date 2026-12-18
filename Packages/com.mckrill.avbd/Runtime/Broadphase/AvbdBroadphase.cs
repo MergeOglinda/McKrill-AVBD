@@ -90,7 +90,7 @@ namespace McKrill.Avbd
         const int MaxGridCells = ScanGroup * ScanGroup;
 
         readonly Cs shader;
-        readonly int resetKernel, clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel;
+        readonly int clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel;
 
         readonly int bodyCapacity;
         readonly int gridCells;
@@ -137,7 +137,6 @@ namespace McKrill.Avbd
             if ((long)dynamicPairCapacity + staticPairCapacity > 100_000_000)
                 throw new ArgumentOutOfRangeException(nameof(dynamicPairCapacity), "The pair buffer would be larger than 1.6 GB.");
 
-            resetKernel = shader.FindKernel("BpReset");
             clearGridKernel = shader.FindKernel("BpClearGrid");
             histogramKernel = shader.FindKernel("BpHistogram");
             classifyKernel = shader.FindKernel("BpClassify");
@@ -224,7 +223,7 @@ namespace McKrill.Avbd
                 emptyOther = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint));
             GraphicsBuffer other = constraints != null ? constraints.ListOther : emptyOther;
 
-            foreach (int kernel in new[] { resetKernel, clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel })
+            foreach (int kernel in new[] { clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel })
             {
                 bodies.BindTo(shader, kernel);
                 shader.SetBuffer(kernel, ControlId, control);
@@ -241,11 +240,11 @@ namespace McKrill.Avbd
             shader.SetInt(DynamicCapacityId, DynamicPairCapacity);
             shader.SetInt(StaticCapacityId, StaticPairCapacity);
 
-            AvbdDispatch.Linear(shader, resetKernel, ControlWords);
+            // One kernel zeroes the control words and the cell counts. It runs for no bodies too, so that the pair counters read zero.
+            AvbdDispatch.Linear(shader, clearGridKernel, Math.Max(cells + 1, ControlWords));
             if (count <= 0)
                 return;
 
-            AvbdDispatch.Linear(shader, clearGridKernel, cells + 1);
             AvbdDispatch.Linear(shader, histogramKernel, count);
             shader.Dispatch(classifyKernel, 1, 1, 1);
             AvbdDispatch.Linear(shader, countKernel, count);

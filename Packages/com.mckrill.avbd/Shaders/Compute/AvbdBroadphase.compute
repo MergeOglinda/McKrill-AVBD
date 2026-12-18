@@ -45,8 +45,7 @@
 // The order of pairs inside a bin is unspecified and varies between runs (atomic append).
 //
 // Kernels, in the order the host runs them:
-//   BpReset          zeroes the control words and the histograms
-//   BpClearGrid      zeroes the cell counts
+//   BpClearGrid      zeroes the control words and the histograms, and the cell counts (one kernel: the two are independent, and one dispatch is less than two)
 //   BpHistogram      histograms of the radii of the live bodies and of the solved ones
 //   BpClassify       one thread: from the histograms, which bodies are large, whether there are two levels, and the cell sizes
 //   BpCount          the cell, level, flags and rank in the cell of every body (_BodyCell) and its bounding sphere (_BodySphere); counts the bodies of every cell; puts the large bodies in the list
@@ -58,7 +57,6 @@
 //   BpPairsFixed     a small fixed body walks the coarse cells (two levels) and the large list for large solved bodies
 // Mirrored by Reference/Stages/CpuBroadphase.cs, which the tests compare against.
 
-#pragma kernel BpReset
 #pragma kernel BpClearGrid
 #pragma kernel BpHistogram
 #pragma kernel BpClassify
@@ -299,14 +297,6 @@ void Emit(uint bodyA, uint bodyB, uint kind, uint shapeBits)
     }
 }
 
-[numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void BpReset(uint3 id : SV_DispatchThreadID)
-{
-    uint word = _Base + id.x;
-    if (word < AVBD_BP_CONTROL_WORDS)
-        _BpControl[word] = 0u;
-}
-
 // ---- classification ------------------------------------------------------------------------------------------------
 
 // The bin that holds the body of rank `rank` (0 = the smallest) of a histogram.
@@ -408,13 +398,18 @@ void BpClassify(uint3 id : SV_DispatchThreadID)
 
 // ---- grid ------------------------------------------------------------------------------------------------------------
 
+// Item i of the range is word i of the control buffer (the pair counters, the statistics, the histograms) and, independently, cell i of the table, including the
+// word behind the last cell, which holds the total. The host dispatches max(cells + 1, AVBD_BP_CONTROL_WORDS) items, so each part guards its own size.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void BpClearGrid(uint3 id : SV_DispatchThreadID)
 {
-    uint cell = _Base + id.x;
-    if (cell >= _Count)
+    uint item = _Base + id.x;
+    if (item >= _Count)
         return;
-    _GridStart[cell] = 0u;
+    if (item < AVBD_BP_CONTROL_WORDS)
+        _BpControl[item] = 0u;
+    if (item <= _TableMask + 1u)
+        _GridStart[item] = 0u;
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
