@@ -89,8 +89,35 @@ namespace McKrill.Avbd
         const int MinGridCells = ScanGroup;
         const int MaxGridCells = ScanGroup * ScanGroup;
 
+        // The buffers a kernel reads or writes, so that a run binds those and not all of them to every kernel (about a third of the SetBuffer calls of a run; with a recorded
+        // step each of them is a command). The sets are what each kernel of AvbdBroadphase.compute declares and uses; a kernel that reads a buffer that is not in its set makes
+        // Unity log that the property has not been set, so keep them in step with the shader.
+        [Flags]
+        enum Uses
+        {
+            Control = 1 << 0,
+            GridStart = 1 << 1,
+            GridSorted = 1 << 2,
+            GridBlocks = 1 << 3,
+            Sphere = 1 << 4,
+            Cell = 1 << 5,
+            Large = 1 << 6,
+            Pairs = 1 << 7,
+            Other = 1 << 8,
+            Pose = 1 << 9,
+            Mass = 1 << 10,
+            Shape = 1 << 11,
+            Flags = 1 << 12,
+            Range = 1 << 13,
+        }
+
+        const Uses PairKernelUses = Uses.Control | Uses.GridStart | Uses.GridSorted | Uses.Sphere | Uses.Cell | Uses.Large | Uses.Pairs | Uses.Other | Uses.Pose | Uses.Shape | Uses.Flags | Uses.Range;
+
         readonly Cs shader;
         readonly int clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel;
+
+        readonly int[] kernels;
+        readonly Uses[] kernelUses;
 
         readonly int bodyCapacity;
         readonly int gridCells;
@@ -107,10 +134,10 @@ namespace McKrill.Avbd
         GraphicsBuffer emptyOther; // bound in place of the constraint lists when there are none; never read
         uint dynamicPairs, staticPairs;
 
-        static readonly int BodyStateId = Shader.PropertyToID("_BodyState");
+        static readonly int BodyPoseId = Shader.PropertyToID("_BodyPose");
         static readonly int BodyMassId = Shader.PropertyToID("_BodyMass");
         static readonly int BodyShapeId = Shader.PropertyToID("_BodyShape");
-        static readonly int BodyMetaId = Shader.PropertyToID("_BodyMeta");
+        static readonly int BodyFlagsId = Shader.PropertyToID("_BodyFlags");
         static readonly int BodyRangeId = Shader.PropertyToID("_BodyRange");
         static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ControlId = Shader.PropertyToID("_BpControl");
@@ -147,6 +174,22 @@ namespace McKrill.Avbd
             scatterKernel = shader.FindKernel("BpScatter");
             pairsKernel = shader.FindKernel("BpPairs");
             pairsFixedKernel = shader.FindKernel("BpPairsFixed");
+
+            // The kernels in the order the host runs them, with what each binds. The array is made once, not in every run.
+            kernels = new[] { clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel };
+            kernelUses = new[]
+            {
+                Uses.Control | Uses.GridStart,                                                                                                                       // BpClearGrid
+                Uses.Control | Uses.Mass | Uses.Shape | Uses.Flags,                                                                                                  // BpHistogram
+                Uses.Control,                                                                                                                                        // BpClassify
+                Uses.Control | Uses.GridStart | Uses.GridSorted | Uses.Sphere | Uses.Cell | Uses.Large | Uses.Pose | Uses.Mass | Uses.Shape | Uses.Flags,           // BpCount
+                Uses.GridStart | Uses.GridBlocks,                                                                                                                    // BpScanBlock
+                Uses.GridStart | Uses.GridBlocks,                                                                                                                    // BpScanTop
+                Uses.GridStart | Uses.GridBlocks,                                                                                                                    // BpScanApply
+                Uses.GridStart | Uses.GridSorted | Uses.Cell,                                                                                                        // BpScatter
+                PairKernelUses,                                                                                                                                      // BpPairs
+                PairKernelUses,                                                                                                                                      // BpPairsFixed
+            };
 
             this.bodyCapacity = bodyCapacity;
             DynamicPairCapacity = dynamicPairCapacity;
@@ -223,27 +266,18 @@ namespace McKrill.Avbd
                 emptyOther = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint));
             GraphicsBuffer other = constraints != null ? constraints.ListOther : emptyOther;
 
-            foreach (int kernel in new[] { clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel })
-            {
-                bodies.BindTo(shader, kernel);
-                shader.SetBuffer(kernel, ControlId, control);
-                shader.SetBuffer(kernel, GridStartId, gridStart);
-                shader.SetBuffer(kernel, GridSortedId, gridSorted);
-                shader.SetBuffer(kernel, GridBlocksId, gridBlocks);
-                shader.SetBuffer(kernel, BodySphereId, bodySphere);
-                shader.SetBuffer(kernel, BodyCellId, bodyCell);
-                shader.SetBuffer(kernel, LargeListId, largeList);
-                shader.SetBuffer(kernel, PairsId, pairs);
-                shader.SetBuffer(kernel, OtherId, other);
-            }
             shader.SetInt(TableMaskId, cells - 1);
             shader.SetInt(DynamicCapacityId, DynamicPairCapacity);
             shader.SetInt(StaticCapacityId, StaticPairCapacity);
 
             // One kernel zeroes the control words and the cell counts. It runs for no bodies too, so that the pair counters read zero.
+            Bind(0, bodies, other);
             AvbdDispatch.Linear(shader, clearGridKernel, Math.Max(cells + 1, ControlWords));
             if (count <= 0)
                 return;
+
+            for (int i = 1; i < kernels.Length; i++)
+                Bind(i, bodies, other);
 
             AvbdDispatch.Linear(shader, histogramKernel, count);
             shader.Dispatch(classifyKernel, 1, 1, 1);
@@ -254,6 +288,27 @@ namespace McKrill.Avbd
             AvbdDispatch.Linear(shader, scatterKernel, count);
             AvbdDispatch.Linear(shader, pairsKernel, count);
             AvbdDispatch.Linear(shader, pairsFixedKernel, count);
+        }
+
+        // Binds the buffers that kernel number `index` (in the order of `kernels`) uses.
+        void Bind(int index, AvbdBodyBuffers bodies, GraphicsBuffer other)
+        {
+            int kernel = kernels[index];
+            Uses uses = kernelUses[index];
+            if ((uses & Uses.Control) != 0) shader.SetBuffer(kernel, ControlId, control);
+            if ((uses & Uses.GridStart) != 0) shader.SetBuffer(kernel, GridStartId, gridStart);
+            if ((uses & Uses.GridSorted) != 0) shader.SetBuffer(kernel, GridSortedId, gridSorted);
+            if ((uses & Uses.GridBlocks) != 0) shader.SetBuffer(kernel, GridBlocksId, gridBlocks);
+            if ((uses & Uses.Sphere) != 0) shader.SetBuffer(kernel, BodySphereId, bodySphere);
+            if ((uses & Uses.Cell) != 0) shader.SetBuffer(kernel, BodyCellId, bodyCell);
+            if ((uses & Uses.Large) != 0) shader.SetBuffer(kernel, LargeListId, largeList);
+            if ((uses & Uses.Pairs) != 0) shader.SetBuffer(kernel, PairsId, pairs);
+            if ((uses & Uses.Other) != 0) shader.SetBuffer(kernel, OtherId, other);
+            if ((uses & Uses.Pose) != 0) shader.SetBuffer(kernel, BodyPoseId, bodies.Pose);
+            if ((uses & Uses.Mass) != 0) shader.SetBuffer(kernel, BodyMassId, bodies.Mass);
+            if ((uses & Uses.Shape) != 0) shader.SetBuffer(kernel, BodyShapeId, bodies.Shape);
+            if ((uses & Uses.Flags) != 0) shader.SetBuffer(kernel, BodyFlagsId, bodies.Flags);
+            if ((uses & Uses.Range) != 0) shader.SetBuffer(kernel, BodyRangeId, bodies.Range);
         }
 
         /// <summary>Reads the pair counts of the last <see cref="Run"/> back from the GPU (this waits for the GPU).</summary>
