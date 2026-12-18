@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using Unity.Collections.LowLevel.Unsafe;
 using UnityEngine;
@@ -49,6 +50,7 @@ namespace McKrill.Avbd.Samples
             CutJoint,
             Select,
             PaintLabel,
+            Hinge,
         }
 
         // What a click or a drag does with the Select tool: paints the selection with a brush, selects what a rectangle on the screen covers, selects the part under the mouse,
@@ -90,7 +92,7 @@ namespace McKrill.Avbd.Samples
             Help,
         }
 
-        static readonly string[] ToolNames = { "1 Add voxel", "2 Remove voxel", "3 Joint", "4 Cut joint", "5 Select", "6 Label paint" };
+        static readonly string[] ToolNames = { "1 Add voxel", "2 Remove voxel", "3 Joint", "4 Cut joint", "5 Select", "6 Label paint", "7 Hinge" };
         static readonly string[] SelectModeNames = { "Paint", "Rectangle", "Part", "Volume", "Path", "Move" };
 
         const string PathControl = "VoxelObjectEditorPath";
@@ -100,6 +102,8 @@ namespace McKrill.Avbd.Samples
         const string CreaseControl = "VoxelObjectEditorCrease";
         const string ReachControl = "VoxelObjectEditorReach";
         const string ThreadsControl = "VoxelObjectEditorThreads";
+        const string HingeNameControl = "VoxelObjectEditorHingeName";
+        const string HingeAxisControl = "VoxelObjectEditorHingeAxis"; // + 0, 1, 2
         const string SaveFolderName = "VoxelObjectEditorDemo";
 
         // The room in the buffers for what is drawn besides the model (the grid, the highlights), and the most joints that are drawn (a joint is a box).
@@ -120,6 +124,8 @@ namespace McKrill.Avbd.Samples
         static readonly Color VoxelColorB = new Color(0.55f, 0.64f, 0.78f);
         static readonly Color JointColor = new Color(0.95f, 0.60f, 0.12f);
         static readonly Color LongJointColor = new Color(0.15f, 0.85f, 0.90f); // a joint between voxels that are not neighbors
+        static readonly Color HingeJointColor = new Color(0.60f, 0.95f, 0.15f); // a joint of a hinge (it crosses the frontier of the rotating piece)
+        static readonly Color HingeAxisColor = new Color(0.95f, 0.95f, 0.30f);
         static readonly Color GridColor = new Color(0.20f, 0.22f, 0.26f);
         static readonly Color GhostColor = new Color(0.25f, 0.90f, 0.35f);
         static readonly Color RemoveColor = new Color(0.95f, 0.25f, 0.20f);
@@ -158,6 +164,20 @@ namespace McKrill.Avbd.Samples
         bool anchorSet;
         string partsText = "";
         int partsVersion = -1;
+
+        // The Hinge tool: the fields of the hinge that is being made (the labels are picked from the list of the labels), what they mean in the object now (found again when the object or a field
+        // changes), and the geometry of the hinges that the object has (for the axis lines in the scene).
+        string hingeName = "hinge";
+        string hingePiece;            // the label of the rotating piece; null for none
+        string hingeCenter;           // the label of the voxel that the axis goes through; null for none
+        readonly string[] hingeAxisText = { "0", "0", "1" };
+        string hingePreviewKey;
+        string hingePreviewText = "";
+        bool hingeReady;
+        VoxelObjectModel hingeGizmoModel;
+        int hingeGizmoVersion = -1;
+        readonly List<KeyValuePair<VoxelHinge, VoxelObjectModel.HingeGeometry>> hingeGizmo = new List<KeyValuePair<VoxelHinge, VoxelObjectModel.HingeGeometry>>();
+        readonly List<string> hingeProblemScratch = new List<string>();
 
         // The volume of the Volume mode, in cell units (see VoxelObjectModel.CollectInBox): a box from volumeMin to volumeMax, or a sphere around volumeCenter. Made visible with lines and handles.
         VolumeShape volumeShape = VolumeShape.Box;
@@ -541,6 +561,8 @@ namespace McKrill.Avbd.Samples
         {
             anchorSet = false;
             activeLabel = null;
+            hingePiece = hingeCenter = null;
+            hingePreviewKey = null;
             boxActive = false;
             partsText = "";
             builtVersion = -1;
@@ -574,6 +596,9 @@ namespace McKrill.Avbd.Samples
                 loadedPath = path;
                 overwriteKey = null;
                 status = "saved " + model.VoxelCount + " voxels and " + model.LinkCount + " joints to " + path;
+                List<string> hingeProblems = VoxelObjectFile.HingeProblems(model);
+                if (hingeProblems.Count > 0)
+                    status += "; NOT written: " + string.Join("; ", hingeProblems);
                 RefreshLists();
             }
             else
@@ -1686,12 +1711,13 @@ namespace McKrill.Avbd.Samples
             if (linkCount > 0)
             {
                 float thickness = size * JointThickness;
+                HashSet<VoxelLink> hingeLinks = model.HingeCount > 0 ? model.HingeLinks() : null; // the joints of the hinges are drawn in their own color
                 foreach (VoxelLink link in model.Links)
                 {
                     Vector3 a = CellCenter(link.a), b = CellCenter(link.b);
                     Vector3 delta = b - a;
                     Put(n++, (a + b) * 0.5f, Quaternion.FromToRotation(Vector3.right, delta), new Vector3(delta.magnitude, thickness, thickness),
-                        link.a.IsNeighborOf(link.b) ? JointColor : LongJointColor);
+                        hingeLinks != null && hingeLinks.Contains(link) ? HingeJointColor : link.a.IsNeighborOf(link.b) ? JointColor : LongJointColor);
                 }
             }
 
@@ -1986,9 +2012,11 @@ namespace McKrill.Avbd.Samples
                 DrawVolumeGizmo(); // under the panel
             if (e.type == EventType.Repaint && cam != null && MirrorPreviewActive)
                 DrawMirrorPlane();
+            if (e.type == EventType.Repaint && cam != null && tool == Tool.Hinge)
+                DrawHingeGizmos();
             DrawPanel();
             string focused = GUI.GetNameOfFocusedControl();
-            typingInText = focused == PathControl || focused == LabelControl || focused == MeshPathControl || focused == MeshScaleControl || focused == CreaseControl || focused == ReachControl || focused == ThreadsControl;
+            typingInText = focused == PathControl || focused == LabelControl || focused == HingeNameControl || (focused != null && focused.StartsWith(HingeAxisControl, StringComparison.Ordinal)) || focused == MeshPathControl || focused == MeshScaleControl || focused == CreaseControl || focused == ReachControl || focused == ThreadsControl;
             if (e.type == EventType.Repaint && boxActive && leftHeld)
                 DrawBoxRectangle();
             if (typingInText)
@@ -2034,6 +2062,7 @@ namespace McKrill.Avbd.Samples
                     case KeyCode.Alpha4: Request(() => SetTool(Tool.CutJoint)); break;
                     case KeyCode.Alpha5: Request(() => SetTool(Tool.Select)); break;
                     case KeyCode.Alpha6: Request(() => SetTool(Tool.PaintLabel)); break;
+                    case KeyCode.Alpha7: Request(() => SetTool(Tool.Hinge)); break;
                     case KeyCode.G when !control:
                         Request(() =>
                         {
@@ -2336,6 +2365,10 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label(model.HasLabel(activeLabel)
                     ? "Click or drag over voxels to give them the label \"" + activeLabel + "\". Hold Shift to take the label away."
                     : "Pick a label, or make one, in the Labels group first.", wrapLabel);
+            }
+            else if (tool == Tool.Hinge)
+            {
+                DrawHingeOptions();
             }
             else
             {
@@ -2681,6 +2714,208 @@ namespace McKrill.Avbd.Samples
             else
             {
                 status = "not renamed: " + error;
+            }
+        }
+
+        // ---- hinges ------------------------------------------------------------------------------------
+
+        // The definition in the fields of the tool, or null with the reason.
+        VoxelHinge ReadHingeFields(out string error)
+        {
+            var hinge = new VoxelHinge { name = hingeName.Trim(), piece = hingePiece ?? "", center = hingeCenter ?? "" };
+            var axis = new float[3];
+            for (int c = 0; c < 3; c++)
+                if (!float.TryParse(hingeAxisText[c].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out axis[c]) || float.IsNaN(axis[c]) || float.IsInfinity(axis[c]))
+                {
+                    error = "the " + AxisNames[c] + " of the axis is not a number";
+                    return null;
+                }
+            hinge.axisX = axis[0];
+            hinge.axisY = axis[1];
+            hinge.axisZ = axis[2];
+            error = VoxelObjectModel.CheckHingeFields(hinge);
+            return error == null ? hinge : null;
+        }
+
+        // What the fields mean in the object as it is: found again when the object or a field changes, not every frame (it walks over the piece).
+        void RefreshHingePreview()
+        {
+            string key = model.Version + "|" + model.connectivity + "|" + hingeName + "|" + hingePiece + "|" + hingeCenter + "|" + hingeAxisText[0] + "|" + hingeAxisText[1] + "|" + hingeAxisText[2];
+            if (key == hingePreviewKey)
+                return;
+            hingePreviewKey = key;
+            hingeReady = false;
+            VoxelHinge hinge = ReadHingeFields(out string error);
+            if (hinge == null)
+            {
+                hingePreviewText = "Fill in: " + error + ".";
+                return;
+            }
+            if (!model.ResolveHinge(hinge, null, out VoxelObjectModel.HingeGeometry g, out string problem))
+            {
+                hingePreviewText = "Not ready: " + problem + ".";
+                return;
+            }
+            int missing = Mathf.Max(0, model.CountMissingFrontierLinks(hinge.piece));
+            if (g.links.Count + missing == 0)
+            {
+                hingePreviewText = "Not ready: the piece (" + g.pieceVoxels + " voxels) has no neighbor that is outside it (connectivity " + model.connectivity + "): there is nothing for the hinge to join it to.";
+                return;
+            }
+            hingeReady = true;
+            hingePreviewText = "Piece: " + g.pieceVoxels + " voxels. Center voxel " + g.centerCell + ". The axis runs from (" + g.point1X.ToString("0.###") + ", " + g.point1Y.ToString("0.###") + ", " + g.point1Z.ToString("0.###")
+                + ") to (" + g.point2X.ToString("0.###") + ", " + g.point2Y.ToString("0.###") + ", " + g.point2Z.ToString("0.###") + ") m. The frontier of the piece has " + g.links.Count + " joints"
+                + (missing > 0 ? " and " + missing + " neighbor pairs without one (the button adds them)" : "") + ".";
+        }
+
+        void DrawLabelPicker(string caption, string chosen, Action<string> choose)
+        {
+            GUILayout.Label(caption, boldLabel);
+            if (model.LabelNames.Count == 0)
+            {
+                GUILayout.Label("There are no labels. Make them in the Labels group (select voxels, type a name, Create from selection).", wrapLabel);
+                return;
+            }
+            Color oldColor = GUI.contentColor;
+            for (int l = 0; l < model.LabelNames.Count; l++)
+            {
+                string label = model.LabelNames[l];
+                GUI.contentColor = LabelColor(label);
+                bool isChosen = label == chosen;
+                if (GUILayout.Toggle(isChosen, label + "  (" + model.LabelVoxelCount(label) + ")", GUI.skin.button) && !isChosen)
+                    Request(() => choose(label));
+            }
+            GUI.contentColor = oldColor;
+        }
+
+        void DrawHingeOptions()
+        {
+            GUILayout.Label("A hinge lets a piece of the object (the voxels of a label) turn about an axis through one voxel. Fill in the fields, then press the button: the joints across the frontier of the piece become hinge joints (green), and are saved as such.", wrapLabel);
+
+            GUILayout.Label("Name:");
+            GUI.SetNextControlName(HingeNameControl);
+            hingeName = GUILayout.TextField(hingeName);
+
+            DrawLabelPicker("Rotating piece (label)", hingePiece, label => hingePiece = label);
+            DrawLabelPicker("Center of rotation (label of one voxel)", hingeCenter, label => hingeCenter = label);
+
+            GUILayout.Label("Axis of rotation (direction, in the frame of the object)", boldLabel);
+            GUILayout.BeginHorizontal();
+            for (int c = 0; c < 3; c++)
+            {
+                GUILayout.Label(AxisNames[c], GUILayout.Width(14f));
+                GUI.SetNextControlName(HingeAxisControl + c);
+                hingeAxisText[c] = GUILayout.TextField(hingeAxisText[c], GUILayout.MinWidth(30f));
+            }
+            GUILayout.EndHorizontal();
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("X axis")) Request(() => SetHingeAxis(1f, 0f, 0f));
+            if (GUILayout.Button("Y axis")) Request(() => SetHingeAxis(0f, 1f, 0f));
+            if (GUILayout.Button("Z axis")) Request(() => SetHingeAxis(0f, 0f, 1f));
+            GUILayout.EndHorizontal();
+
+            RefreshHingePreview();
+            GUILayout.Label(hingePreviewText, wrapLabel);
+
+            bool existed = model.HasHinge(hingeName.Trim());
+            GUI.enabled = hingeReady;
+            if (GUILayout.Button(existed ? "Update the hinge and its joints" : "Create the hinge joints"))
+                Request(MakeHinge);
+            GUI.enabled = true;
+            if (existed)
+                GUILayout.Label("A hinge called \"" + hingeName.Trim() + "\" exists: the button replaces it.", wrapLabel);
+
+            GUILayout.Label("Hinges of the object: " + model.HingeCount, boldLabel);
+            for (int h = 0; h < model.HingeCount; h++)
+            {
+                VoxelHinge hinge = model.Hinges[h];
+                GUILayout.Label(hinge.name + ": \"" + hinge.piece + "\" about (" + hinge.axisX.ToString("0.##") + ", " + hinge.axisY.ToString("0.##") + ", " + hinge.axisZ.ToString("0.##") + ") through \"" + hinge.center + "\"", wrapLabel);
+                GUILayout.BeginHorizontal();
+                string name = hinge.name;
+                if (GUILayout.Button("Edit")) Request(() => EditHinge(name));
+                if (GUILayout.Button("Select the piece")) Request(() => model.SelectLabel(model.FindHinge(name)?.piece, SelectionOp.Replace));
+                if (GUILayout.Button("Delete"))
+                    Request(() =>
+                    {
+                        EndStroke();
+                        if (model.DeleteHinge(name))
+                            status = "hinge \"" + name + "\" deleted (its joints stay, as ordinary joints)";
+                    });
+                GUILayout.EndHorizontal();
+            }
+            GUILayout.Label("The hinge joints are the joints with one end in the piece and one end outside it, so a joint that is added or cut there later is a hinge joint (or not) by itself; a joint across the frontier of two hinges belongs to the first one. The file keeps the hinge (labels, axis, the two points of the axis and the voxel pairs): the JSON Mesh Import Demo makes a hinge of each pair (two ball joints on the axis) instead of a rigid joint. Labels that are missing when the file is saved leave the hinge out of it, and the status line says so.", wrapLabel);
+        }
+
+        void SetHingeAxis(float x, float y, float z)
+        {
+            hingeAxisText[0] = x.ToString(CultureInfo.InvariantCulture);
+            hingeAxisText[1] = y.ToString(CultureInfo.InvariantCulture);
+            hingeAxisText[2] = z.ToString(CultureInfo.InvariantCulture);
+        }
+
+        // Puts the fields of an existing hinge in the tool.
+        void EditHinge(string name)
+        {
+            VoxelHinge hinge = model.FindHinge(name);
+            if (hinge == null)
+                return;
+            hingeName = hinge.name;
+            hingePiece = hinge.piece;
+            hingeCenter = hinge.center;
+            hingeAxisText[0] = hinge.axisX.ToString("R", CultureInfo.InvariantCulture);
+            hingeAxisText[1] = hinge.axisY.ToString("R", CultureInfo.InvariantCulture);
+            hingeAxisText[2] = hinge.axisZ.ToString("R", CultureInfo.InvariantCulture);
+        }
+
+        // Makes (or replaces) the hinge of the fields and joins the frontier of its piece where there is no joint yet: one undo step.
+        void MakeHinge()
+        {
+            EndStroke();
+            VoxelHinge hinge = ReadHingeFields(out string error);
+            if (hinge == null)
+            {
+                status = "hinge not made: " + error;
+                return;
+            }
+            if (!model.ResolveHinge(hinge, null, out _, out string problem))
+            {
+                status = "hinge not made: " + problem;
+                return;
+            }
+            bool existed = model.HasHinge(hinge.name);
+            model.BeginGroup();
+            model.SetHinge(hinge, out _);
+            int added = model.AddFrontierLinks(hinge.piece);
+            model.EndGroup();
+            partsText = "";
+            VoxelHinge made = model.FindHinge(hinge.name);
+            int joints = made != null && model.ResolveHinge(made, null, out VoxelObjectModel.HingeGeometry g, out _) ? g.links.Count : 0;
+            status = "hinge \"" + hinge.name + "\" " + (existed ? "updated" : "made") + ": " + joints + " hinge joints at the frontier of \"" + hinge.piece + "\""
+                + (added > 0 ? " (" + added + " of them new joints)" : "") + "; Ctrl+Z undoes it";
+        }
+
+        // The axis of every hinge as a line in the scene, with a small cross at the center voxel; found again when the object changes.
+        void DrawHingeGizmos()
+        {
+            if (model.HingeCount == 0)
+                return;
+            if (hingeGizmoModel != model || hingeGizmoVersion != model.Version)
+            {
+                model.ResolveHinges(hingeGizmo, hingeProblemScratch);
+                hingeGizmoModel = model;
+                hingeGizmoVersion = model.Version;
+            }
+            float arm = 0.6f * model.voxelSize;
+            foreach (KeyValuePair<VoxelHinge, VoxelObjectModel.HingeGeometry> pair in hingeGizmo)
+            {
+                VoxelObjectModel.HingeGeometry g = pair.Value;
+                var a = new Vector3((float)g.point1X, (float)g.point1Y, (float)g.point1Z);
+                var b = new Vector3((float)g.point2X, (float)g.point2Y, (float)g.point2Z);
+                var center = new Vector3((float)g.centerX, (float)g.centerY, (float)g.centerZ);
+                DrawWorldLine(a, b, HingeAxisColor, 3f);
+                DrawWorldLine(center - Vector3.right * arm, center + Vector3.right * arm, HingeAxisColor, 2f);
+                DrawWorldLine(center - Vector3.up * arm, center + Vector3.up * arm, HingeAxisColor, 2f);
+                DrawWorldLine(center - Vector3.forward * arm, center + Vector3.forward * arm, HingeAxisColor, 2f);
             }
         }
 

@@ -25,6 +25,7 @@ The **tool buttons** are in a row at the bottom of the screen (or the keys 1 to 
 | Cut joint | `4` | Click a joint (an orange bar) to remove it. The joint closest to the mouse ray is taken, so it can also be one inside the object: draw the voxels smaller to see what you cut. |
 | Select | `5` | Picks voxels for the Selection group (drawn in cyan). Six modes: **Paint** (click or drag over voxels, with the brush), **Rectangle** (drag a rectangle on the screen: every voxel whose center is inside it is selected, also those behind others; a click selects one voxel), **Part** (click a voxel to select every voxel joined to it, directly or through others), **Volume** (a box or a sphere drawn in the scene, see below), **Path** (a chain of joints between two voxels, see below) and **Move** (drag the selected voxels, see below). The selection **stays until you clear it** (the *Clear* button of the Selection group, or `Esc`): every click or drag adds to it, also after you used another tool, and a click on nothing leaves it. The two buttons at the top of the tool, **Add to selection** and **Remove from selection**, set whether Paint, Rectangle, Part, Path and *Select inside* (`Enter`) add to the selection or take from it; with *Remove* the brush, the part and the voxels inside the volume are previewed in red. Hold `Ctrl` for the opposite of the button. |
 | Label paint | `6` | Click or drag over voxels to give them the **active label** (the brush works here too); hold `Shift` to take the label away. |
+| Hinge | `7` | Makes a **hinge**: a piece of the object that turns about an axis (see *Hinges* below). The tool has no mouse action; everything is in its options. |
 
 `Ctrl+Z` and `Ctrl+Y` (or `Ctrl+Shift+Z`) undo and redo, up to 200 edits; a drag is one edit, so is *Rebuild all joints*. Selecting is not an edit: it is not saved and undo does not change it. `Right drag` looks around, `W A S D Q E` move, all relative to the view (`Q` and `E` go down and up along the camera's own up direction; `Shift` is three times faster, and the speed is adjustable, see **Camera speed**), the wheel sets the camera speed, `Home` frames the object, `F` shows or hides the smooth surface (**View > Smooth surface**), `G` is the Move mode, `Ctrl+S` saves, `Ctrl+A` selects all, `Delete` removes the selected voxels, `Esc` cancels a drag, clears the joint start or the path start or, if there is none, the selection.
 
@@ -48,6 +49,21 @@ Select tool, **Path** mode. Click a voxel for the start (it turns magenta) and a
 
 - **Shortest**: the chain with the least total length, the sum of the distances between the voxel centers of its joints.
 - **Most protected**: the chain that stays deepest inside the object. The *depth* of a voxel is the number of layers of voxels between it and the outside: 1 if one of the 26 cells around it is empty, 2 if it touches only voxels of depth 1 (and has none of its 26 neighbors empty), and so on. A joint costs its length divided by the square of the depth of its voxels (the mean of the two), so the route takes a longer way if that keeps it away from the surface: on a 15-voxel cube, between two points on one face 10 cells apart, the shortest route runs along the face, and the most protected one dives to the third layer and comes back (15 voxels instead of 11). Near the ends of a route, and where the object is thin, there is nowhere deeper to go, so it stays on the surface there. Both routes report their minimum and mean depth, so the two can be compared: use *Clear* between them.
+
+## Hinges
+
+A hinge lets a piece of the object turn about an axis, for an elevator, a door or a landing gear leg. Pick the **Hinge** tool (`7`); its options (right panel) are:
+
+- **Name** of the hinge.
+- **Rotating piece (label)**: the label of the voxels that turn. Make it with the Labels group first (select the voxels, type a name, *Create from selection*).
+- **Center of rotation (label of one voxel)**: a label that holds exactly one voxel. The axis passes through the middle of that voxel.
+- **Axis of rotation**: the direction (three numbers, in the frame of the object; the buttons set X, Y or Z).
+
+When the fields are right, the panel says what it found (the size of the piece, the two points of the axis, how many joints the frontier of the piece has and how many neighbor pairs have none) and the button **Create the hinge joints** works. It makes the hinge and joins every voxel of the piece to the voxels next to it that are outside the piece (at the connectivity of the object) where there is no joint yet, as **one undo step**. The joints that cross the frontier of the piece (one end in it, one end outside) are the hinge joints; they are drawn in **green**, and the axis of every hinge is drawn as a yellow line with a small cross at the center voxel while the Hinge tool is chosen. The axis runs as far along the piece as the piece does (at least one voxel), so that the hinge is stiff about the other axes. A hinge with the same name is replaced (**Update**); *Edit* puts the fields of a hinge back in the tool, *Select the piece* selects its voxels and *Delete* removes the hinge (the joints stay, as ordinary joints).
+
+The hinge joints are not a list of their own: they are found from the labels and the joints whenever they are needed, so a joint that is cut there is no hinge joint any more, a joint added across the frontier is one, moving or removing voxels keeps the hinge consistent, and renaming a label renames it in the hinge. A joint across the frontier of two hinges belongs to the first one. If a label of a hinge is deleted, or the center label does not hold exactly one voxel, the hinge cannot be resolved and is **left out of the file** (the status line says so after saving).
+
+The file gets an optional `hinges` array (see `Tools/Voxelize/README.md`): the name, the two labels and the axis for the editor to edit it again, and the two points of the axis and the pairs of voxels for the **JSON Mesh Import Demo**, which makes a hinge (two ball joints on the axis, `AvbdConstraintBuffers.AddHinge`) of each pair instead of an ordinary joint. Merging an object does not bring its hinges along, and mirroring does not mirror them. The editor does not simulate: try the hinge in the JSON Mesh Import Demo.
 
 ## Selection and labels
 
@@ -103,7 +119,7 @@ Copy the saved file into a `Resources/JsonMeshImportDemo` folder of the project 
 
 | File | What it is |
 | --- | --- |
-| `VoxelObjectModel.cs` | The voxels, joints, selection and labels, the edits (also moving voxels), undo and redo, the voxels inside a box or a sphere, the search for the shortest and the most protected chain of joints, the ray traversal that finds the voxel under the mouse and the joint nearest a ray. No engine code. |
+| `VoxelObjectModel.cs` | The voxels, joints, selection, labels and hinges, the edits (also moving voxels), undo and redo, the voxels inside a box or a sphere, the search for the shortest and the most protected chain of joints, the ray traversal that finds the voxel under the mouse and the joint nearest a ray. No engine code. |
 | `VoxelObjectFile.cs` | Reads and writes the voxel JSON. |
 | `SmoothChunkBaker.cs` | Bakes the smooth-surface chunks of a mesh into a set of voxels (a port of `smooth_chunks.py`; removed voxels give their mesh to the nearest voxel that is present). No engine code. |
 | `MeshFileReader.cs` | Reads the triangles of an STL (binary or ASCII) or OBJ file, with the scale and the z-up to y-up turn of the voxelizer. No engine code. |

@@ -18,6 +18,11 @@ namespace McKrill.Avbd.Samples
     ///
     /// The file can have an optional <c>labels</c> array (an addition to version 1 that readers that do not know it ignore): <c>[{"name": "arm", "voxels": [3, 4, 5]}, ...]</c>, a name and
     /// the numbers of the voxels that have it. A voxel can be in any number of labels, and the order of the labels is kept.
+    ///
+    /// The file can also have an optional <c>hinges</c> array (another addition that other readers ignore), one entry for each hinge of the object, see <see cref="HingeData"/>: the editor reads
+    /// the name, the two labels and the axis and finds the hinge's joints again from the joints and the labels; the JSON Mesh Import Demo reads the points of the axis and the pairs of voxels
+    /// and makes a hinge (<c>AvbdConstraintBuffers.AddHinge</c>) of each pair instead of an ordinary joint. The pairs are written for the joints that cross the frontier of the piece
+    /// (<see cref="VoxelObjectModel.ResolveHinge"/>); a hinge whose labels are missing or whose center label does not hold exactly one voxel is not written (<see cref="HingeProblems"/>).
     /// </summary>
     public static class VoxelObjectFile
     {
@@ -41,6 +46,7 @@ namespace McKrill.Avbd.Samples
             public int[] voxels;
             public int[] joints;
             public LabelData[] labels; // optional
+            public HingeData[] hinges; // optional
 
             // Optional (the voxelizer's --smooth), as in VoxelMeshData: chunk c belongs to voxel chunkVoxels[c], has the vertices chunkVertexStart[c] to chunkVertexStart[c + 1] - 1
             // (three floats each in chunkPositions and chunkNormals) and the triangles chunkTriangleStart[c] to chunkTriangleStart[c + 1] - 1 (three vertex numbers each in
@@ -52,6 +58,22 @@ namespace McKrill.Avbd.Samples
             public float[] chunkPositions;
             public float[] chunkNormals;
             public int[] chunkTriangles;
+        }
+
+        /// <summary>
+        /// A hinge of the optional <c>hinges</c> array. <c>name</c>, <c>piece</c> (the label of the rotating piece), <c>center</c> (the label of the voxel the axis goes through) and <c>axis</c>
+        /// (three numbers, the direction, in the frame of the file) are what the editor needs. <c>axisPoints</c> (six numbers: two points of the axis in the frame of the file) and <c>pairs</c>
+        /// (voxel numbers, two for each joint that is a hinge joint, each pair also in <c>joints</c>) are what a reader that only plays the object needs.
+        /// </summary>
+        [Serializable]
+        public sealed class HingeData
+        {
+            public string name;
+            public string piece;
+            public string center;
+            public float[] axis;
+            public float[] axisPoints;
+            public int[] pairs;
         }
 
         /// <summary>A label of the optional <c>labels</c> array: a name and the numbers of the voxels that have it.</summary>
@@ -207,6 +229,45 @@ namespace McKrill.Avbd.Samples
             }
 
             var warnings = new List<string>();
+            if (data.hinges != null)
+            {
+                int left = 0;
+                foreach (HingeData h in data.hinges)
+                {
+                    string why = null;
+                    var hinge = new VoxelHinge();
+                    if (h == null)
+                        why = "it is empty";
+                    else
+                    {
+                        hinge.name = h.name;
+                        hinge.piece = h.piece;
+                        hinge.center = h.center;
+                        if (h.axis == null || h.axis.Length != 3 || !IsFinite(h.axis[0]) || !IsFinite(h.axis[1]) || !IsFinite(h.axis[2]))
+                            why = "the axis does not have three numbers";
+                        else
+                        {
+                            hinge.axisX = h.axis[0];
+                            hinge.axisY = h.axis[1];
+                            hinge.axisZ = h.axis[2];
+                            why = VoxelObjectModel.CheckHingeFields(hinge);
+                        }
+                        if (why == null && !result.HasLabel(hinge.piece))
+                            why = "there is no label \"" + hinge.piece + "\"";
+                        if (why == null && !result.HasLabel(hinge.center))
+                            why = "there is no label \"" + hinge.center + "\"";
+                        if (why == null && !result.AddHingeUnrecorded(hinge))
+                            why = "there is a hinge of that name already";
+                    }
+                    if (why != null)
+                    {
+                        left++;
+                        warnings.Add("a hinge was left out (" + (h == null || string.IsNullOrEmpty(h.name) ? "no name" : "\"" + h.name + "\"") + "): " + why);
+                    }
+                }
+                if (left > 0 && warnings.Count > 3)
+                    warnings.RemoveRange(3, warnings.Count - 3); // the first few say enough
+            }
             if (HasChunkArrays(data))
             {
                 string chunkError = CheckChunks(data);
@@ -399,9 +460,56 @@ namespace McKrill.Avbd.Samples
                 text.Append("\n  ]");
             }
 
+            AppendHinges(text, model, number);
             AppendChunks(text, model, cells);
             text.Append("\n}\n");
             return text.ToString();
+        }
+
+        /// <summary>
+        /// What is wrong with the hinges of the object, one text for each hinge that the file will not have (a label that is not there any more, a center label that does not hold exactly one
+        /// voxel). Empty when every hinge can be written.
+        /// </summary>
+        public static List<string> HingeProblems(VoxelObjectModel model)
+        {
+            var problems = new List<string>();
+            model.ResolveHinges(new List<KeyValuePair<VoxelHinge, VoxelObjectModel.HingeGeometry>>(), problems);
+            return problems;
+        }
+
+        // The hinges that can be resolved, each with its axis, the two points of the axis and the pairs of voxels of its joints (smaller number first, increasing).
+        static void AppendHinges(StringBuilder text, VoxelObjectModel model, Dictionary<VoxelCell, int> number)
+        {
+            if (model.HingeCount == 0)
+                return;
+            var resolved = new List<KeyValuePair<VoxelHinge, VoxelObjectModel.HingeGeometry>>();
+            model.ResolveHinges(resolved, new List<string>());
+            if (resolved.Count == 0)
+                return;
+            text.Append(",\n  \"hinges\": [");
+            for (int h = 0; h < resolved.Count; h++)
+            {
+                VoxelHinge hinge = resolved[h].Key;
+                VoxelObjectModel.HingeGeometry g = resolved[h].Value;
+                var pairs = new List<long>(g.links.Count);
+                foreach (VoxelLink link in g.links)
+                    if (number.TryGetValue(link.a, out int a) && number.TryGetValue(link.b, out int b))
+                        pairs.Add(a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a);
+                pairs.Sort();
+                text.Append(h > 0 ? ",\n    " : "\n    ");
+                text.Append("{\"name\": ").Append(Quote(hinge.name)).Append(", \"piece\": ").Append(Quote(hinge.piece)).Append(", \"center\": ").Append(Quote(hinge.center));
+                text.Append(", \"axis\": [").Append(Number(hinge.axisX)).Append(',').Append(Number(hinge.axisY)).Append(',').Append(Number(hinge.axisZ));
+                text.Append("], \"axisPoints\": [").Append(Number((float)g.point1X)).Append(',').Append(Number((float)g.point1Y)).Append(',').Append(Number((float)g.point1Z)).Append(',')
+                    .Append(Number((float)g.point2X)).Append(',').Append(Number((float)g.point2Y)).Append(',').Append(Number((float)g.point2Z));
+                text.Append("], \"pairs\": [");
+                for (int m = 0; m < pairs.Count; m++)
+                {
+                    if (m > 0) text.Append(',');
+                    text.Append((int)(pairs[m] >> 32)).Append(',').Append((int)(pairs[m] & 0xFFFFFFFFL));
+                }
+                text.Append("]}");
+            }
+            text.Append("\n  ]");
         }
 
         // The chunk arrays for the voxels that have a chunk (cells is in the order of the voxel numbers, so chunkVoxels increases); nothing for an object without chunks.

@@ -102,6 +102,35 @@ namespace McKrill.Avbd.Samples
         public override string ToString() => a + " - " + b;
     }
 
+    /// <summary>
+    /// The definition of a hinge of a voxel object (see the hinges section of <see cref="VoxelObjectModel"/>): a name, the label of the rotating piece, the label of the center of rotation
+    /// (one voxel) and the direction of the axis in the frame of the object.
+    /// </summary>
+    public sealed class VoxelHinge
+    {
+        public string name = "";
+        public string piece = "";
+        public string center = "";
+        public float axisX, axisY, axisZ = 1f;
+
+        public VoxelHinge Clone() => (VoxelHinge)MemberwiseClone();
+
+        /// <summary>Scales the axis to length 1 (does nothing for a vector that is not a direction).</summary>
+        public void Normalize()
+        {
+            float length = (float)Math.Sqrt((double)axisX * axisX + (double)axisY * axisY + (double)axisZ * axisZ);
+            if (length > 1e-6f && !float.IsInfinity(length))
+            {
+                axisX /= length;
+                axisY /= length;
+                axisZ /= length;
+            }
+        }
+
+        public bool SameAs(VoxelHinge other) =>
+            other != null && name == other.name && piece == other.piece && center == other.center && axisX == other.axisX && axisY == other.axisY && axisZ == other.axisZ;
+    }
+
     /// <summary>How <see cref="VoxelObjectModel.ApplySelection"/> combines cells with the selection.</summary>
     public enum SelectionOp
     {
@@ -421,6 +450,7 @@ namespace McKrill.Avbd.Samples
             LabelCells,  // cells added to a label (flag true) or taken from it (flag false); only the cells that changed
             Move,        // the voxels of cells moved by the offset a, with their joints, labels, chunks and selection
             SetChunks,   // the chunks of a merge: chunkValues for cells; undo gives back what was there (move.stash) or removes the chunk
+            HingeSet,    // a hinge made, changed or deleted: label = its name, hingeBefore and hingeAfter (null for none), index = its place in the list (-1: at the end)
         }
 
         struct Op
@@ -435,6 +465,7 @@ namespace McKrill.Avbd.Samples
             public int index;
             public MoveRecord move; // Move and SetChunks: what undo needs to put the chunks back exactly
             public VoxelChunk[] chunkValues;
+            public VoxelHinge hingeBefore, hingeAfter;
         }
 
         // The chunks of a move: the cells (after the move) whose voxel took its chunk along, and the chunks of removed voxels that the moved ones replaced.
@@ -538,6 +569,9 @@ namespace McKrill.Avbd.Samples
                     break;
                 case OpKind.LabelCells:
                     LabelCellsRaw(op.label, op.cells, forward ? op.flag : !op.flag);
+                    break;
+                case OpKind.HingeSet:
+                    HingeSetRaw(op.label, forward ? op.hingeAfter : op.hingeBefore, op.index);
                     break;
                 case OpKind.SetChunks:
                     if (forward)
@@ -1468,6 +1502,11 @@ namespace McKrill.Avbd.Samples
             labelNames[labelNames.IndexOf(from)] = to;
             labelCells.Remove(from);
             labelCells[to] = set;
+            foreach (VoxelHinge hinge in hinges) // a hinge follows the labels it names
+            {
+                if (hinge.piece == from) hinge.piece = to;
+                if (hinge.center == from) hinge.center = to;
+            }
             Version++;
         }
 
@@ -1580,6 +1619,281 @@ namespace McKrill.Avbd.Samples
 
         /// <summary>Combines the voxels of a label with the selection.</summary>
         public int SelectLabel(string label, SelectionOp op) => ApplySelection(new List<VoxelCell>(LabelVoxels(label)), op);
+
+        // ---- hinges --------------------------------------------------------------------------------------
+        // A hinge makes a piece of the object (the voxels of a label) turn about an axis. The definition is a name, the label of the rotating piece, the label of the center of rotation (it
+        // holds one voxel: the axis passes through the middle of that voxel) and the direction of the axis. The hinge joints themselves are not stored: they are the joints that cross the frontier
+        // of the piece (one end in the piece, the other not), found when they are needed, so that an edit of the voxels or the joints never leaves a stale list behind. A joint that crosses the
+        // frontier of two hinges belongs to the first of them. The file has them as the pairs of voxels of each hinge, with the two points of the axis (see VoxelObjectFile).
+
+        readonly List<VoxelHinge> hinges = new List<VoxelHinge>();
+
+        public IReadOnlyList<VoxelHinge> Hinges => hinges;
+        public int HingeCount => hinges.Count;
+        public bool HasHinge(string name) => FindHinge(name) != null;
+
+        /// <summary>The hinge of that name, or null.</summary>
+        public VoxelHinge FindHinge(string name)
+        {
+            foreach (VoxelHinge hinge in hinges)
+                if (hinge.name == name)
+                    return hinge;
+            return null;
+        }
+
+        void HingeSetRaw(string name, VoxelHinge definition, int index)
+        {
+            int existing = hinges.FindIndex(h => h.name == name);
+            if (existing >= 0)
+                hinges.RemoveAt(existing);
+            if (definition != null)
+            {
+                VoxelHinge copy = definition.Clone();
+                if (index < 0 || index > hinges.Count)
+                    hinges.Add(copy);
+                else
+                    hinges.Insert(index, copy);
+            }
+            Version++;
+        }
+
+        /// <summary>Checks the fields of a hinge definition that do not depend on the object: the name, the two label names and the axis. Null when they are usable, else what is wrong.</summary>
+        public static string CheckHingeFields(VoxelHinge hinge)
+        {
+            if (hinge == null)
+                return "there is no hinge";
+            if (!IsValidLabelName(hinge.name, out string error))
+                return "the hinge name: " + error.Replace("the label name", "it");
+            if (string.IsNullOrEmpty(hinge.piece))
+                return "the label of the rotating piece is not chosen";
+            if (string.IsNullOrEmpty(hinge.center))
+                return "the label of the center of rotation is not chosen";
+            float length = (float)Math.Sqrt((double)hinge.axisX * hinge.axisX + (double)hinge.axisY * hinge.axisY + (double)hinge.axisZ * hinge.axisZ);
+            if (float.IsNaN(length) || float.IsInfinity(length) || length < 1e-6f)
+                return "the axis is not a direction (three finite numbers that are not all zero)";
+            return null;
+        }
+
+        /// <summary>
+        /// Makes the hinge, or replaces the one of the same name (it keeps its place in the list). The axis is stored as a unit vector. False, with the reason, when the fields are not usable
+        /// (<see cref="CheckHingeFields"/>). The labels need not exist yet: a hinge whose labels are missing is kept, and <see cref="ResolveHinge"/> says what is wrong with it.
+        /// </summary>
+        public bool SetHinge(VoxelHinge hinge, out string error)
+        {
+            error = CheckHingeFields(hinge);
+            if (error != null)
+                return false;
+            VoxelHinge after = hinge.Clone();
+            after.Normalize();
+            int index = hinges.FindIndex(h => h.name == after.name);
+            VoxelHinge before = index >= 0 ? hinges[index].Clone() : null;
+            if (before != null && before.SameAs(after))
+                return true; // nothing changes: no history either
+            BeginGroup();
+            HingeSetRaw(after.name, after, index);
+            Record(new Op { kind = OpKind.HingeSet, label = after.name, hingeBefore = before, hingeAfter = after, index = index });
+            EndGroup();
+            return true;
+        }
+
+        /// <summary>Removes the hinge (its joints stay, as plain joints). False when there is none of that name.</summary>
+        public bool DeleteHinge(string name)
+        {
+            int index = hinges.FindIndex(h => h.name == name);
+            if (index < 0)
+                return false;
+            VoxelHinge before = hinges[index].Clone();
+            BeginGroup();
+            HingeSetRaw(name, null, index);
+            Record(new Op { kind = OpKind.HingeSet, label = name, hingeBefore = before, hingeAfter = null, index = index });
+            EndGroup();
+            return true;
+        }
+
+        /// <summary>Adds a hinge without recording it in the history and without a check of the labels. For loading a file. False for fields that are not usable or a name that is taken.</summary>
+        public bool AddHingeUnrecorded(VoxelHinge hinge)
+        {
+            if (CheckHingeFields(hinge) != null || FindHinge(hinge.name) != null)
+                return false;
+            VoxelHinge copy = hinge.Clone();
+            copy.Normalize();
+            hinges.Add(copy);
+            Version++;
+            return true;
+        }
+
+        /// <summary>The geometry of a hinge as it is now: where its axis is and which joints are its joints. See <see cref="ResolveHinge"/>.</summary>
+        public sealed class HingeGeometry
+        {
+            public VoxelCell centerCell;
+            public double centerX, centerY, centerZ;            // the middle of the center voxel, in the units and the frame of the object (originX + (i + 0.5) voxelSize, ...)
+            public double point1X, point1Y, point1Z;            // the two points of the axis: the piece's extent along the axis, from the center, at least one voxel long
+            public double point2X, point2Y, point2Z;
+            public int pieceVoxels;
+            public readonly List<VoxelLink> links = new List<VoxelLink>(); // the joints across the frontier of the piece that this hinge owns
+        }
+
+        /// <summary>
+        /// Finds what a hinge definition means in the object as it is: the voxel at its center, the two points of its axis (the line through the middle of the center voxel in the direction of the
+        /// axis, from the first to the last voxel of the piece along it; if the piece is shorter than a voxel along the axis, one voxel long about the middle of it) and the joints across the
+        /// frontier of the piece. <paramref name="taken"/> (optional) holds the joints that earlier hinges own: those are not listed, and the ones listed are added to it. False, with the reason,
+        /// when a label is missing or empty, the center label does not hold exactly one voxel, or the axis is not a direction.
+        /// </summary>
+        public bool ResolveHinge(VoxelHinge hinge, ISet<VoxelLink> taken, out HingeGeometry geometry, out string problem)
+        {
+            geometry = null;
+            problem = CheckHingeFields(hinge);
+            if (problem != null)
+                return false;
+            if (!HasLabel(hinge.piece))
+            {
+                problem = "there is no label \"" + hinge.piece + "\" for the rotating piece";
+                return false;
+            }
+            if (!HasLabel(hinge.center))
+            {
+                problem = "there is no label \"" + hinge.center + "\" for the center of rotation";
+                return false;
+            }
+            HashSet<VoxelCell> piece = labelCells[hinge.piece];
+            HashSet<VoxelCell> center = labelCells[hinge.center];
+            if (piece.Count == 0)
+            {
+                problem = "the label \"" + hinge.piece + "\" has no voxels";
+                return false;
+            }
+            if (center.Count != 1)
+            {
+                problem = "the center label \"" + hinge.center + "\" has " + center.Count + " voxels: it must be exactly one";
+                return false;
+            }
+
+            VoxelCell centerCell = default;
+            foreach (VoxelCell c in center)
+                centerCell = c;
+
+            double length = Math.Sqrt((double)hinge.axisX * hinge.axisX + (double)hinge.axisY * hinge.axisY + (double)hinge.axisZ * hinge.axisZ);
+            double dx = hinge.axisX / length, dy = hinge.axisY / length, dz = hinge.axisZ / length;
+            double size = voxelSize;
+            var g = new HingeGeometry
+            {
+                centerCell = centerCell,
+                centerX = originX + (centerCell.i + 0.5) * size,
+                centerY = originY + (centerCell.j + 0.5) * size,
+                centerZ = originZ + (centerCell.k + 0.5) * size,
+                pieceVoxels = piece.Count,
+            };
+
+            double low = double.MaxValue, high = double.MinValue;
+            foreach (VoxelCell cell in piece)
+            {
+                double t = ((cell.i - centerCell.i) * dx + (cell.j - centerCell.j) * dy + (cell.k - centerCell.k) * dz) * size;
+                low = Math.Min(low, t);
+                high = Math.Max(high, t);
+            }
+            if (high - low < size)
+            {
+                double middle = 0.5 * (low + high);
+                low = middle - 0.5 * size;
+                high = middle + 0.5 * size;
+            }
+            g.point1X = g.centerX + low * dx; g.point1Y = g.centerY + low * dy; g.point1Z = g.centerZ + low * dz;
+            g.point2X = g.centerX + high * dx; g.point2Y = g.centerY + high * dy; g.point2Z = g.centerZ + high * dz;
+
+            // The joints across the frontier, in a fixed order (by the voxels) so that a file is the same every time it is written.
+            foreach (VoxelCell cell in piece)
+                if (partners.TryGetValue(cell, out HashSet<VoxelCell> others))
+                    foreach (VoxelCell other in others)
+                    {
+                        if (piece.Contains(other))
+                            continue;
+                        var link = new VoxelLink(cell, other);
+                        if (taken == null || taken.Add(link))
+                            g.links.Add(link);
+                    }
+            g.links.Sort((x, y) => { int c = x.a.CompareTo(y.a); return c != 0 ? c : x.b.CompareTo(y.b); });
+            geometry = g;
+            return true;
+        }
+
+        /// <summary>
+        /// Resolves every hinge, in the order of the list; a joint across the frontier of two hinges goes to the first. Fills <paramref name="resolved"/> with the hinges that could be resolved
+        /// and <paramref name="problems"/> with one text for each that could not (both are cleared first).
+        /// </summary>
+        public void ResolveHinges(List<KeyValuePair<VoxelHinge, HingeGeometry>> resolved, List<string> problems)
+        {
+            resolved.Clear();
+            problems.Clear();
+            var taken = new HashSet<VoxelLink>();
+            foreach (VoxelHinge hinge in hinges)
+            {
+                if (ResolveHinge(hinge, taken, out HingeGeometry geometry, out string problem))
+                    resolved.Add(new KeyValuePair<VoxelHinge, HingeGeometry>(hinge, geometry));
+                else
+                    problems.Add("hinge \"" + hinge.name + "\": " + problem);
+            }
+        }
+
+        /// <summary>Every joint that is a hinge joint now (for drawing them in another color). Empty when there are no hinges.</summary>
+        public HashSet<VoxelLink> HingeLinks()
+        {
+            var all = new HashSet<VoxelLink>();
+            if (hinges.Count == 0)
+                return all;
+            var resolved = new List<KeyValuePair<VoxelHinge, HingeGeometry>>();
+            ResolveHinges(resolved, new List<string>());
+            foreach (KeyValuePair<VoxelHinge, HingeGeometry> pair in resolved)
+                foreach (VoxelLink link in pair.Value.links)
+                    all.Add(link);
+            return all;
+        }
+
+        /// <summary>
+        /// The pairs of voxels at the frontier of the piece that are neighbors at the connectivity of the object (<see cref="connectivity"/>) and have no joint between them yet: the joints that
+        /// <see cref="AddFrontierLinks"/> would add. -1 when the label of the piece does not exist.
+        /// </summary>
+        public int CountMissingFrontierLinks(string pieceLabel)
+        {
+            if (!HasLabel(pieceLabel))
+                return -1;
+            return FindMissingFrontierLinks(labelCells[pieceLabel], null);
+        }
+
+        int FindMissingFrontierLinks(HashSet<VoxelCell> piece, List<VoxelLink> into)
+        {
+            int count = 0;
+            VoxelCell[] offsets = AllOffsets(connectivity);
+            foreach (VoxelCell cell in piece)
+                foreach (VoxelCell offset in offsets)
+                {
+                    VoxelCell other = cell + offset;
+                    if (!voxels.Contains(other) || piece.Contains(other) || links.Contains(new VoxelLink(cell, other)))
+                        continue;
+                    count++;
+                    into?.Add(new VoxelLink(cell, other));
+                }
+            return count;
+        }
+
+        /// <summary>
+        /// Joins every voxel of the piece to the voxels next to it that are not in the piece (neighbors at the connectivity of the object), where there is no joint yet, so that the frontier of the
+        /// piece is closed with joints that become the hinge's. The joints are edits of the history like any other (call it inside a group to undo it together with <see cref="SetHinge"/>).
+        /// Returns how many were added, or -1 when the label does not exist.
+        /// </summary>
+        public int AddFrontierLinks(string pieceLabel)
+        {
+            if (!HasLabel(pieceLabel))
+                return -1;
+            var missing = new List<VoxelLink>();
+            FindMissingFrontierLinks(labelCells[pieceLabel], missing);
+            if (missing.Count == 0)
+                return 0;
+            BeginGroup();
+            foreach (VoxelLink link in missing)
+                AddLink(link.a, link.b);
+            EndGroup();
+            return missing.Count;
+        }
 
         // ---- queries -------------------------------------------------------------------------------------
 

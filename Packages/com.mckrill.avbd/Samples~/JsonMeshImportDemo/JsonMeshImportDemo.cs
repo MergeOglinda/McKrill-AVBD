@@ -401,6 +401,37 @@ namespace McKrill.Avbd.Samples
             }
         }
 
+        static long HingePairKey(int a, int b) => a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a;
+
+        // The hinges of a file: the points of each axis (in the frame of the file, moved by the object's offset) go to `axes`, and each pair of voxels of the hinge (scene numbers: `first` + the
+        // file's number) to `pairs`, with the index of its axis. A pair that two hinges list belongs to the first (the file's check refuses that).
+        static void AddFileHinges(VoxelMeshData data, float3 offset, int first, List<(float3 p1, float3 p2)> axes, Dictionary<long, int> pairs)
+        {
+            foreach (VoxelHingeData hinge in data.hinges)
+            {
+                var p1 = new float3(hinge.axisPoints[0], hinge.axisPoints[1], hinge.axisPoints[2]) + offset;
+                var p2 = new float3(hinge.axisPoints[3], hinge.axisPoints[4], hinge.axisPoints[5]) + offset;
+                axes.Add((p1, p2));
+                for (int m = 0; m < hinge.pairs.Length; m += 2)
+                    pairs[HingePairKey(first + hinge.pairs[m], first + hinge.pairs[m + 1])] = axes.Count - 1;
+            }
+        }
+
+        // A hinge between two voxels about an axis (AvbdConstraintBuffers.AddHinge): the voxels are unrotated at the start, and the axis is given in the world. True if the two joints were made.
+        bool AddHingeJoints(BodyHandle bodyA, float3 positionA, BodyHandle bodyB, float3 positionB, (float3 p1, float3 p2) axis)
+        {
+            if (!bodyA.IsValid || !bodyB.IsValid)
+                return false;
+            // The same linear options as the other joints (a hinge has no angular row: the angular fracture, yield and bend limit do not apply, and the soft joint has no multiplier to test).
+            float hingeStiffness = rigidJoints ? float.PositiveInfinity : jointStiffness;
+            float hingeFracture = rigidJoints && linearFracture ? linearFractureThreshold : float.PositiveInfinity;
+            float hingeYield = rigidJoints && linearYield ? linearYieldThreshold : float.PositiveInfinity;
+            float hingeStretch = rigidJoints && linearYield && stretchBreak ? stretchBreakMeters : float.PositiveInfinity;
+            HingeJoints hinge = constraints.AddHinge(bodyA, positionA, quaternion.identity, bodyB, positionB, quaternion.identity, axis.p1, axis.p2,
+                hingeStiffness, hingeFracture, hingeYield, hingeStretch);
+            return hinge.IsValid;
+        }
+
         // The hinge of each plate of an airplane that does not fly (the plate swings free about its axis): the axis is the line along the span (z) through the plate's layer at ElevatorPivotChord of the
         // chord from its leading edge (the smaller x). Its two points are at the two ends of the plate's span, as far apart as the plate is long (at least one voxel), so that the hinge is stiff about
         // the other axes. hingeOf[first + n] = the index of the axis in `axes` for every voxel of a plate (the pairs between the plate and the fuselage then become hinges, in the pair loop).
@@ -855,7 +886,8 @@ namespace McKrill.Avbd.Samples
                 voxelTotal += data.voxelCount;
                 int longJoints = data.CountLongJoints();
                 objectLines.Add(name + ": " + data.voxelCount + " voxels, " + data.jointCount + " joints"
-                    + (longJoints > 0 ? " (" + longJoints + " between voxels that are not neighbors)" : "") + ", "
+                    + (longJoints > 0 ? " (" + longJoints + " between voxels that are not neighbors)" : "")
+                    + (data.CountHingeJoints() > 0 ? ", " + data.CountHingeJoints() + " of them hinge joints (" + data.hinges.Length + " hinges)" : "") + ", "
                     + item.extent.x.ToString("0.0") + " x " + item.extent.y.ToString("0.0") + " x " + item.extent.z.ToString("0.0") + " m"
                     + (data.HasChunks ? ", " + data.chunkCount + " smooth blocks" : ", no smooth surface in the file"));
                 if (item.extent.x > ObjectSpacing || item.extent.z > ObjectSpacing)
@@ -940,6 +972,9 @@ namespace McKrill.Avbd.Samples
             for (int n = 0; n < hingeOf.Length; n++)
                 hingeOf[n] = -1;
             var hingeAxes = new List<(float3 p1, float3 p2)>();
+            // The hinges of the files (the hinges key, written by the Voxel Object Editor Demo): the pair of two voxels (scene numbers, smaller first) -> the index of its axis in hingeAxes. A hinge
+            // joint is a joint of the file that is made as a hinge. The flying airplane's own hinges are not used (its plates are driven by the group rotation, which patches ordinary joints).
+            var fileHingePairs = new Dictionary<long, int>();
 
             // Ground: a static slab whose top face is the plane y = 0.
             var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);
@@ -979,9 +1014,12 @@ namespace McKrill.Avbd.Samples
                         ? Color.HSVToRGB(elevatorSide[first + n] == 0 ? LeftElevatorHue : RightElevatorHue, ElevatorSaturation, SurfaceBrightness)
                         : VoxelColor(i, depths[n], deepest));
                 }
+                bool fileHinges = flyerMaster < 0 && data.hinges != null && data.hinges.Length > 0;
+                if (fileHinges)
+                    AddFileHinges(data, o.offset, first, hingeAxes, fileHingePairs); // the file says where its hinges are
                 if (flyerMaster >= 0)
                     MarkRootRows(data, sides, positions, first, flyerMaster, rootRow);
-                else if (sides != null)
+                else if (sides != null && !fileHinges)
                     AddHingeAxes(data, sides, positions, first, hingeOf, hingeAxes); // any other airplane: its elevators swing free
                 first += data.voxelCount;
             }
@@ -1054,25 +1092,21 @@ namespace McKrill.Avbd.Samples
             {
                 int a = pairA[pairIds[m]];
                 int b = pairB[pairIds[m]];
+                // A pair that a hinge of the file lists: the hinge takes the place of the joint (two ball joints on the axis, between the same two voxels).
+                if (fileHingePairs.Count > 0 && fileHingePairs.TryGetValue(HingePairKey(a, b), out int fileAxis))
+                {
+                    if (AddHingeJoints(spawned[1 + a], positions[a], spawned[1 + b], positions[b], hingeAxes[fileAxis]))
+                        jointCount += 2;
+                    continue;
+                }
                 // A pair of a hinged plate and the fuselage is not a joint of its own: the hinge takes its place (two ball joints on the axis of the plate, between the same two voxels).
                 int plateVoxel = hingeOf[a] >= 0 ? a : (hingeOf[b] >= 0 ? b : -1);
                 if (plateVoxel >= 0 && (elevatorSide[a] >= 0) != (elevatorSide[b] >= 0))
                 {
                     int fuselageVoxel = plateVoxel == a ? b : a;
                     (float3 p1, float3 p2) axis = hingeAxes[hingeOf[plateVoxel]];
-                    BodyHandle plate = spawned[1 + plateVoxel], fuselage = spawned[1 + fuselageVoxel];
-                    if (plate.IsValid && fuselage.IsValid)
-                    {
-                        // The same linear options as the other joints (a hinge has no angular row: the angular fracture, yield and bend limit do not apply, and the soft joint has no multiplier to test).
-                        float hingeStiffness = rigidJoints ? float.PositiveInfinity : jointStiffness;
-                        float hingeFracture = rigidJoints && linearFracture ? linearFractureThreshold : float.PositiveInfinity;
-                        float hingeYield = rigidJoints && linearYield ? linearYieldThreshold : float.PositiveInfinity;
-                        float hingeStretch = rigidJoints && linearYield && stretchBreak ? stretchBreakMeters : float.PositiveInfinity;
-                        HingeJoints hinge = constraints.AddHinge(plate, positions[plateVoxel], quaternion.identity, fuselage, positions[fuselageVoxel], quaternion.identity, axis.p1, axis.p2,
-                            hingeStiffness, hingeFracture, hingeYield, hingeStretch);
-                        if (hinge.IsValid)
-                            jointCount += 2;
-                    }
+                    if (AddHingeJoints(spawned[1 + plateVoxel], positions[plateVoxel], spawned[1 + fuselageVoxel], positions[fuselageVoxel], axis))
+                        jointCount += 2;
                     continue;
                 }
                 int joint = Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b]);
