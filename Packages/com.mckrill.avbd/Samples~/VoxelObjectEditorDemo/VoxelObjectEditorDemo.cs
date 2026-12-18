@@ -1535,6 +1535,18 @@ namespace McKrill.Avbd.Samples
         }
 
         // In front of the object, far enough back to see all of it, looking at its middle from the front, a little from above and the side.
+        // Draws the voxels that have a chunk with it, or as boxes (the F key and the toggle of the View group).
+        void ToggleSmoothSurface()
+        {
+            if (chunkMaterial == null)
+            {
+                status = "the smooth surface is not available (the package's block chunk shader is missing or not supported on this device)";
+                return;
+            }
+            smoothSurface = !smoothSurface;
+            status = smoothSurface ? "smooth surface on" : "smooth surface off";
+        }
+
         void FrameObject()
         {
             Vector3 center = Vector3.zero;
@@ -2052,7 +2064,8 @@ namespace McKrill.Avbd.Samples
                     case KeyCode.PageUp:
                         Request(() => layer++);
                         break;
-                    case KeyCode.F when !control: Request(FrameObject); break;
+                    case KeyCode.F when !control: Request(ToggleSmoothSurface); break;
+                    case KeyCode.Home: Request(FrameObject); break;
                     case KeyCode.Escape:
                         Request(() =>
                         {
@@ -2194,7 +2207,7 @@ namespace McKrill.Avbd.Samples
             if (Foldout(Fold.Chunks, "Smooth chunks: re-bake from the mesh"))
                 DrawChunkOptions();
             if (Foldout(Fold.Help, "Controls"))
-                GUILayout.Label("Left click or drag: use the tool\nRight drag: look   W A S D Q E: move relative to the view (Shift: faster)\nMouse wheel: camera speed\n1 2 3 4: tools   Ctrl+Z / Ctrl+Y: undo, redo   Ctrl+S: save\n[ and ] (or Page Down, Page Up): the layer of the grid   F: frame the object\nCtrl+A: select all   Delete: remove the selected voxels   Esc: cancel a drag, clear the joint or path start, or the selection\nG: move the selected voxels   Enter (Volume mode): select the voxels inside the volume", wrapLabel);
+                GUILayout.Label("Left click or drag: use the tool\nRight drag: look   W A S D Q E: move relative to the view (Shift: faster)\nMouse wheel: camera speed\n1 2 3 4: tools   Ctrl+Z / Ctrl+Y: undo, redo   Ctrl+S: save\n[ and ] (or Page Down, Page Up): the layer of the grid   Home: frame the object   F: show or hide the smooth surface\nCtrl+A: select all   Delete: remove the selected voxels   Esc: cancel a drag, clear the joint or path start, or the selection\nG: move the selected voxels   Enter (Volume mode): select the voxels inside the volume", wrapLabel);
 
             GUILayout.EndScrollView();
             GUILayout.EndVertical();
@@ -2722,8 +2735,8 @@ namespace McKrill.Avbd.Samples
             }
             else
             {
-                if (GUILayout.Toggle(smoothSurface, "Smooth surface (draw the voxels with their chunks)") != smoothSurface)
-                    Request(() => smoothSurface = !smoothSurface);
+                if (GUILayout.Toggle(smoothSurface, "Smooth surface (draw the voxels with their chunks) (F)") != smoothSurface)
+                    Request(ToggleSmoothSurface);
                 if (smoothSurface)
                     GUILayout.Label(chunkVoxelCount + " of " + model.VoxelCount + " voxels have a chunk and are drawn with it, in the color of the voxel; the others (added here, or from a file without chunks) stay boxes of the size above. Picking with the mouse uses the whole cell.", wrapLabel);
             }
@@ -2751,7 +2764,7 @@ namespace McKrill.Avbd.Samples
                 });
             GUILayout.EndHorizontal();
             GUILayout.Label("The speed of W A S D Q E (Shift: 3 times that). The mouse wheel changes it too: up is faster. Frame (F) keeps the speed you set; Fit the object sets it from the size of the object again.", wrapLabel);
-            if (GUILayout.Button("Frame the object (F)")) Request(FrameObject);
+            if (GUILayout.Button("Frame the object (Home)")) Request(FrameObject);
         }
 
         void DrawChunkOptions()
