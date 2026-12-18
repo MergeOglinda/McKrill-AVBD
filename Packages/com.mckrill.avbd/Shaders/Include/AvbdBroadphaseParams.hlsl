@@ -20,7 +20,7 @@
 #define AVBD_BP_TWO_LEVELS     6 // 1 if the grid has a fine and a coarse level
 #define AVBD_BP_COARSE_CELL    7 // cell size of the coarse level, as float bits
 #define AVBD_BP_FINE_CELL      8 // cell size of the fine level, as float bits (the coarse cell size with one level)
-#define AVBD_BP_LIVE_COUNT     9 // bodies in the radius statistics (live, finite radius)
+#define AVBD_BP_LIVE_COUNT     9 // bodies in the radius statistics (live, finite radius); the sum of the histogram, written by BpClassify
 #define AVBD_BP_SOLVED_COUNT  10 // the solved ones among them
 #define AVBD_BP_STAT_WORDS    16 // words before the histograms
 #define AVBD_BP_HIST_ALL      16  // = AVBD_BP_STAT_WORDS: histogram of the radii of all live bodies

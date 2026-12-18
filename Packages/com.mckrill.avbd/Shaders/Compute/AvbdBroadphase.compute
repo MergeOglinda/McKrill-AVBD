@@ -363,28 +363,51 @@ uint GroupSmallBin(uint t, uint cumulative, uint count, uint total)
     return GroupHighestBinBelow(t, count, cut);
 }
 
+// Every group counts its bodies into histograms in groupshared memory and adds the bins that are not empty to the global ones when it is done. The bodies of a scene have a few
+// radii, so a group touches a few bins, and the global atomics are a few per group instead of two to four per body on the same handful of addresses. The number of live and
+// of solved bodies is no longer counted here: BpClassify takes them from the sums of the histograms.
+groupshared uint g_histAll[AVBD_BP_RADIUS_BINS];
+groupshared uint g_histSolved[AVBD_BP_RADIUS_BINS];
+
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void BpHistogram(uint3 id : SV_DispatchThreadID)
+void BpHistogram(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
 {
-    uint slot = _Base + id.x;
-    if (slot >= _Count)
-        return;
-
-    uint kind = Classify(slot);
-    if (kind == CLASS_FREE)
-        return;
-    float radius = Radius(slot);
-    if (!isfinite(radius))
-        return;
-
-    uint bin = RadiusBin(radius);
-    uint previous;
-    InterlockedAdd(_BpControl[AVBD_BP_HIST_ALL + bin], 1u, previous);
-    InterlockedAdd(_BpControl[AVBD_BP_LIVE_COUNT], 1u, previous);
-    if (kind == CLASS_SOLVED)
+    // No early return: the group has barriers.
+    for (uint clearBin = t; clearBin < AVBD_BP_RADIUS_BINS; clearBin += AVBD_GROUP_SIZE)
     {
-        InterlockedAdd(_BpControl[AVBD_BP_HIST_SOLVED + bin], 1u, previous);
-        InterlockedAdd(_BpControl[AVBD_BP_SOLVED_COUNT], 1u, previous);
+        g_histAll[clearBin] = 0u;
+        g_histSolved[clearBin] = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    uint slot = _Base + id.x;
+    if (slot < _Count)
+    {
+        uint kind = Classify(slot);
+        if (kind != CLASS_FREE)
+        {
+            float radius = Radius(slot);
+            if (isfinite(radius))
+            {
+                uint bin = RadiusBin(radius);
+                uint previous;
+                InterlockedAdd(g_histAll[bin], 1u, previous);
+                if (kind == CLASS_SOLVED)
+                    InterlockedAdd(g_histSolved[bin], 1u, previous);
+            }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint bin = t; bin < AVBD_BP_RADIUS_BINS; bin += AVBD_GROUP_SIZE)
+    {
+        uint previous;
+        uint all = g_histAll[bin];
+        if (all != 0u)
+            InterlockedAdd(_BpControl[AVBD_BP_HIST_ALL + bin], all, previous);
+        uint solved = g_histSolved[bin];
+        if (solved != 0u)
+            InterlockedAdd(_BpControl[AVBD_BP_HIST_SOLVED + bin], solved, previous);
     }
 }
 
@@ -394,14 +417,16 @@ void BpHistogram(uint3 id : SV_DispatchThreadID)
 [numthreads(AVBD_BP_SCAN_GROUP, 1, 1)]
 void BpClassify(uint t : SV_GroupIndex)
 {
-    uint live = _BpControl[AVBD_BP_LIVE_COUNT];
-    uint solved = _BpControl[AVBD_BP_SOLVED_COUNT];
-
     // No early return before the searches: they have barriers. With no live body the histograms are empty and the searches give nothing that is used.
     uint countAll = t < AVBD_BP_RADIUS_BINS ? _BpControl[AVBD_BP_HIST_ALL + t] : 0u;
     uint countSolved = t < AVBD_BP_RADIUS_BINS ? _BpControl[AVBD_BP_HIST_SOLVED + t] : 0u;
+
+    // The inclusive scan of the last thread (whose bin is past the histogram and empty) is the sum: the number of live bodies, and then of solved ones.
     uint cumulativeAll = GroupScanInclusive(t, countAll);
+    uint live = g_scan[AVBD_BP_SCAN_GROUP - 1u];
+    GroupMemoryBarrierWithGroupSync(); // everybody has read the sum before the next scan overwrites it
     uint cumulativeSolved = GroupScanInclusive(t, countSolved);
+    uint solved = g_scan[AVBD_BP_SCAN_GROUP - 1u];
 
     uint smallBin = GroupSmallBin(t, cumulativeAll, countAll, live);
 
@@ -415,6 +440,9 @@ void BpClassify(uint t : SV_GroupIndex)
 
     if (t != 0u)
         return;
+
+    _BpControl[AVBD_BP_LIVE_COUNT] = live;   // for the host (ReadClassification); the histograms are what counts them
+    _BpControl[AVBD_BP_SOLVED_COUNT] = solved;
 
     if (live == 0u)
     {
