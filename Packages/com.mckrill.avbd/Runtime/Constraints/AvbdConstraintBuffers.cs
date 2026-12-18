@@ -666,6 +666,58 @@ namespace McKrill.Avbd
         }
 
         /// <summary>
+        /// Adds a <b>hinge</b>: two ball-socket joints (no angle lock) whose anchors are two points of a line, the hinge axis. Two points that two bodies have in common cannot move apart, so the
+        /// bodies can only turn about the line through them, relative to each other, and nothing else of their relative motion is free. There is no angle limit, no motor and no damping: the
+        /// hinge turns freely, under inertia, gravity, drag and contacts. (A limit is a new kind of row; the constraint set has none.)
+        ///
+        /// The axis is given in world space together with the pose each body has <b>now</b> (the buffers do not read the bodies back): the anchors are the two points in the frame of each body, so
+        /// the joints start satisfied. A body A that is not valid is the world (the axis points are then its anchors as they are). The anchors may be anywhere, also far from the bodies; the two
+        /// points should be well apart (the further apart, the stiffer the hinge about the other axes). Several hinges with the same two points between different pairs of bodies are consistent:
+        /// they share the load (a plate that hangs on a whole row of voxels, say). Needs room for two joints; returns an invalid <see cref="HingeJoints"/> (and adds nothing) if there is not.
+        /// </summary>
+        /// <param name="stiffness">Stiffness of the two linear rows, or +infinity for hard.</param>
+        /// <param name="fractureLinear">Norm of the linear multiplier above which a joint of the hinge breaks (+infinity: never); needs hard rows. Each of the two joints is tested on its own; a broken joint leaves the other one, which is a ball joint. A hinge has no angular row, so there is no angular fracture, yield or bend limit.</param>
+        /// <param name="yieldLinear">As in <see cref="AddJoint"/>: norm of the linear multiplier above which each joint stretches (plastic); needs hard rows and buffers made with a plastic capacity.</param>
+        /// <param name="stretchLimit">As in <see cref="AddJoint"/>: distance a plastically stretched joint may be pulled apart before it breaks; needs a finite <paramref name="yieldLinear"/>.</param>
+        public HingeJoints AddHinge(
+            BodyHandle bodyA, float3 positionA, quaternion rotationA, BodyHandle bodyB, float3 positionB, quaternion rotationB,
+            float3 axisPoint1, float3 axisPoint2, float stiffness = float.PositiveInfinity, float fractureLinear = float.PositiveInfinity,
+            float yieldLinear = float.PositiveInfinity, float stretchLimit = float.PositiveInfinity)
+        {
+            ThrowIfDisposed();
+            RequireFinite(positionA, nameof(positionA));
+            RequireFinite(positionB, nameof(positionB));
+            RequireFinite(axisPoint1, nameof(axisPoint1));
+            RequireFinite(axisPoint2, nameof(axisPoint2));
+            RequireUnitRotation(rotationA, nameof(rotationA));
+            RequireUnitRotation(rotationB, nameof(rotationB));
+            if (!(math.distance(axisPoint1, axisPoint2) > 1e-4f))
+                throw new ArgumentException("The two points of the hinge axis are the same point: they do not define an axis.", nameof(axisPoint2));
+            if (Capacity - Count < 2)
+                return HingeJoints.None;
+
+            float3 InFrame(BodyHandle body, float3 position, quaternion rotation, float3 point)
+            {
+                return body.IsValid ? math.mul(math.inverse(math.normalize(rotation)), point - position) : point;
+            }
+
+            int first = AddJoint(bodyA, bodyB, InFrame(bodyA, positionA, rotationA, axisPoint1), InFrame(bodyB, positionB, rotationB, axisPoint1), stiffness, 0f,
+                fractureLinear: fractureLinear, yieldLinear: yieldLinear, stretchLimit: stretchLimit);
+            if (first < 0)
+                return HingeJoints.None;
+            int second = AddJoint(bodyA, bodyB, InFrame(bodyA, positionA, rotationA, axisPoint2), InFrame(bodyB, positionB, rotationB, axisPoint2), stiffness, 0f,
+                fractureLinear: fractureLinear, yieldLinear: yieldLinear, stretchLimit: stretchLimit);
+            return second < 0 ? HingeJoints.None : new HingeJoints(first, second); // (not reached: the room was checked above)
+        }
+
+        static void RequireUnitRotation(quaternion rotation, string name)
+        {
+            float4 q = rotation.value;
+            if (!math.all(math.isfinite(q)) || !(math.lengthsq(q) > 1e-12f))
+                throw new ArgumentException("The rotation is not a finite, non-zero quaternion.", name);
+        }
+
+        /// <summary>
         /// Adds a spring between a point on bodyA and a point on bodyB (both in body space), like upstream's Spring.
         /// A negative rest length means the distance between the two points at the time of <see cref="Rebuild"/>.
         /// Returns the constraint index, or -1 if the buffers are full.
@@ -1099,5 +1151,27 @@ namespace McKrill.Avbd
             buffer?.Release();
             buffer = null;
         }
+    }
+
+    /// <summary>The two joints of a hinge made by <see cref="AvbdConstraintBuffers.AddHinge"/> (constraint indices).</summary>
+    public readonly struct HingeJoints
+    {
+        /// <summary>The result when there was no room: no joint was added.</summary>
+        public static readonly HingeJoints None = new HingeJoints(-1, -1);
+
+        /// <summary>The joint at the first axis point.</summary>
+        public readonly int First;
+
+        /// <summary>The joint at the second axis point.</summary>
+        public readonly int Second;
+
+        public HingeJoints(int first, int second)
+        {
+            First = first;
+            Second = second;
+        }
+
+        /// <summary>True if the hinge was added.</summary>
+        public bool IsValid => First >= 0 && Second >= 0;
     }
 }
