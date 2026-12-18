@@ -15,6 +15,8 @@ Every voxel is a box and every joint is a thin orange bar between the centers of
 
 ## The tools (left click)
 
+The **tool buttons** are in a row at the bottom of the screen (or the keys 1 to 6), and the **options of the chosen tool** (the brush, the Select modes and so on) are in a panel on the right. The panel on the left has everything else: the status, undo and redo, and the groups (Selection, Mirror, Labels, Joints, View, Files, Smooth chunks, Controls).
+
 | Tool | Key | What it does |
 | --- | --- | --- |
 | Add voxel | `1` | Click a face of a voxel to add a voxel next to it. Click empty space to add one on the grid layer (the grid is drawn at the bottom of the layer; `[` and `]`, or the buttons, change the layer). A green box shows where the voxel goes. Drag to paint. *Brush* makes it a cube of up to 5 x 5 x 5 voxels. With *Join a new voxel to its neighbors* on, the new voxel gets a joint to every neighbor that the connectivity says. |

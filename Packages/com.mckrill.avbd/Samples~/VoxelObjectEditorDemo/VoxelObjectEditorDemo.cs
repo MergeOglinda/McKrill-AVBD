@@ -80,7 +80,6 @@ namespace McKrill.Avbd.Samples
 
         enum Fold
         {
-            ToolOptions,
             Selection,
             Mirror,
             Labels,
@@ -244,9 +243,11 @@ namespace McKrill.Avbd.Samples
         bool pressShift, pressControl; // the modifier keys at the press of the left button
         bool selectTake;              // the selection tools take voxels out of the selection instead of adding to it (Ctrl at the press does the opposite of this)
         readonly HashSet<KeyCode> held = new HashSet<KeyCode>();
-        Rect panelRect;
-        Vector2 panelScroll;
-        readonly bool[] foldOpen = { true, true, true, true, false, false, true, false, false };
+        // The three pieces of the interface, in screen pixels (set when the GUI is drawn; the mouse over any of them is not over the scene): the panel on the left, the tool options on the
+        // right and the row of tool buttons at the bottom.
+        Rect panelRect, optionsRect, toolbarRect;
+        Vector2 panelScroll, optionsScroll;
+        readonly bool[] foldOpen = { true, true, true, false, false, true, false, false };
         readonly Queue<Action> requests = new Queue<Action>(); // what the panel asks for; done in Update, so the controls never change between Layout and Repaint
         string discardKey, overwriteKey;
         GUIStyle boldLabel, foldoutStyle, wrapLabel;
@@ -649,7 +650,7 @@ namespace McKrill.Avbd.Samples
         {
             hoverVoxel = hoverPlane = hoverLink = false;
             hoverText = "";
-            bool usable = cam != null && !looking && !panelRect.Contains(mouse);
+            bool usable = cam != null && !looking && !OverInterface(mouse);
             Ray ray = default;
             hoverHandle = -1;
             if (usable)
@@ -1968,7 +1969,7 @@ namespace McKrill.Avbd.Samples
                 if (e.button == 1) looking = false;
             }
 
-            bool overPanel = panelRect.Contains(e.mousePosition);
+            bool overPanel = OverInterface(e.mousePosition);
             if (e.type == EventType.Repaint && cam != null && VolumeActive)
                 DrawVolumeGizmo(); // under the panel
             if (e.type == EventType.Repaint && cam != null && MirrorPreviewActive)
@@ -2120,14 +2121,33 @@ namespace McKrill.Avbd.Samples
             return isOpen;
         }
 
+        bool OverInterface(Vector2 point) => panelRect.Contains(point) || optionsRect.Contains(point) || toolbarRect.Contains(point);
+
+        const float PanelMargin = 8f;
+        const float PanelWidth = 360f;        // the panel on the left
+        const float OptionsWidth = 340f;      // the tool options on the right
+        const float ToolbarHeight = 44f;      // the row of tool buttons at the bottom
+        const float ToolButtonWidth = 112f;
+
+        // The interface, drawn at one scale (it grows with the screen): the panel on the left, the options of the tool on the right and the tool buttons in a row at the bottom, between the two.
         void DrawPanel()
         {
-            const float margin = 8f;
-            const float width = 360f;
             float scale = Mathf.Clamp(Screen.height / 800f, 1f, 2.5f);
 
             Matrix4x4 oldMatrix = GUI.matrix;
             GUI.matrix = Matrix4x4.Scale(new Vector3(scale, scale, 1f));
+
+            DrawLeftPanel(scale);
+            DrawOptionsPanel(scale);
+            DrawToolbar(scale);
+
+            GUI.matrix = oldMatrix;
+        }
+
+        void DrawLeftPanel(float scale)
+        {
+            const float margin = PanelMargin;
+            const float width = PanelWidth;
 
             GUILayout.BeginArea(new Rect(margin, margin, width, Screen.height / scale - 2f * margin));
             GUILayout.BeginVertical(GUI.skin.box);
@@ -2151,21 +2171,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label(hoverText);
 
             GUILayout.Space(4f);
-            GUILayout.Label("Left click:", boldLabel);
-            for (int row = 0; row < 2; row++)
-            {
-                GUILayout.BeginHorizontal();
-                for (int i = 3 * row; i < 3 * row + 3; i++)
-                {
-                    if (GUILayout.Toggle(tool == (Tool)i, ToolNames[i], GUI.skin.button) && tool != (Tool)i)
-                    {
-                        Tool chosen = (Tool)i;
-                        Request(() => SetTool(chosen));
-                    }
-                }
-                GUILayout.EndHorizontal();
-            }
-
             GUILayout.BeginHorizontal();
             GUI.enabled = model.CanUndo;
             if (GUILayout.Button("Undo (Ctrl+Z)")) Request(DoUndo);
@@ -2174,8 +2179,6 @@ namespace McKrill.Avbd.Samples
             GUI.enabled = true;
             GUILayout.EndHorizontal();
 
-            if (Foldout(Fold.ToolOptions, "Tool options"))
-                DrawToolOptions();
             if (Foldout(Fold.Selection, "Selection"))
                 DrawSelectionOptions();
             if (Foldout(Fold.Mirror, "Mirror the selected voxels"))
@@ -2199,8 +2202,49 @@ namespace McKrill.Avbd.Samples
 
             if (Event.current.type == EventType.Repaint)
                 panelRect = new Rect(0f, 0f, (width + 2f * margin) * scale, Screen.height);
+        }
 
-            GUI.matrix = oldMatrix;
+        // The options of the tool that is chosen (and of the mode of the Select tool), in a panel at the right edge of the screen.
+        void DrawOptionsPanel(float scale)
+        {
+            float screenWidth = Screen.width / scale;
+            var area = new Rect(screenWidth - PanelMargin - OptionsWidth, PanelMargin, OptionsWidth, Screen.height / scale - 2f * PanelMargin);
+            GUILayout.BeginArea(area);
+            GUILayout.BeginVertical(GUI.skin.box);
+            GUILayout.Label("Tool options: " + ToolNames[(int)tool].Substring(2), boldLabel); // (the name without its key)
+            optionsScroll = GUILayout.BeginScrollView(optionsScroll);
+            DrawToolOptions();
+            GUILayout.EndScrollView();
+            GUILayout.EndVertical();
+            GUILayout.EndArea();
+
+            if (Event.current.type == EventType.Repaint)
+                optionsRect = new Rect((area.xMin - PanelMargin) * scale, 0f, Screen.width - (area.xMin - PanelMargin) * scale, Screen.height);
+        }
+
+        // The tool buttons in a row at the bottom of the screen, in the space between the panel on the left and the options on the right.
+        void DrawToolbar(float scale)
+        {
+            float screenWidth = Screen.width / scale;
+            float left = 2f * PanelMargin + PanelWidth;
+            float right = screenWidth - 2f * PanelMargin - OptionsWidth;
+            float width = Mathf.Min(ToolNames.Length * ToolButtonWidth, Mathf.Max(right - left, 0f));
+            var area = new Rect(0.5f * (left + right - width), Screen.height / scale - PanelMargin - ToolbarHeight, width, ToolbarHeight);
+            GUILayout.BeginArea(area);
+            GUILayout.BeginHorizontal(GUI.skin.box);
+            for (int i = 0; i < ToolNames.Length; i++)
+            {
+                if (GUILayout.Toggle(tool == (Tool)i, ToolNames[i], GUI.skin.button, GUILayout.ExpandHeight(true)) && tool != (Tool)i)
+                {
+                    Tool chosen = (Tool)i;
+                    Request(() => SetTool(chosen));
+                }
+            }
+            GUILayout.EndHorizontal();
+            GUILayout.EndArea();
+
+            if (Event.current.type == EventType.Repaint)
+                toolbarRect = new Rect(area.xMin * scale, area.yMin * scale, area.width * scale, area.height * scale);
         }
 
         void DrawToolOptions()
