@@ -47,7 +47,7 @@
 // Kernels, in the order the host runs them:
 //   BpClearGrid      zeroes the control words and the histograms, and the cell counts (one kernel: the two are independent, and one dispatch is less than two)
 //   BpHistogram      histograms of the radii of the live bodies and of the solved ones
-//   BpClassify       one thread: from the histograms, which bodies are large, whether there are two levels, and the cell sizes
+//   BpClassify       one group: from the histograms, which bodies are large, whether there are two levels, and the cell sizes
 //   BpCount          the cell, level, flags and rank in the cell of every body (_BodyCell) and its bounding sphere (_BodySphere); counts the bodies of every cell; puts the large bodies in the list
 //   BpScanBlock      scan of the counts, 1: every group scans AVBD_BP_SCAN_GROUP cells inside; writes the sum of the block
 //   BpScanTop        scan, 2: one group scans the block sums, and writes the total behind the last cell
@@ -299,38 +299,68 @@ void Emit(uint bodyA, uint bodyB, uint kind, uint shapeBits)
 
 // ---- classification ------------------------------------------------------------------------------------------------
 
-// The bin that holds the body of rank `rank` (0 = the smallest) of a histogram.
-uint RankBin(uint histogram, uint rank)
+groupshared uint g_scan[AVBD_BP_SCAN_GROUP];
+
+// Inclusive scan of one value per thread of the group (Hillis-Steele). Every thread of the group must call it.
+uint GroupScanInclusive(uint t, uint value)
 {
-    uint cumulative = 0u;
-    for (uint bin = 0u; bin < AVBD_BP_RADIUS_BINS; bin++)
+    g_scan[t] = value;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint stride = 1u; stride < AVBD_BP_SCAN_GROUP; stride <<= 1)
     {
-        cumulative += _BpControl[histogram + bin];
-        if (cumulative > rank)
-            return bin;
+        uint add = t >= stride ? g_scan[t - stride] : 0u;
+        GroupMemoryBarrierWithGroupSync();
+        g_scan[t] += add;
+        GroupMemoryBarrierWithGroupSync();
     }
-    return AVBD_BP_RADIUS_BINS - 1u;
+    return g_scan[t];
 }
 
-// The highest bin at or below `limit` that holds a body (0 if there is none).
-uint HighestBinBelow(uint histogram, uint limit)
+// The radius histograms have AVBD_BP_RADIUS_BINS bins and BpClassify runs them in one group of AVBD_BP_SCAN_GROUP threads, a bin for each of the first threads
+// (the group is larger than the histogram: AVBD_BP_RADIUS_BINS <= AVBD_BP_SCAN_GROUP). The counts of the histogram are scanned in the group, and the searches below find a bin
+// by the predicate of every thread's own bin and an atomic min or max in groupshared memory. Every thread calls them (they have barriers), with the same arguments except
+// its own bin's numbers.
+groupshared uint g_found;
+
+// The bin that holds the body of rank `rank` (0 = the smallest) of a histogram: the first bin whose cumulative count (`cumulative`, this thread's bin) is above the rank, and
+// the last bin if there is none.
+uint GroupRankBin(uint t, uint cumulative, uint rank)
 {
-    for (int bin = (int)min(limit, AVBD_BP_RADIUS_BINS - 1u); bin >= 0; bin--)
-    {
-        if (_BpControl[histogram + (uint)bin] != 0u)
-            return (uint)bin;
-    }
-    return 0u;
+    if (t == 0u)
+        g_found = AVBD_BP_RADIUS_BINS - 1u;
+    GroupMemoryBarrierWithGroupSync();
+    if (t < AVBD_BP_RADIUS_BINS && cumulative > rank)
+        InterlockedMin(g_found, t);
+    GroupMemoryBarrierWithGroupSync();
+    uint bin = g_found;
+    GroupMemoryBarrierWithGroupSync(); // everybody has read it before the next search starts
+    return bin;
+}
+
+// The highest bin at or below `limit` that holds a body (`count`: this thread's bin; 0 if there is none).
+uint GroupHighestBinBelow(uint t, uint count, uint limit)
+{
+    if (t == 0u)
+        g_found = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    if (t < AVBD_BP_RADIUS_BINS && t <= limit && count != 0u)
+        InterlockedMax(g_found, t);
+    GroupMemoryBarrierWithGroupSync();
+    uint bin = g_found;
+    GroupMemoryBarrierWithGroupSync();
+    return bin;
 }
 
 // The largest bin that still holds a small body (three-avbd's largestSmall): up to a factor of 2 above the median, and past AVBD_BP_MAX_LARGE
-// larger bodies, the bin of the largest one left. `count` is the number of bodies in the histogram, and not 0.
-uint SmallBin(uint histogram, uint count)
+// larger bodies, the bin of the largest one left. `total` is the number of bodies in the histogram. The same value as the serial search it replaces, for an empty histogram too
+// (the barriers are not in a branch that depends on the data, so both rank searches always run).
+uint GroupSmallBin(uint t, uint cumulative, uint count, uint total)
 {
-    uint cut = min(RankBin(histogram, count >> 1) + AVBD_BP_LARGE_FACTOR_BINS, AVBD_BP_RADIUS_BINS - 1u);
-    if (count > AVBD_BP_MAX_LARGE)
-        cut = max(cut, RankBin(histogram, count - AVBD_BP_MAX_LARGE - 1u));
-    return HighestBinBelow(histogram, cut);
+    uint cut = min(GroupRankBin(t, cumulative, total >> 1) + AVBD_BP_LARGE_FACTOR_BINS, AVBD_BP_RADIUS_BINS - 1u);
+    uint largest = GroupRankBin(t, cumulative, total > AVBD_BP_MAX_LARGE ? total - AVBD_BP_MAX_LARGE - 1u : 0u);
+    if (total > AVBD_BP_MAX_LARGE)
+        cut = max(cut, largest);
+    return GroupHighestBinBelow(t, count, cut);
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -358,12 +388,34 @@ void BpHistogram(uint3 id : SV_DispatchThreadID)
     }
 }
 
-// One thread. three-avbd's uploadStatics, on bins: which radius is the largest small one, where the fine level ends, the cell sizes.
-[numthreads(1, 1, 1)]
-void BpClassify(uint3 id : SV_DispatchThreadID)
+// One group. three-avbd's uploadStatics, on bins: which radius is the largest small one, where the fine level ends, the cell sizes. The 640-bin histograms are scanned in
+// the group and searched in groupshared memory (see GroupRankBin); the serial loop over the bins in global memory that this replaces sat between BpHistogram and BpCount
+// with the rest of the GPU idle. The results are the same.
+[numthreads(AVBD_BP_SCAN_GROUP, 1, 1)]
+void BpClassify(uint t : SV_GroupIndex)
 {
     uint live = _BpControl[AVBD_BP_LIVE_COUNT];
     uint solved = _BpControl[AVBD_BP_SOLVED_COUNT];
+
+    // No early return before the searches: they have barriers. With no live body the histograms are empty and the searches give nothing that is used.
+    uint countAll = t < AVBD_BP_RADIUS_BINS ? _BpControl[AVBD_BP_HIST_ALL + t] : 0u;
+    uint countSolved = t < AVBD_BP_RADIUS_BINS ? _BpControl[AVBD_BP_HIST_SOLVED + t] : 0u;
+    uint cumulativeAll = GroupScanInclusive(t, countAll);
+    uint cumulativeSolved = GroupScanInclusive(t, countSolved);
+
+    uint smallBin = GroupSmallBin(t, cumulativeAll, countAll, live);
+
+    // A few large pieces (held slabs) must not force the small moving ones into slab-sized cells: the fine level holds the movers and what is
+    // up to twice their size, the largest of the bodies that are not large being the coarse level.
+    uint solvedSmallBin = GroupSmallBin(t, cumulativeSolved, countSolved, solved);
+    uint targetBin = smallBin;
+    if (solved > 0u)
+        targetBin = min(smallBin, solvedSmallBin + AVBD_BP_LARGE_FACTOR_BINS);
+    uint fineBin = GroupHighestBinBelow(t, countAll, targetBin);
+
+    if (t != 0u)
+        return;
+
     if (live == 0u)
     {
         _BpControl[AVBD_BP_SMALL_BIN] = 0u;
@@ -375,14 +427,6 @@ void BpClassify(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    uint smallBin = SmallBin(AVBD_BP_HIST_ALL, live);
-
-    // A few large pieces (held slabs) must not force the small moving ones into slab-sized cells: the fine level holds the movers and what is
-    // up to twice their size, the largest of the bodies that are not large being the coarse level.
-    uint targetBin = smallBin;
-    if (solved > 0u)
-        targetBin = min(smallBin, SmallBin(AVBD_BP_HIST_SOLVED, solved) + AVBD_BP_LARGE_FACTOR_BINS);
-    uint fineBin = HighestBinBelow(AVBD_BP_HIST_ALL, targetBin);
     bool twoLevels = fineBin + AVBD_BP_LARGE_FACTOR_BINS < smallBin; // the fine radius is less than half the coarse one
 
     float coarseCell = max(2.0 * BinUpper(smallBin) * AVBD_BP_CELL_MARGIN, 1.0e-4);
@@ -452,23 +496,6 @@ void BpCount(uint3 id : SV_DispatchThreadID)
     uint rank;
     InterlockedAdd(_GridStart[HashCell(cell, level)], 1u, rank);
     _BodyCell[slot] = uint4(asuint(cell), flags | level | ((rank & AVBD_BP_RANK_MASK) << AVBD_BP_RANK_SHIFT));
-}
-
-groupshared uint g_scan[AVBD_BP_SCAN_GROUP];
-
-// Inclusive scan of one value per thread of the group (Hillis-Steele). Every thread of the group must call it.
-uint GroupScanInclusive(uint t, uint value)
-{
-    g_scan[t] = value;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint stride = 1u; stride < AVBD_BP_SCAN_GROUP; stride <<= 1)
-    {
-        uint add = t >= stride ? g_scan[t - stride] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        g_scan[t] += add;
-        GroupMemoryBarrierWithGroupSync();
-    }
-    return g_scan[t];
 }
 
 // One group per AVBD_BP_SCAN_GROUP cells (the host dispatches exactly the cells of the table): the exclusive scan of the counts inside the block.
