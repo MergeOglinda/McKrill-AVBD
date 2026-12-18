@@ -531,7 +531,7 @@ Control words (`_BpControl`, `AVBD_BP_CONTROL_WORDS` = 1296): 0 upper bound of t
 | `BpCount` | Cell and level of every grid body (stored in `_BodyCell`), its bounding sphere (stored in `_BodySphere`), atomic count per table index; puts large bodies into the large list |
 | `BpScanBlock`, `BpScanTop`, `BpScanApply` | Exclusive prefix sum of the counts |
 | `BpScatter` | Writes each grid body into its cell's range, at its rank (no atomic) |
-| `BpPairs` | The probe of every solved body (27 cells on its level and above) and the large list; appends to bin 0 and bin 1 |
+| `BpPairs` | The probe of every solved body (27 cells on its level and above) and the large list (staged once per group in groupshared memory: slot, grid word, sphere); appends to bin 0 and bin 1 |
 | `BpPairsFixed` | The small static bodies of the fine level against the coarse solved bodies, and the large list against the solved large bodies; appends to bin 1 |
 
 Not measured. Cost: the histogram and the classification are a few hundred bytes of atomics and one thread; the scan is `tableSize / 1024` blocks. A scene with only a few thousand bodies pays the 1024-cell minimum, which is below the cost of the dispatches.

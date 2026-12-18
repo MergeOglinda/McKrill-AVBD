@@ -604,14 +604,14 @@ BpProbe MakeProbe(uint slot, bool solved)
 // `other` is a body of the grid or of the large list (live, finite position). Emits the pair if the tests pass. The tests nest, so that the box
 // tests are only evaluated for a pair whose spheres overlap, whether or not && short-circuits, and the lists only for a pair whose boxes touch (a pair of two
 // spheres has no box test, see below).
-void TestPair(BpProbe probe, uint other)
+// The grid word (_BodyCell.w) and the bounding sphere (_BodySphere) of `other` are arguments: the grid loops have the word already, and the loops over the large bodies
+// have both in groupshared memory.
+void TestPairWith(BpProbe probe, uint other, uint otherWord, float4 otherRecord)
 {
-    uint otherWord = _BodyCell[other].w;
     bool otherStatic = (otherWord & AVBD_BP_STATIC_FLAG) != 0u;
     if (!probe.solved && otherStatic)
         return; // two static bodies make no pair
 
-    float4 otherRecord = _BodySphere[other];
     bool otherSphere = (otherWord & AVBD_BP_SPHERE_FLAG) != 0u; // from the grid word: no flags read per candidate
     if (SpheresOverlap(probe.position, probe.radius, otherRecord.xyz, otherRecord.w))
     {
@@ -644,9 +644,39 @@ void TestPair(BpProbe probe, uint other)
     }
 }
 
-[numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void BpPairs(uint3 id : SV_DispatchThreadID)
+void TestPair(BpProbe probe, uint other)
 {
+    TestPairWith(probe, other, _BodyCell[other].w, _BodySphere[other]);
+}
+
+// The large bodies (at most AVBD_BP_MAX_LARGE) are the same list for every body that looks for pairs, and a body reads each of them, its grid word and its sphere: the group
+// loads them once into groupshared memory (slot, grid word, sphere: 24 B each) and its threads read them from there. Every thread of the group calls this before it can return
+// (it has a barrier). A list longer than the staging, which the classification does not make, is read from global memory past the staged ones.
+groupshared uint   g_largeSlot[AVBD_BP_MAX_LARGE];
+groupshared uint   g_largeWord[AVBD_BP_MAX_LARGE];
+groupshared float4 g_largeSphere[AVBD_BP_MAX_LARGE];
+
+void StageLarge(uint t, uint largeCount)
+{
+    for (uint i = t; i < AVBD_BP_MAX_LARGE; i += AVBD_GROUP_SIZE)
+    {
+        if (i < largeCount)
+        {
+            uint slot = _LargeList[i];
+            g_largeSlot[i] = slot;
+            g_largeWord[i] = _BodyCell[slot].w;
+            g_largeSphere[i] = _BodySphere[slot];
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void BpPairs(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
+{
+    uint largeCount = _BpControl[AVBD_BP_LARGE_COUNT];
+    StageLarge(t, largeCount);
+
     uint self = _Base + id.x;
     if (self >= _Count)
         return;
@@ -692,7 +722,7 @@ void BpPairs(uint3 id : SV_DispatchThreadID)
                             bool otherStatic = (otherCell.w & AVBD_BP_STATIC_FLAG) != 0u;
                             if (level == ownLevel && other > self && !otherStatic)
                                 continue; // the pair is found by the other one
-                            TestPair(probe, other);
+                            TestPairWith(probe, other, otherCell.w, _BodySphere[other]);
                         }
                     }
                 }
@@ -701,10 +731,20 @@ void BpPairs(uint3 id : SV_DispatchThreadID)
     }
 
     // The large bodies. A pair of two large solved bodies is found by the one with the lower slot.
-    uint largeCount = _BpControl[AVBD_BP_LARGE_COUNT];
-    for (uint k = 0u; k < largeCount; k++)
+    uint staged = min(largeCount, (uint)AVBD_BP_MAX_LARGE);
+    for (uint k = 0u; k < staged; k++)
     {
-        uint large = _LargeList[k];
+        uint large = g_largeSlot[k];
+        if (large == self)
+            continue;
+        uint largeWord = g_largeWord[k];
+        if (selfLarge && large < self && (largeWord & AVBD_BP_STATIC_FLAG) == 0u)
+            continue;
+        TestPairWith(probe, large, largeWord, g_largeSphere[k]);
+    }
+    for (uint k2 = staged; k2 < largeCount; k2++) // not reached with the classification's at most AVBD_BP_MAX_LARGE
+    {
+        uint large = _LargeList[k2];
         if (large == self)
             continue;
         if (selfLarge && large < self && (_BodyCell[large].w & AVBD_BP_STATIC_FLAG) == 0u)
@@ -716,8 +756,11 @@ void BpPairs(uint3 id : SV_DispatchThreadID)
 // A small static body does not look for pairs in BpPairs. It finds the pairs that the solved bodies cannot: with the large solved bodies, which look
 // at no grid, and, with two levels, with the coarse solved bodies, which look at the coarse level only and so do not see a fine static body.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void BpPairsFixed(uint3 id : SV_DispatchThreadID)
+void BpPairsFixed(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
 {
+    uint largeCount = _BpControl[AVBD_BP_LARGE_COUNT];
+    StageLarge(t, largeCount);
+
     uint self = _Base + id.x;
     if (self >= _Count)
         return;
@@ -750,17 +793,22 @@ void BpPairsFixed(uint3 id : SV_DispatchThreadID)
                         uint4 otherCell = _BodyCell[other];
                         if ((otherCell.w & AVBD_BP_COARSE_FLAG) == 0u || (otherCell.w & AVBD_BP_STATIC_FLAG) != 0u || any(asint(otherCell.xyz) != cell))
                             continue;
-                        TestPair(probe, other);
+                        TestPairWith(probe, other, otherCell.w, _BodySphere[other]);
                     }
                 }
             }
         }
     }
 
-    uint largeCount = _BpControl[AVBD_BP_LARGE_COUNT];
-    for (uint k = 0u; k < largeCount; k++)
+    uint staged = min(largeCount, (uint)AVBD_BP_MAX_LARGE);
+    for (uint k = 0u; k < staged; k++)
     {
-        uint large = _LargeList[k];
+        if ((g_largeWord[k] & AVBD_BP_STATIC_FLAG) == 0u)
+            TestPairWith(probe, g_largeSlot[k], g_largeWord[k], g_largeSphere[k]);
+    }
+    for (uint k2 = staged; k2 < largeCount; k2++) // not reached with the classification's at most AVBD_BP_MAX_LARGE
+    {
+        uint large = _LargeList[k2];
         if ((_BodyCell[large].w & AVBD_BP_STATIC_FLAG) == 0u)
             TestPair(probe, large);
     }
