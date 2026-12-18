@@ -79,8 +79,7 @@ StructuredBuffer<BodyMassRecord>    _BodyMass;
 StructuredBuffer<BodyShapeRecord>   _BodyShape;
 StructuredBuffer<uint>               _BodyFlags;
 StructuredBuffer<BodyRangeRecord>   _BodyRange;
-StructuredBuffer<ConstraintRecord>  _Constraints;
-StructuredBuffer<uint>              _ConstraintList;
+StructuredBuffer<uint>              _ConstraintOther; // per entry of the constraint lists: the body on the other side (AVBD_INVALID for a world pin); the layout of the lists, written by stage G
 
 RWStructuredBuffer<uint>            _BpControl;
 RWStructuredBuffer<uint>            _GridStart;   // per hashed cell (table size + 1 words): the number of bodies, then the start of the cell's range in _GridSorted; the last word is the total
@@ -187,19 +186,18 @@ bool IsFinite3(float3 v)
 }
 
 // True if a joint or a spring joins `solvedBody` and `other`. The list of a solved body holds every constraint on it, including the ones
-// to static bodies. Contacts (kind CONTACT, written by the narrowphase) are in the lists too and do not count: a pair with a contact is
-// exactly a pair that must stay a candidate. They are skipped by range.z; the kind test stays for lists built without that count (it is 0). A fractured joint still counts, like AvbdBody.ConstrainedTo, until the list build (stage G) drops it, one step after it broke.
+// to static bodies, and stage G writes beside it the body on the other side of every entry (_ConstraintOther, in the same order), so this reads
+// a run of consecutive words and no constraint record. Contacts (kind CONTACT, written by the narrowphase) are in the lists too and do not count: a pair with a contact is
+// exactly a pair that must stay a candidate. They are the first range.z entries of the list (stage G), skipped by range.
+// A fractured joint still counts, like AvbdBody.ConstrainedTo, until the list build (stage G) drops it, one step after it broke.
 bool Constrained(uint solvedBody, uint other)
 {
     // The contacts (manifold slots, AVBD_LIST_CONTACT_FLAG) are the first range.z entries of the list (stage G); only the joints and springs after
-    // them matter, and only they are constraint ids. This runs for every candidate pair, so visiting the contacts would cost more than the rest
-    // of the pair test.
+    // them matter. This runs for every candidate pair, so visiting the contacts would cost more than the rest of the pair test.
     uint3 range = _BodyRange[solvedBody].range.xyz;
     for (uint e = range.z; e < range.y; e++)
     {
-        uint4 ident = _Constraints[_ConstraintList[range.x + e]].ident;
-        uint partner = ident.x == solvedBody ? ident.y : ident.x;
-        if (partner == other)
+        if (_ConstraintOther[range.x + e] == other)
             return true;
     }
     return false;

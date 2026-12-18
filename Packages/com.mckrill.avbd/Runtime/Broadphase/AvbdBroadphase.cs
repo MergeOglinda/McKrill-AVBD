@@ -101,8 +101,7 @@ namespace McKrill.Avbd
         GraphicsBuffer pairs;
         bool disposed;
 
-        GraphicsBuffer emptyRecords; // bound in place of the constraint buffers when there are none; never read
-        GraphicsBuffer emptyList;
+        GraphicsBuffer emptyOther; // bound in place of the constraint lists when there are none; never read
         uint dynamicPairs, staticPairs;
 
         static readonly int BodyStateId = Shader.PropertyToID("_BodyState");
@@ -110,8 +109,7 @@ namespace McKrill.Avbd
         static readonly int BodyShapeId = Shader.PropertyToID("_BodyShape");
         static readonly int BodyMetaId = Shader.PropertyToID("_BodyMeta");
         static readonly int BodyRangeId = Shader.PropertyToID("_BodyRange");
-        static readonly int RecordsId = Shader.PropertyToID("_Constraints");
-        static readonly int ListId = Shader.PropertyToID("_ConstraintList");
+        static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ControlId = Shader.PropertyToID("_BpControl");
         static readonly int GridStartId = Shader.PropertyToID("_GridStart");
         static readonly int GridCursorId = Shader.PropertyToID("_GridCursor");
@@ -206,14 +204,10 @@ namespace McKrill.Avbd
             bodies.ApplyEdits();
             int count = bodies.HighWaterMark;
 
-            // Without constraint buffers nothing is excluded. The body ranges are then all empty, so these are never read.
-            if (constraints == null && emptyRecords == null)
-            {
-                emptyRecords = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, ConstraintRecordStrides.Constraint);
-                emptyList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint));
-            }
-            GraphicsBuffer records = constraints != null ? constraints.Records : emptyRecords;
-            GraphicsBuffer list = constraints != null ? constraints.List : emptyList;
+            // Without constraint buffers nothing is excluded. The body ranges are then all empty, so this is never read.
+            if (constraints == null && emptyOther == null)
+                emptyOther = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint));
+            GraphicsBuffer other = constraints != null ? constraints.ListOther : emptyOther;
 
             foreach (int kernel in new[] { resetKernel, clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel })
             {
@@ -227,8 +221,7 @@ namespace McKrill.Avbd
                 shader.SetBuffer(kernel, BodyCellId, bodyCell);
                 shader.SetBuffer(kernel, LargeListId, largeList);
                 shader.SetBuffer(kernel, PairsId, pairs);
-                shader.SetBuffer(kernel, RecordsId, records);
-                shader.SetBuffer(kernel, ListId, list);
+                shader.SetBuffer(kernel, OtherId, other);
             }
             shader.SetInt(TableMaskId, gridCells - 1);
             shader.SetInt(DynamicCapacityId, DynamicPairCapacity);
@@ -330,8 +323,7 @@ namespace McKrill.Avbd
             Release(ref bodyCell);
             Release(ref largeList);
             Release(ref pairs);
-            Release(ref emptyRecords);
-            Release(ref emptyList);
+            Release(ref emptyOther);
         }
 
         static void Release(ref GraphicsBuffer buffer)
