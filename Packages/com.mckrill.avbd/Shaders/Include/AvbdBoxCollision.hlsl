@@ -20,6 +20,7 @@
 #define AVBD_AXIS_FACE_A 0
 #define AVBD_AXIS_FACE_B 1
 #define AVBD_AXIS_EDGE   2
+#define AVBD_SAT_NO_AXIS 0xFFFFFFFFu // the axis index of a box that the separating axis does not belong to (the face axes are of one box)
 
 struct AvbdObb
 {
@@ -33,8 +34,8 @@ struct AvbdObb
 struct AvbdSatAxis
 {
     int type;
-    int indexA;
-    int indexB;
+    uint indexA;
+    uint indexB;
     float separation;
     float3 normalAB;
     bool valid;
@@ -77,12 +78,12 @@ AvbdObb AvbdMakeObb(float3 position, float4 rotation, float3 size)
     return box;
 }
 
-float3 AvbdObbAxis(AvbdObb box, int i)
+float3 AvbdObbAxis(AvbdObb box, uint i)
 {
     return i == 0 ? box.axis0 : (i == 1 ? box.axis1 : box.axis2);
 }
 
-float AvbdObbHalf(AvbdObb box, int i)
+float AvbdObbHalf(AvbdObb box, uint i)
 {
     return i == 0 ? box.halfExtent.x : (i == 1 ? box.halfExtent.y : box.halfExtent.z);
 }
@@ -104,7 +105,7 @@ float3 AvbdSupportPoint(AvbdObb box, float3 dir)
         + box.axis2 * (box.halfExtent.z * sz);
 }
 
-AvbdFaceAxes AvbdGetFaceAxes(AvbdObb box, int axisIndex)
+AvbdFaceAxes AvbdGetFaceAxes(AvbdObb box, uint axisIndex)
 {
     AvbdFaceAxes f;
     if (axisIndex == 0)
@@ -131,12 +132,12 @@ AvbdFaceAxes AvbdGetFaceAxes(AvbdObb box, int axisIndex)
     return f;
 }
 
-int AvbdChooseIncidentFaceAxis(AvbdObb box, float3 referenceNormal)
+uint AvbdChooseIncidentFaceAxis(AvbdObb box, float3 referenceNormal)
 {
-    int axis = 0;
+    uint axis = 0u;
     float best = -3.402823466e+38;
 
-    for (int i = 0; i < 3; ++i)
+    for (uint i = 0u; i < 3u; ++i)
     {
         float d = AvbdAbsDot(AvbdObbAxis(box, i), referenceNormal);
         if (d > best)
@@ -217,7 +218,7 @@ void AvbdAddContact(float3 xA, float3 xB, int featureKey)
     g_contactCount++;
 }
 
-AvbdSatAxis AvbdTestAxis(AvbdObb boxA, AvbdObb boxB, float3 delta, float3 axis, int type, int indexA, int indexB, AvbdSatAxis best)
+AvbdSatAxis AvbdTestAxis(AvbdObb boxA, AvbdObb boxB, float3 delta, float3 axis, int type, uint indexA, uint indexB, AvbdSatAxis best)
 {
     float lenSq = dot(axis, axis);
     if (lenSq < AVBD_SAT_AXIS_EPSILON)
@@ -264,12 +265,11 @@ AvbdSatAxis AvbdTestAxis(AvbdObb boxA, AvbdObb boxB, float3 delta, float3 axis, 
 static float3 g_edge0;
 static float3 g_edge1;
 
-void AvbdSupportEdge(AvbdObb box, int axisIndex, float3 dir)
+void AvbdSupportEdge(AvbdObb box, uint axisIndex, float3 dir)
 {
-    // The axis index is 0 to 2 here (an edge contact), so the modulus can be unsigned, which is faster than a signed one.
-    uint axis = (uint)axisIndex;
-    int axis1 = (int)((axis + 1u) % 3u);
-    int axis2 = (int)((axis + 2u) % 3u);
+    // Unsigned: the modulus of a signed integer is slower.
+    uint axis1 = (axisIndex + 1u) % 3u;
+    uint axis2 = (axisIndex + 2u) % 3u;
 
     float sign1 = dot(dir, AvbdObbAxis(box, axis1)) >= 0.0 ? 1.0 : -1.0;
     float sign2 = dot(dir, AvbdObbAxis(box, axis2)) >= 0.0 ? 1.0 : -1.0;
@@ -342,7 +342,7 @@ void AvbdClosestPointsOnSegments(float3 p0, float3 p1, float3 q0, float3 q1)
     g_closest1 = q0 + d2 * t;
 }
 
-int AvbdBuildFaceManifold(AvbdObb boxA, AvbdObb boxB, bool referenceIsA, int referenceAxis, float3 normalAB)
+int AvbdBuildFaceManifold(AvbdObb boxA, AvbdObb boxB, bool referenceIsA, uint referenceAxis, float3 normalAB)
 {
     AvbdObb referenceBox;
     AvbdObb incidentBox;
@@ -365,7 +365,7 @@ int AvbdBuildFaceManifold(AvbdObb boxA, AvbdObb boxB, bool referenceIsA, int ref
     float3 refCenter = referenceBox.center + refNormal * AvbdObbHalf(referenceBox, referenceAxis);
     AvbdFaceAxes refFace = AvbdGetFaceAxes(referenceBox, referenceAxis);
 
-    int incidentAxis = AvbdChooseIncidentFaceAxis(incidentBox, refNormal);
+    uint incidentAxis = AvbdChooseIncidentFaceAxis(incidentBox, refNormal);
 
     // Incident face, facing the reference face.
     float3 incAxis = AvbdObbAxis(incidentBox, incidentAxis);
@@ -408,8 +408,8 @@ int AvbdBuildFaceManifold(AvbdObb boxA, AvbdObb boxB, bool referenceIsA, int ref
     // After four clips the polygon is back in the first half.
     g_contactCount = 0;
     int featurePrefix = (referenceIsA ? AVBD_AXIS_FACE_A : AVBD_AXIS_FACE_B) << 24;
-    featurePrefix |= (referenceAxis & 0xFF) << 16;
-    featurePrefix |= (incidentAxis & 0xFF) << 8;
+    featurePrefix |= (int)(referenceAxis & 0xFFu) << 16;
+    featurePrefix |= (int)(incidentAxis & 0xFFu) << 8;
 
     for (int i = 0; i < count && g_contactCount < AVBD_BOX_MAX_CONTACTS; ++i)
     {
@@ -435,7 +435,7 @@ int AvbdBuildFaceManifold(AvbdObb boxA, AvbdObb boxB, bool referenceIsA, int ref
     return g_contactCount;
 }
 
-int AvbdBuildEdgeContact(AvbdObb boxA, AvbdObb boxB, int axisA, int axisB, float3 normalAB)
+int AvbdBuildEdgeContact(AvbdObb boxA, AvbdObb boxB, uint axisA, uint axisB, float3 normalAB)
 {
     AvbdSupportEdge(boxA, axisA, normalAB);
     float3 a0 = g_edge0;
@@ -449,7 +449,7 @@ int AvbdBuildEdgeContact(AvbdObb boxA, AvbdObb boxB, int axisA, int axisB, float
     float3 xB = g_closest1;
 
     g_contactCount = 0;
-    int featureKey = (AVBD_AXIS_EDGE << 24) | ((axisA & 0xFF) << 8) | (axisB & 0xFF);
+    int featureKey = (AVBD_AXIS_EDGE << 24) | ((int)(axisA & 0xFFu) << 8) | (int)(axisB & 0xFFu);
     AvbdAddContact(xA, xB, featureKey);
 
     if (g_contactCount == 0)
@@ -478,8 +478,8 @@ int AvbdCollideBoxes(float3 posA, float4 rotA, float3 sizeA, float3 posB, float4
 
     AvbdSatAxis bestFace;
     bestFace.type = 0;
-    bestFace.indexA = -1;
-    bestFace.indexB = -1;
+    bestFace.indexA = AVBD_SAT_NO_AXIS;
+    bestFace.indexB = AVBD_SAT_NO_AXIS;
     bestFace.separation = -3.402823466e+38;
     bestFace.normalAB = float3(0.0, 0.0, 0.0);
     bestFace.valid = false;
@@ -487,23 +487,23 @@ int AvbdCollideBoxes(float3 posA, float4 rotA, float3 sizeA, float3 posB, float4
 
     AvbdSatAxis bestEdge = bestFace;
 
-    for (int i = 0; i < 3; ++i)
+    for (uint i = 0u; i < 3u; ++i)
     {
-        bestFace = AvbdTestAxis(boxA, boxB, delta, AvbdObbAxis(boxA, i), AVBD_AXIS_FACE_A, i, -1, bestFace);
+        bestFace = AvbdTestAxis(boxA, boxB, delta, AvbdObbAxis(boxA, i), AVBD_AXIS_FACE_A, i, AVBD_SAT_NO_AXIS, bestFace);
         if (bestFace.gap)
             return 0;
     }
 
-    for (int i2 = 0; i2 < 3; ++i2)
+    for (uint i2 = 0u; i2 < 3u; ++i2)
     {
-        bestFace = AvbdTestAxis(boxA, boxB, delta, AvbdObbAxis(boxB, i2), AVBD_AXIS_FACE_B, -1, i2, bestFace);
+        bestFace = AvbdTestAxis(boxA, boxB, delta, AvbdObbAxis(boxB, i2), AVBD_AXIS_FACE_B, AVBD_SAT_NO_AXIS, i2, bestFace);
         if (bestFace.gap)
             return 0;
     }
 
-    for (int i3 = 0; i3 < 3; ++i3)
+    for (uint i3 = 0u; i3 < 3u; ++i3)
     {
-        for (int j = 0; j < 3; ++j)
+        for (uint j = 0u; j < 3u; ++j)
         {
             float3 axis = cross(AvbdObbAxis(boxA, i3), AvbdObbAxis(boxB, j));
             bestEdge = AvbdTestAxis(boxA, boxB, delta, axis, AVBD_AXIS_EDGE, i3, j, bestEdge);
