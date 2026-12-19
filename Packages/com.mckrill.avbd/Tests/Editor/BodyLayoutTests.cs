@@ -682,6 +682,7 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)AvbdBroadphase.FineCellWord, d["AVBD_BP_FINE_CELL"]);
             Assert.AreEqual((uint)AvbdBroadphase.LiveCountWord, d["AVBD_BP_LIVE_COUNT"]);
             Assert.AreEqual((uint)AvbdBroadphase.SolvedCountWord, d["AVBD_BP_SOLVED_COUNT"]);
+            Assert.AreEqual((uint)AvbdBroadphase.HalfShellWord, d["AVBD_BP_HALF_SHELL"]);
             Assert.AreEqual((uint)AvbdBroadphase.StatWords, d["AVBD_BP_STAT_WORDS"]);
             Assert.AreEqual((uint)AvbdBroadphase.HistAllWord, d["AVBD_BP_HIST_ALL"]);
             Assert.AreEqual((uint)AvbdBroadphase.HistSolvedWord, d["AVBD_BP_HIST_SOLVED"]);
@@ -696,6 +697,8 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(AvbdBroadphase.LargeCellFlag, d["AVBD_BP_LARGE_FLAG"]);
             Assert.AreEqual(AvbdBroadphase.CoarseCellFlag, d["AVBD_BP_COARSE_FLAG"]);
             Assert.AreEqual(AvbdBroadphase.SphereCellFlag, d["AVBD_BP_SPHERE_FLAG"]);
+            Assert.AreEqual((uint)AvbdBroadphase.CellRankShift, d["AVBD_BP_RANK_SHIFT"]);
+            Assert.AreEqual(AvbdBroadphase.CellRankMask, d["AVBD_BP_RANK_MASK"]);
             Assert.AreEqual(AvbdBroadphase.PairSphereA, d["AVBD_PAIR_SPHERE_A"]);
             Assert.AreEqual(AvbdBroadphase.PairSphereB, d["AVBD_PAIR_SPHERE_B"]);
             StringAssert.Contains("AVBD_BP_CELL_MARGIN " + AvbdBroadphase.CellMargin.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture),

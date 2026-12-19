@@ -18,6 +18,8 @@ namespace McKrill.Avbd
         /// <summary>Live bodies with a finite radius, and the solved ones among them.</summary>
         public int LiveCount;
         public int SolvedCount;
+        /// <summary>True if the pair kernels searched the half shell of cells (fixed bodies look too); false if the solved bodies searched all 27 cells.</summary>
+        public bool HalfShell;
     }
 
     /// <summary>
@@ -50,6 +52,7 @@ namespace McKrill.Avbd
         public const int FineCellWord = 8;
         public const int LiveCountWord = 9;
         public const int SolvedCountWord = 10;
+        public const int HalfShellWord = 11;
         public const int StatWords = 16;
         public const int BinsPerOctave = 16;
         public const int BinOctaves = 20;
@@ -71,12 +74,19 @@ namespace McKrill.Avbd
         public const uint CoarseCellFlag = 1u;
         public const uint SphereCellFlag = 4u;
 
+        /// <summary>Mirrors AVBD_BP_RANK_SHIFT and AVBD_BP_RANK_MASK: the rank of a grid body in its cell is in bits 3 to 30 of its grid word.</summary>
+        public const int CellRankShift = 3;
+        public const uint CellRankMask = 0x0FFFFFFFu;
+
         /// <summary>Mirrors AVBD_PAIR_SPHERE_A and AVBD_PAIR_SPHERE_B: the bits of <c>PairRecord.pair.w</c>, set when body A (B) of the pair is a sphere.</summary>
         public const uint PairSphereA = 1u;
         public const uint PairSphereB = 2u;
 
         /// <summary>Bytes of one <see cref="PairRecord"/>.</summary>
         public const int PairStride = 16;
+
+        /// <summary>Bytes of the two records that <c>_GridRecords</c> holds per body of the grid, in the order of the cell lists: cell, flags and slot, then the bounding sphere.</summary>
+        public const int GridRecordStride = 32;
 
         /// <summary>Bytes of one entry of the bounding sphere array (<c>_BodySphere</c>): the position and the radius, a float4.</summary>
         public const int SphereStride = 16;
@@ -85,15 +95,41 @@ namespace McKrill.Avbd
         const int MinGridCells = ScanGroup;
         const int MaxGridCells = ScanGroup * ScanGroup;
 
+        // The buffers a kernel reads or writes, so that a run binds those and not all of them to every kernel (about a third of the SetBuffer calls of a run; with a recorded
+        // step each of them is a command). The sets are what each kernel of AvbdBroadphase.compute declares and uses; a kernel that reads a buffer that is not in its set makes
+        // Unity log that the property has not been set, so keep them in step with the shader.
+        [Flags]
+        enum Uses
+        {
+            Control = 1 << 0,
+            GridStart = 1 << 1,
+            GridRecords = 1 << 2,
+            GridBlocks = 1 << 3,
+            Sphere = 1 << 4,
+            Cell = 1 << 5,
+            Large = 1 << 6,
+            Pairs = 1 << 7,
+            Other = 1 << 8,
+            Pose = 1 << 9,
+            Mass = 1 << 10,
+            Shape = 1 << 11,
+            Flags = 1 << 12,
+            Range = 1 << 13,
+        }
+
+        const Uses PairKernelUses = Uses.Control | Uses.GridStart | Uses.GridRecords | Uses.Sphere | Uses.Cell | Uses.Large | Uses.Pairs | Uses.Other | Uses.Pose | Uses.Shape | Uses.Flags | Uses.Range;
+
         readonly Cs shader;
-        readonly int resetKernel, clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel;
+        readonly int clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel;
+
+        readonly int[] kernels;
+        readonly Uses[] kernelUses;
 
         readonly int bodyCapacity;
         readonly int gridCells;
         GraphicsBuffer control;
         GraphicsBuffer gridStart;
-        GraphicsBuffer gridCursor;
-        GraphicsBuffer gridSorted;
+        GraphicsBuffer gridRecords;
         GraphicsBuffer gridBlocks;
         GraphicsBuffer bodySphere;
         GraphicsBuffer bodyCell;
@@ -101,21 +137,18 @@ namespace McKrill.Avbd
         GraphicsBuffer pairs;
         bool disposed;
 
-        GraphicsBuffer emptyRecords; // bound in place of the constraint buffers when there are none; never read
-        GraphicsBuffer emptyList;
+        GraphicsBuffer emptyOther; // bound in place of the constraint lists when there are none; never read
         uint dynamicPairs, staticPairs;
 
-        static readonly int BodyStateId = Shader.PropertyToID("_BodyState");
+        static readonly int BodyPoseId = Shader.PropertyToID("_BodyPose");
         static readonly int BodyMassId = Shader.PropertyToID("_BodyMass");
         static readonly int BodyShapeId = Shader.PropertyToID("_BodyShape");
-        static readonly int BodyMetaId = Shader.PropertyToID("_BodyMeta");
+        static readonly int BodyFlagsId = Shader.PropertyToID("_BodyFlags");
         static readonly int BodyRangeId = Shader.PropertyToID("_BodyRange");
-        static readonly int RecordsId = Shader.PropertyToID("_Constraints");
-        static readonly int ListId = Shader.PropertyToID("_ConstraintList");
+        static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ControlId = Shader.PropertyToID("_BpControl");
         static readonly int GridStartId = Shader.PropertyToID("_GridStart");
-        static readonly int GridCursorId = Shader.PropertyToID("_GridCursor");
-        static readonly int GridSortedId = Shader.PropertyToID("_GridSorted");
+        static readonly int GridRecordsId = Shader.PropertyToID("_GridRecords");
         static readonly int GridBlocksId = Shader.PropertyToID("_GridBlocks");
         static readonly int BodySphereId = Shader.PropertyToID("_BodySphere");
         static readonly int BodyCellId = Shader.PropertyToID("_BodyCell");
@@ -132,12 +165,12 @@ namespace McKrill.Avbd
         {
             this.shader = shader != null ? shader : throw new InvalidOperationException("The AvbdShaderSet has no broadphase shader.");
             if (bodyCapacity < 1) throw new ArgumentOutOfRangeException(nameof(bodyCapacity));
+            if (bodyCapacity > CellRankMask) throw new ArgumentOutOfRangeException(nameof(bodyCapacity), "A slot must fit the 28 bits that the grid word (and the record of the sorted list) has for it.");
             if (dynamicPairCapacity < 1) throw new ArgumentOutOfRangeException(nameof(dynamicPairCapacity));
             if (staticPairCapacity < 1) throw new ArgumentOutOfRangeException(nameof(staticPairCapacity));
             if ((long)dynamicPairCapacity + staticPairCapacity > 100_000_000)
                 throw new ArgumentOutOfRangeException(nameof(dynamicPairCapacity), "The pair buffer would be larger than 1.6 GB.");
 
-            resetKernel = shader.FindKernel("BpReset");
             clearGridKernel = shader.FindKernel("BpClearGrid");
             histogramKernel = shader.FindKernel("BpHistogram");
             classifyKernel = shader.FindKernel("BpClassify");
@@ -149,12 +182,29 @@ namespace McKrill.Avbd
             pairsKernel = shader.FindKernel("BpPairs");
             pairsFixedKernel = shader.FindKernel("BpPairsFixed");
 
+            // The kernels in the order the host runs them, with what each binds. The array is made once, not in every run.
+            kernels = new[] { clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel };
+            kernelUses = new[]
+            {
+                Uses.Control | Uses.GridStart,                                                                                                                       // BpClearGrid
+                Uses.Control | Uses.Mass | Uses.Shape | Uses.Flags,                                                                                                  // BpHistogram
+                Uses.Control,                                                                                                                                        // BpClassify
+                Uses.Control | Uses.GridStart | Uses.Sphere | Uses.Cell | Uses.Large | Uses.Pose | Uses.Mass | Uses.Shape | Uses.Flags,                            // BpCount
+                Uses.GridStart | Uses.GridBlocks,                                                                                                                    // BpScanBlock
+                Uses.GridStart | Uses.GridBlocks,                                                                                                                    // BpScanTop
+                Uses.GridStart | Uses.GridBlocks,                                                                                                                    // BpScanApply
+                Uses.GridStart | Uses.GridRecords | Uses.Sphere | Uses.Cell,                                                                                        // BpScatter
+                PairKernelUses,                                                                                                                                      // BpPairs
+                PairKernelUses,                                                                                                                                      // BpPairsFixed
+            };
+
             this.bodyCapacity = bodyCapacity;
             DynamicPairCapacity = dynamicPairCapacity;
             StaticPairCapacity = staticPairCapacity;
 
-            // A power of two, at least twice the number of bodies, so that a cell holds few bodies on average (more bodies than half the
-            // largest table share cells, which costs time and not correctness: a probe drops the bodies of other cells).
+            // The largest table a run can use: a power of two, at least twice the number of body slots, so that a cell holds few bodies on average
+            // (more bodies than half the largest table share cells, which costs time and not correctness: a probe drops the bodies of other cells).
+            // A run uses a table that fits the slots in use, see GridCells.
             int cells = MinGridCells;
             while (cells < bodyCapacity * 2L && cells < MaxGridCells)
                 cells <<= 1;
@@ -162,14 +212,20 @@ namespace McKrill.Avbd
 
             control = new GraphicsBuffer(GraphicsBuffer.Target.Structured, ControlWords, sizeof(uint));
             gridStart = new GraphicsBuffer(GraphicsBuffer.Target.Structured, gridCells + 1, sizeof(uint));
-            gridCursor = new GraphicsBuffer(GraphicsBuffer.Target.Structured, gridCells, sizeof(uint));
-            gridSorted = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, sizeof(uint));
+            gridRecords = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity * 2, 4 * sizeof(uint)); // two float4-sized records per body of the grid, see GridRecordStride
             gridBlocks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, gridCells / ScanGroup, sizeof(uint));
             bodySphere = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, SphereStride);
             bodyCell = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, 4 * sizeof(uint));
             largeList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, sizeof(uint));
             pairs = new GraphicsBuffer(GraphicsBuffer.Target.Structured, dynamicPairCapacity + staticPairCapacity, PairStride);
         }
+
+        /// <summary>
+        /// The number of cells of the hashed table that the last <see cref="Run"/> used: the smallest power of two, at least <c>MinGridCells</c>, that is at least twice the number of
+        /// body slots in use (the high-water mark), and at most the table the capacity allows. The table is cleared and scanned in every run, so a scene that uses a fraction of the
+        /// capacity pays for that fraction, not for the capacity.
+        /// </summary>
+        internal int GridCells { get; private set; }
 
         public int DynamicPairCapacity { get; }
         public int StaticPairCapacity { get; }
@@ -206,48 +262,60 @@ namespace McKrill.Avbd
             bodies.ApplyEdits();
             int count = bodies.HighWaterMark;
 
-            // Without constraint buffers nothing is excluded. The body ranges are then all empty, so these are never read.
-            if (constraints == null && emptyRecords == null)
-            {
-                emptyRecords = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, ConstraintRecordStrides.Constraint);
-                emptyList = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint));
-            }
-            GraphicsBuffer records = constraints != null ? constraints.Records : emptyRecords;
-            GraphicsBuffer list = constraints != null ? constraints.List : emptyList;
+            // The table follows the slots in use (the host knows the high-water mark without a readback); every kernel takes its size from _TableMask.
+            int cells = MinGridCells;
+            while (cells < count * 2L && cells < gridCells)
+                cells <<= 1;
+            GridCells = cells;
 
-            foreach (int kernel in new[] { resetKernel, clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel })
-            {
-                bodies.BindTo(shader, kernel);
-                shader.SetBuffer(kernel, ControlId, control);
-                shader.SetBuffer(kernel, GridStartId, gridStart);
-                shader.SetBuffer(kernel, GridCursorId, gridCursor);
-                shader.SetBuffer(kernel, GridSortedId, gridSorted);
-                shader.SetBuffer(kernel, GridBlocksId, gridBlocks);
-                shader.SetBuffer(kernel, BodySphereId, bodySphere);
-                shader.SetBuffer(kernel, BodyCellId, bodyCell);
-                shader.SetBuffer(kernel, LargeListId, largeList);
-                shader.SetBuffer(kernel, PairsId, pairs);
-                shader.SetBuffer(kernel, RecordsId, records);
-                shader.SetBuffer(kernel, ListId, list);
-            }
-            shader.SetInt(TableMaskId, gridCells - 1);
+            // Without constraint buffers nothing is excluded. The body ranges are then all empty, so this is never read.
+            if (constraints == null && emptyOther == null)
+                emptyOther = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, sizeof(uint));
+            GraphicsBuffer other = constraints != null ? constraints.ListOther : emptyOther;
+
+            shader.SetInt(TableMaskId, cells - 1);
             shader.SetInt(DynamicCapacityId, DynamicPairCapacity);
             shader.SetInt(StaticCapacityId, StaticPairCapacity);
 
-            AvbdDispatch.Linear(shader, resetKernel, ControlWords);
+            // One kernel zeroes the control words and the cell counts. It runs for no bodies too, so that the pair counters read zero.
+            Bind(0, bodies, other);
+            AvbdDispatch.Linear(shader, clearGridKernel, Math.Max(cells + 1, ControlWords));
             if (count <= 0)
                 return;
 
-            AvbdDispatch.Linear(shader, clearGridKernel, gridCells + 1);
+            for (int i = 1; i < kernels.Length; i++)
+                Bind(i, bodies, other);
+
             AvbdDispatch.Linear(shader, histogramKernel, count);
             shader.Dispatch(classifyKernel, 1, 1, 1);
             AvbdDispatch.Linear(shader, countKernel, count);
-            shader.Dispatch(scanBlockKernel, gridCells / ScanGroup, 1, 1);
+            shader.Dispatch(scanBlockKernel, cells / ScanGroup, 1, 1);
             shader.Dispatch(scanTopKernel, 1, 1, 1);
-            AvbdDispatch.Linear(shader, scanApplyKernel, gridCells);
+            AvbdDispatch.Linear(shader, scanApplyKernel, cells);
             AvbdDispatch.Linear(shader, scatterKernel, count);
             AvbdDispatch.Linear(shader, pairsKernel, count);
             AvbdDispatch.Linear(shader, pairsFixedKernel, count);
+        }
+
+        // Binds the buffers that kernel number `index` (in the order of `kernels`) uses.
+        void Bind(int index, AvbdBodyBuffers bodies, GraphicsBuffer other)
+        {
+            int kernel = kernels[index];
+            Uses uses = kernelUses[index];
+            if ((uses & Uses.Control) != 0) shader.SetBuffer(kernel, ControlId, control);
+            if ((uses & Uses.GridStart) != 0) shader.SetBuffer(kernel, GridStartId, gridStart);
+            if ((uses & Uses.GridRecords) != 0) shader.SetBuffer(kernel, GridRecordsId, gridRecords);
+            if ((uses & Uses.GridBlocks) != 0) shader.SetBuffer(kernel, GridBlocksId, gridBlocks);
+            if ((uses & Uses.Sphere) != 0) shader.SetBuffer(kernel, BodySphereId, bodySphere);
+            if ((uses & Uses.Cell) != 0) shader.SetBuffer(kernel, BodyCellId, bodyCell);
+            if ((uses & Uses.Large) != 0) shader.SetBuffer(kernel, LargeListId, largeList);
+            if ((uses & Uses.Pairs) != 0) shader.SetBuffer(kernel, PairsId, pairs);
+            if ((uses & Uses.Other) != 0) shader.SetBuffer(kernel, OtherId, other);
+            if ((uses & Uses.Pose) != 0) shader.SetBuffer(kernel, BodyPoseId, bodies.Pose);
+            if ((uses & Uses.Mass) != 0) shader.SetBuffer(kernel, BodyMassId, bodies.Mass);
+            if ((uses & Uses.Shape) != 0) shader.SetBuffer(kernel, BodyShapeId, bodies.Shape);
+            if ((uses & Uses.Flags) != 0) shader.SetBuffer(kernel, BodyFlagsId, bodies.Flags);
+            if ((uses & Uses.Range) != 0) shader.SetBuffer(kernel, BodyRangeId, bodies.Range);
         }
 
         /// <summary>Reads the pair counts of the last <see cref="Run"/> back from the GPU (this waits for the GPU).</summary>
@@ -281,6 +349,7 @@ namespace McKrill.Avbd
                 FineBin = (int)words[FineBinWord],
                 LiveCount = (int)words[LiveCountWord],
                 SolvedCount = (int)words[SolvedCountWord],
+                HalfShell = words[HalfShellWord] != 0u,
             };
         }
 
@@ -323,15 +392,13 @@ namespace McKrill.Avbd
             disposed = true;
             Release(ref control);
             Release(ref gridStart);
-            Release(ref gridCursor);
-            Release(ref gridSorted);
+            Release(ref gridRecords);
             Release(ref gridBlocks);
             Release(ref bodySphere);
             Release(ref bodyCell);
             Release(ref largeList);
             Release(ref pairs);
-            Release(ref emptyRecords);
-            Release(ref emptyList);
+            Release(ref emptyOther);
         }
 
         static void Release(ref GraphicsBuffer buffer)
