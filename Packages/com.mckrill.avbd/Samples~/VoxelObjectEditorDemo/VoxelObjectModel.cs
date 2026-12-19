@@ -1401,7 +1401,8 @@ namespace McKrill.Avbd.Samples
         /// <summary>
         /// Adds the voxels, joints, labels and smooth-surface chunks of another object to this one, as one edit. The voxel sizes must be the same (false otherwise, with the reason in
         /// <paramref name="message"/>). The other object's cells are placed by its origin, so that the voxels keep their place in the world, then moved by the <paramref name="placement"/>.
-        /// A cell that already has a voxel keeps it (the other object's voxel is skipped, with its joints and labels). Labels of the same name are merged. With <paramref name="joinTouching"/> each new
+        /// A cell that already has a voxel keeps it (the other object's voxel is skipped, with its joints and labels). Labels of the same name are merged, with their properties: a kind (voxel or joint properties) that this object's label has stays as it is, one that it lacks is taken from the other
+        /// object's label (the message says so, as the voxels that were already here take it too). With <paramref name="joinTouching"/> each new
         /// voxel is also joined to the voxels of this object around it, for the <see cref="connectivity"/>. <paramref name="added"/> gets the cells of the new voxels. Returns the number of voxels added, or -1.
         /// </summary>
         public int MergeIn(VoxelObjectModel other, MergePlacement placement, bool joinTouching, List<VoxelCell> added, out string message)
@@ -1482,6 +1483,8 @@ namespace McKrill.Avbd.Samples
                     }
             }
 
+            var propsTaken = new List<string>();    // labels that this object already had, which now take properties from the other object
+            var propsDiffer = new List<string>();   // labels that carry different properties in the two objects: this object's are kept
             foreach (string label in other.labelNames)
             {
                 var cells = new List<VoxelCell>();
@@ -1491,7 +1494,8 @@ namespace McKrill.Avbd.Samples
                 if (cells.Count == 0)
                     continue;
                 cells.Sort();
-                if (!labelCells.ContainsKey(label))
+                bool existed = labelCells.ContainsKey(label);
+                if (!existed)
                 {
                     LabelCreateRaw(label, -1);
                     Record(new Op { kind = OpKind.LabelCreate, label = label });
@@ -1499,6 +1503,27 @@ namespace McKrill.Avbd.Samples
                 VoxelCell[] array = cells.ToArray();
                 LabelCellsRaw(label, array, true);
                 Record(new Op { kind = OpKind.LabelCells, label = label, cells = array, flag = true });
+
+                // The properties of the label come along. A kind (voxel or joint) that this object's label already has stays as it is; one that it does not have is taken from the other object,
+                // for all the voxels of the label (the properties belong to the label, not to a voxel).
+                other.voxelProps.TryGetValue(label, out VoxelProps theirVoxel);
+                other.jointProps.TryGetValue(label, out JointProps theirJoint);
+                if (theirVoxel != null && theirVoxel.IsEmpty) theirVoxel = null;
+                if (theirJoint != null && theirJoint.IsEmpty) theirJoint = null;
+                if (theirVoxel == null && theirJoint == null)
+                    continue;
+                VoxelProps myVoxel = GetVoxelProps(label);
+                JointProps myJoint = GetJointProps(label);
+                VoxelProps newVoxel = myVoxel ?? theirVoxel?.Clone();
+                JointProps newJoint = myJoint ?? theirJoint?.Clone();
+                if ((myVoxel != null && theirVoxel != null && !myVoxel.SameAs(theirVoxel)) || (myJoint != null && theirJoint != null && !myJoint.SameAs(theirJoint)))
+                    propsDiffer.Add(label);
+                if ((myVoxel == null) == (newVoxel == null) && (myJoint == null) == (newJoint == null))
+                    continue; // nothing new for this label
+                if (existed)
+                    propsTaken.Add(label);
+                PropsSetRaw(label, newVoxel, newJoint);
+                Record(new Op { kind = OpKind.PropsSet, label = label, voxelPropsBefore = myVoxel, voxelPropsAfter = newVoxel?.Clone(), jointPropsBefore = myJoint, jointPropsAfter = newJoint?.Clone() });
             }
 
             var chunkCells = new List<VoxelCell>();
@@ -1522,12 +1547,26 @@ namespace McKrill.Avbd.Samples
                 notes.Add(skipped + " voxels were not added because their cells already had a voxel");
             if (droppedLinks > 0)
                 notes.Add(droppedLinks + " joints were dropped with them");
+            if (propsTaken.Count > 0)
+                notes.Add("the labels " + NameList(propsTaken) + " were already here without some of the properties they have in the other object: they took them, so this object's voxels of those labels use them too");
+            if (propsDiffer.Count > 0)
+                notes.Add("the labels " + NameList(propsDiffer) + " have different properties in the two objects: this object's were kept");
             if (misaligned)
                 notes.Add("the other object's grid was not a whole number of cells from this one's, so it was moved by up to half a cell");
             if (added.Count == 0 && skipped > 0)
                 notes.Add("nothing was merged");
             message = notes.Count > 0 ? string.Join("; ", notes) : null;
             return added.Count;
+        }
+
+        /// <summary>The names for a message: quoted, at most three, then the number of the others.</summary>
+        static string NameList(List<string> names)
+        {
+            var parts = new List<string>();
+            for (int i = 0; i < names.Count && i < 3; i++)
+                parts.Add("\"" + names[i] + "\"");
+            string text = string.Join(", ", parts);
+            return names.Count > 3 ? text + " and " + (names.Count - 3) + " more" : text;
         }
 
         // ---- labels --------------------------------------------------------------------------------------
@@ -1740,7 +1779,7 @@ namespace McKrill.Avbd.Samples
         // A label can carry properties, which makes it a property set: its voxels get the voxel properties (density, friction) and the joints that the scope picks (inside the label, touching it, or
         // on its border) get the joint properties (stiffness and strength). Nothing is stored for a voxel or a joint: the sets follow the labels, so a voxel that is added, removed, moved,
         // mirrored or merged keeps its set with its labels and undo and redo need nothing more. A voxel in several property sets takes the first of them in the order of the labels; so does a joint.
-        // A label of the same name in an object that is merged in does not bring its properties along.
+        // A label of an object that is merged in brings its properties along (see MergeIn): a kind that this object's label of the same name already has is kept, one it lacks is taken.
 
         readonly Dictionary<string, VoxelProps> voxelProps = new Dictionary<string, VoxelProps>();
         readonly Dictionary<string, JointProps> jointProps = new Dictionary<string, JointProps>();
