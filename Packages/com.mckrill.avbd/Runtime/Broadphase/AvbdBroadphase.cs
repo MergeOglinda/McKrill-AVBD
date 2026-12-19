@@ -18,6 +18,8 @@ namespace McKrill.Avbd
         /// <summary>Live bodies with a finite radius, and the solved ones among them.</summary>
         public int LiveCount;
         public int SolvedCount;
+        /// <summary>True if the pair kernels searched the half shell of cells (fixed bodies look too); false if the solved bodies searched all 27 cells.</summary>
+        public bool HalfShell;
     }
 
     /// <summary>
@@ -50,6 +52,7 @@ namespace McKrill.Avbd
         public const int FineCellWord = 8;
         public const int LiveCountWord = 9;
         public const int SolvedCountWord = 10;
+        public const int HalfShellWord = 11;
         public const int StatWords = 16;
         public const int BinsPerOctave = 16;
         public const int BinOctaves = 20;
@@ -342,6 +345,7 @@ namespace McKrill.Avbd
                 FineBin = (int)words[FineBinWord],
                 LiveCount = (int)words[LiveCountWord],
                 SolvedCount = (int)words[SolvedCountWord],
+                HalfShell = words[HalfShellWord] != 0u,
             };
         }
 

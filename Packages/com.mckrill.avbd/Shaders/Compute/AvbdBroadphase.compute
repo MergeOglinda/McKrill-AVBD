@@ -36,6 +36,12 @@
 //                           a pair of two levels belongs to the fine body (the coarse body never looks at the fine level).
 //   dynamic-static pairs    a static body of the grid is in the cells too and found by the solved body, so only solved bodies look. A fine
 //                           static body is not found by a coarse mover, so BpPairsFixed lets it look for coarse movers itself.
+//   half shell              (AVBD_BP_HALF_SHELL, chosen by BpClassify) At one level the neighbor relation is symmetric, so a pair needs to be looked for by one of its two bodies
+//                           only: every body that looks, the fixed ones too, visits its own cell and the 13 cells "forward" of it (the offsets that are lexicographically
+//                           after (0,0,0) in z, y, x), and in its own cell only the bodies of a higher slot; of two bodies in different cells one has the other in its
+//                           forward half. That is 14 cell visits for every solved and every fixed body instead of 27 for every solved one, so it is used when the
+//                           fixed bodies of the grid are fewer than 93% of the solved ones (see UsesHalfShell in the oracle), and the 27-cell search otherwise. The look from a fine body
+//                           at the coarse level (27 cells) and from a fixed fine body (BpPairsFixed) is the same in both.
 //   large bodies            every solved body is tested against the large list; a large solved body against the other large bodies and
 //                           nothing else (it looks at no grid); a fixed body against the large solved bodies (BpPairsFixed).
 //   static-static pairs     are not generated.
@@ -54,7 +60,7 @@
 //   BpScanApply      scan, 3: adds the offset of the block
 //   BpScatter        writes every body into the range of its cell, at its rank
 //   BpPairs          a solved body walks its cells and the large list
-//   BpPairsFixed     a small fixed body walks the coarse cells (two levels) and the large list for large solved bodies
+//   BpPairsFixed     a small fixed body walks the coarse cells (two levels) and the large list for large solved bodies, and its own cells too in the half shell
 // Mirrored by Reference/Stages/CpuBroadphase.cs, which the tests compare against.
 
 #pragma kernel BpClearGrid
@@ -148,6 +154,7 @@ struct BpGrid
     uint smallBin;
     uint fineBin;
     bool twoLevels;
+    bool halfShell;
     float coarseCell;
     float fineCell;
 };
@@ -158,6 +165,7 @@ BpGrid LoadGrid()
     grid.smallBin = _BpControl[AVBD_BP_SMALL_BIN];
     grid.fineBin = _BpControl[AVBD_BP_FINE_BIN];
     grid.twoLevels = _BpControl[AVBD_BP_TWO_LEVELS] != 0u;
+    grid.halfShell = _BpControl[AVBD_BP_HALF_SHELL] != 0u;
     grid.coarseCell = asfloat(_BpControl[AVBD_BP_COARSE_CELL]);
     grid.fineCell = asfloat(_BpControl[AVBD_BP_FINE_CELL]);
     return grid;
@@ -452,6 +460,7 @@ void BpClassify(uint t : SV_GroupIndex)
         _BpControl[AVBD_BP_COARSE_CELL] = asuint(1.0);
         _BpControl[AVBD_BP_FINE_CELL] = asuint(1.0);
         _BpControl[AVBD_BP_MAX_RADIUS] = 0u;
+        _BpControl[AVBD_BP_HALF_SHELL] = 0u;
         return;
     }
 
@@ -466,6 +475,10 @@ void BpClassify(uint t : SV_GroupIndex)
     _BpControl[AVBD_BP_COARSE_CELL] = asuint(coarseCell);
     _BpControl[AVBD_BP_FINE_CELL] = asuint(fineCell);
     _BpControl[AVBD_BP_MAX_RADIUS] = asuint(BinUpper(smallBin));
+
+    // 14 cell visits for each solved and each fixed body against 27 for each solved one: the half shell is cheaper while 14 * (solved + fixed) < 27 * solved (the fixed count includes the
+    // large bodies, which do not look at the grid; the choice does not change the pairs, only the cost).
+    _BpControl[AVBD_BP_HALF_SHELL] = (14u * live < 27u * solved) ? 1u : 0u;
 }
 
 // ---- grid ------------------------------------------------------------------------------------------------------------
@@ -671,6 +684,56 @@ void StageLarge(uint t, uint largeCount)
     GroupMemoryBarrierWithGroupSync();
 }
 
+// How WalkCells treats the bodies it finds.
+#define BP_WALK_ALL   0u // every body of the level (a look at another level: nobody else looks at this one)
+#define BP_WALK_LOWER 1u // the 27 cells of the own level; the solved bodies of a higher slot are skipped (they find the pair themselves)
+#define BP_WALK_HALF  2u // the half shell; in the own cell the bodies of a lower slot are skipped (they find the pair themselves)
+
+// The cells that the half shell visits: the own cell and the 13 forward of it. Of every cell offset d and -d (the two ways to look at the same two cells) exactly one is forward.
+bool InHalfShell(int dx, int dy, int dz)
+{
+    return dz > 0 || (dz == 0 && (dy > 0 || (dy == 0 && dx >= 0)));
+}
+
+// Tests the probe against the bodies of `level` in the 27 cells around `center` (the half shell with BP_WALK_HALF). A table index can be shared by several cells and by the two
+// levels: only the bodies of the cell asked for count. `skipFixed`: a fixed probe pairs with solved bodies only.
+void WalkCells(BpProbe probe, int3 center, uint level, uint mode, bool skipFixed)
+{
+    [loop]
+    for (int dz = -1; dz <= 1; dz++)
+    {
+        [loop]
+        for (int dy = -1; dy <= 1; dy++)
+        {
+            [loop]
+            for (int dx = -1; dx <= 1; dx++)
+            {
+                if (mode == BP_WALK_HALF && !InHalfShell(dx, dy, dz))
+                    continue;
+                bool ownCell = dx == 0 && dy == 0 && dz == 0;
+                int3 cell = center + int3(dx, dy, dz);
+                uint cellIndex = HashCell(cell, level);
+                uint end = _GridStart[cellIndex + 1u];
+                for (uint k = _GridStart[cellIndex]; k < end; k++)
+                {
+                    uint other = _GridSorted[k];
+                    uint4 otherCell = _BodyCell[other];
+                    if ((otherCell.w & AVBD_BP_COARSE_FLAG) != level || other == probe.slot || any(asint(otherCell.xyz) != cell))
+                        continue;
+                    bool otherStatic = (otherCell.w & AVBD_BP_STATIC_FLAG) != 0u;
+                    if (skipFixed && otherStatic)
+                        continue;
+                    if (mode == BP_WALK_LOWER && other > probe.slot && !otherStatic)
+                        continue; // the pair is found by the other one
+                    if (mode == BP_WALK_HALF && ownCell && other < probe.slot)
+                        continue; // the same
+                    TestPairWith(probe, other, otherCell.w, _BodySphere[other]);
+                }
+            }
+        }
+    }
+}
+
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void BpPairs(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
 {
@@ -691,43 +754,13 @@ void BpPairs(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
 
     if (!selfLarge)
     {
-        // Two solved bodies of one level are found by the one with the higher slot; a static one by the solved body. A pair of two levels belongs
-        // to the fine body, which is why a body looks at its own level and every level above it. Every cell of a level is larger than twice
-        // the largest radius of the level, so the 27 cells around the body cover every overlap.
+        // Full search: two solved bodies of one level are found by the one with the higher slot; a static one by the solved body. Half shell: by the body that has the other in its
+        // forward cells, the fixed bodies looking too (BpPairsFixed). A pair of two levels belongs to the fine body, which is why a body looks at its own level and every level above
+        // it. Every cell of a level is larger than twice the largest radius of the level, so the 27 cells around the body cover every overlap.
         uint ownLevel = selfCell.w & AVBD_BP_COARSE_FLAG;
-        uint lastLevel = grid.twoLevels ? 1u : 0u;
-        [loop]
-        for (uint level = ownLevel; level <= lastLevel; level++)
-        {
-            int3 center = level == ownLevel ? asint(selfCell.xyz) : CellOf(probe.position, grid.coarseCell);
-            [loop]
-            for (int dz = -1; dz <= 1; dz++)
-            {
-                [loop]
-                for (int dy = -1; dy <= 1; dy++)
-                {
-                    [loop]
-                    for (int dx = -1; dx <= 1; dx++)
-                    {
-                        int3 cell = center + int3(dx, dy, dz);
-                        uint cellIndex = HashCell(cell, level);
-                        uint end = _GridStart[cellIndex + 1u];
-                        for (uint k = _GridStart[cellIndex]; k < end; k++)
-                        {
-                            uint other = _GridSorted[k];
-                            // A cell index can be shared by several cells (and the two levels); only the bodies of the cell asked for count.
-                            uint4 otherCell = _BodyCell[other];
-                            if ((otherCell.w & AVBD_BP_COARSE_FLAG) != level || other == self || any(asint(otherCell.xyz) != cell))
-                                continue;
-                            bool otherStatic = (otherCell.w & AVBD_BP_STATIC_FLAG) != 0u;
-                            if (level == ownLevel && other > self && !otherStatic)
-                                continue; // the pair is found by the other one
-                            TestPairWith(probe, other, otherCell.w, _BodySphere[other]);
-                        }
-                    }
-                }
-            }
-        }
+        WalkCells(probe, asint(selfCell.xyz), ownLevel, grid.halfShell ? BP_WALK_HALF : BP_WALK_LOWER, false);
+        if (grid.twoLevels && ownLevel == 0u)
+            WalkCells(probe, CellOf(probe.position, grid.coarseCell), 1u, BP_WALK_ALL, false);
     }
 
     // The large bodies. A pair of two large solved bodies is found by the one with the lower slot.
@@ -772,33 +805,13 @@ void BpPairsFixed(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
     BpGrid grid = LoadGrid();
     BpProbe probe = MakeProbe(self, false);
 
+    // The half shell: the fixed bodies look at their own level too (only for solved bodies; the solved bodies look at the fixed ones in the cells that are forward of theirs).
+    if (grid.halfShell)
+        WalkCells(probe, asint(selfCell.xyz), selfCell.w & AVBD_BP_COARSE_FLAG, BP_WALK_HALF, true);
+
+    // A fine fixed body looks at the coarse level, which the coarse solved bodies do not do.
     if (grid.twoLevels && (selfCell.w & AVBD_BP_COARSE_FLAG) == 0u)
-    {
-        int3 center = CellOf(probe.position, grid.coarseCell);
-        [loop]
-        for (int dz = -1; dz <= 1; dz++)
-        {
-            [loop]
-            for (int dy = -1; dy <= 1; dy++)
-            {
-                [loop]
-                for (int dx = -1; dx <= 1; dx++)
-                {
-                    int3 cell = center + int3(dx, dy, dz);
-                    uint cellIndex = HashCell(cell, 1u);
-                    uint end = _GridStart[cellIndex + 1u];
-                    for (uint k = _GridStart[cellIndex]; k < end; k++)
-                    {
-                        uint other = _GridSorted[k];
-                        uint4 otherCell = _BodyCell[other];
-                        if ((otherCell.w & AVBD_BP_COARSE_FLAG) == 0u || (otherCell.w & AVBD_BP_STATIC_FLAG) != 0u || any(asint(otherCell.xyz) != cell))
-                            continue;
-                        TestPairWith(probe, other, otherCell.w, _BodySphere[other]);
-                    }
-                }
-            }
-        }
-    }
+        WalkCells(probe, CellOf(probe.position, grid.coarseCell), 1u, BP_WALK_ALL, true);
 
     uint staged = min(largeCount, (uint)AVBD_BP_MAX_LARGE);
     for (uint k = 0u; k < staged; k++)
