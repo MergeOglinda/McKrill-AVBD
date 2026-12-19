@@ -20,8 +20,9 @@
 #define AVBD_BP_TWO_LEVELS     6 // 1 if the grid has a fine and a coarse level
 #define AVBD_BP_COARSE_CELL    7 // cell size of the coarse level, as float bits
 #define AVBD_BP_FINE_CELL      8 // cell size of the fine level, as float bits (the coarse cell size with one level)
-#define AVBD_BP_LIVE_COUNT     9 // bodies in the radius statistics (live, finite radius)
+#define AVBD_BP_LIVE_COUNT     9 // bodies in the radius statistics (live, finite radius); the sum of the histogram, written by BpClassify
 #define AVBD_BP_SOLVED_COUNT  10 // the solved ones among them
+#define AVBD_BP_HALF_SHELL    11 // 1 if the pair kernels search the half shell (see AvbdBroadphase.compute): fewer static bodies than solved ones
 #define AVBD_BP_STAT_WORDS    16 // words before the histograms
 #define AVBD_BP_HIST_ALL      16  // = AVBD_BP_STAT_WORDS: histogram of the radii of all live bodies
 #define AVBD_BP_HIST_SOLVED   656 // = AVBD_BP_STAT_WORDS + AVBD_BP_RADIUS_BINS: histogram of the radii of the solved bodies
@@ -43,6 +44,10 @@
 #define AVBD_BP_LARGE_FLAG  0x00000002u // a large body (in the large list, not in the grid)
 #define AVBD_BP_COARSE_FLAG 0x00000001u // a body of the coarse level
 #define AVBD_BP_SPHERE_FLAG 0x00000004u // a sphere body: the candidate loop reads the shape kind from the word it reads anyway, not from _BodyMeta
+// Bits 3 to 30 of the grid word of a grid body hold its rank in its cell: how many bodies of the same table index BpCount counted before it. BpScatter writes the
+// body at the start of the cell's range plus its rank, so it needs no atomic and no fill cursor. A large body has no rank.
+#define AVBD_BP_RANK_SHIFT  3
+#define AVBD_BP_RANK_MASK   0x0FFFFFFFu // the rank after the shift
 
 // The grid is a hash table of AVBD_BP_SCAN_GROUP-aligned size, counted into per-cell lists (counting sort) and scanned in blocks of this many cells.
 #define AVBD_BP_SCAN_GROUP 1024

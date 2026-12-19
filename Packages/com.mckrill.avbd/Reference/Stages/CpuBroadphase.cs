@@ -125,6 +125,7 @@ namespace McKrill.Avbd.Reference
             public float CoarseCell;
             public float FineCell;
             public int LargeCount;
+            public bool HalfShell;
         }
 
         const int Bins = AvbdBroadphase.RadiusBins;
@@ -215,8 +216,15 @@ namespace McKrill.Avbd.Reference
             model.FineCell = two ? math.max(2f * BinUpper(fineBin) * AvbdBroadphase.CellMargin, 1.0e-4f) : model.CoarseCell;
             for (int bin = smallBin + 1; bin < Bins; bin++)
                 model.LargeCount += all[bin];
+            model.HalfShell = UsesHalfShell(model.LiveCount, model.SolvedCount);
             return model;
         }
+
+        /// <summary>
+        /// Mirrors the choice in BpClassify: the half shell makes every body that looks (solved and fixed) visit 14 cells and the full search makes the solved ones visit 27, so the half
+        /// shell is cheaper while the fixed bodies are fewer than 27/14 - 1 = 93% of the solved ones.
+        /// </summary>
+        public static bool UsesHalfShell(int liveCount, int solvedCount) => 14L * liveCount < 27L * solvedCount;
 
         /// <param name="constraints">Constraint records; contacts and the ones with a world end exclude nothing.</param>
         public static SortedSet<ulong> Pairs(CpuBodyArrays bodies, int bodyCount, ConstraintRecord[] constraints, int constraintCount)

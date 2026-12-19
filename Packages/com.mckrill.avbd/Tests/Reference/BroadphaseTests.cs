@@ -405,6 +405,8 @@ namespace McKrill.Avbd.Tests
                 broadphase.Run(buffers, null);
                 SortedSet<ulong> got = ToSet(broadphase.ReadPairs());
                 AssertSameSets(CpuBroadphase.Pairs(ReadBodies(buffers), buffers.HighWaterMark, new ConstraintRecord[0], 0), got, "static scene");
+                Assert.IsFalse(broadphase.ReadClassification().HalfShell, "more fixed bodies than solved ones: the solved bodies search all 27 cells");
+                Assert.AreEqual(got.Count, broadphase.DynamicPairCount + broadphase.StaticPairCount, "a pair is found once");
                 Assert.Greater(broadphase.StaticPairCount, 300, "the solved bodies should touch many static ones");
                 Assert.Greater(broadphase.DynamicPairCount, 50, "and each other");
 
@@ -643,6 +645,121 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // ---- the half shell ----------------------------------------------------------------------------------------------
+
+        // A lattice of overlapping cubes, one in four fixed: the cells hold several bodies each and every one of the 26 neighbor offsets has pairs across it. Fewer fixed bodies than solved ones, so
+        // the pair kernels search the half shell, and a pair must be found once, whichever of its bodies finds it.
+        [Test]
+        public void Gpu_HalfShell_FindsEveryPairOnce_OnALattice()
+        {
+            RequireCompute();
+            const int capacity = 512;
+            using (var buffers = new AvbdBodyBuffers(capacity))
+            using (var broadphase = new AvbdBroadphase(RequireShader(), capacity, 1 << 17, 1 << 17))
+            {
+                int n = 0;
+                for (int x = 0; x < 6; x++)
+                    for (int y = 0; y < 6; y++)
+                        for (int z = 0; z < 6; z++)
+                            buffers.Spawn(BodyDescriptor.Box(new float3(1f), n++ % 4 == 0 ? 0f : 1f, new float3(x * 0.9f, y * 0.9f, z * 0.9f)));
+
+                broadphase.Run(buffers, null);
+                BroadphaseClassification classification = broadphase.ReadClassification();
+                Assert.IsTrue(classification.HalfShell, "the scene is meant to use the half shell");
+                Assert.IsFalse(classification.TwoLevels);
+                SortedSet<ulong> got = ToSet(broadphase.ReadPairs());
+                AssertSameSets(CpuBroadphase.Pairs(ReadBodies(buffers), buffers.HighWaterMark, new ConstraintRecord[0], 0), got, "lattice");
+                Assert.AreEqual(got.Count, broadphase.DynamicPairCount + broadphase.StaticPairCount, "a pair is found once");
+                Assert.Greater(broadphase.DynamicPairCount, 500);
+                Assert.Greater(broadphase.StaticPairCount, 100);
+            }
+        }
+
+        // Two levels in the half shell: fine and coarse solved bodies, fixed bodies of both levels, and a slab. The fixed bodies of the fine level look at their own level and at the
+        // coarse one, the coarse ones at their own.
+        [Test]
+        public void Gpu_HalfShell_FindsThePairsAcrossLevels_AndOncePerPair()
+        {
+            RequireCompute();
+            const int capacity = 1024;
+            using (var buffers = new AvbdBodyBuffers(capacity))
+            using (var broadphase = new AvbdBroadphase(RequireShader(), capacity, 1 << 17, 1 << 17))
+            {
+                var rng = new System.Random(55);
+                for (int x = 0; x < 9; x++)
+                    for (int z = 0; z < 9; z++)
+                        if (x * 9 + z < 80)
+                            buffers.Spawn(BodyDescriptor.Box(new float3(2f), 0f, new float3(x * 2.1f, 0f, z * 2.1f)));               // 80 coarse static tiles
+                for (int i = 0; i < 20; i++)
+                    buffers.Spawn(BodyDescriptor.Box(new float3(0.5f), 0f, new float3(Range(rng, 0f, 19f), Range(rng, 0.5f, 3f), Range(rng, 0f, 19f)))); // 20 fine static pieces
+                buffers.Spawn(BodyDescriptor.Box(new float3(300f, 1f, 300f), 0f, new float3(10f, -1f, 10f)));                         // a slab: large
+                for (int i = 0; i < 72; i++)
+                    buffers.Spawn(BodyDescriptor.Box(new float3(0.5f), 1f, new float3(Range(rng, 0f, 19f), Range(rng, 0.5f, 3f), Range(rng, 0f, 19f))));   // fine movers
+                for (int i = 0; i < 48; i++)
+                    buffers.Spawn(BodyDescriptor.Box(new float3(2f), 1f, new float3(Range(rng, 0f, 19f), Range(rng, 1f, 4f), Range(rng, 0f, 19f))));       // coarse movers
+                // Pairs of every mix in one spot: a fine and a coarse body of each kind on top of each other.
+                buffers.Spawn(BodyDescriptor.Box(new float3(0.5f), 0f, new float3(100f, 0f, 100f)));
+                buffers.Spawn(BodyDescriptor.Box(new float3(2f), 1f, new float3(100.2f, 0f, 100f)));
+                buffers.Spawn(BodyDescriptor.Box(new float3(2f), 0f, new float3(120f, 0f, 120f)));
+                buffers.Spawn(BodyDescriptor.Box(new float3(0.5f), 1f, new float3(120.2f, 0f, 120f)));
+                buffers.Spawn(BodyDescriptor.Box(new float3(0.5f), 0f, new float3(140f, 0f, 140f)));
+                buffers.Spawn(BodyDescriptor.Box(new float3(0.5f), 1f, new float3(140.1f, 0f, 140f)));
+                buffers.Spawn(BodyDescriptor.Box(new float3(2f), 0f, new float3(160f, 0f, 160f)));
+                buffers.Spawn(BodyDescriptor.Box(new float3(2f), 1f, new float3(160.1f, 0f, 160f)));
+
+                broadphase.Run(buffers, null);
+                CpuBodyArrays held = ReadBodies(buffers);
+                BroadphaseClassification classification = broadphase.ReadClassification();
+                Assert.IsTrue(classification.TwoLevels, "the scene is meant to have two levels");
+                Assert.IsTrue(classification.HalfShell, "and to use the half shell");
+                SortedSet<ulong> got = ToSet(broadphase.ReadPairs());
+                AssertSameSets(CpuBroadphase.Pairs(held, buffers.HighWaterMark, new ConstraintRecord[0], 0), got, "two levels, half shell");
+                Assert.AreEqual(got.Count, broadphase.DynamicPairCount + broadphase.StaticPairCount, "a pair is found once");
+
+                // The four spots, the fixed body first and the mover on it second: a coarse mover on a fine fixed piece, a fine mover on a coarse fixed tile, and one level twice.
+                int h = buffers.HighWaterMark;
+                for (int spot = 0; spot < 4; spot++)
+                {
+                    uint fixedBody = (uint)(h - 8 + 2 * spot), mover = fixedBody + 1u;
+                    Assert.IsTrue(got.Contains(CpuBroadphase.Key(mover, fixedBody, PairKind.DynamicStatic)), "spot " + spot + ": the mover and the fixed body on it");
+                }
+            }
+        }
+
+        // The choice follows the bodies from run to run, and the pairs do not change with it: the same scene with fixed bodies added until they outnumber the solved ones.
+        [Test]
+        public void Gpu_HalfShell_IsChosenByTheCountOfFixedBodies_AndTheSameBodiesGiveTheSamePairs()
+        {
+            RequireCompute();
+            Assert.IsTrue(CpuBroadphase.UsesHalfShell(100, 60), "40 fixed bodies for 60 solved ones");
+            Assert.IsFalse(CpuBroadphase.UsesHalfShell(100, 50), "50 and 50");
+            Assert.IsFalse(CpuBroadphase.UsesHalfShell(0, 0), "no bodies");
+
+            const int capacity = 1024;
+            using (var buffers = new AvbdBodyBuffers(capacity))
+            using (var broadphase = new AvbdBroadphase(RequireShader(), capacity, 1 << 17, 1 << 17))
+            {
+                var rng = new System.Random(66);
+                for (int i = 0; i < 200; i++)
+                    buffers.Spawn(BodyDescriptor.Box(new float3(Range(rng, 0.7f, 1.1f)), 1f, new float3(Range(rng, 0f, 10f), Range(rng, 0f, 4f), Range(rng, 0f, 10f))));
+
+                broadphase.Run(buffers, null);
+                Assert.IsTrue(broadphase.ReadClassification().HalfShell, "only solved bodies");
+                SortedSet<ulong> got = ToSet(broadphase.ReadPairs());
+                AssertSameSets(CpuBroadphase.Pairs(ReadBodies(buffers), buffers.HighWaterMark, new ConstraintRecord[0], 0), got, "solved only");
+                Assert.AreEqual(got.Count, broadphase.DynamicPairCount + broadphase.StaticPairCount, "a pair is found once");
+
+                for (int i = 0; i < 400; i++)
+                    buffers.Spawn(BodyDescriptor.Box(new float3(Range(rng, 0.7f, 1.1f)), 0f, new float3(Range(rng, 0f, 10f), Range(rng, 0f, 4f), Range(rng, 0f, 10f))));
+
+                broadphase.Run(buffers, null);
+                Assert.IsFalse(broadphase.ReadClassification().HalfShell, "twice as many fixed bodies as solved ones");
+                got = ToSet(broadphase.ReadPairs());
+                AssertSameSets(CpuBroadphase.Pairs(ReadBodies(buffers), buffers.HighWaterMark, new ConstraintRecord[0], 0), got, "mostly fixed");
+                Assert.AreEqual(got.Count, broadphase.DynamicPairCount + broadphase.StaticPairCount, "a pair is found once");
+            }
+        }
+
         // More large candidates than the large list takes: at most MaxLarge of the largest bodies are large, the rest are small and size the cells.
         [Test]
         public void Gpu_LargeBodies_AreAtMostTheLargestFewAndStillFindTheirPairs()
@@ -718,6 +835,31 @@ namespace McKrill.Avbd.Tests
                 broadphase.Run(buffers, null);
                 AssertSameSets(CpuBroadphase.Pairs(ReadBodies(buffers), buffers.HighWaterMark, new ConstraintRecord[0], 0), ToSet(broadphase.ReadPairs()), "a crowded table");
                 Assert.IsFalse(broadphase.Overflowed);
+            }
+        }
+
+        // The table of a run fits the slots in use and not the capacity: the same pairs, and a table that grows and shrinks with the high-water mark.
+        [Test]
+        public void Gpu_TableFollowsTheSlotsInUse_NotTheCapacity()
+        {
+            RequireCompute();
+            const int capacity = 5000; // the largest table has 16384 cells
+            using (var buffers = new AvbdBodyBuffers(capacity))
+            using (var broadphase = new AvbdBroadphase(RequireShader(), capacity, 1 << 16, 1 << 16))
+            {
+                var rng = new System.Random(5);
+                for (int i = 0; i < 40; i++)
+                    buffers.Spawn(BodyDescriptor.Box(new float3(Range(rng, 0.8f, 1.2f)), i % 5 == 0 ? 0f : 1f, new float3(Range(rng, -4f, 4f), Range(rng, 0f, 4f), Range(rng, -4f, 4f))));
+
+                broadphase.Run(buffers, null);
+                Assert.AreEqual(1024, broadphase.GridCells, "40 bodies: the smallest table");
+                AssertSameSets(CpuBroadphase.Pairs(ReadBodies(buffers), buffers.HighWaterMark, new ConstraintRecord[0], 0), ToSet(broadphase.ReadPairs()), "few slots in use");
+
+                for (int i = 0; i < 1500; i++)
+                    buffers.Spawn(BodyDescriptor.Box(new float3(Range(rng, 0.8f, 1.2f)), i % 5 == 0 ? 0f : 1f, new float3(Range(rng, -30f, 30f), Range(rng, 0f, 20f), Range(rng, -30f, 30f))));
+                broadphase.Run(buffers, null);
+                Assert.AreEqual(4096, broadphase.GridCells, "1540 slots: a table of at least 3080 cells");
+                AssertSameSets(CpuBroadphase.Pairs(ReadBodies(buffers), buffers.HighWaterMark, new ConstraintRecord[0], 0), ToSet(broadphase.ReadPairs()), "more slots in use");
             }
         }
 
@@ -828,6 +970,8 @@ namespace McKrill.Avbd.Tests
                 BroadphaseClassification classification = broadphase.ReadClassification();
                 Assert.AreEqual(model.LiveCount, classification.LiveCount, what + ": live bodies");
                 Assert.AreEqual(model.SolvedCount, classification.SolvedCount, what + ": solved bodies");
+                Assert.AreEqual(model.HalfShell, classification.HalfShell, what + ": half shell or full search");
+                Assert.AreEqual(got.Count, broadphase.DynamicPairCount + broadphase.StaticPairCount, what + ": a pair is found once");
                 Assert.AreEqual(1f, classification.MaxSmallRadius / model.MaxSmallRadius, 0.07f, what + ": largest small radius");
             }
         }
