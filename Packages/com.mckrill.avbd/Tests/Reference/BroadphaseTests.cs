@@ -760,6 +760,38 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // ---- the rows of the table -------------------------------------------------------------------------------------------
+
+        // The three cells of a row that a probe reads as one range are next to each other in the table, and a row that runs over the end of the table is read cell by cell. Long lines of
+        // overlapping cubes along x, in a table of the smallest size, moved by a different amount in every run so that the rows start at different places of the table: some of them run
+        // over its end (a window of three cells does with a probability of about 2 / 1024, and a run has several hundred of them), which the pair set must not notice.
+        [Test]
+        public void Gpu_Rows_AreFoundWhereverTheyLieInTheTable_AndWhenTheyRunOverItsEnd()
+        {
+            RequireCompute();
+            const int capacity = 500; // a table of 1024 cells
+            using (var broadphase = new AvbdBroadphase(RequireShader(), capacity, 1 << 17, 1 << 17))
+            {
+                for (int run = 0; run < 24; run++)
+                {
+                    using (var buffers = new AvbdBodyBuffers(capacity))
+                    {
+                        float3 shift = new float3(run * 0.37f - 3f, run * 1.11f, -run * 0.83f);
+                        int n = 0;
+                        for (int row = 0; row < 12; row++)
+                            for (int x = 0; x < 38; x++)
+                                buffers.Spawn(BodyDescriptor.Box(new float3(1f), n++ % 5 == 0 ? 0f : 1f, shift + new float3(x * 0.9f, (row % 3) * 0.9f, (row / 3) * 0.9f)));
+
+                        broadphase.Run(buffers, null);
+                        Assert.AreEqual(1024, broadphase.GridCells);
+                        SortedSet<ulong> got = ToSet(broadphase.ReadPairs());
+                        AssertSameSets(CpuBroadphase.Pairs(ReadBodies(buffers), buffers.HighWaterMark, new ConstraintRecord[0], 0), got, "rows, run " + run);
+                        Assert.AreEqual(got.Count, broadphase.DynamicPairCount + broadphase.StaticPairCount, "a pair is found once, run " + run);
+                    }
+                }
+            }
+        }
+
         // More large candidates than the large list takes: at most MaxLarge of the largest bodies are large, the rest are small and size the cells.
         [Test]
         public void Gpu_LargeBodies_AreAtMostTheLargestFewAndStillFindTheirPairs()

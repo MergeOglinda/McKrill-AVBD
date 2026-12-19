@@ -31,7 +31,8 @@
 // sphere test of a candidate reads one record and not the state and the shape of the body; the box tests that follow are only reached when the spheres overlap.
 // BpScatter also writes both in the order of the list (_GridRecords, 32 B per body: the cell coordinates, the flags and the slot, then the sphere), so that a probe, which walks a
 // cell's range, reads the records of its candidates one after the other and no body's own record at a random place; the slot is read from the record, and the body's state and
-// shape only when the spheres overlap. A cell is the cell of the body's position at its level; the level is part of the hash.
+// shape only when the spheres overlap. A cell is the cell of the body's position at its level; the table index of a cell is the hash of its row (y, z, level) plus x, so that the cells x - 1,
+// x and x + 1 are next to each other in the table and their bodies are one range of the list: a probe reads nine such ranges for its 27 cells (see HashCell, WalkCells).
 //   dynamic-dynamic pairs   a solved body looks at the 27 cells around its own at its own level. Two bodies of one level are found by the
 //                           one with the higher slot, which is body A. A fine body also looks at the 27 coarse cells around its position:
 //                           a pair of two levels belongs to the fine body (the coarse body never looks at the fine level).
@@ -177,14 +178,21 @@ int3 CellOf(float3 position, float cellSize)
     return (int3)clamp(floor(position / cellSize), -1.0e9, 1.0e9);
 }
 
-// The level is part of the hash, so that the two levels share one table.
-uint HashCell(int3 cell, uint level)
+// The table index of a cell. The row of the cell (y, z and the level, so that the two levels share one table) is hashed and x is added, so that cells that are next to each other in x are next
+// to each other in the table (it wraps at the end): the bodies of the three cells x - 1, x and x + 1 of a row are one range of the list ordered by cell, and a probe reads a row of three cells
+// with one hash and one range, nine of them for its 27 cells. Rows that overlap in the table, like cells that share an index, are told apart by the cell stored with every body.
+uint RowHash(int cellY, int cellZ, uint level)
 {
-    uint h = ((uint)cell.x * 73856093u) ^ ((uint)cell.y * 19349663u) ^ ((uint)cell.z * 83492791u) ^ (level * 2654435769u);
+    uint h = ((uint)cellY * 19349663u) ^ ((uint)cellZ * 83492791u) ^ (level * 2654435769u);
     h ^= h >> 15;
     h *= 0x2c1b3c6du;
     h ^= h >> 12;
-    return h & _TableMask;
+    return h;
+}
+
+uint HashCell(int3 cell, uint level)
+{
+    return (RowHash(cell.y, cell.z, level) + (uint)cell.x) & _TableMask;
 }
 
 bool IsFinite3(float3 v)
@@ -693,14 +701,34 @@ void StageLarge(uint t, uint largeCount)
 #define BP_WALK_LOWER 1u // the 27 cells of the own level; the solved bodies of a higher slot are skipped (they find the pair themselves)
 #define BP_WALK_HALF  2u // the half shell; in the own cell the bodies of a lower slot are skipped (they find the pair themselves)
 
-// The cells that the half shell visits: the own cell and the 13 forward of it. Of every cell offset d and -d (the two ways to look at the same two cells) exactly one is forward.
-bool InHalfShell(int dx, int dy, int dz)
+// Tests the probe against the bodies of the list ordered by cell in [begin, end): the cells of one row (y, z) with x from xMin to xMax, which are next to each other in the table. A table index
+// can be shared by several cells and by the two levels (and a range by several rows): only the bodies whose cell is in the row's range count. `skipFixed`: a fixed probe pairs with solved
+// bodies only. `center` is the cell of the probe (of its level, or of the coarse level around it for the look at another level).
+void WalkRange(BpProbe probe, uint begin, uint end, int3 center, int xMin, int xMax, int y, int z, uint level, uint mode, bool skipFixed)
 {
-    return dz > 0 || (dz == 0 && (dy > 0 || (dy == 0 && dx >= 0)));
+    for (uint k = begin; k < end; k++)
+    {
+        uint4 otherCell = _GridRecords[2u * k];
+        int3 cell = asint(otherCell.xyz);
+        if ((otherCell.w & AVBD_BP_COARSE_FLAG) != level || cell.y != y || cell.z != z || (uint)(cell.x - xMin) > (uint)(xMax - xMin))
+            continue;
+        uint other = (otherCell.w >> AVBD_BP_RANK_SHIFT) & AVBD_BP_RANK_MASK; // the slot
+        if (other == probe.slot)
+            continue;
+        bool otherStatic = (otherCell.w & AVBD_BP_STATIC_FLAG) != 0u;
+        if (skipFixed && otherStatic)
+            continue;
+        if (mode == BP_WALK_LOWER && other > probe.slot && !otherStatic)
+            continue; // the pair is found by the other one
+        if (mode == BP_WALK_HALF && other < probe.slot && all(cell == center))
+            continue; // the same: in the own cell, the lower slot finds the higher
+        TestPairWith(probe, other, otherCell.w, asfloat(_GridRecords[2u * k + 1u]));
+    }
 }
 
-// Tests the probe against the bodies of `level` in the 27 cells around `center` (the half shell with BP_WALK_HALF). A table index can be shared by several cells and by the two
-// levels: only the bodies of the cell asked for count. `skipFixed`: a fixed probe pairs with solved bodies only.
+// Tests the probe against the bodies of `level` in the 27 cells around `center`, as nine rows of three cells: one range of the list each. The half shell (BP_WALK_HALF) is the own cell and
+// the 13 cells forward of it: the rows after the own row in z, then y (three cells each), and in the own row the cell and the one after it. Of every cell offset d and -d (the two ways to look at
+// the same two cells) exactly one is forward.
 void WalkCells(BpProbe probe, int3 center, uint level, uint mode, bool skipFixed)
 {
     [loop]
@@ -709,31 +737,32 @@ void WalkCells(BpProbe probe, int3 center, uint level, uint mode, bool skipFixed
         [loop]
         for (int dy = -1; dy <= 1; dy++)
         {
-            [loop]
-            for (int dx = -1; dx <= 1; dx++)
+            int dx0 = -1;
+            if (mode == BP_WALK_HALF)
             {
-                if (mode == BP_WALK_HALF && !InHalfShell(dx, dy, dz))
+                if (dz < 0 || (dz == 0 && dy < 0))
                     continue;
-                bool ownCell = dx == 0 && dy == 0 && dz == 0;
-                int3 cell = center + int3(dx, dy, dz);
-                uint cellIndex = HashCell(cell, level);
-                uint end = _GridStart[cellIndex + 1u];
-                for (uint k = _GridStart[cellIndex]; k < end; k++)
+                if (dz == 0 && dy == 0)
+                    dx0 = 0;
+            }
+            int y = center.y + dy;
+            int z = center.z + dz;
+            int xMin = center.x + dx0;
+            int xMax = center.x + 1;
+            uint cells = (uint)(xMax - xMin + 1);
+            uint first = (RowHash(y, z, level) + (uint)xMin) & _TableMask;
+            if (first + cells <= _TableMask + 1u)
+            {
+                WalkRange(probe, _GridStart[first], _GridStart[first + cells], center, xMin, xMax, y, z, level, mode, skipFixed);
+            }
+            else
+            {
+                // The row runs over the end of the table: its cells are not one range.
+                [loop]
+                for (uint c = 0u; c < cells; c++)
                 {
-                    uint4 otherCell = _GridRecords[2u * k];
-                    if ((otherCell.w & AVBD_BP_COARSE_FLAG) != level || any(asint(otherCell.xyz) != cell))
-                        continue;
-                    uint other = (otherCell.w >> AVBD_BP_RANK_SHIFT) & AVBD_BP_RANK_MASK; // the slot
-                    if (other == probe.slot)
-                        continue;
-                    bool otherStatic = (otherCell.w & AVBD_BP_STATIC_FLAG) != 0u;
-                    if (skipFixed && otherStatic)
-                        continue;
-                    if (mode == BP_WALK_LOWER && other > probe.slot && !otherStatic)
-                        continue; // the pair is found by the other one
-                    if (mode == BP_WALK_HALF && ownCell && other < probe.slot)
-                        continue; // the same
-                    TestPairWith(probe, other, otherCell.w, asfloat(_GridRecords[2u * k + 1u]));
+                    uint index = (first + c) & _TableMask;
+                    WalkRange(probe, _GridStart[index], _GridStart[index + 1u], center, xMin, xMax, y, z, level, mode, skipFixed);
                 }
             }
         }
