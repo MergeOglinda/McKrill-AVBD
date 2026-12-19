@@ -276,6 +276,193 @@ namespace McKrill.Avbd.Samples
         // go, the blocks keep the velocity of the point and fly on. Their mass and moments of inertia are not touched.
         AvbdGroupLabeler labeler;
         AvbdGroupMover mover;
+
+        // The F-18 orbit ("Toggle F18 orbit"). The F-18 file (f18.json) has three labels (the optional "labels" key of the voxel files): "master" (one voxel, in the cockpit), and "left_elevator" and
+        // "right_elevator" (the horizontal stabilators, colored red and green: the left plate and the right plate, side 0 and 1). The nose of the shipped file points to -x, the model is y-up and the
+        // pilot's left is -z. A file with the master label (one voxel) and both elevator labels can fly; if several such files are spawned, only the first one (in the order of the files) can fly: it is
+        // the one that gets a master, a connectivity, the sets and the drives below; the others are ordinary objects (their elevators are colored as well, a file with only elevator labels too).
+        // While the toggle is on, an AvbdGroupRotationDriver moves the airplane in every step, inside the step (after the solve, before the velocity update), with four drives on one
+        // connectivity, so the single AvbdConnectivity.Refresh of that step (from the master over the intact joints, after the solve) serves all of them, and only the voxels that are still joined to
+        // the master move (a piece that has broken off stays where it is):
+        //   move   (GroupMoveToDrive)    brings the point in the middle of the airplane (fixed to the master voxel) to a target position in the world: the point on the circle, plus the climb.
+        //   turn   (GroupRotateToDrive)  brings the master voxel to a target orientation: the yaw of the circle (the nose along the direction of travel), about the same point.
+        //   elevators (two GroupRotationDrives, the plates)   sweep between +ElevatorMaxDegrees and -ElevatorMaxDegrees, relative moves, and the only drives that have an end (IsDone).
+        // The targets of the flight are absolute: each step they are computed from how long the flight has run (the climb so far, the angle on the circle) and nothing is read back from the GPU,
+        // no velocity is accounted for and nothing compensates gravity: the airplane is put on the target (or as near as MaxFlightSpeed and MaxTurnRate allow), and with the start pose kept
+        // (GroupStartPose.Keep) the velocity update gives it (target - where it was at the start of the step) / dt, so the voxels that break off fly on with it. With the toggle off the two
+        // drives are disabled (Enabled = false: they have no IsDone and run while enabled): nothing holds the airplane, it goes on with the velocity that the last step gave it and falls. On
+        // again, it chases the target of the flight (which has stood still while the toggle was off) at the limited speed, and carries on round the circle from there.
+        // The elevators shift the start pose (GroupStartPose.Shift): the start pose of a plate voxel moves with it, so the move of a step neither gives the voxel a velocity nor takes the one that
+        // the solve gave it, which is the airplane's. A plate that was reset instead would stand still in the velocity update, and the fuselage (flying at OrbitSpeed) would leave it behind; one
+        // that kept the start would get a velocity of its own move and pull the rest of the airplane. The order of the drives in a step does not matter.
+        // The toggle is the switch of all of them: off, the two absolute drives are disabled and the elevators are told to stay where they are (the driver stops listening to the solver).
+        // The center of rotation of a plate is a point in the frame of one voxel of its root row (the row of the plate next to the fuselage: its voxels that are joined to a voxel outside the plate, at the span position nearest the master), the axis is fixed to that voxel's frame, and the joints between the plate
+        // and the fuselage are patched with the rotation.
+        const string MasterLabel = "master", LeftElevatorLabel = "left_elevator", RightElevatorLabel = "right_elevator";
+        const float LeftElevatorHue = 0f, RightElevatorHue = 1f / 3f, ElevatorSaturation = 0.85f;
+        static readonly Vector3 ElevatorAxisLocal = new Vector3(0f, 0f, 1f); // the span axis, in the frame of the pivot voxel (the voxels start unrotated, so it is the world z axis then)
+        const float ElevatorPivotChord = 1f / 3f; // the axis is this far from the leading edge, as a fraction of the chord
+        // The flight, hard-coded (not in the panel).
+        const float OrbitRadius = 40f;                 // m: the radius of the circle
+        const float OrbitHeight = 20f;                 // m above where the airplane stands
+        const float OrbitSpeed = 30f;                  // m/s along the circle
+        const float ClimbSpeed = 10f;                  // m/s up to the height
+        const float ElevatorMaxDegrees = 45f;          // the elevators sweep between + and - this angle
+        const float ElevatorDegreesPerSecond = 30f;
+        const float MaxFlightSpeed = 60f;              // m/s: the most that the airplane moves towards its target (twice OrbitSpeed: it can catch up with it)
+        const float MaxTurnRate = 2f;                  // rad/s: the most that it turns towards the target orientation
+        static readonly float3 NoseDirection = new float3(-1f, 0f, 0f); // the nose of f18.json in the world (the voxels start unrotated)
+        AvbdGroupRotator rotator;
+        AvbdConnectivity connectivity;                       // which voxels of the flying airplane are joined to its master voxel
+        BodyHandle masterHandle = BodyHandle.Invalid;        // the master voxel of the flying airplane
+        readonly List<int> objectJoints = new List<int>();   // every joint of the flying airplane: what the walk from the master follows
+        readonly BodySelection[] plateSelection = new BodySelection[2]; // the voxels of each plate: the candidates of its rotation
+        readonly GroupRotateSet[] plateSets = new GroupRotateSet[2];    // the candidates and the joints to patch of each plate, on the GPU: uploaded once, when the model is built
+        GroupRotateSet bodySet;                                         // every voxel of the flying airplane (no joint crosses its border), on the GPU
+        readonly BodyHandle[] elevatorPivot = new BodyHandle[2];
+        readonly float3[] elevatorPivotLocal = new float3[2];
+        readonly List<int>[] elevatorJoints = { new List<int>(), new List<int>() };      // the joints between the plate and the fuselage: patched
+        float3 yawPivotLocal;                                           // the middle of the airplane in the frame of the master voxel
+        bool hasFlyer;                                                  // there is an F-18 with a master voxel: the toggle is shown
+        bool orbitOn;                                                   // the toggle
+        bool flying;                                                    // the drives of the flight are running (the toggle was on at the last step)
+        bool elevatorsUp;                                               // the sweep of the elevators goes up (towards +ElevatorMaxDegrees)
+        float climb;                                                    // how far up the flight has climbed, m (up to OrbitHeight)
+        float orbitAngle;                                               // how far round the circle, radians
+        float3 flightMiddle;                                            // the middle of the airplane when the model was built, in the world
+        AvbdGroupRotationDriver flightDriver;                           // moves the airplane and the plates a little in every step, inside the step
+        GroupMoveToDrive moveDrive;                                     // the airplane (the point in its middle) to the target position
+        GroupRotateToDrive turnDrive;                                   // the airplane to the target orientation
+        readonly GroupRotationDrive[] elevatorDrives = new GroupRotationDrive[2];
+
+        // 0 for a voxel of the left elevator, 1 for the right one, -1 for any other voxel, by voxel number, from the labels of the file; null for a file with neither elevator label.
+        // (The color of a plate; the root row is found by MarkRootRows.)
+        static sbyte[] ElevatorSides(VoxelMeshData data)
+        {
+            int[] left = data.FindLabel(LeftElevatorLabel);
+            int[] right = data.FindLabel(RightElevatorLabel);
+            if (left == null && right == null)
+                return null;
+            var sides = new sbyte[data.voxelCount];
+            for (int n = 0; n < sides.Length; n++)
+                sides[n] = -1;
+            if (left != null)
+                foreach (int n in left)
+                    sides[n] = 0;
+            if (right != null)
+                foreach (int n in right)
+                    sides[n] = 1;
+            return sides;
+        }
+
+        // The number of the master voxel of a file that can fly (the master label names exactly one voxel, and both elevator labels name at least one), else -1.
+        static int FlyerMaster(VoxelMeshData data)
+        {
+            int[] master = data.FindLabel(MasterLabel);
+            int[] left = data.FindLabel(LeftElevatorLabel);
+            int[] right = data.FindLabel(RightElevatorLabel);
+            if (master == null || master.Length != 1 || left == null || left.Length == 0 || right == null || right.Length == 0)
+                return -1;
+            return master[0];
+        }
+
+        // The root row of each plate of the flying airplane (rootRow[first + n] = true): the voxels of the plate that are joined to a voxel that is not in it (the fuselage), and of those
+        // the ones at the span position (z) nearest the master voxel: the row of the plate next to the fuselage. `positions` are the voxels' world positions in the scene's numbering.
+        static void MarkRootRows(VoxelMeshData data, sbyte[] sides, float3[] positions, int first, int masterNumber, bool[] rootRow)
+        {
+            var joined = new bool[data.voxelCount];
+            for (int m = 0; m < data.jointCount; m++)
+            {
+                int a = data.joints[2 * m], b = data.joints[2 * m + 1];
+                if ((sides[a] >= 0) != (sides[b] >= 0))
+                    joined[sides[a] >= 0 ? a : b] = true;
+            }
+            float masterZ = positions[first + masterNumber].z;
+            for (int side = 0; side < 2; side++)
+            {
+                float rootZ = float.NaN;
+                float best = float.MaxValue;
+                for (int n = 0; n < data.voxelCount; n++)
+                {
+                    if (!joined[n] || sides[n] != side)
+                        continue;
+                    float d = Mathf.Abs(positions[first + n].z - masterZ);
+                    if (d < best)
+                    {
+                        best = d;
+                        rootZ = positions[first + n].z;
+                    }
+                }
+                if (float.IsNaN(rootZ))
+                    continue;
+                for (int n = 0; n < data.voxelCount; n++)
+                    if (joined[n] && sides[n] == side && Mathf.Abs(positions[first + n].z - rootZ) < 0.5f * data.voxelSize)
+                        rootRow[first + n] = true;
+            }
+        }
+
+        static long HingePairKey(int a, int b) => a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a;
+
+        // The hinges of a file: the points of each axis (in the frame of the file, moved by the object's offset) go to `axes`, and each pair of voxels of the hinge (scene numbers: `first` + the
+        // file's number) to `pairs`, with the index of its axis. A pair that two hinges list belongs to the first (the file's check refuses that).
+        static void AddFileHinges(VoxelMeshData data, float3 offset, int first, List<(float3 p1, float3 p2)> axes, Dictionary<long, int> pairs)
+        {
+            foreach (VoxelHingeData hinge in data.hinges)
+            {
+                var p1 = new float3(hinge.axisPoints[0], hinge.axisPoints[1], hinge.axisPoints[2]) + offset;
+                var p2 = new float3(hinge.axisPoints[3], hinge.axisPoints[4], hinge.axisPoints[5]) + offset;
+                axes.Add((p1, p2));
+                for (int m = 0; m < hinge.pairs.Length; m += 2)
+                    pairs[HingePairKey(first + hinge.pairs[m], first + hinge.pairs[m + 1])] = axes.Count - 1;
+            }
+        }
+
+        // A hinge between two voxels about an axis (AvbdConstraintBuffers.AddHinge): the voxels are unrotated at the start, and the axis is given in the world. True if the two joints were made.
+        bool AddHingeJoints(BodyHandle bodyA, float3 positionA, BodyHandle bodyB, float3 positionB, (float3 p1, float3 p2) axis, JointParameters parameters)
+        {
+            if (!bodyA.IsValid || !bodyB.IsValid)
+                return false;
+            // The linear options of the joint (a hinge has no angular row: the angular fracture, yield and bend limit do not apply, and a soft hinge has no multiplier to test).
+            HingeJoints hinge = constraints.AddHinge(bodyA, positionA, quaternion.identity, bodyB, positionB, quaternion.identity, axis.p1, axis.p2,
+                parameters.stiffness, parameters.fractureLinear, parameters.yieldLinear, parameters.stretchLimit);
+            return hinge.IsValid;
+        }
+
+        // The hinge of each plate of an airplane that does not fly (the plate swings free about its axis): the axis is the line along the span (z) through the plate's layer at ElevatorPivotChord of the
+        // chord from its leading edge (the smaller x). Its two points are at the two ends of the plate's span, as far apart as the plate is long (at least one voxel), so that the hinge is stiff about
+        // the other axes. hingeOf[first + n] = the index of the axis in `axes` for every voxel of a plate (the pairs between the plate and the fuselage then become hinges, in the pair loop).
+        void AddHingeAxes(VoxelMeshData data, sbyte[] sides, float3[] positions, int first, int[] hingeOf, List<(float3 p1, float3 p2)> axes)
+        {
+            for (int side = 0; side < 2; side++)
+            {
+                float3 low = new float3(float.MaxValue), high = new float3(float.MinValue);
+                bool any = false;
+                for (int n = 0; n < data.voxelCount; n++)
+                {
+                    if (sides[n] != side)
+                        continue;
+                    low = math.min(low, positions[first + n]);
+                    high = math.max(high, positions[first + n]);
+                    any = true;
+                }
+                if (!any)
+                    continue;
+                float x = Mathf.Lerp(low.x, high.x, ElevatorPivotChord);
+                float y = 0.5f * (low.y + high.y);
+                float zLow = low.z, zHigh = high.z;
+                if (zHigh - zLow < data.voxelSize)
+                {
+                    float mid = 0.5f * (zLow + zHigh);
+                    zLow = mid - 0.5f * data.voxelSize;
+                    zHigh = mid + 0.5f * data.voxelSize;
+                }
+                axes.Add((new float3(x, y, zLow), new float3(x, y, zHigh)));
+                for (int n = 0; n < data.voxelCount; n++)
+                    if (sides[n] == side)
+                        hingeOf[first + n] = axes.Count - 1;
+            }
+        }
+
         int requestGrabDirect = -1;    // 1 or 0 to switch the grab style, or -1 (applied in Update, like the mode)
         bool grabIsDirect;             // the style of the grab that is active (the setting can change while it is held: it ends the grab)
         float3 grabLastTarget;         // direct grab: where the held point was at the last frame
@@ -695,7 +882,10 @@ namespace McKrill.Avbd.Samples
                 voxelTotal += data.voxelCount;
                 int longJoints = data.CountLongJoints();
                 objectLines.Add(name + ": " + data.voxelCount + " voxels, " + data.jointCount + " joints"
-                    + (longJoints > 0 ? " (" + longJoints + " between voxels that are not neighbors)" : "") + ", "
+                    + (longJoints > 0 ? " (" + longJoints + " between voxels that are not neighbors)" : "")
+                    + (data.CountHingeJoints() > 0 ? ", " + data.CountHingeJoints() + " of them hinge joints (" + data.hinges.Length + " hinges)" : "")
+                    + (data.voxelSets != null && data.voxelSets.Length > 0 ? ", " + data.voxelSets.Length + " voxel property sets" : "")
+                    + (data.jointSets != null && data.jointSets.Length > 0 ? ", " + data.jointSets.Length + " joint property sets" : "") + ", "
                     + item.extent.x.ToString("0.0") + " x " + item.extent.y.ToString("0.0") + " x " + item.extent.z.ToString("0.0") + " m"
                     + (data.HasChunks ? ", " + data.chunkCount + " smooth blocks" : ", no smooth surface in the file"));
                 if (item.extent.x > ObjectSpacing || item.extent.z > ObjectSpacing)
@@ -743,8 +933,29 @@ namespace McKrill.Avbd.Samples
             // inside a dozen. A pair that finds no slot just gets no contacts until one is free.
             int manifoldSlots = Mathf.Min(voxelTotal * 8 + maxShots * 16 + 256, AvbdConstraintBuffers.MaxContactManifolds);
             // The plastic array only exists if the joints can be plastic: without it the solver runs the joint kernels with no plastic code at all.
-            int jointCapacity = jointsInFiles + 8;
-            constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, (plasticJoints || (linearYield && rigidJoints)) ? jointCapacity : 0);
+            // A plate that is hinged (every F-18 after the first) has two joints where the file has one between the plate and the fuselage: room for one more for each such pair.
+            // (Counted for every file with elevators, the flying one too: a few more records than needed.)
+            int hingeExtra = 0;
+            bool setsPlastic = false; // a joint property set of a file lets its joints yield
+            foreach (VoxelObject o in objects)
+            {
+                hingeExtra += o.data.CountHingeJoints(); // a hinge pair of a file is two joints where the file has one
+                if (o.data.jointSets != null)
+                    foreach (JointSetData set in o.data.jointSets)
+                    {
+                        JointParameters resolved = ResolveJointSet(set);
+                        if (!float.IsPositiveInfinity(resolved.yield) || !float.IsPositiveInfinity(resolved.yieldLinear))
+                            setsPlastic = true;
+                    }
+                sbyte[] elevators = ElevatorSides(o.data);
+                if (elevators == null)
+                    continue;
+                for (int m = 0; m < o.data.jointCount; m++)
+                    if ((elevators[o.data.joints[2 * m]] >= 0) != (elevators[o.data.joints[2 * m + 1]] >= 0))
+                        hingeExtra++;
+            }
+            int jointCapacity = jointsInFiles + hingeExtra + 8;
+            constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, (plasticJoints || (linearYield && rigidJoints) || setsPlastic) ? jointCapacity : 0);
             constraints.ColoringReductionPasses = colorReductionPasses;
             solver = new AvbdSolver(bodies, settings, null, constraints);
             // With spheres for voxels the rays (the explosion, the selection of a throw and the grab) hit the cube that is drawn around each sphere: a ray that goes
@@ -762,6 +973,18 @@ namespace McKrill.Avbd.Samples
             staticHandleList.Clear();
             staticImmobileList.Clear();
             var positions = new float3[voxelTotal]; // world position of every voxel, in the same order
+            var elevatorSide = new sbyte[voxelTotal]; // 0 or 1 for the voxels of an elevator, else -1
+            var rootRow = new bool[voxelTotal];       // true for the voxels of the root row of an elevator (the row next to the fuselage): the pivot voxel is one of them
+            var hingeOf = new int[voxelTotal];        // for the voxels of a plate that hangs on a hinge: the index of its axis in hingeAxes, else -1
+            for (int n = 0; n < hingeOf.Length; n++)
+                hingeOf[n] = -1;
+            var hingeAxes = new List<(float3 p1, float3 p2)>();
+            // The hinges of the files (the hinges key, written by the Voxel Object Editor Demo): the pair of two voxels (scene numbers, smaller first) -> the index of its axis in hingeAxes. A hinge
+            // joint is a joint of the file that is made as a hinge. The flying airplane's own hinges are not used (its plates are driven by the group rotation, which patches ordinary joints).
+            var fileHingePairs = new Dictionary<long, int>();
+            // The joint property sets of the files: the pair of two voxels (scene numbers, smaller first) -> the index of its parameters in jointSetParameters (resolved against the demo's settings).
+            var jointSetOfPair = new Dictionary<long, int>();
+            var jointSetParameters = new List<JointParameters>();
 
             // Ground: a static slab whose top face is the plane y = 0.
             var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);
@@ -770,25 +993,59 @@ namespace McKrill.Avbd.Samples
             instanceColors.Add(new Color(0.30f, 0.33f, 0.36f));
 
             int first = 0; // index in positions of the first voxel of the object
+            int masterVoxel = -1, masterObjectFirst = 0, masterObjectCount = 0; // the master voxel of the F-18 (the voxel of the label master) and the range of the voxels of that object
             for (int i = 0; i < objects.Count; i++)
             {
                 VoxelObject o = objects[i];
                 VoxelMeshData data = o.data;
+                sbyte[] sides = ElevatorSides(data); // null: no elevators in this file
+                int flyerMaster = masterVoxel < 0 ? FlyerMaster(data) : -1; // the first F-18 is the one that can fly
+                if (flyerMaster >= 0)
+                {
+                    masterVoxel = first + flyerMaster;
+                    masterObjectFirst = first;
+                    masterObjectCount = data.voxelCount;
+                }
                 // The box is a little smaller than the cell: neighbors that are not joined (those that touch along an edge or at a corner) start apart.
                 float edge = data.voxelSize - Mathf.Min(VoxelGap, MaxGapFraction * data.voxelSize);
                 var size = new float3(edge);
                 // A sphere has the edge as its diameter and the same mass: the density follows from the volume. It is drawn as the box of that edge is.
                 float volume = sphereVoxels ? Mathf.PI / 6f * edge * edge * edge : edge * edge * edge;
                 float density = voxelMass / volume;
+                int[] voxelSetOf = VoxelSetIndices(data); // the voxel property set of each voxel of the file, or -1; null when the file has none
+                AddFileJointSets(data, first, jointSetParameters, jointSetOfPair);
                 int[] depths = VoxelDepths(data, out int deepest);
                 for (int n = 0; n < data.voxelCount; n++)
                 {
                     float3 position = data.VoxelCenter(n) + o.offset;
                     positions[first + n] = position;
-                    descriptors.Add(sphereVoxels ? DemoSphere(0.5f * edge, density, position) : DemoBox(size, density, position));
+                    elevatorSide[first + n] = sides != null ? sides[n] : (sbyte)-1;
+                    float voxelDensity = density;
+                    float? voxelFriction = null;
+                    if (voxelSetOf != null && voxelSetOf[n] >= 0)
+                    {
+                        VoxelSetData voxelSet = data.voxelSets[voxelSetOf[n]];
+                        if (voxelSet.density != null && voxelSet.density.mode == 2)
+                            voxelDensity *= voxelSet.density.value;
+                        if (voxelSet.friction != null && voxelSet.friction.mode == 2)
+                            voxelFriction = voxelSet.friction.value;
+                    }
+                    BodyDescriptor voxelBody = sphereVoxels ? DemoSphere(0.5f * edge, voxelDensity, position) : DemoBox(size, voxelDensity, position);
+                    if (voxelFriction.HasValue)
+                        voxelBody.friction = voxelFriction.Value;
+                    descriptors.Add(voxelBody);
                     instanceSizes.Add(size);
-                    instanceColors.Add(VoxelColor(i, depths[n], deepest));
+                    instanceColors.Add(elevatorSide[first + n] >= 0
+                        ? Color.HSVToRGB(elevatorSide[first + n] == 0 ? LeftElevatorHue : RightElevatorHue, ElevatorSaturation, SurfaceBrightness)
+                        : VoxelColor(i, depths[n], deepest));
                 }
+                bool fileHinges = flyerMaster < 0 && data.hinges != null && data.hinges.Length > 0;
+                if (fileHinges)
+                    AddFileHinges(data, o.offset, first, hingeAxes, fileHingePairs); // the file says where its hinges are
+                if (flyerMaster >= 0)
+                    MarkRootRows(data, sides, positions, first, flyerMaster, rootRow);
+                else if (sides != null && !fileHinges)
+                    AddHingeAxes(data, sides, positions, first, hingeOf, hingeAxes); // any other airplane: its elevators swing free
                 first += data.voxelCount;
             }
             var spawned = new BodyHandle[descriptors.Count];
@@ -853,18 +1110,211 @@ namespace McKrill.Avbd.Samples
             System.Array.Sort(pairKeys, pairIds);
 
             jointCount = 0;
+            elevatorJoints[0].Clear();
+            elevatorJoints[1].Clear();
+            objectJoints.Clear();
+            JointParameters demoParameters = DemoJointParameters();
             for (int m = 0; m < pairCount; m++)
             {
                 int a = pairA[pairIds[m]];
                 int b = pairB[pairIds[m]];
-                Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b]);
+                // The properties of this joint: those of its property set if it has one, else the demo's settings.
+                JointParameters parameters = demoParameters;
+                if (jointSetOfPair.Count > 0 && jointSetOfPair.TryGetValue(HingePairKey(a, b), out int parameterSet))
+                    parameters = jointSetParameters[parameterSet];
+                // A pair that a hinge of the file lists: the hinge takes the place of the joint (two ball joints on the axis, between the same two voxels).
+                if (fileHingePairs.Count > 0 && fileHingePairs.TryGetValue(HingePairKey(a, b), out int fileAxis))
+                {
+                    if (AddHingeJoints(spawned[1 + a], positions[a], spawned[1 + b], positions[b], hingeAxes[fileAxis], parameters))
+                        jointCount += 2;
+                    continue;
+                }
+                // A pair of a hinged plate and the fuselage is not a joint of its own: the hinge takes its place (two ball joints on the axis of the plate, between the same two voxels).
+                int plateVoxel = hingeOf[a] >= 0 ? a : (hingeOf[b] >= 0 ? b : -1);
+                if (plateVoxel >= 0 && (elevatorSide[a] >= 0) != (elevatorSide[b] >= 0))
+                {
+                    int fuselageVoxel = plateVoxel == a ? b : a;
+                    (float3 p1, float3 p2) axis = hingeAxes[hingeOf[plateVoxel]];
+                    if (AddHingeJoints(spawned[1 + plateVoxel], positions[plateVoxel], spawned[1 + fuselageVoxel], positions[fuselageVoxel], axis, parameters))
+                        jointCount += 2;
+                    continue;
+                }
+                int joint = Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b], parameters);
+                if (joint < 0)
+                    continue;
+                // Every joint of the airplane is a link of the walk from its master voxel (the file's joints never join two objects).
+                if (a >= masterObjectFirst && a < masterObjectFirst + masterObjectCount)
+                    objectJoints.Add(joint);
+                // The joints between a plate and the fuselage (a voxel that is in no elevator) are the ones the plate's rotation patches: the plate is the group, so they cross its border.
+                if (a >= masterObjectFirst && a < masterObjectFirst + masterObjectCount && (elevatorSide[a] >= 0) != (elevatorSide[b] >= 0))
+                    elevatorJoints[elevatorSide[a] >= 0 ? elevatorSide[a] : elevatorSide[b]].Add(joint);
             }
             bodies.ApplyEdits();
+            BuildFlight(spawned, positions, elevatorSide, rootRow, masterVoxel, masterObjectFirst, masterObjectCount);
 
             CreateInstanceBuffer();
 
             accumulator = 0f;
             stepMs = 0f;
+        }
+
+        // The flying airplane: the first F-18 (its voxels are bodyFirst to bodyFirst + bodyCount - 1 in the scene's numbering). Its master voxel, the candidates (all of its voxels, and the voxels of each
+        // plate), the middle of the airplane for the yaw, and the pivot voxel and pivot point of each elevator. The axis of an elevator goes through the root row (the row of the plate that borders
+        // the fuselage) at ElevatorPivotChord of the chord from the leading edge (the smaller i); the pivot voxel is the voxel of the root row nearest to that point, and the point is given in its frame.
+        // Everything that the drives need goes to the GPU now, not in a step: the joints are built (that reads the shapes and states of the bodies back, once, which waits for the GPU), the object of the
+        // connectivity is set, and the candidates and joints to patch are uploaded as sets that the steps then use as they are.
+        void BuildFlight(BodyHandle[] spawned, float3[] positions, sbyte[] side, bool[] rootRow, int masterVoxel, int bodyFirst, int bodyCount)
+        {
+            hasFlyer = false;
+            flying = false;
+            climb = 0f;
+            elevatorsUp = true; // the first sweep goes up
+            orbitAngle = 0f;
+            masterHandle = masterVoxel >= 0 ? spawned[1 + masterVoxel] : BodyHandle.Invalid;
+            if (!masterHandle.IsValid || bodyCount <= 0)
+                return;
+
+            bodySet = null;
+            var airplane = new BodySelection(bodies.Capacity);
+            float3 airplaneMin = new float3(float.MaxValue), airplaneMax = new float3(float.MinValue);
+            for (int g = bodyFirst; g < bodyFirst + bodyCount; g++)
+            {
+                if (!spawned[1 + g].IsValid)
+                    continue;
+                airplane.Set(spawned[1 + g]);
+                airplaneMin = math.min(airplaneMin, positions[g]);
+                airplaneMax = math.max(airplaneMax, positions[g]);
+            }
+            // The yaw turns the airplane about the vertical through its middle; the point is fixed to the master voxel (the voxels start unrotated, so the offset in the world is the offset in its frame).
+            float3 middle = (airplaneMin + airplaneMax) * 0.5f;
+            yawPivotLocal = middle - positions[masterVoxel];
+            flightMiddle = middle;
+
+            for (int s = 0; s < 2; s++)
+            {
+                elevatorPivot[s] = BodyHandle.Invalid;
+                plateSelection[s] = new BodySelection(bodies.Capacity);
+                float3 min = new float3(float.MaxValue), max = new float3(float.MinValue);
+                float rootZ = 0f; // the span position of the root row
+                int count = 0;
+                for (int g = bodyFirst; g < bodyFirst + bodyCount; g++)
+                {
+                    if (side[g] != s || !spawned[1 + g].IsValid)
+                        continue;
+                    plateSelection[s].Set(spawned[1 + g]);
+                    min = math.min(min, positions[g]);
+                    max = math.max(max, positions[g]);
+                    if (rootRow[g])
+                        rootZ = positions[g].z;
+                    count++;
+                }
+                if (count == 0)
+                    continue;
+
+                // The axis goes through the root row, at ElevatorPivotChord of the chord of the plate from its leading edge.
+                float3 target = (min + max) * 0.5f;
+                target.x = math.lerp(min.x, max.x, ElevatorPivotChord);
+                target.z = rootZ;
+                int best = -1;
+                float bestDistance = float.MaxValue;
+                for (int g = bodyFirst; g < bodyFirst + bodyCount; g++)
+                {
+                    if (side[g] != s || !rootRow[g] || !spawned[1 + g].IsValid) // the pivot voxel is one of the row that borders the fuselage
+                        continue;
+                    float d = math.lengthsq(positions[g] - target);
+                    if (d < bestDistance)
+                    {
+                        bestDistance = d;
+                        best = g;
+                    }
+                }
+                if (best < 0)
+                    continue;
+                elevatorPivot[s] = spawned[1 + best];
+                elevatorPivotLocal[s] = target - positions[best]; // the voxels start unrotated, so the offset in the world is the offset in the voxel's frame
+            }
+
+            rotator = new AvbdGroupRotator(bodies, constraints);
+            connectivity = new AvbdConnectivity(bodies, constraints);
+            if (constraints.HasPendingChanges)
+                constraints.Rebuild();
+            if (!bodies.IsAlive(masterHandle))
+                return;
+            connectivity.SetObject(masterHandle, objectJoints);
+
+            // The drives, in the order in which they are applied in a step (with the start poses as they are set here the order does not matter: see the comment at the fields). No joint crosses the border of the whole airplane (the file's joints never join two objects), so its set has no joints to patch.
+            flightDriver = new AvbdGroupRotationDriver(solver, rotator);
+            bodySet = rotator.CreateSet(airplane);
+            for (int s = 0; s < 2; s++)
+            {
+                if (!elevatorPivot[s].IsValid)
+                    continue;
+                plateSets[s] = rotator.CreateSet(plateSelection[s], elevatorJoints[s]);
+                elevatorDrives[s] = flightDriver.AddDrive(connectivity, plateSets[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, ElevatorDegreesPerSecond * Mathf.Deg2Rad, startPose: GroupStartPose.Shift);
+            }
+            // Absolute drives: they start disabled (UpdateFlight enables them) and have no IsDone. Both refer to the master voxel; the point and the pivot are the middle of the airplane. The targets start where the airplane is.
+            moveDrive = flightDriver.AddMoveToDrive(connectivity, bodySet, masterHandle, yawPivotLocal, MaxFlightSpeed, GroupStartPose.Keep);
+            turnDrive = flightDriver.AddRotateToDrive(connectivity, bodySet, masterHandle, yawPivotLocal, MaxTurnRate, GroupStartPose.Keep);
+            moveDrive.TargetPosition = flightMiddle;
+            turnDrive.TargetRotation = quaternion.identity; // the voxels start unrotated
+            hasFlyer = true;
+        }
+
+        // Called before every step. The toggle switches the absolute drives; while it is on, the targets of this step are computed from how long the flight has run. Nothing is read back.
+        void UpdateFlight()
+        {
+            if (flightDriver == null || solver == null)
+                return;
+            if (orbitOn != flying)
+            {
+                flying = orbitOn;
+                moveDrive.Enabled = flying;
+                turnDrive.Enabled = flying;
+                if (!flying)
+                {
+                    // The elevators stop where they are.
+                    for (int s = 0; s < 2; s++)
+                    {
+                        if (elevatorDrives[s] != null)
+                            elevatorDrives[s].TargetAngle = elevatorDrives[s].Angle;
+                    }
+                }
+            }
+            if (!flying)
+                return;
+
+            float dt = solver.Settings.dt;
+            // The climb goes first (at ClimbSpeed up to OrbitHeight), then the circle (at OrbitSpeed along it).
+            float3 up = new float3(0f, 1f, 0f);
+            if (climb < OrbitHeight)
+                climb = math.min(OrbitHeight, climb + ClimbSpeed * dt);
+            else
+                orbitAngle += OrbitSpeed / OrbitRadius * dt;
+            // The airplane turns about the center of the circle, which is a radius to the side of the middle of the airplane (the nose points along the tangent): the middle of the airplane is at
+            // center + yaw * r0, with r0 the vector from the center to the middle when the flight began, and the airplane is turned by the yaw itself. (up x (nose x up) = nose.)
+            float3 fromCenter = OrbitRadius * math.cross(NoseDirection, up);
+            quaternion yaw = quaternion.AxisAngle(up, orbitAngle);
+            moveDrive.TargetPosition = flightMiddle - fromCenter + math.mul(yaw, fromCenter) + up * climb;
+            turnDrive.TargetRotation = yaw;
+
+            // The elevators sweep between the two limits (both plates have the same angle): the direction turns round at a limit, and is kept in between, also when the flight starts again.
+            float limit = ElevatorMaxDegrees * Mathf.Deg2Rad;
+            for (int s = 0; s < 2; s++)
+            {
+                if (elevatorDrives[s] == null)
+                    continue;
+                if (elevatorDrives[s].Angle >= limit)
+                    elevatorsUp = false;
+                else if (elevatorDrives[s].Angle <= -limit)
+                    elevatorsUp = true;
+                break;
+            }
+            float plateTarget = (elevatorsUp ? 1f : -1f) * limit;
+            for (int s = 0; s < 2; s++)
+            {
+                if (elevatorDrives[s] != null)
+                    elevatorDrives[s].TargetAngle = plateTarget;
+            }
         }
 
         // The mesh of all chunks, and the record of each (the body slot and the color of its block). The chunks of a file are stored one after the other, so the
@@ -932,21 +1382,93 @@ namespace McKrill.Avbd.Samples
         // A ball-socket joint at the middle between the two voxels (the middle of the face they share, for neighbors by a face; for two voxels that are far apart
         // the middle of the line between them), with a rigid angle lock.
         // Both anchors are that point, so the joint starts satisfied.
-        void Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB)
+        int Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB, JointParameters p)
         {
             if (!a.IsValid || !b.IsValid)
-                return;
+                return -1;
             float3 anchor = (positionA + positionB) * 0.5f;
-            float linear = rigidJoints ? float.PositiveInfinity : jointStiffness;
-            float yield = plasticJoints ? yieldThreshold : float.PositiveInfinity;
-            float bendLimit = plasticJoints && bendBreak ? Mathf.Min(bendBreakDegrees * Mathf.Deg2Rad, Mathf.PI) : float.PositiveInfinity;
-            // The linear options need a hard linear row (AddJoint throws otherwise), so they apply to rigid joints only.
-            float fractureLinear = rigidJoints && linearFracture ? linearFractureThreshold : float.PositiveInfinity;
-            float yieldLinear = rigidJoints && linearYield ? linearYieldThreshold : float.PositiveInfinity;
-            float stretchLimit = rigidJoints && linearYield && stretchBreak ? stretchBreakMeters : float.PositiveInfinity;
-            if (constraints.AddJoint(a, b, anchor - positionA, anchor - positionB, linear, float.PositiveInfinity, fractureThreshold, yield, bendLimit,
-                    fractureLinear, yieldLinear, stretchLimit) >= 0)
+            int index = constraints.AddJoint(a, b, anchor - positionA, anchor - positionB, p.stiffness, float.PositiveInfinity, p.fracture, p.yield, p.bendLimit,
+                p.fractureLinear, p.yieldLinear, p.stretchLimit);
+            if (index >= 0)
                 jointCount++;
+            return index;
+        }
+
+        // What AddJoint takes for a joint: the demo's settings (the sliders), or those of a joint property set of the file on top of them.
+        struct JointParameters
+        {
+            public float stiffness, fracture, yield, bendLimit, fractureLinear, yieldLinear, stretchLimit;
+        }
+
+        JointParameters DemoJointParameters()
+        {
+            // The linear options need a hard linear row (AddJoint throws otherwise), so they apply to rigid joints only.
+            return new JointParameters
+            {
+                stiffness = rigidJoints ? float.PositiveInfinity : jointStiffness,
+                fracture = fractureThreshold,
+                yield = plasticJoints ? yieldThreshold : float.PositiveInfinity,
+                bendLimit = plasticJoints && bendBreak ? Mathf.Min(bendBreakDegrees * Mathf.Deg2Rad, Mathf.PI) : float.PositiveInfinity,
+                fractureLinear = rigidJoints && linearFracture ? linearFractureThreshold : float.PositiveInfinity,
+                yieldLinear = rigidJoints && linearYield ? linearYieldThreshold : float.PositiveInfinity,
+                stretchLimit = rigidJoints && linearYield && stretchBreak ? stretchBreakMeters : float.PositiveInfinity,
+            };
+        }
+
+        // A property of a set on top of the demo's value: mode 0 or none leaves it, 1 is infinite, 2 is the number (times `scale`, for the bend limit's degrees).
+        static float Overridden(VoxelPropertyData property, float demoValue, float scale = 1f)
+        {
+            if (property == null || property.mode == 0)
+                return demoValue;
+            return property.mode == 1 ? float.PositiveInfinity : property.value * scale;
+        }
+
+        // The parameters of a joint property set. The rules of AddJoint are kept whatever the set and the sliders say: a soft joint has no linear fracture, yield or stretch limit, a bend limit needs a
+        // yield limit, and a stretch limit needs a linear yield limit (the one that is missing wins).
+        JointParameters ResolveJointSet(JointSetData set)
+        {
+            JointParameters p = DemoJointParameters();
+            p.stiffness = Overridden(set.stiffness, p.stiffness);
+            p.fracture = Overridden(set.fracture, p.fracture);
+            p.yield = Overridden(set.yield, p.yield);
+            p.bendLimit = set.bendLimit != null && set.bendLimit.mode == 2 ? Mathf.Min(set.bendLimit.value * Mathf.Deg2Rad, Mathf.PI) : Overridden(set.bendLimit, p.bendLimit);
+            p.fractureLinear = Overridden(set.linearFracture, p.fractureLinear);
+            p.yieldLinear = Overridden(set.linearYield, p.yieldLinear);
+            p.stretchLimit = Overridden(set.stretchLimit, p.stretchLimit);
+            if (!float.IsPositiveInfinity(p.stiffness))
+                p.fractureLinear = p.yieldLinear = p.stretchLimit = float.PositiveInfinity;
+            if (float.IsPositiveInfinity(p.yield))
+                p.bendLimit = float.PositiveInfinity;
+            if (float.IsPositiveInfinity(p.yieldLinear))
+                p.stretchLimit = float.PositiveInfinity;
+            return p;
+        }
+
+        // The index in data.voxelSets of the set of each voxel (-1: none), or null for a file without voxel sets.
+        static int[] VoxelSetIndices(VoxelMeshData data)
+        {
+            if (data.voxelSets == null || data.voxelSets.Length == 0)
+                return null;
+            var of = new int[data.voxelCount];
+            for (int n = 0; n < of.Length; n++)
+                of[n] = -1;
+            for (int s = 0; s < data.voxelSets.Length; s++)
+                foreach (int n in data.voxelSets[s].voxels)
+                    of[n] = s;
+            return of;
+        }
+
+        // The joint property sets of a file: the parameters of each go to `parameters`, and each pair of voxels of the set (scene numbers: `first` + the file's number) to `pairs`, with the index of its parameters.
+        void AddFileJointSets(VoxelMeshData data, int first, List<JointParameters> parameters, Dictionary<long, int> pairs)
+        {
+            if (data.jointSets == null)
+                return;
+            foreach (JointSetData set in data.jointSets)
+            {
+                parameters.Add(ResolveJointSet(set));
+                for (int m = 0; m < set.pairs.Length; m += 2)
+                    pairs[HingePairKey(first + set.pairs[m], first + set.pairs[m + 1])] = parameters.Count - 1;
+            }
         }
 
         // Brightness of a block on the surface of an object, and of the blocks deepest inside it (an object that is one block thick is all surface).
@@ -1150,6 +1672,25 @@ namespace McKrill.Avbd.Samples
             labeler = null;
             if (mover != null) mover.Dispose();
             mover = null;
+            if (flightDriver != null) flightDriver.Dispose();
+            flightDriver = null;
+            moveDrive = null;
+            turnDrive = null;
+            if (bodySet != null) bodySet.Dispose();
+            bodySet = null;
+            for (int s = 0; s < 2; s++)
+            {
+                elevatorDrives[s] = null;
+                if (plateSets[s] != null) plateSets[s].Dispose();
+                plateSets[s] = null;
+            }
+            if (rotator != null) rotator.Dispose();
+            rotator = null;
+            if (connectivity != null) connectivity.Dispose();
+            connectivity = null;
+            masterHandle = BodyHandle.Invalid;
+            hasFlyer = false;
+            flying = false;
             if (raycaster != null) raycaster.Dispose();
             raycaster = null;
             if (solver != null) solver.Dispose();
@@ -1667,6 +2208,7 @@ namespace McKrill.Avbd.Samples
             var watch = System.Diagnostics.Stopwatch.StartNew();
             solver.OverlapTailWithRendering = shadows; // the tail of the step overlaps the shadow pass
             solver.OverlapStepWithRendering = asyncPhysics; // or the whole step overlaps the drawing of the step before
+            UpdateFlight(); // the targets of the drives that move the F-18 in this step
             solver.RenderStateReady = RenderFromStep ? RenderFrameNow : null;
             solver.Step();
             watch.Stop();
@@ -1880,6 +2422,12 @@ namespace McKrill.Avbd.Samples
                 DrawPlasticSettings();
             if (Foldout(Fold.Linear, "Linear fracture and yield (stretching)"))
                 DrawLinearSettings();
+
+            if (hasFlyer)
+            {
+                GUILayout.Space(4f);
+                orbitOn = GUILayout.Toggle(orbitOn, "Toggle F18 orbit");
+            }
 
             GUILayout.Space(4f);
             GUILayout.Label("bodies " + (staticCount + chunkBlockCount + shots.Count) + "   shots " + shots.Count + "/" + maxShots);

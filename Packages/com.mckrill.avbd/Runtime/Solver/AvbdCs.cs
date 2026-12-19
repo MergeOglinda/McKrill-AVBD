@@ -24,6 +24,7 @@ namespace McKrill.Avbd
         public abstract void SetBuffer(ComputeShader shader, int kernel, int id, GraphicsBuffer buffer);
         public abstract void SetInt(ComputeShader shader, int id, int value);
         public abstract void SetVector(ComputeShader shader, int id, Vector4 value);
+        public abstract void SetInts(ComputeShader shader, int id, int x, int y, int z, int w);
         public abstract void Dispatch(ComputeShader shader, int kernel, int groupsX, int groupsY, int groupsZ);
         public abstract void DispatchIndirect(ComputeShader shader, int kernel, GraphicsBuffer arguments, uint offset);
         public abstract void EnableKeyword(ComputeShader shader, LocalKeyword keyword);
@@ -38,6 +39,7 @@ namespace McKrill.Avbd
         public override void SetBuffer(ComputeShader shader, int kernel, int id, GraphicsBuffer buffer) => Cmd.SetComputeBufferParam(shader, kernel, id, buffer);
         public override void SetInt(ComputeShader shader, int id, int value) => Cmd.SetComputeIntParam(shader, id, value);
         public override void SetVector(ComputeShader shader, int id, Vector4 value) => Cmd.SetComputeVectorParam(shader, id, value);
+        public override void SetInts(ComputeShader shader, int id, int x, int y, int z, int w) => Cmd.SetComputeIntParams(shader, id, x, y, z, w);
         public override void Dispatch(ComputeShader shader, int kernel, int groupsX, int groupsY, int groupsZ) => Cmd.DispatchCompute(shader, kernel, groupsX, groupsY, groupsZ);
         public override void DispatchIndirect(ComputeShader shader, int kernel, GraphicsBuffer arguments, uint offset) => Cmd.DispatchCompute(shader, kernel, arguments, offset);
         public override void EnableKeyword(ComputeShader shader, LocalKeyword keyword) => Cmd.EnableKeyword(shader, keyword);
@@ -87,6 +89,16 @@ namespace McKrill.Avbd
                 cmd.SetVector(Asset, id, value);
             else
                 Asset.SetVector(id, value);
+        }
+
+        /// <summary>A uint4 / int4 uniform: four integers at once (<c>ComputeShader.SetInts</c>).</summary>
+        public void SetInts(int id, int x, int y, int z, int w)
+        {
+            AvbdRecorder cmd = AvbdRecording.Current;
+            if (cmd != null)
+                cmd.SetInts(Asset, id, x, y, z, w);
+            else
+                Asset.SetInts(id, x, y, z, w);
         }
 
         public void Dispatch(int kernel, int groupsX, int groupsY, int groupsZ)

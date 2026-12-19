@@ -5,6 +5,69 @@ using UnityEngine;
 
 namespace McKrill.Avbd.Samples
 {
+    /// <summary>A named set of voxels of a voxel file (the optional <c>labels</c> key, see <see cref="VoxelMeshData.labels"/>).</summary>
+    [Serializable]
+    public sealed class VoxelLabelData
+    {
+        public string name;
+        public int[] voxels; // voxel numbers: positions in the file's voxel array, as in the joints
+    }
+
+    /// <summary>
+    /// A property of a property set: <c>mode</c> 0 leaves it as the demo's settings have it, 1 turns it off (infinite: rigid, never breaks, no limit; not for the properties of voxels) and 2 gives it
+    /// the number in <c>value</c>. A property that the file leaves out (null) is mode 0.
+    /// </summary>
+    [Serializable]
+    public sealed class VoxelPropertyData
+    {
+        public int mode;
+        public float value;
+    }
+
+    /// <summary>
+    /// A voxel property set (the optional <c>voxelSets</c> key; the Voxel Object Editor Demo writes it): the voxels in <see cref="voxels"/> get <see cref="density"/> (a multiple of the density that
+    /// the demo's voxel mass gives; 1 is as it is) and <see cref="friction"/> (the coefficient). A voxel is in at most one set.
+    /// </summary>
+    [Serializable]
+    public sealed class VoxelSetData
+    {
+        public string name;
+        public VoxelPropertyData density;
+        public VoxelPropertyData friction;
+        public int[] voxels;
+    }
+
+    /// <summary>
+    /// A joint property set (the optional <c>jointSets</c> key): the joints in <see cref="pairs"/> (two voxel numbers each, every pair a joint of the file) get these properties instead of the
+    /// demo's settings. <c>stiffness</c>: mode 1 is a rigid joint, a number is a soft joint of that stiffness. <c>fracture</c>, <c>yield</c> and <c>bendLimit</c> (degrees) are the angular limits;
+    /// <c>linearFracture</c>, <c>linearYield</c> and <c>stretchLimit</c> (meters) the linear ones, which only a rigid joint can have (a soft joint has none). A pair that is also a hinge pair
+    /// gives the hinge its stiffness and its linear limits. <see cref="scope"/> is for the editor.
+    /// </summary>
+    [Serializable]
+    public sealed class JointSetData
+    {
+        public string name;
+        public string scope;
+        public VoxelPropertyData stiffness, fracture, yield, bendLimit, linearFracture, linearYield, stretchLimit;
+        public int[] pairs;
+    }
+
+    /// <summary>
+    /// A hinge of a voxel file (the optional <c>hinges</c> key, see <see cref="VoxelMeshData.hinges"/>). The demo needs <see cref="axisPoints"/> and <see cref="pairs"/>: each pair of voxels is
+    /// one of the joints of the file, and the demo makes a hinge of it (two ball joints at the two points) instead of an ordinary joint. The other fields are what the Voxel Object Editor
+    /// Demo keeps to edit the hinge again.
+    /// </summary>
+    [Serializable]
+    public sealed class VoxelHingeData
+    {
+        public string name;
+        public string piece;  // the label of the rotating piece (editor)
+        public string center; // the label of the voxel that the axis goes through (editor)
+        public float[] axis;  // the direction of the axis (editor)
+        public float[] axisPoints; // six numbers: two points of the axis, in the frame of the file
+        public int[] pairs;        // 2 voxel numbers for each hinge joint
+    }
+
     /// <summary>
     /// The contents of a voxel file written by <c>Tools/Voxelize/voxelize_stl.py</c> (format <c>mckrill-avbd-voxels</c>, version 1; the file format is
     /// described in <c>Tools/Voxelize/README.md</c>). The field names are the JSON keys, so <see cref="JsonUtility"/> fills the object directly.
@@ -34,6 +97,17 @@ namespace McKrill.Avbd.Samples
         public int[] voxels;
         public int[] joints;
 
+        // Optional: named sets of voxels (the Voxel Object Editor Demo writes them). Null when the file has none.
+        public VoxelLabelData[] labels;
+
+        // Optional: hinges (the Voxel Object Editor Demo writes them). The joints of a hinge are joints of the file that are made as hinges: the voxels of the piece turn about the axis relative to the
+        // voxels on the other side. Null when the file has none.
+        public VoxelHingeData[] hinges;
+
+        // Optional: property sets (the Voxel Object Editor Demo writes them). Null when the file has none.
+        public VoxelSetData[] voxelSets;
+        public JointSetData[] jointSets;
+
         // Optional (the voxelizer's --smooth): chunk c belongs to voxel chunkVoxels[c], has the vertices chunkVertexStart[c] to chunkVertexStart[c + 1] - 1 (three
         // floats each in chunkPositions and chunkNormals, relative to the center of the voxel, in the units of the file) and the triangles chunkTriangleStart[c]
         // to chunkTriangleStart[c + 1] - 1 (three indices each in chunkTriangles, counted from the chunk's first vertex).
@@ -44,6 +118,17 @@ namespace McKrill.Avbd.Samples
         public float[] chunkPositions;
         public float[] chunkNormals;
         public int[] chunkTriangles;
+
+        /// <summary>The voxel numbers of the first label called <paramref name="name"/> (an exact match), or null if the file has no such label.</summary>
+        public int[] FindLabel(string name)
+        {
+            if (labels == null)
+                return null;
+            foreach (VoxelLabelData label in labels)
+                if (label != null && label.name == name)
+                    return label.voxels;
+            return null;
+        }
 
         /// <summary>True when the file carries the smooth surface of the blocks on the surface of the object.</summary>
         public bool HasChunks => chunkCount > 0;
@@ -175,8 +260,161 @@ namespace McKrill.Avbd.Samples
             for (int m = 0; m < jointCount; m++)
                 if (joints[2 * m] == joints[2 * m + 1])
                     return "joint " + m + " joins a voxel to itself"; // any two different voxels can be joined, neighbors or not
-            return ValidateChunks();
+            string labelError = ValidateLabels();
+            if (labelError != null)
+                return labelError;
+            string hingeError = ValidateHinges();
+            if (hingeError != null)
+                return hingeError;
+            string setError = ValidatePropertySets();
+            return setError ?? ValidateChunks();
         }
+
+        // The labels are optional; a label that names a voxel that does not exist is an error, so that the users of a label can index with its numbers.
+        string ValidateLabels()
+        {
+            if (labels == null)
+                return null;
+            for (int l = 0; l < labels.Length; l++)
+            {
+                VoxelLabelData label = labels[l];
+                if (label == null || string.IsNullOrEmpty(label.name))
+                    return "label " + l + " has no name";
+                if (label.voxels == null)
+                    return "label \"" + label.name + "\" has no voxels";
+                foreach (int number in label.voxels)
+                    if (number < 0 || number >= voxelCount)
+                        return "label \"" + label.name + "\" refers to voxel " + number + ", which does not exist";
+            }
+            return null;
+        }
+
+        /// <summary>The number of joints of the file that are hinge joints (the pairs of all its hinges).</summary>
+        public int CountHingeJoints()
+        {
+            int count = 0;
+            if (hinges != null)
+                foreach (VoxelHingeData hinge in hinges)
+                    if (hinge != null && hinge.pairs != null)
+                        count += hinge.pairs.Length / 2;
+            return count;
+        }
+
+        // The hinges are optional; one that is not consistent is an error (a hinge that is silently left out would make a door that is welded shut).
+        string ValidateHinges()
+        {
+            if (hinges == null || hinges.Length == 0)
+                return null;
+            var jointKeys = new System.Collections.Generic.HashSet<long>();
+            for (int m = 0; m < jointCount; m++)
+                jointKeys.Add(PairKey(joints[2 * m], joints[2 * m + 1]));
+            var used = new System.Collections.Generic.HashSet<long>();
+            for (int h = 0; h < hinges.Length; h++)
+            {
+                VoxelHingeData hinge = hinges[h];
+                string name = "hinge " + h + (hinge != null && !string.IsNullOrEmpty(hinge.name) ? " (\"" + hinge.name + "\")" : "");
+                if (hinge == null)
+                    return name + " is empty";
+                if (hinge.axisPoints == null || hinge.axisPoints.Length != 6)
+                    return name + " does not have six numbers for the two points of its axis";
+                foreach (float x in hinge.axisPoints)
+                    if (float.IsNaN(x) || float.IsInfinity(x))
+                        return name + " has an axis point that is not a finite number";
+                float dx = hinge.axisPoints[3] - hinge.axisPoints[0], dy = hinge.axisPoints[4] - hinge.axisPoints[1], dz = hinge.axisPoints[5] - hinge.axisPoints[2];
+                if (!(dx * dx + dy * dy + dz * dz > 1e-8f))
+                    return name + " has the same point twice: it is no axis";
+                if (hinge.pairs == null || hinge.pairs.Length % 2 != 0)
+                    return name + " does not have an even number of voxel numbers in its pairs";
+                for (int m = 0; m < hinge.pairs.Length; m += 2)
+                {
+                    int a = hinge.pairs[m], b = hinge.pairs[m + 1];
+                    if (a < 0 || a >= voxelCount || b < 0 || b >= voxelCount)
+                        return name + " has a pair with a voxel that does not exist";
+                    long key = PairKey(a, b);
+                    if (a == b || !jointKeys.Contains(key))
+                        return name + " has a pair (" + a + ", " + b + ") that is not a joint of the file";
+                    if (!used.Add(key))
+                        return name + " has a pair (" + a + ", " + b + ") that is already a hinge joint";
+                }
+            }
+            return null;
+        }
+
+        // The property sets are optional; a set that is not consistent is an error (a silently dropped set would change the physics without a word).
+        string ValidatePropertySets()
+        {
+            if (voxelSets != null)
+            {
+                var inSet = new System.Collections.Generic.HashSet<int>();
+                for (int i = 0; i < voxelSets.Length; i++)
+                {
+                    VoxelSetData set = voxelSets[i];
+                    string name = "voxel set " + i + (set != null && !string.IsNullOrEmpty(set.name) ? " (\"" + set.name + "\")" : "");
+                    if (set == null)
+                        return name + " is empty";
+                    string bad = CheckProperty(set.density, "density", false, 0f, 1e6f, false) ?? CheckProperty(set.friction, "friction", false, 0f, 100f, true);
+                    if (bad != null)
+                        return name + ": " + bad;
+                    if (set.voxels == null)
+                        return name + " has no voxels array";
+                    foreach (int n in set.voxels)
+                    {
+                        if (n < 0 || n >= voxelCount)
+                            return name + " has a voxel that does not exist";
+                        if (!inSet.Add(n))
+                            return name + " has voxel " + n + ", which is in another voxel set";
+                    }
+                }
+            }
+            if (jointSets != null)
+            {
+                var jointKeys = new System.Collections.Generic.HashSet<long>();
+                for (int m = 0; m < jointCount; m++)
+                    jointKeys.Add(PairKey(joints[2 * m], joints[2 * m + 1]));
+                var inSet = new System.Collections.Generic.HashSet<long>();
+                for (int i = 0; i < jointSets.Length; i++)
+                {
+                    JointSetData set = jointSets[i];
+                    string name = "joint set " + i + (set != null && !string.IsNullOrEmpty(set.name) ? " (\"" + set.name + "\")" : "");
+                    if (set == null)
+                        return name + " is empty";
+                    string bad = CheckProperty(set.stiffness, "stiffness", true, 0f, 1e12f, false) ?? CheckProperty(set.fracture, "fracture", true, 0f, 1e9f, false)
+                        ?? CheckProperty(set.yield, "yield", true, 0f, 1e9f, false) ?? CheckProperty(set.bendLimit, "bendLimit", true, 0f, 180f, false)
+                        ?? CheckProperty(set.linearFracture, "linearFracture", true, 0f, 1e9f, false) ?? CheckProperty(set.linearYield, "linearYield", true, 0f, 1e9f, false)
+                        ?? CheckProperty(set.stretchLimit, "stretchLimit", true, 0f, 1e3f, false);
+                    if (bad != null)
+                        return name + ": " + bad;
+                    if (set.pairs == null || set.pairs.Length % 2 != 0)
+                        return name + " does not have an even number of voxel numbers in its pairs";
+                    for (int m = 0; m < set.pairs.Length; m += 2)
+                    {
+                        int a = set.pairs[m], b = set.pairs[m + 1];
+                        long key = PairKey(a, b);
+                        if (a < 0 || a >= voxelCount || b < 0 || b >= voxelCount || a == b || !jointKeys.Contains(key))
+                            return name + " has a pair (" + a + ", " + b + ") that is not a joint of the file";
+                        if (!inSet.Add(key))
+                            return name + " has a pair (" + a + ", " + b + ") that is in another joint set";
+                    }
+                }
+            }
+            return null;
+        }
+
+        // Null when the property is usable. A null property is mode 0.
+        static string CheckProperty(VoxelPropertyData p, string what, bool allowOff, float minExclusive, float max, bool zeroAllowed)
+        {
+            if (p == null || p.mode == 0)
+                return null;
+            if (p.mode < 0 || p.mode > 2 || (p.mode == 1 && !allowOff))
+                return what + " has a mode that is not allowed";
+            if (p.mode == 1)
+                return null;
+            if (float.IsNaN(p.value) || float.IsInfinity(p.value) || (zeroAllowed ? p.value < 0f : p.value <= minExclusive) || p.value > max)
+                return what + " has a value that is out of range";
+            return null;
+        }
+
+        static long PairKey(int a, int b) => a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a;
 
         // The chunk arrays are optional. A file that has some of them but not all, or inconsistent ones, is an error (it is not silently shown as cubes).
         string ValidateChunks()

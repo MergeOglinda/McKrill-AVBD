@@ -15,6 +15,8 @@ Every voxel is a box and every joint is a thin orange bar between the centers of
 
 ## The tools (left click)
 
+The **tool buttons** are in a row at the bottom of the screen (or the keys 1 to 6), and the **options of the chosen tool** (the brush, the Select modes and so on) are in a panel on the right. The panel on the left has everything else: the status, undo and redo, and the groups (Selection, Mirror, Labels, Joints, View, Files, Smooth chunks, Controls).
+
 | Tool | Key | What it does |
 | --- | --- | --- |
 | Add voxel | `1` | Click a face of a voxel to add a voxel next to it. Click empty space to add one on the grid layer (the grid is drawn at the bottom of the layer; `[` and `]`, or the buttons, change the layer). A green box shows where the voxel goes. Drag to paint. *Brush* makes it a cube of up to 5 x 5 x 5 voxels. With *Join a new voxel to its neighbors* on, the new voxel gets a joint to every neighbor that the connectivity says. |
@@ -23,14 +25,16 @@ Every voxel is a box and every joint is a thin orange bar between the centers of
 | Cut joint | `4` | Click a joint (an orange bar) to remove it. The joint closest to the mouse ray is taken, so it can also be one inside the object: draw the voxels smaller to see what you cut. |
 | Select | `5` | Picks voxels for the Selection group (drawn in cyan). Six modes: **Paint** (click or drag over voxels, with the brush), **Rectangle** (drag a rectangle on the screen: every voxel whose center is inside it is selected, also those behind others; a click selects one voxel), **Part** (click a voxel to select every voxel joined to it, directly or through others), **Volume** (a box or a sphere drawn in the scene, see below), **Path** (a chain of joints between two voxels, see below) and **Move** (drag the selected voxels, see below). The selection **stays until you clear it** (the *Clear* button of the Selection group, or `Esc`): every click or drag adds to it, also after you used another tool, and a click on nothing leaves it. The two buttons at the top of the tool, **Add to selection** and **Remove from selection**, set whether Paint, Rectangle, Part, Path and *Select inside* (`Enter`) add to the selection or take from it; with *Remove* the brush, the part and the voxels inside the volume are previewed in red. Hold `Ctrl` for the opposite of the button. |
 | Label paint | `6` | Click or drag over voxels to give them the **active label** (the brush works here too); hold `Shift` to take the label away. |
+| Properties | `8` | Gives the selected voxels and their joints **properties** (density, friction, joint stiffness and strength) as a named set (see *Property sets* below). |
+| Hinge | `7` | Makes a **hinge**: a piece of the object that turns about an axis (see *Hinges* below). The tool has no mouse action; everything is in its options. |
 
-`Ctrl+Z` and `Ctrl+Y` (or `Ctrl+Shift+Z`) undo and redo, up to 200 edits; a drag is one edit, so is *Rebuild all joints*. Selecting is not an edit: it is not saved and undo does not change it. `Right drag` looks around, `W A S D Q E` move, all relative to the view (`Q` and `E` go down and up along the camera's own up direction; `Shift` is three times faster, and the speed is adjustable, see **Camera speed**), the wheel sets the camera speed, `F` frames the object, `G` is the Move mode, `Ctrl+S` saves, `Ctrl+A` selects all, `Delete` removes the selected voxels, `Esc` cancels a drag, clears the joint start or the path start or, if there is none, the selection.
+`Ctrl+Z` and `Ctrl+Y` (or `Ctrl+Shift+Z`) undo and redo, up to 200 edits; a drag is one edit, so is *Rebuild all joints*. Selecting is not an edit: it is not saved and undo does not change it. `Right drag` looks around, `W A S D Q E` move, all relative to the view (`Q` and `E` go down and up along the camera's own up direction; `Shift` is three times faster, and the speed is adjustable, see **Camera speed**), the wheel sets the camera speed, `Home` frames the object, `F` shows or hides the smooth surface (**View > Smooth surface**), `G` is the Move mode, `Ctrl+S` saves, `Ctrl+A` selects all, `Delete` removes the selected voxels, `Esc` cancels a drag, clears the joint start or the path start or, if there is none, the selection.
 
 **Joints of the whole object** (panel): the *connectivity* (6: face neighbors, 18: and edge neighbors, 26: and corner neighbors) used for new voxels and for **Rebuild all joints**, which replaces the joints between neighbors by the ones that connectivity gives (the toggle *Rebuild keeps joints between voxels that are not neighbors*, on by default, leaves the long joints alone; off, they go too); **Remove all joints** (every voxel becomes a free body); **Count parts** (the groups of voxels joined to each other, and how many voxels have no joint at all, which is a quick way to find a piece that an edit cut off).
 
 ## Camera speed
 
-**View > Camera speed** is a slider (0.1 to 1000 m/s, logarithmic) with *Slower*, *Faster* and *Fit the object*. It is the speed of `W A S D Q E` (`Shift` is three times that) and the **mouse wheel** changes it too (up is faster; there is no forward and back with the wheel). The speed you set is kept when you frame the object (`F`) or load another one; *Fit the object* sets it from the size of the object again, which is also what happens until you change it.
+**View > Camera speed** is a slider (0.1 to 1000 m/s, logarithmic) with *Slower*, *Faster* and *Fit the object*. It is the speed of `W A S D Q E` (`Shift` is three times that) and the **mouse wheel** changes it too (up is faster; there is no forward and back with the wheel). The speed you set is kept when you frame the object (`Home`) or load another one; *Fit the object* sets it from the size of the object again, which is also what happens until you change it.
 
 ## Volume: select what a box or a sphere holds
 
@@ -46,6 +50,33 @@ Select tool, **Path** mode. Click a voxel for the start (it turns magenta) and a
 
 - **Shortest**: the chain with the least total length, the sum of the distances between the voxel centers of its joints.
 - **Most protected**: the chain that stays deepest inside the object. The *depth* of a voxel is the number of layers of voxels between it and the outside: 1 if one of the 26 cells around it is empty, 2 if it touches only voxels of depth 1 (and has none of its 26 neighbors empty), and so on. A joint costs its length divided by the square of the depth of its voxels (the mean of the two), so the route takes a longer way if that keeps it away from the surface: on a 15-voxel cube, between two points on one face 10 cells apart, the shortest route runs along the face, and the most protected one dives to the third layer and comes back (15 voxels instead of 11). Near the ends of a route, and where the object is thin, there is nowhere deeper to go, so it stays on the surface there. Both routes report their minimum and mean depth, so the two can be compared: use *Clear* between them.
+
+## Property sets
+
+The **Properties** tool (`8`) changes properties of voxels and joints for a selection, as a **named set**. A set is a **label that carries properties**: select voxels, type a name, choose the properties and press **Apply to the selection**, and the voxels get the label and the label gets the properties (as one undo step). *Apply to the set* changes the properties of the set only; *Remove its properties* removes them (the label stays). Clicking a label in the list loads its properties into the fields. A star marks the labels that have properties.
+
+Each property has three choices: **demo** (the set does not change it: the JSON Mesh Import Demo's own settings apply), **off** (infinite) and **set** (a number).
+- **Voxel properties:** *Density*, a multiple of the density that the demo's voxel mass gives (1 is as it is; 3 is three times as heavy), and *Friction*, the coefficient.
+- **Joint properties:** *Stiffness* (off is a rigid joint, a number is a soft joint, which cannot have the linear limits), *Fracture*, *Yield* and *Bend limit* (degrees) for the angular row and *Lin. fracture*, *Lin. yield* and *Stretch limit* (meters) for the linear one. Off means that the joint never breaks, never yields, or has no limit. Which joints of the set's voxels get them is the **scope**: *inside* (both ends in the set), *touching* (at least one end in the set) or *border* (one end in the set and one outside, for instance to make the seam between a piece and the rest weak).
+
+The joints that a set changes are drawn in **violet** (hinge joints stay green). The fields are the whole definition of the set: a kind that is not ticked is removed from it. The sets follow the labels, so a voxel that is added, moved, mirrored, merged or removed keeps its set with its label, and undo and redo work as for labels. A voxel (or a joint) that two sets claim takes the first set in the order of the labels. Merging an object brings the properties of its labels along: for a label of the same name that this object already has, a kind it already has (voxel or joint properties) is kept and one it lacks is taken, which also changes the voxels that were already here with that label; the status line names those labels.
+
+The file gets optional `voxelSets` and `jointSets` arrays (see `Tools/Voxelize/README.md`): each set with its properties and the voxels, or the pairs of voxels, that take them. The **JSON Mesh Import Demo** applies them when it builds the object: the density and friction of the voxels, and the stiffness and the limits of the joints, on top of its own settings.
+
+## Hinges
+
+A hinge lets a piece of the object turn about an axis, for an elevator, a door or a landing gear leg. Pick the **Hinge** tool (`7`); its options (right panel) are:
+
+- **Name** of the hinge.
+- **Rotating piece (label)**: the label of the voxels that turn. Make it with the Labels group first (select the voxels, type a name, *Create from selection*).
+- **Center of rotation (label of one voxel)**: a label that holds exactly one voxel. The axis passes through the middle of that voxel.
+- **Axis of rotation**: the direction (three numbers, in the frame of the object; the buttons set X, Y or Z).
+
+When the fields are right, the panel says what it found (the size of the piece, the two points of the axis, how many joints the frontier of the piece has and how many neighbor pairs have none) and the button **Create the hinge joints** works. It makes the hinge and joins every voxel of the piece to the voxels next to it that are outside the piece (at the connectivity of the object) where there is no joint yet, as **one undo step**. The joints that cross the frontier of the piece (one end in it, one end outside) are the hinge joints; they are drawn in **green**, and the axis of every hinge is drawn as a yellow line with a small cross at the center voxel while the Hinge tool is chosen. The axis runs as far along the piece as the piece does (at least one voxel), so that the hinge is stiff about the other axes. A hinge with the same name is replaced (**Update**); *Edit* puts the fields of a hinge back in the tool, *Select the piece* selects its voxels and *Delete* removes the hinge (the joints stay, as ordinary joints).
+
+The hinge joints are not a list of their own: they are found from the labels and the joints whenever they are needed, so a joint that is cut there is no hinge joint any more, a joint added across the frontier is one, moving or removing voxels keeps the hinge consistent, and renaming a label renames it in the hinge. A joint across the frontier of two hinges belongs to the first one. If a label of a hinge is deleted, or the center label does not hold exactly one voxel, the hinge cannot be resolved and is **left out of the file** (the status line says so after saving).
+
+The file gets an optional `hinges` array (see `Tools/Voxelize/README.md`): the name, the two labels and the axis for the editor to edit it again, and the two points of the axis and the pairs of voxels for the **JSON Mesh Import Demo**, which makes a hinge (two ball joints on the axis, `AvbdConstraintBuffers.AddHinge`) of each pair instead of an ordinary joint. Merging an object does not bring its hinges along, and mirroring does not mirror them. The editor does not simulate: try the hinge in the JSON Mesh Import Demo.
 
 ## Selection and labels
 
@@ -66,7 +97,7 @@ The panel's **Files** group lists the objects of `Resources/VoxelObjectEditorDem
 
 ### Merging another object into the current one
 
-Turn on **Merge** in the Files group: the objects of the sample, the saved files and *Load this path* (which then says *Merge this path*) now **add** the object to the current one instead of replacing it, with no question about unsaved edits, and the merge is one undo step. The voxels, joints, labels and smooth-surface chunks of the other object are added; a label of the same name is merged into the existing one. The voxel size must be the same (a message says so otherwise); the grids are lined up by their origins, so each voxel keeps its place in the world. Where the other object goes:
+Turn on **Merge** in the Files group: the objects of the sample, the saved files and *Load this path* (which then says *Merge this path*) now **add** the object to the current one instead of replacing it, with no question about unsaved edits, and the merge is one undo step. The voxels, joints, labels (with their properties), hinges and smooth-surface chunks of the other object are added; a label of the same name is merged into the existing one. A hinge comes along when this object has no hinge of that name (a different hinge of the same name stays as it is) and the labels it names came too; the status line lists the hinges that were not taken and those that do not work in the merged object (for instance when a center label that already existed now holds more than one voxel). A hinge is made of its labels and an axis, so it follows its voxels when you move the new ones, and the joints at the frontier of its piece are its hinge joints, including joints that *Join the new voxels* adds across that frontier. The voxel size must be the same (a message says so otherwise); the grids are lined up by their origins, so each voxel keeps its place in the world. Where the other object goes:
 
 - **As saved**: at its place in the world. Cells that already have a voxel keep it and the other object's voxel is skipped (with its joints), which the status line reports; merging an object into itself skips everything.
 - **Beside**: touching the current object on its +x side, at the height and depth it has in the world.
@@ -101,7 +132,7 @@ Copy the saved file into a `Resources/JsonMeshImportDemo` folder of the project 
 
 | File | What it is |
 | --- | --- |
-| `VoxelObjectModel.cs` | The voxels, joints, selection and labels, the edits (also moving voxels), undo and redo, the voxels inside a box or a sphere, the search for the shortest and the most protected chain of joints, the ray traversal that finds the voxel under the mouse and the joint nearest a ray. No engine code. |
+| `VoxelObjectModel.cs` | The voxels, joints, selection, labels and hinges, the edits (also moving voxels), undo and redo, the voxels inside a box or a sphere, the search for the shortest and the most protected chain of joints, the ray traversal that finds the voxel under the mouse and the joint nearest a ray. No engine code. |
 | `VoxelObjectFile.cs` | Reads and writes the voxel JSON. |
 | `SmoothChunkBaker.cs` | Bakes the smooth-surface chunks of a mesh into a set of voxels (a port of `smooth_chunks.py`; removed voxels give their mesh to the nearest voxel that is present). No engine code. |
 | `MeshFileReader.cs` | Reads the triangles of an STL (binary or ASCII) or OBJ file, with the scale and the z-up to y-up turn of the voxelizer. No engine code. |
