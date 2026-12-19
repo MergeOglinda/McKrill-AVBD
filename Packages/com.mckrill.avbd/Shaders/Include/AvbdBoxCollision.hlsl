@@ -266,8 +266,10 @@ static float3 g_edge1;
 
 void AvbdSupportEdge(AvbdObb box, int axisIndex, float3 dir)
 {
-    int axis1 = (axisIndex + 1) % 3;
-    int axis2 = (axisIndex + 2) % 3;
+    // The axis index is 0 to 2 here (an edge contact), so the modulus can be unsigned, which is faster than a signed one.
+    uint axis = (uint)axisIndex;
+    int axis1 = (int)((axis + 1u) % 3u);
+    int axis2 = (int)((axis + 2u) % 3u);
 
     float sign1 = dot(dir, AvbdObbAxis(box, axis1)) >= 0.0 ? 1.0 : -1.0;
     float sign2 = dot(dir, AvbdObbAxis(box, axis2)) >= 0.0 ? 1.0 : -1.0;
