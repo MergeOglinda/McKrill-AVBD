@@ -3485,7 +3485,7 @@ namespace McKrill.Avbd.Samples
                 GUILayout.EndHorizontal();
                 if (GUILayout.Toggle(mergeJoin, "Join the new voxels to the voxels they touch (connectivity " + model.connectivity + ")") != mergeJoin)
                     Request(() => mergeJoin = !mergeJoin);
-                GUILayout.Label("As saved: the object keeps its place in the world (cells that already have a voxel keep it). Beside: touching this object on the +x side. On top: touching it from above. The new voxels are selected: press G and drag to place them. Labels of the same name are merged, with their properties (this object's are kept where both have them). The voxel size must be the same.", wrapLabel);
+                GUILayout.Label("As saved: the object keeps its place in the world (cells that already have a voxel keep it). Beside: touching this object on the +x side. On top: touching it from above. The new voxels are selected: press G and drag to place them. Labels of the same name are merged, with their properties (this object's are kept where both have them), and the hinges come along. The voxel size must be the same.", wrapLabel);
             }
 
             GUILayout.Space(4f);

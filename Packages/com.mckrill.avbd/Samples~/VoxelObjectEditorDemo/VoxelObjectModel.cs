@@ -1402,7 +1402,8 @@ namespace McKrill.Avbd.Samples
         /// Adds the voxels, joints, labels and smooth-surface chunks of another object to this one, as one edit. The voxel sizes must be the same (false otherwise, with the reason in
         /// <paramref name="message"/>). The other object's cells are placed by its origin, so that the voxels keep their place in the world, then moved by the <paramref name="placement"/>.
         /// A cell that already has a voxel keeps it (the other object's voxel is skipped, with its joints and labels). Labels of the same name are merged, with their properties: a kind (voxel or joint properties) that this object's label has stays as it is, one that it lacks is taken from the other
-        /// object's label (the message says so, as the voxels that were already here take it too). With <paramref name="joinTouching"/> each new
+        /// object's label (the message says so, as the voxels that were already here take it too). Its hinges are added too, unless this object has a hinge of the name or the labels of the hinge did not
+        /// come (the message says which). With <paramref name="joinTouching"/> each new
         /// voxel is also joined to the voxels of this object around it, for the <see cref="connectivity"/>. <paramref name="added"/> gets the cells of the new voxels. Returns the number of voxels added, or -1.
         /// </summary>
         public int MergeIn(VoxelObjectModel other, MergePlacement placement, bool joinTouching, List<VoxelCell> added, out string message)
@@ -1526,6 +1527,34 @@ namespace McKrill.Avbd.Samples
                 Record(new Op { kind = OpKind.PropsSet, label = label, voxelPropsBefore = myVoxel, voxelPropsAfter = newVoxel?.Clone(), jointPropsBefore = myJoint, jointPropsAfter = newJoint?.Clone() });
             }
 
+            // The hinges come along, after the labels they name: a hinge is a definition (two labels and an axis), the cells it means follow the labels, and the merge only moves cells, so the axis
+            // stays as it is. A hinge of a name that this object has is not taken (this object's stays, even when the two differ).
+            var hingesClash = new List<string>();       // the other object's hinges that have a name this object uses for a different hinge
+            var hingesNoLabels = new List<string>();    // the other object's hinges whose labels did not come (their voxels were all skipped)
+            var hingesBroken = new List<string>();      // carried hinges that cannot be resolved in the merged object
+            int hingesCarried = 0;
+            foreach (VoxelHinge theirs in other.hinges)
+            {
+                VoxelHinge mine = FindHinge(theirs.name);
+                if (mine != null)
+                {
+                    if (!mine.SameAs(theirs))
+                        hingesClash.Add(theirs.name);
+                    continue;
+                }
+                if (!HasLabel(theirs.piece) || !HasLabel(theirs.center))
+                {
+                    hingesNoLabels.Add(theirs.name);
+                    continue;
+                }
+                VoxelHinge copy = theirs.Clone();
+                HingeSetRaw(copy.name, copy, -1);
+                Record(new Op { kind = OpKind.HingeSet, label = copy.name, hingeBefore = null, hingeAfter = copy.Clone(), index = -1 });
+                hingesCarried++;
+                if (!ResolveHinge(copy, null, out HingeGeometry unused, out string hingeProblem))
+                    hingesBroken.Add(copy.name + " (" + hingeProblem + ")");
+            }
+
             var chunkCells = new List<VoxelCell>();
             var chunkValues = new List<VoxelChunk>();
             foreach (VoxelCell cell in order)
@@ -1551,6 +1580,14 @@ namespace McKrill.Avbd.Samples
                 notes.Add("the labels " + NameList(propsTaken) + " were already here without some of the properties they have in the other object: they took them, so this object's voxels of those labels use them too");
             if (propsDiffer.Count > 0)
                 notes.Add("the labels " + NameList(propsDiffer) + " have different properties in the two objects: this object's were kept");
+            if (hingesCarried > 0)
+                notes.Add(hingesCarried + (hingesCarried == 1 ? " hinge came" : " hinges came") + " with it");
+            if (hingesClash.Count > 0)
+                notes.Add("the hinges " + NameList(hingesClash) + " were not taken: this object has a different hinge of that name");
+            if (hingesNoLabels.Count > 0)
+                notes.Add("the hinges " + NameList(hingesNoLabels) + " were not taken: their labels did not come with the merge");
+            if (hingesBroken.Count > 0)
+                notes.Add("the hinges " + NameList(hingesBroken) + " do not work in the merged object");
             if (misaligned)
                 notes.Add("the other object's grid was not a whole number of cells from this one's, so it was moved by up to half a cell");
             if (added.Count == 0 && skipped > 0)
