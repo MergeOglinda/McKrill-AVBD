@@ -26,11 +26,12 @@
 //
 // The grid is a counting sort, like three-avbd's: BpCount counts the bodies of every (hashed) cell (the count it takes the body's rank in the cell from, which it stores
 // in the body's grid word), a scan turns the counts into the start of
-// every cell's range, BpScatter writes the bodies into a list ordered by cell (at the start of the range plus the rank), and the cell of every body is stored beside it (_BodyCell) so
-// that a probe can drop a hash collision without reading the body. The bounding sphere (position and radius, 16 B) is stored beside it too
-// (_BodySphere), so the sphere test of every candidate reads one record and not the state and the shape of the body; the box tests that follow
-// are only reached when the spheres overlap. A cell is the cell of the body's position at its level; the level is part
-// of the hash.
+// every cell's range, BpScatter writes the bodies into a list ordered by cell (at the start of the range plus the rank). The cell of every body is stored per slot (_BodyCell: cell
+// coordinates, flags, rank) so that a probe can drop a hash collision without reading the body, and the bounding sphere (position and radius, 16 B) per slot too (_BodySphere), so the
+// sphere test of a candidate reads one record and not the state and the shape of the body; the box tests that follow are only reached when the spheres overlap.
+// BpScatter also writes both in the order of the list (_GridRecords, 32 B per body: the cell coordinates, the flags and the slot, then the sphere), so that a probe, which walks a
+// cell's range, reads the records of its candidates one after the other and no body's own record at a random place; the slot is read from the record, and the body's state and
+// shape only when the spheres overlap. A cell is the cell of the body's position at its level; the level is part of the hash.
 //   dynamic-dynamic pairs   a solved body looks at the 27 cells around its own at its own level. Two bodies of one level are found by the
 //                           one with the higher slot, which is body A. A fine body also looks at the 27 coarse cells around its position:
 //                           a pair of two levels belongs to the fine body (the coarse body never looks at the fine level).
@@ -88,7 +89,7 @@ StructuredBuffer<uint>              _ConstraintOther; // per entry of the constr
 
 RWStructuredBuffer<uint>            _BpControl;
 RWStructuredBuffer<uint>            _GridStart;   // per hashed cell (table size + 1 words): the number of bodies, then the start of the cell's range in _GridSorted; the last word is the total
-RWStructuredBuffer<uint>            _GridSorted;  // the bodies of the grid, ordered by cell
+RWStructuredBuffer<uint4>           _GridRecords; // the bodies of the grid, ordered by cell, two uint4 each: [2k] = cell xyz, flags | slot << AVBD_BP_RANK_SHIFT (the grid word with the slot where the rank was); [2k + 1] = the bounding sphere as bits
 RWStructuredBuffer<uint>            _GridBlocks;  // sums of the scan blocks
 RWStructuredBuffer<float4>          _BodySphere;  // per body of the grid or the large list: xyz = position, w = radius of the bounding sphere (16 B; written by BpCount, read by the pair kernels)
 RWStructuredBuffer<uint4>           _BodyCell;    // per body: xyz = cell coordinates (int bits), w = AVBD_BP_*_FLAG bits (and AVBD_INVALID if the body is in neither the grid nor the list)
@@ -585,7 +586,10 @@ void BpScatter(uint3 id : SV_DispatchThreadID)
 
     uint cellIndex = HashCell(asint(slotCell.xyz), slotCell.w & AVBD_BP_COARSE_FLAG);
     uint rank = (slotCell.w >> AVBD_BP_RANK_SHIFT) & AVBD_BP_RANK_MASK;
-    _GridSorted[_GridStart[cellIndex] + rank] = slot;
+    uint place = _GridStart[cellIndex] + rank;
+    uint flags = slotCell.w & (AVBD_BP_STATIC_FLAG | AVBD_BP_SPHERE_FLAG | AVBD_BP_LARGE_FLAG | AVBD_BP_COARSE_FLAG);
+    _GridRecords[2u * place] = uint4(slotCell.xyz, flags | (slot << AVBD_BP_RANK_SHIFT)); // the slot takes the place of the rank
+    _GridRecords[2u * place + 1u] = asuint(_BodySphere[slot]);
 }
 
 // ---- pairs -----------------------------------------------------------------------------------------------------------
@@ -716,9 +720,11 @@ void WalkCells(BpProbe probe, int3 center, uint level, uint mode, bool skipFixed
                 uint end = _GridStart[cellIndex + 1u];
                 for (uint k = _GridStart[cellIndex]; k < end; k++)
                 {
-                    uint other = _GridSorted[k];
-                    uint4 otherCell = _BodyCell[other];
-                    if ((otherCell.w & AVBD_BP_COARSE_FLAG) != level || other == probe.slot || any(asint(otherCell.xyz) != cell))
+                    uint4 otherCell = _GridRecords[2u * k];
+                    if ((otherCell.w & AVBD_BP_COARSE_FLAG) != level || any(asint(otherCell.xyz) != cell))
+                        continue;
+                    uint other = (otherCell.w >> AVBD_BP_RANK_SHIFT) & AVBD_BP_RANK_MASK; // the slot
+                    if (other == probe.slot)
                         continue;
                     bool otherStatic = (otherCell.w & AVBD_BP_STATIC_FLAG) != 0u;
                     if (skipFixed && otherStatic)
@@ -727,7 +733,7 @@ void WalkCells(BpProbe probe, int3 center, uint level, uint mode, bool skipFixed
                         continue; // the pair is found by the other one
                     if (mode == BP_WALK_HALF && ownCell && other < probe.slot)
                         continue; // the same
-                    TestPairWith(probe, other, otherCell.w, _BodySphere[other]);
+                    TestPairWith(probe, other, otherCell.w, asfloat(_GridRecords[2u * k + 1u]));
                 }
             }
         }

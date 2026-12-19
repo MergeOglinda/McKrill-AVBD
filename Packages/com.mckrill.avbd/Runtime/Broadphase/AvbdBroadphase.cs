@@ -85,6 +85,9 @@ namespace McKrill.Avbd
         /// <summary>Bytes of one <see cref="PairRecord"/>.</summary>
         public const int PairStride = 16;
 
+        /// <summary>Bytes of the two records that <c>_GridRecords</c> holds per body of the grid, in the order of the cell lists: cell, flags and slot, then the bounding sphere.</summary>
+        public const int GridRecordStride = 32;
+
         /// <summary>Bytes of one entry of the bounding sphere array (<c>_BodySphere</c>): the position and the radius, a float4.</summary>
         public const int SphereStride = 16;
 
@@ -100,7 +103,7 @@ namespace McKrill.Avbd
         {
             Control = 1 << 0,
             GridStart = 1 << 1,
-            GridSorted = 1 << 2,
+            GridRecords = 1 << 2,
             GridBlocks = 1 << 3,
             Sphere = 1 << 4,
             Cell = 1 << 5,
@@ -114,7 +117,7 @@ namespace McKrill.Avbd
             Range = 1 << 13,
         }
 
-        const Uses PairKernelUses = Uses.Control | Uses.GridStart | Uses.GridSorted | Uses.Sphere | Uses.Cell | Uses.Large | Uses.Pairs | Uses.Other | Uses.Pose | Uses.Shape | Uses.Flags | Uses.Range;
+        const Uses PairKernelUses = Uses.Control | Uses.GridStart | Uses.GridRecords | Uses.Sphere | Uses.Cell | Uses.Large | Uses.Pairs | Uses.Other | Uses.Pose | Uses.Shape | Uses.Flags | Uses.Range;
 
         readonly Cs shader;
         readonly int clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel;
@@ -126,7 +129,7 @@ namespace McKrill.Avbd
         readonly int gridCells;
         GraphicsBuffer control;
         GraphicsBuffer gridStart;
-        GraphicsBuffer gridSorted;
+        GraphicsBuffer gridRecords;
         GraphicsBuffer gridBlocks;
         GraphicsBuffer bodySphere;
         GraphicsBuffer bodyCell;
@@ -145,7 +148,7 @@ namespace McKrill.Avbd
         static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ControlId = Shader.PropertyToID("_BpControl");
         static readonly int GridStartId = Shader.PropertyToID("_GridStart");
-        static readonly int GridSortedId = Shader.PropertyToID("_GridSorted");
+        static readonly int GridRecordsId = Shader.PropertyToID("_GridRecords");
         static readonly int GridBlocksId = Shader.PropertyToID("_GridBlocks");
         static readonly int BodySphereId = Shader.PropertyToID("_BodySphere");
         static readonly int BodyCellId = Shader.PropertyToID("_BodyCell");
@@ -162,6 +165,7 @@ namespace McKrill.Avbd
         {
             this.shader = shader != null ? shader : throw new InvalidOperationException("The AvbdShaderSet has no broadphase shader.");
             if (bodyCapacity < 1) throw new ArgumentOutOfRangeException(nameof(bodyCapacity));
+            if (bodyCapacity > CellRankMask) throw new ArgumentOutOfRangeException(nameof(bodyCapacity), "A slot must fit the 28 bits that the grid word (and the record of the sorted list) has for it.");
             if (dynamicPairCapacity < 1) throw new ArgumentOutOfRangeException(nameof(dynamicPairCapacity));
             if (staticPairCapacity < 1) throw new ArgumentOutOfRangeException(nameof(staticPairCapacity));
             if ((long)dynamicPairCapacity + staticPairCapacity > 100_000_000)
@@ -185,11 +189,11 @@ namespace McKrill.Avbd
                 Uses.Control | Uses.GridStart,                                                                                                                       // BpClearGrid
                 Uses.Control | Uses.Mass | Uses.Shape | Uses.Flags,                                                                                                  // BpHistogram
                 Uses.Control,                                                                                                                                        // BpClassify
-                Uses.Control | Uses.GridStart | Uses.GridSorted | Uses.Sphere | Uses.Cell | Uses.Large | Uses.Pose | Uses.Mass | Uses.Shape | Uses.Flags,           // BpCount
+                Uses.Control | Uses.GridStart | Uses.Sphere | Uses.Cell | Uses.Large | Uses.Pose | Uses.Mass | Uses.Shape | Uses.Flags,                            // BpCount
                 Uses.GridStart | Uses.GridBlocks,                                                                                                                    // BpScanBlock
                 Uses.GridStart | Uses.GridBlocks,                                                                                                                    // BpScanTop
                 Uses.GridStart | Uses.GridBlocks,                                                                                                                    // BpScanApply
-                Uses.GridStart | Uses.GridSorted | Uses.Cell,                                                                                                        // BpScatter
+                Uses.GridStart | Uses.GridRecords | Uses.Sphere | Uses.Cell,                                                                                        // BpScatter
                 PairKernelUses,                                                                                                                                      // BpPairs
                 PairKernelUses,                                                                                                                                      // BpPairsFixed
             };
@@ -208,7 +212,7 @@ namespace McKrill.Avbd
 
             control = new GraphicsBuffer(GraphicsBuffer.Target.Structured, ControlWords, sizeof(uint));
             gridStart = new GraphicsBuffer(GraphicsBuffer.Target.Structured, gridCells + 1, sizeof(uint));
-            gridSorted = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, sizeof(uint));
+            gridRecords = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity * 2, 4 * sizeof(uint)); // two float4-sized records per body of the grid, see GridRecordStride
             gridBlocks = new GraphicsBuffer(GraphicsBuffer.Target.Structured, gridCells / ScanGroup, sizeof(uint));
             bodySphere = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, SphereStride);
             bodyCell = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, 4 * sizeof(uint));
@@ -300,7 +304,7 @@ namespace McKrill.Avbd
             Uses uses = kernelUses[index];
             if ((uses & Uses.Control) != 0) shader.SetBuffer(kernel, ControlId, control);
             if ((uses & Uses.GridStart) != 0) shader.SetBuffer(kernel, GridStartId, gridStart);
-            if ((uses & Uses.GridSorted) != 0) shader.SetBuffer(kernel, GridSortedId, gridSorted);
+            if ((uses & Uses.GridRecords) != 0) shader.SetBuffer(kernel, GridRecordsId, gridRecords);
             if ((uses & Uses.GridBlocks) != 0) shader.SetBuffer(kernel, GridBlocksId, gridBlocks);
             if ((uses & Uses.Sphere) != 0) shader.SetBuffer(kernel, BodySphereId, bodySphere);
             if ((uses & Uses.Cell) != 0) shader.SetBuffer(kernel, BodyCellId, bodyCell);
@@ -388,7 +392,7 @@ namespace McKrill.Avbd
             disposed = true;
             Release(ref control);
             Release(ref gridStart);
-            Release(ref gridSorted);
+            Release(ref gridRecords);
             Release(ref gridBlocks);
             Release(ref bodySphere);
             Release(ref bodyCell);
