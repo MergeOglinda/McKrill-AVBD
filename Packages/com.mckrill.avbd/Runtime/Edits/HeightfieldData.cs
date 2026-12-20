@@ -1,0 +1,242 @@
+using System;
+using Unity.Mathematics;
+
+namespace McKrill.Avbd
+{
+    /// <summary>
+    /// The terrain of a heightfield body (<see cref="BodyDescriptor.Heightfield"/>): a grid of <see cref="CountX"/> x <see cref="CountZ"/> heights, <see cref="CellSize"/> apart,
+    /// in the local frame of the body. Vertex (i, j) is at the local position (Origin.x + i * CellSize, height, Origin.y + j * CellSize), and its height is in the local y direction
+    /// of the body; the body's position and rotation place the whole grid. Every cell is two triangles, split along the diagonal from vertex (i + 1, j) to vertex (i, j + 1): the
+    /// surface is the one that <see cref="TrySample"/>, the collision shaders and a mesh built from <see cref="Height"/> with that split all agree on.
+    ///
+    /// The terrain is solid below its surface without a bottom, and does not exist beyond the grid: a body that is outside the footprint does not touch it.
+    /// The object is immutable once built. It is read when a heightfield is spawned (the solver keeps its own copy on the GPU), so changing the heights means spawning again.
+    /// </summary>
+    public sealed class HeightfieldData
+    {
+        /// <summary>Floats before the heights in the GPU buffer. Mirrors AVBD_HF_HEADER_WORDS in AvbdHeightfield.hlsl.</summary>
+        public const int HeaderWords = 8;
+
+        // The header words, in order: vertices in x, vertices in z, cell size, origin x, origin z, lowest height, highest height, reach scale (see ReachScale).
+        // Counts are stored as floats (exact below 2^24), so that the whole buffer is one array of floats.
+
+        readonly float[] heights;
+
+        /// <summary>Vertices along the local x axis (at least 2).</summary>
+        public int CountX { get; }
+
+        /// <summary>Vertices along the local z axis (at least 2).</summary>
+        public int CountZ { get; }
+
+        /// <summary>Distance between neighboring vertices, in meters.</summary>
+        public float CellSize { get; }
+
+        /// <summary>Local x and z of vertex (0, 0).</summary>
+        public float2 Origin { get; }
+
+        /// <summary>The lowest height of any vertex.</summary>
+        public float MinHeight { get; }
+
+        /// <summary>The highest height of any vertex.</summary>
+        public float MaxHeight { get; }
+
+        /// <summary>
+        /// The largest 1 / normal.y of any triangle: how much farther than the radius of a sphere the center can be above a triangle's plane (in y) and still touch it.
+        /// 1 for a flat terrain. The broadphase uses it to be sure that it never drops a sphere that the narrow phase would collide.
+        /// </summary>
+        public float ReachScale { get; }
+
+        /// <summary>Width of the grid along x (meters).</summary>
+        public float ExtentX => (CountX - 1) * CellSize;
+
+        /// <summary>Width of the grid along z (meters).</summary>
+        public float ExtentZ => (CountZ - 1) * CellSize;
+
+        /// <summary>The heights, row by row: index j * CountX + i.</summary>
+        public ReadOnlySpan<float> Heights => heights;
+
+        /// <summary>
+        /// The size that the shape record of the heightfield body holds: a box around the body's position that contains the whole terrain (the grid's footprint around the
+        /// local origin, and the largest height above or below the body's local y = 0). The broadphase takes the bounding sphere of the body from it, which makes it a large body.
+        /// </summary>
+        public float3 BoundingSize
+        {
+            get
+            {
+                float halfX = math.max(math.abs(Origin.x), math.abs(Origin.x + ExtentX));
+                float halfZ = math.max(math.abs(Origin.y), math.abs(Origin.y + ExtentZ));
+                float halfY = math.max(math.abs(MinHeight), math.abs(MaxHeight));
+                return new float3(halfX, halfY, halfZ) * 2f;
+            }
+        }
+
+        HeightfieldData(int countX, int countZ, float cellSize, float2 origin, float[] heights)
+        {
+            CountX = countX;
+            CountZ = countZ;
+            CellSize = cellSize;
+            Origin = origin;
+            this.heights = heights;
+
+            float min = float.PositiveInfinity;
+            float max = float.NegativeInfinity;
+            for (int i = 0; i < heights.Length; i++)
+            {
+                min = math.min(min, heights[i]);
+                max = math.max(max, heights[i]);
+            }
+            MinHeight = min;
+            MaxHeight = max;
+
+            float reach = 1f;
+            for (int j = 0; j + 1 < countZ; j++)
+            {
+                for (int i = 0; i + 1 < countX; i++)
+                {
+                    float h00 = heights[j * countX + i];
+                    float h10 = heights[j * countX + i + 1];
+                    float h01 = heights[(j + 1) * countX + i];
+                    float h11 = heights[(j + 1) * countX + i + 1];
+                    reach = math.max(reach, math.sqrt(1f + Square((h10 - h00) / cellSize) + Square((h01 - h00) / cellSize)));
+                    reach = math.max(reach, math.sqrt(1f + Square((h11 - h01) / cellSize) + Square((h11 - h10) / cellSize)));
+                }
+            }
+            ReachScale = reach;
+        }
+
+        static float Square(float x) => x * x;
+
+        /// <summary>
+        /// Builds a heightfield. <paramref name="heights"/> has <c>countX * countZ</c> values, row by row (index <c>j * countX + i</c>); it is copied.
+        /// Throws ArgumentException for fewer than 2 vertices along an axis, a wrong number of heights, a cell size that is not positive and finite, or a value that is not finite.
+        /// </summary>
+        public static HeightfieldData Create(int countX, int countZ, float cellSize, float2 origin, float[] heights)
+        {
+            if (countX < 2 || countZ < 2)
+                throw new ArgumentException("A heightfield needs at least 2 x 2 vertices.");
+            if ((long)countX * countZ > (1 << 24))
+                throw new ArgumentException("A heightfield has at most 2^24 vertices.");
+            if (!(cellSize > 0f) || !math.isfinite(cellSize))
+                throw new ArgumentException("cellSize must be positive and finite.", nameof(cellSize));
+            if (!math.all(math.isfinite(origin)))
+                throw new ArgumentException("origin must be finite.", nameof(origin));
+            if (heights == null || heights.Length != countX * countZ)
+                throw new ArgumentException("heights must hold countX * countZ values.", nameof(heights));
+            for (int i = 0; i < heights.Length; i++)
+            {
+                if (!math.isfinite(heights[i]))
+                    throw new ArgumentException("Every height must be finite (index " + i + ").", nameof(heights));
+            }
+            return new HeightfieldData(countX, countZ, cellSize, origin, (float[])heights.Clone());
+        }
+
+        /// <summary>Builds a heightfield whose grid is centered on the body's local origin.</summary>
+        public static HeightfieldData CreateCentered(int countX, int countZ, float cellSize, float[] heights)
+        {
+            return Create(countX, countZ, cellSize, new float2(-(countX - 1) * cellSize * 0.5f, -(countZ - 1) * cellSize * 0.5f), heights);
+        }
+
+        /// <summary>A flat terrain at <paramref name="height"/>, centered on the body's origin, with a grid of cells that are as close to <paramref name="cellSize"/> as the size allows.</summary>
+        public static HeightfieldData CreateFlat(float sizeX, float sizeZ, float cellSize, float height = 0f)
+        {
+            if (!(sizeX > 0f) || !(sizeZ > 0f) || !(cellSize > 0f))
+                throw new ArgumentException("The size and the cell size must be positive.");
+            int countX = math.max(2, (int)math.ceil(sizeX / cellSize) + 1);
+            int countZ = math.max(2, (int)math.ceil(sizeZ / cellSize) + 1);
+            var values = new float[countX * countZ];
+            Array.Fill(values, height);
+            return CreateCentered(countX, countZ, cellSize, values);
+        }
+
+        /// <summary>The height of vertex (i, j).</summary>
+        public float Height(int i, int j) => heights[j * CountX + i];
+
+        /// <summary>The local position of vertex (i, j).</summary>
+        public float3 Vertex(int i, int j) => new float3(Origin.x + i * CellSize, heights[j * CountX + i], Origin.y + j * CellSize);
+
+        /// <summary>
+        /// The surface at the local position (x, z): its height and its unit normal (pointing up, the normal of the triangle there). False if the position is outside the grid.
+        /// The same arithmetic as AvbdHfSample in the shader.
+        /// </summary>
+        public bool TrySample(float x, float z, out float height, out float3 normal)
+        {
+            height = 0f;
+            normal = new float3(0f, 1f, 0f);
+            float u = (x - Origin.x) / CellSize;
+            float v = (z - Origin.y) / CellSize;
+            float maxU = CountX - 1;
+            float maxV = CountZ - 1;
+            if (!(u >= 0f && u <= maxU && v >= 0f && v <= maxV))
+                return false;
+
+            float iu = math.min(math.floor(u), maxU - 1f);
+            float iv = math.min(math.floor(v), maxV - 1f);
+            float fu = u - iu;
+            float fv = v - iv;
+            int i = (int)iu;
+            int j = (int)iv;
+            float h00 = heights[j * CountX + i];
+            float h10 = heights[j * CountX + i + 1];
+            float h01 = heights[(j + 1) * CountX + i];
+            float h11 = heights[(j + 1) * CountX + i + 1];
+
+            float dx;
+            float dz;
+            if (fu + fv <= 1f)
+            {
+                height = h00 + fu * (h10 - h00) + fv * (h01 - h00);
+                dx = (h10 - h00) / CellSize;
+                dz = (h01 - h00) / CellSize;
+            }
+            else
+            {
+                height = h11 + (1f - fu) * (h01 - h11) + (1f - fv) * (h10 - h11);
+                dx = (h11 - h01) / CellSize;
+                dz = (h11 - h10) / CellSize;
+            }
+            normal = math.normalize(new float3(-dx, 1f, -dz));
+            return true;
+        }
+
+        /// <summary>The height of the surface at the local position (x, z), or <paramref name="outside"/> beyond the grid.</summary>
+        public float HeightAt(float x, float z, float outside = 0f) => TrySample(x, z, out float h, out _) ? h : outside;
+
+        /// <summary>
+        /// An upper bound of the surface over the box [xMin, xMax] x [zMin, zMax] (local): the largest vertex height of the cells that it touches, or the highest height of the
+        /// whole grid for a box that touches more than 256 vertices; negative infinity if it misses the grid. Mirrors AvbdHfMaxOver in the shader (the broadphase's test).
+        /// </summary>
+        public float MaxOver(float xMin, float xMax, float zMin, float zMax)
+        {
+            float i0 = math.max(math.floor((xMin - Origin.x) / CellSize), 0f);
+            float i1 = math.min(math.floor((xMax - Origin.x) / CellSize) + 1f, CountX - 1);
+            float j0 = math.max(math.floor((zMin - Origin.y) / CellSize), 0f);
+            float j1 = math.min(math.floor((zMax - Origin.y) / CellSize) + 1f, CountZ - 1);
+            if (i0 > i1 || j0 > j1)
+                return float.NegativeInfinity;
+            if (!((i1 - i0 + 1f) * (j1 - j0 + 1f) <= 256f))
+                return MaxHeight;
+
+            float top = float.NegativeInfinity;
+            for (int j = (int)j0; j <= (int)j1; j++)
+                for (int i = (int)i0; i <= (int)i1; i++)
+                    top = math.max(top, heights[j * CountX + i]);
+            return top;
+        }
+
+        /// <summary>The GPU buffer: <see cref="HeaderWords"/> header floats, then the heights.</summary>
+        internal float[] ToGpuWords()
+        {
+            var words = new float[HeaderWords + heights.Length];
+            words[0] = CountX;
+            words[1] = CountZ;
+            words[2] = CellSize;
+            words[3] = Origin.x;
+            words[4] = Origin.y;
+            words[5] = MinHeight;
+            words[6] = MaxHeight;
+            words[7] = ReachScale;
+            Array.Copy(heights, 0, words, HeaderWords, heights.Length);
+            return words;
+        }
+    }
+}

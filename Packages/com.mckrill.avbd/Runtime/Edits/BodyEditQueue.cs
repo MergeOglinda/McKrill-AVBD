@@ -290,6 +290,8 @@ namespace McKrill.Avbd
             BodyFlags flags = d.kinematic ? BodyFlags.Kinematic : BodyFlags.None;
             // A sphere keeps its diameter in all three components of the size.
             float3 size = d.sphere ? new float3(d.size.x) : d.size;
+            if (d.heightfield != null)
+                size = d.heightfield.BoundingSize; // a terrain: the box around the grid; static, so no mass
             return new EditCommand
             {
                 header = new uint4((uint)EditKind.Spawn, (uint)slot, (uint)EditFields.All, 0u),
@@ -297,9 +299,9 @@ namespace McKrill.Avbd
                 rotation = q,
                 linearVel = new float4(d.linearVelocity, 0f),
                 angularVel = new float4(d.angularVelocity, 0f),
-                momentMass = d.sphere ? SphereMassProperties.Compute(d.size.x * 0.5f, d.density) : BoxMassProperties.Compute(size, d.density),
+                momentMass = d.heightfield != null ? float4.zero : d.sphere ? SphereMassProperties.Compute(d.size.x * 0.5f, d.density) : BoxMassProperties.Compute(size, d.density),
                 sizeFriction = new float4(size, d.friction),
-                meta = new uint4(BodyFlagLayout.Pack(flags, d.sphere ? ShapeKind.Sphere : ShapeKind.Box), d.groupMask, d.appearanceId, 0u),
+                meta = new uint4(BodyFlagLayout.Pack(flags, d.heightfield != null ? ShapeKind.Heightfield : d.sphere ? ShapeKind.Sphere : ShapeKind.Box), d.groupMask, d.appearanceId, 0u),
             };
         }
 
@@ -316,7 +318,12 @@ namespace McKrill.Avbd
             RequireFinite(d.linearVelocity, nameof(d.linearVelocity));
             RequireFinite(d.angularVelocity, nameof(d.angularVelocity));
             NormalizeRotation(d.rotation);
-            if (d.sphere)
+            if (d.heightfield != null)
+            {
+                if (d.sphere)
+                    throw new ArgumentException("A heightfield is not a sphere.", nameof(d.sphere));
+            }
+            else if (d.sphere)
                 RequireSize(new float3(d.size.x)); // the diameter
             else
                 RequireSize(d.size);
