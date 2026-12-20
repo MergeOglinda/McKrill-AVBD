@@ -656,6 +656,79 @@ bool SolveLdlt6(uint body)
 }
 #endif
 
+// An alternative to SolveLdlt6Regs / SolveLdlt6 with a shorter chain of dependent operations: the 6x6 matrix is [[A, C^T], [C, B]] (A = the linear block, B = the angular block,
+// C = the cross block), and A x = -rhs is solved by block elimination with closed-form 3x3 inverses instead of six pivot steps one after the other:
+//   S = B - C A^-1 C^T,   x_ang = S^-1 (b_ang - C A^-1 b_lin),   x_lin = A^-1 (b_lin - C^T x_ang),   b = -rhs.
+// It takes the 27 summed terms t[] in registers (with the wave reduction every lane of a body holds them; without it lane 0 copies them from gsSums first). The pivots of the
+// LDL^T are those of A and of S (the leading 3x3 blocks of the factorization and of the Schur complement), so the failure rule is the same: a pivot not above 1e-20 or NaN
+// fails the solve. They are computed from the minors of the two blocks (d1 = m1, d2 = m2 / m1, d3 = m3 / m2).
+//
+// OFF by default (AVBD_PRIMAL_BLOCK_SOLVE 0), because it is less robust in float32 than the LDL^T: the adjugate of a block and S = B - C A^-1 C^T cancel more than the pivot steps
+// do. In a CPU emulation of both in float32 on 20000 random systems with the structure of the primal system (inertia terms of 1e3 to 1e5, joint and contact penalties
+// of 1e2 to 1e9), this solve failed the pivot test on 2.5% of the systems the LDL^T solved (0.08% for the LDL^T alone), and in the systems with a condition number of 1e4 to 1e6 its worst
+// error was 9e1 against 3e-2 for the LDL^T (medians 1.6e-4 against 8.2e-5). The default penalty maximum is 1e10, so such systems are the common case. Turn it on to see what
+// the shorter chain is worth in a profile, and check _Status[0] (the failure counter) and the scene.
+#define AVBD_PRIMAL_BLOCK_SOLVE 0
+
+#if AVBD_PRIMAL_BLOCK_SOLVE
+// Inverse of a symmetric 3x3 matrix (only its lower triangle is read) by cofactors. `ok` is false if the pivots of its LDL^T (d1 = m1, d2 = m2 / m1, d3 = m3 / m2, with m1, m2, m3 the
+// leading minors) are not all above 1e-20; the inverse is then meaningless.
+float3x3 Inverse3Sym(float3x3 m, out bool ok)
+{
+    float l0 = m[0][0], l1 = m[1][0], l2 = m[1][1], l3 = m[2][0], l4 = m[2][1], l5 = m[2][2];
+    float c00 = l2 * l5 - l4 * l4;
+    float c01 = l4 * l3 - l1 * l5;
+    float c02 = l1 * l4 - l2 * l3;
+    float c11 = l0 * l5 - l3 * l3;
+    float c12 = l1 * l3 - l0 * l4;
+    float c22 = l0 * l2 - l1 * l1; // the second leading minor
+    float det = l0 * c00 + l1 * c01 + l3 * c02;
+
+    ok = (l0 > 1e-20) && (c22 / l0 > 1e-20) && (det / c22 > 1e-20);
+
+    float invDet = 1.0 / det;
+    return float3x3(c00, c01, c02,
+                    c01, c11, c12,
+                    c02, c12, c22) * invDet;
+}
+
+// Solves A x = -rhs for the summed terms t[]. Returns false if a pivot fails (x is then meaningless).
+bool SolveBlock6(float t[AVBD_PRIMAL_TERMS], out float x[6])
+{
+    // The lower triangles are packed by TriIndex: (0,0), (1,0), (1,1), (2,0), (2,1), (2,2). Only the lower triangle of a block is filled.
+    float3x3 A = float3x3(t[AVBD_TERM_LIN + 0], 0.0, 0.0,
+                          t[AVBD_TERM_LIN + 1], t[AVBD_TERM_LIN + 2], 0.0,
+                          t[AVBD_TERM_LIN + 3], t[AVBD_TERM_LIN + 4], t[AVBD_TERM_LIN + 5]);
+    float3x3 B = float3x3(t[AVBD_TERM_ANG + 0], 0.0, 0.0,
+                          t[AVBD_TERM_ANG + 1], t[AVBD_TERM_ANG + 2], 0.0,
+                          t[AVBD_TERM_ANG + 3], t[AVBD_TERM_ANG + 4], t[AVBD_TERM_ANG + 5]);
+    float3x3 C = float3x3(t[AVBD_TERM_CROSS + 0], t[AVBD_TERM_CROSS + 1], t[AVBD_TERM_CROSS + 2],
+                          t[AVBD_TERM_CROSS + 3], t[AVBD_TERM_CROSS + 4], t[AVBD_TERM_CROSS + 5],
+                          t[AVBD_TERM_CROSS + 6], t[AVBD_TERM_CROSS + 7], t[AVBD_TERM_CROSS + 8]);
+    float3 bLin = float3(-t[AVBD_TERM_RHS + 0], -t[AVBD_TERM_RHS + 1], -t[AVBD_TERM_RHS + 2]);
+    float3 bAng = float3(-t[AVBD_TERM_RHS + 3], -t[AVBD_TERM_RHS + 4], -t[AVBD_TERM_RHS + 5]);
+
+    bool okA, okS;
+    float3x3 Ai = Inverse3Sym(A, okA);
+    float3x3 T = mul(C, Ai); // C A^-1
+
+    // S = B - T C^T: symmetric, and only its lower triangle is read by Inverse3Sym
+    float3x3 S = B - mul(T, transpose(C));
+    float3x3 Si = Inverse3Sym(S, okS);
+
+    float3 xAng = mul(Si, bAng - mul(T, bLin));
+    float3 xLin = mul(Ai, bLin - mul(transpose(C), xAng));
+
+    x[0] = xLin.x;
+    x[1] = xLin.y;
+    x[2] = xLin.z;
+    x[3] = xAng.x;
+    x[4] = xAng.y;
+    x[5] = xAng.z;
+    return okA && okS;
+}
+#endif
+
 #if defined(AVBD_PRIMAL_WAVE_REDUCE)
 // Adds up the partial systems of the lanes of a body inside the wave with a reduce-scatter and one gather, so that every lane ends with the whole sum.
 // The 27 terms are padded with zeros to 32 values. Each lane keeps half of its remaining values at every step and sends the other half to its partner:
@@ -920,11 +993,17 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
 
     // Every lane of the body holds the same sums, so each factorizes them in registers (the same instructions run whether one lane or all of them are active,
     // and no step waits for groupshared memory); lane 0 alone writes the pose. The lanes are not synchronized again after this, there is no barrier below.
+#if AVBD_PRIMAL_BLOCK_SOLVE
+    float solution[6];
+    bool solved = SolveBlock6(terms, solution);
+#define AVBD_SOLUTION(i) solution[i]
+#else
     bool solved = SolveLdlt6Regs(terms);
+#define AVBD_SOLUTION(i) terms[AVBD_TERM_RHS + (i)]
+#endif
 
     if (lane != 0u)
         return;
-#define AVBD_SOLUTION(i) terms[AVBD_TERM_RHS + (i)]
 #else
     // Add up the partial systems of the body's lanes in two steps (see the comment of gsTerms), then into the body's column of gsSums. The order of the
     // additions is fixed, so the sum does not depend on timing: lane l of the lower half adds lane l + H to its own terms, and the sum is made in lane order.
@@ -964,8 +1043,18 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     if (!active || lane != 0u)
         return;
 
+#if AVBD_PRIMAL_BLOCK_SOLVE
+    // Lane 0 copies the 27 sums of its body out of gsSums into registers, and solves them there.
+    [unroll]
+    for (uint s = 0; s < AVBD_PRIMAL_TERMS; s++)
+        terms[s] = gsSums[s * AVBD_PRIMAL_BODIES + body];
+    float solution[6];
+    bool solved = SolveBlock6(terms, solution);
+#define AVBD_SOLUTION(i) solution[i]
+#else
     bool solved = SolveLdlt6(body);
 #define AVBD_SOLUTION(i) AVBD_SOLVE_Y(i)
+#endif
 #endif
 
     if (solved)
