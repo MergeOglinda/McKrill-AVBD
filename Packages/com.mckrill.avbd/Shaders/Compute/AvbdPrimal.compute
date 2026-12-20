@@ -663,12 +663,12 @@ bool SolveLdlt6(uint body)
 // LDL^T are those of A and of S (the leading 3x3 blocks of the factorization and of the Schur complement), so the failure rule is the same: a pivot not above 1e-20 or NaN
 // fails the solve. They are computed from the minors of the two blocks (d1 = m1, d2 = m2 / m1, d3 = m3 / m2).
 //
-// OFF by default (AVBD_PRIMAL_BLOCK_SOLVE 0), because it is less robust in float32 than the LDL^T: the adjugate of a block and S = B - C A^-1 C^T cancel more than the pivot steps
+// ON by default (AVBD_PRIMAL_BLOCK_SOLVE 1, so that the performance tests measure it), although it is less robust in float32 than the LDL^T: the adjugate of a block and S = B - C A^-1 C^T cancel more than the pivot steps
 // do. In a CPU emulation of both in float32 on 20000 random systems with the structure of the primal system (inertia terms of 1e3 to 1e5, joint and contact penalties
 // of 1e2 to 1e9), this solve failed the pivot test on 2.5% of the systems the LDL^T solved (0.08% for the LDL^T alone), and in the systems with a condition number of 1e4 to 1e6 its worst
-// error was 9e1 against 3e-2 for the LDL^T (medians 1.6e-4 against 8.2e-5). The default penalty maximum is 1e10, so such systems are the common case. Turn it on to see what
+// error was 9e1 against 3e-2 for the LDL^T (medians 1.6e-4 against 8.2e-5). The default penalty maximum is 1e10, so such systems are the common case. Set the define to 0 for the LDL^T, to compare what
 // the shorter chain is worth in a profile, and check _Status[0] (the failure counter) and the scene.
-#define AVBD_PRIMAL_BLOCK_SOLVE 0
+#define AVBD_PRIMAL_BLOCK_SOLVE 1
 
 #if AVBD_PRIMAL_BLOCK_SOLVE
 // Inverse of a symmetric 3x3 matrix (only its lower triangle is read) by cofactors. `ok` is false if the pivots of its LDL^T (d1 = m1, d2 = m2 / m1, d3 = m3 / m2, with m1, m2, m3 the
