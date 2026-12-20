@@ -365,6 +365,18 @@ namespace McKrill.Avbd
             set => coloring.FreshInterval = Math.Max(0, value);
         }
 
+        /// <summary>
+        /// Color classes that every step with persistent coloring compacts (<see cref="AvbdGraphColoring.CompactClasses"/>); zero, the default, is off. The highest
+        /// colors are tried first: the bodies of a class take the lowest color that no neighbor has, in one dispatch, so the colors that drift upward come down a
+        /// little every step and a coloring from scratch is needed much more rarely (a longer <see cref="ColoringFreshInterval"/>). Each class costs one small dispatch
+        /// over the bodies. Not measured: try 1 or 2 and compare <see cref="ColorCount"/> and the step time.
+        /// </summary>
+        public int ColoringCompactClasses
+        {
+            get => coloring.CompactClasses;
+            set => coloring.CompactClasses = value;
+        }
+
         /// <summary>The statistics of the newest persistent coloring step that has come back from the GPU.</summary>
         internal ColoringSample LastColoringSample => coloring.LastSample;
         internal int ColoringSamplesSeen => coloring.SamplesSeen;

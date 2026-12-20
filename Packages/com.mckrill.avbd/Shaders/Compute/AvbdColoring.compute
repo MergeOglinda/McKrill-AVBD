@@ -36,10 +36,18 @@
 //   ColorRound       one coloring round, AVBD_COLOR_LANES threads per body; counts the bodies that are still without a color
 //   ColorRoundPlan   persistent: one thread; the indirect arguments of the next extra round (groups if bodies are left, none otherwise)
 //   ColorForce       persistent: colors the bodies that are still without a color after all rounds, without waiting
+//   ColorCompact     persistent, optional: one color class (the _Round-th from the top) takes lower colors where its bodies can (see below)
 //   ColorReduceBegin, ColorReduceRound, ColorReduceApply   optional, after the coloring: fewer colors (see below)
 //   ColorCount       counts the bodies of each color
 //   ColorPlan        one thread; the start of each color (also the bucket cursors), the number of colors and the indirect dispatch arguments
 //   ColorBucket      writes the body slots into the color buckets, at the cursors ColorPlan set; slot order inside a chunk of AVBD_BUCKET_CHUNK slots
+// Color compaction (optional, the host's CompactClasses). The colors of a persistent coloring only go up while bodies keep them, and each color is a dispatch of the
+// primal sweep. The bodies of one class (one color) have no constraint between them, so a whole class can take new colors in one parallel dispatch: each body takes the
+// lowest color that none of its neighbors has, and keeps its own if that is lower than any it can have. The neighbors are in other classes and do not move in this
+// dispatch, so the result does not depend on the order of the threads, and no body ever takes a higher color. The host dispatches the classes one after the other,
+// the highest first, a few every step (CompactClasses): when the top class has emptied, the number of colors has gone down by one, without a coloring from scratch.
+// The top class is the one below AVBD_COLOR_CARRY_COLORS (the number of colors the step before ended with; ColorReset keeps that word); the new bodies and the contacts
+// that a step adds can make a higher class, which the next step sees. Mirrored by CpuGraphColoring.Compact.
 // Color reduction (optional, the host's ReductionPasses). Every color is one dispatch of the primal sweep and a sweep over a few thousand bodies is one
 // partial wave, so its time is the latency of one body and not its work: fewer colors are fewer such latencies. A first-fit coloring of a lattice
 // uses more colors than the lattice needs (12 to 17 against 8 to 10 for a Z-ordered voxel ball of 15k bodies with the hashed order). One pass of iterated
@@ -62,6 +70,7 @@
 #pragma kernel ColorRound
 #pragma kernel ColorRoundPlan
 #pragma kernel ColorForce
+#pragma kernel ColorCompact
 #pragma kernel ColorReduceBegin
 #pragma kernel ColorReduceRound
 #pragma kernel ColorReduceApply
@@ -120,7 +129,7 @@ bool ColorsBefore(uint other, uint self)
 void ColorReset(uint3 id : SV_DispatchThreadID)
 {
     uint word = _Base + id.x;
-    if (word < AVBD_COLOR_WORK_WORDS)
+    if (word < AVBD_COLOR_WORK_WORDS && word != AVBD_COLOR_CARRY_COLORS)
         _ColorWork[word] = 0u;
 }
 
@@ -381,6 +390,31 @@ void ColorForce(uint3 id : SV_DispatchThreadID)
     _BodyColor[slot] = color;
 }
 
+// One class of the compaction: the bodies of the class that is _Round places below the top class (the top class is the number of colors of the step before, minus 1)
+// take the lowest color that none of their neighbors has, if that is below their own. A class below 1 has nothing lower to take.
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void ColorCompact(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+
+    uint colors = _ColorWork[AVBD_COLOR_CARRY_COLORS];
+    if (_Round + 2u > colors)
+        return;
+    uint top = colors - 1u - _Round;
+    if (_BodyColor[slot] != top)
+        return;
+
+    uint color = FirstFreeColor(_BodyRange[slot].range.xy);
+    if (color < top)
+    {
+        _BodyColor[slot] = color;
+        uint previous;
+        InterlockedAdd(_ColorWork[AVBD_COLOR_STAT_COMPACTED], 1u, previous);
+    }
+}
+
 // Like FirstFreeColor, over the new colors of the reduction (_ColorScratch; a body not recolored yet holds AVBD_COLOR_PENDING, which no color mask takes).
 uint FirstFreeNewColor(uint2 range)
 {
@@ -478,6 +512,7 @@ void ColorPlan(uint3 id : SV_DispatchThreadID)
         _ColorArgs.Store3(c * AVBD_COLOR_ARGS_STRIDE, uint3(min(groups, AVBD_COLOR_ROW_GROUPS), rows, 1u));
     }
     _ColorWork[AVBD_COLOR_COUNT_WORD] = colors;
+    _ColorWork[AVBD_COLOR_CARRY_COLORS] = colors;
 }
 
 // The bodies of a color are written in slot order inside a chunk of AVBD_BUCKET_CHUNK consecutive slots, and a chunk reserves its entries of a

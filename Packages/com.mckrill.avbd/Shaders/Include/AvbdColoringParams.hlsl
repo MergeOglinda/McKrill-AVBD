@@ -21,7 +21,9 @@
 #define AVBD_COLOR_STAT_RELEASED   196 // bodies that lost their color because a higher-priority neighbor had the same one
 #define AVBD_COLOR_STAT_LAST_ROUND 197 // the last round (counted from 1) in which a body took a color
 #define AVBD_COLOR_STAT_FINISHED   198 // bodies still waiting after the rounds the host dispatched (before the extra rounds)
-#define AVBD_COLOR_WORK_WORDS 200
+#define AVBD_COLOR_CARRY_COLORS    199 // the number of colors after the last coloring (ColorPlan writes it): the only word that ColorReset keeps, so the next step knows which classes are the top ones
+#define AVBD_COLOR_STAT_COMPACTED  200 // bodies that ColorCompact moved to a lower color in this step
+#define AVBD_COLOR_WORK_WORDS 201
 
 // ColorBucket: slots per thread, and slots per thread group (a chunk; the bodies of a color keep slot order inside a chunk).
 #define AVBD_BUCKET_SPAN 4u

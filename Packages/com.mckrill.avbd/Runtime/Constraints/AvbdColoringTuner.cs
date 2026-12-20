@@ -17,6 +17,8 @@ namespace McKrill.Avbd
         public uint leftover;
         /// <summary>Bodies that found no color below the cap and took the last one.</summary>
         public uint forced;
+        /// <summary>Bodies that compaction moved to a lower color in that step.</summary>
+        public uint compacted;
         /// <summary>The number of colors in use after the step.</summary>
         public uint colors;
         /// <summary>The last round (counted from 1) in which a body took a color.</summary>
@@ -49,7 +51,18 @@ namespace McKrill.Avbd
         readonly int[] next = new int[2];
         readonly int[] filled = new int[2];
 
+        // The cap that the last steps with compaction asked for (see Observe).
+        readonly int[] recentNeed = new int[Window];
+        int nextNeed;
+        int filledNeed;
+
         int cap = AvbdGraphColoring.MaxColors;
+
+        /// <summary>
+        /// True while the host compacts color classes (<see cref="AvbdGraphColoring.CompactClasses"/>). The colors in use then also fall in the steps that keep colors,
+        /// so the cap follows them down there too, after <see cref="Window"/> samples that agree (it still goes up at once).
+        /// </summary>
+        public bool CompactionOn { get; set; }
 
         /// <summary>For tests: a fixed cap and a fixed number of rounds in place of the tuned ones (zero leaves the tuned value).</summary>
         public int CapOverride { get; set; }
@@ -75,6 +88,7 @@ namespace McKrill.Avbd
         public void Restart()
         {
             cap = AvbdGraphColoring.MaxColors;
+            filledNeed = 0;
         }
 
         public void Observe(in ColoringSample s)
@@ -105,9 +119,30 @@ namespace McKrill.Avbd
                 need = Math.Min(AvbdGraphColoring.MaxColors, Math.Max(need, s.cap + 4));
 
             if (need > cap)
+            {
                 cap = need;
+                filledNeed = 0;
+            }
             else if (s.fresh && s.forced == 0u)
+            {
                 cap = Math.Max(1, need); // a coloring from scratch has no drift: the cap may come down to it
+                filledNeed = 0;
+            }
+            else if (CompactionOn && s.forced == 0u)
+            {
+                // Compaction brings the colors down in the steps that keep colors: the cap follows the most that the last Window steps needed.
+                recentNeed[nextNeed] = need;
+                nextNeed = (nextNeed + 1) % Window;
+                filledNeed = Math.Min(Window, filledNeed + 1);
+                if (filledNeed == Window)
+                {
+                    int most = 0;
+                    for (int i = 0; i < Window; i++)
+                        most = Math.Max(most, recentNeed[i]);
+                    if (most < cap)
+                        cap = Math.Max(1, most);
+                }
+            }
         }
     }
 }

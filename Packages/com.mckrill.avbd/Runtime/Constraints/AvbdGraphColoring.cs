@@ -50,7 +50,11 @@ namespace McKrill.Avbd
         public const int StatReleased = 196;
         public const int StatLastRound = 197;
         public const int StatFinished = 198;
-        public const int WorkWords = 200;
+
+        // Mirror AVBD_COLOR_CARRY_COLORS and AVBD_COLOR_STAT_COMPACTED: the number of colors the step before ended with (the one word that ColorReset keeps) and the bodies that compaction moved.
+        public const int CarryColors = 199;
+        public const int StatCompacted = 200;
+        public const int WorkWords = 201;
 
         /// <summary>
         /// Rounds after the ones the tuner chose, each dispatched indirectly with groups only if bodies are still waiting (ColorRoundPlan), so a step that
@@ -106,7 +110,7 @@ namespace McKrill.Avbd
         const int MaxStatsRequests = 3;
 
         readonly Cs shader;
-        readonly int resetKernel, beginKernel, initKernel, keepKernel, markKernel, releaseKernel, roundKernel, roundPlanKernel, forceKernel, countKernel, planKernel, bucketKernel;
+        readonly int resetKernel, beginKernel, initKernel, keepKernel, markKernel, releaseKernel, roundKernel, roundPlanKernel, forceKernel, compactKernel, countKernel, planKernel, bucketKernel;
         readonly int reduceBeginKernel, reduceRoundKernel, reduceApplyKernel;
         readonly ColoringTuner tuner = new ColoringTuner();
         readonly Queue<StatsRequest> statsRequests = new Queue<StatsRequest>();
@@ -156,6 +160,21 @@ namespace McKrill.Avbd
         public int FreshInterval { get; set; } = DefaultFreshInterval;
 
         /// <summary>
+        /// Color classes that every <see cref="RunPersistent"/> step compacts, the highest colors first; zero (the default) is off. A body that keeps its color
+        /// while it can makes the colors drift upward, which a coloring from scratch every <see cref="FreshInterval"/> steps undoes, with a step that costs more than
+        /// the others. Compaction does it a little every step instead: the bodies of a class have no constraint between them, so the whole class takes the lowest
+        /// color that none of its neighbors has (never a higher one than before) in one dispatch over the bodies, and when the top class is empty the sweep dispatches one
+        /// color less (the tuner lowers the cap, slowly). Each class is one such dispatch, which for a class that is not in use ends at once in every thread.
+        /// With it on, <see cref="FreshInterval"/> can be much longer. At most <see cref="MaxColors"/> - 1: class 0 has nothing below it.
+        /// </summary>
+        public int CompactClasses
+        {
+            get => compactClasses;
+            set => compactClasses = Math.Max(0, Math.Min(MaxColors - 1, value));
+        }
+        int compactClasses;
+
+        /// <summary>
         /// Passes of color reduction after every coloring from scratch (<see cref="Run"/>, and the steps of <see cref="RunPersistent"/> that color from scratch);
         /// zero (the default) is off, and keeps the coloring exactly the oracle's. A pass recolors class by class and never uses more colors than before; a
         /// few passes remove about a sixth of the colors of a voxel lattice (see AvbdColoring.compute). Each pass is one tiny dispatch per color and costs
@@ -201,6 +220,7 @@ namespace McKrill.Avbd
             roundKernel = shader.FindKernel("ColorRound");
             roundPlanKernel = shader.FindKernel("ColorRoundPlan");
             forceKernel = shader.FindKernel("ColorForce");
+            compactKernel = shader.FindKernel("ColorCompact");
             countKernel = shader.FindKernel("ColorCount");
             planKernel = shader.FindKernel("ColorPlan");
             bucketKernel = shader.FindKernel("ColorBucket");
@@ -368,6 +388,14 @@ namespace McKrill.Avbd
             if (fresh && ReductionPasses > 0 && cap > 1)
                 ReduceColors(bodyCount, cap);
 
+            // Compaction: the top classes take lower colors where they can. No class above the cap - 1 holds a body, so that is the most that is worth a dispatch.
+            tuner.CompactionOn = compactClasses > 0;
+            for (int i = 0, n = Math.Min(compactClasses, cap - 1); i < n; i++)
+            {
+                shader.SetInt(RoundId, i);
+                AvbdDispatch.Linear(shader, compactKernel, bodyCount);
+            }
+
             FinishColoring(bodyCount);
             RequestStatistics(fresh, rounds, cap);
             return cap;
@@ -492,6 +520,7 @@ namespace McKrill.Avbd
                     rounds = next.rounds,
                     cap = next.cap,
                     released = words[StatReleased],
+                    compacted = words[StatCompacted],
                     leftover = words[StatFinished],
                     forced = words[1],
                     colors = words[ColorCountWord],

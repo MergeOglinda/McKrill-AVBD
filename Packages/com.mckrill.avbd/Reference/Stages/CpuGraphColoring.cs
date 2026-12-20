@@ -161,6 +161,44 @@ namespace McKrill.Avbd.Reference
             return current;
         }
 
+        /// <summary>
+        /// Color compaction, as ColorCompact does it: <paramref name="classes"/> times, the highest first, starting at class <paramref name="colorCount"/> - 1 (the number of
+        /// colors the step before ended with; the GPU keeps it in AVBD_COLOR_CARRY_COLORS), the bodies of a class take the lowest color that none of their neighbors has, if that
+        /// is below their own. Classes below 1 are left alone. In a proper coloring the bodies of a class are not neighbors, so the order inside a class does not matter and
+        /// the result is proper with no body on a higher color. <paramref name="moved"/> counts the bodies that changed their color.
+        /// </summary>
+        public static int[] Compact(ConstraintRecord[] records, ConstraintTopology topology, bool[] solved, int bodyCount, int[] colors, int colorCount, int classes, out int moved)
+        {
+            int[] current = (int[])colors.Clone();
+            moved = 0;
+            for (int i = 0; i < classes; i++)
+            {
+                int top = colorCount - 1 - i;
+                if (top < 1)
+                    break;
+                var next = (int[])current.Clone();
+                for (int s = 0; s < bodyCount; s++)
+                {
+                    if (!solved[s] || current[s] != top)
+                        continue;
+                    var used = new System.Collections.Generic.HashSet<int>();
+                    foreach (int o in Neighbors(records, topology, solved, (uint)s))
+                        if (current[o] >= 0)
+                            used.Add(current[o]);
+                    int color = 0;
+                    while (used.Contains(color))
+                        color++;
+                    if (color < top)
+                    {
+                        next[s] = color;
+                        moved++;
+                    }
+                }
+                current = next;
+            }
+            return current;
+        }
+
         /// <summary>The solved bodies joined to <paramref name="slot"/> by a constraint (a body may come more than once).</summary>
         public static System.Collections.Generic.IEnumerable<int> Neighbors(ConstraintRecord[] records, ConstraintTopology topology, bool[] solved, uint slot)
         {

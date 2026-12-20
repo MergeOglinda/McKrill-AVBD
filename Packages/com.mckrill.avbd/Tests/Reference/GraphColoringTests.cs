@@ -541,6 +541,21 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
+        public void CompactClasses_IsOffByDefault_AndIsClamped()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16))
+            {
+                Assert.AreEqual(0, constraints.ColoringCompactClasses);
+                constraints.ColoringCompactClasses = -3;
+                Assert.AreEqual(0, constraints.ColoringCompactClasses);
+                constraints.ColoringCompactClasses = 1000;
+                Assert.AreEqual(AvbdGraphColoring.MaxColors - 1, constraints.ColoringCompactClasses);
+            }
+        }
+
+        [Test]
         public void Gpu_PersistentColoring_OffColorsFromScratchEveryStep()
         {
             RequireCompute();
@@ -650,6 +665,161 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // ---- color compaction -------------------------------------------------------------------------------------------
+
+        // A proper coloring that drifted up: every color doubled (still proper, and half the classes are empty).
+        static int[] Drifted(int[] exact, bool[] solved)
+        {
+            var drifted = new int[exact.Length];
+            for (int s = 0; s < exact.Length; s++)
+                drifted[s] = solved[s] ? exact[s] * 2 : -1;
+            return drifted;
+        }
+
+        [TestCase(1)]
+        [TestCase(2)]
+        [TestCase(5)]
+        public void Oracle_Compact_KeepsAProperColoring_AndNeverRaisesAColor(int classes)
+        {
+            for (int seed = 1; seed <= 12; seed++)
+            {
+                var solver = new ReferenceSolver();
+                ConstraintTestScenes.RandomLattice(solver, 1100 + seed);
+                SceneArrays scene = ConstraintTestScenes.FromReference(solver, Capacity);
+                ConstraintTopology topology = scene.BuildTopology();
+                bool[] solved = scene.Solved();
+                int[] exact = CpuGraphColoring.Color(scene.constraints, topology, solved, scene.bodyCount, GraphColoringOrder.Hashed);
+                int[] drifted = Drifted(exact, solved);
+                int count = Max(drifted) + 1;
+
+                int[] compacted = CpuGraphColoring.Compact(scene.constraints, topology, solved, scene.bodyCount, drifted, count, classes, out int moved);
+                AssertProper(scene.constraints, scene.constraintCount, solved, compacted, "seed " + seed);
+                int changed = 0;
+                for (int s = 0; s < scene.bodyCount; s++)
+                {
+                    Assert.LessOrEqual(compacted[s], drifted[s], "seed " + seed + ": body " + s + " must not take a higher color");
+                    if (compacted[s] != drifted[s])
+                    {
+                        changed++;
+                        Assert.GreaterOrEqual(drifted[s], count - classes, "seed " + seed + ": only the top " + classes + " classes move");
+                    }
+                }
+                Assert.AreEqual(changed, moved, "seed " + seed);
+
+                // Nothing to do on a coloring that is already as low as it goes: the first-fit colors are a fixed point of the class below them.
+                int[] again = CpuGraphColoring.Compact(scene.constraints, topology, solved, scene.bodyCount, exact, Max(exact) + 1, 1, out int movedAgain);
+                AssertProper(scene.constraints, scene.constraintCount, solved, again, "seed " + seed + " again");
+                Assert.AreEqual(0, movedAgain, "seed " + seed + ": a first-fit coloring has no body that can go lower");
+            }
+        }
+
+        [TestCase(1)]
+        [TestCase(2)]
+        [TestCase(4)]
+        public void Gpu_Compact_MatchesTheOracle(int classes)
+        {
+            RequireCompute();
+            for (int seed = 1; seed <= 6; seed++)
+            {
+                var solver = new ReferenceSolver();
+                ConstraintTestScenes.RandomLattice(solver, 1200 + seed);
+                SceneArrays scene = ConstraintTestScenes.FromReference(solver, Capacity);
+                ConstraintTopology topology = scene.BuildTopology();
+                bool[] solved = scene.Solved();
+                int[] exact = CpuGraphColoring.Color(scene.constraints, topology, solved, scene.bodyCount, GraphColoringOrder.Hashed);
+                int[] drifted = Drifted(exact, solved);
+                if (Max(drifted) >= AvbdGraphColoring.MaxColors)
+                    continue;
+
+                using (var buffers = new AvbdBodyBuffers(Capacity))
+                using (var constraints = new AvbdConstraintBuffers(buffers, 128))
+                {
+                    foreach (BodyDescriptor d in scene.descriptors)
+                        buffers.Spawn(d);
+                    for (int i = 0; i < scene.constraintCount; i++)
+                        constraints.AddRecord(scene.constraints[i]);
+                    constraints.Rebuild();
+                    constraints.ColoringFreshInterval = 1000;
+                    constraints.PinColoring(AvbdGraphColoring.MaxColors, 0);
+
+                    // Spoil the colors, and let a step that keeps them (with no compaction) see them: the work buffer then holds their number of colors.
+                    var gpuColors = new uint[buffers.Capacity];
+                    buffers.Color.GetData(gpuColors);
+                    for (int s = 0; s < scene.bodyCount; s++)
+                        if (solved[s])
+                            gpuColors[s] = (uint)drifted[s];
+                    buffers.Color.SetData(gpuColors);
+                    constraints.ColoringCompactClasses = 0;
+                    constraints.ColorStepForTests();
+                    buffers.Color.GetData(gpuColors);
+                    CollectionAssert.AreEqual(drifted, ReadColors(gpuColors, scene.bodyCount, solved), "seed " + seed + ": a proper coloring is kept when nothing compacts");
+
+                    constraints.ColoringCompactClasses = classes;
+                    constraints.ColorStepForTests();
+                    int[] expected = CpuGraphColoring.Compact(scene.constraints, topology, solved, scene.bodyCount, drifted, Max(drifted) + 1, classes, out int moved);
+                    buffers.Color.GetData(gpuColors);
+                    CollectionAssert.AreEqual(expected, ReadColors(gpuColors, scene.bodyCount, solved), "seed " + seed + ", " + classes + " class(es)");
+                    AssertProper(scene.constraints, scene.constraintCount, solved, expected, "seed " + seed + " (oracle)");
+
+                    constraints.FlushColoringStatistics();
+                    Assert.AreEqual((uint)moved, constraints.LastColoringSample.compacted, "seed " + seed + ": bodies moved");
+                    uint[] bucketed = constraints.ReadColorBodies();
+                    int solvedCount = 0;
+                    foreach (bool s in solved)
+                        if (s) solvedCount++;
+                    Assert.AreEqual(solvedCount, bucketed.Length, "seed " + seed + ": every solved body is in a color bucket");
+                }
+            }
+        }
+
+        [Test]
+        public void Gpu_Compact_BringsDriftedColorsDown_StepByStep_WithoutAColoringFromScratch()
+        {
+            RequireCompute();
+            var solver = new ReferenceSolver();
+            ConstraintTestScenes.RandomLattice(solver, 1300);
+            SceneArrays scene = ConstraintTestScenes.FromReference(solver, Capacity);
+            ConstraintTopology topology = scene.BuildTopology();
+            bool[] solved = scene.Solved();
+            int[] exact = CpuGraphColoring.Color(scene.constraints, topology, solved, scene.bodyCount, GraphColoringOrder.Hashed);
+            int[] drifted = Drifted(exact, solved);
+            Assume.That(Max(drifted), Is.LessThan(AvbdGraphColoring.MaxColors));
+
+            using (var buffers = new AvbdBodyBuffers(Capacity))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 128))
+            {
+                foreach (BodyDescriptor d in scene.descriptors)
+                    buffers.Spawn(d);
+                for (int i = 0; i < scene.constraintCount; i++)
+                    constraints.AddRecord(scene.constraints[i]);
+                constraints.Rebuild();
+                constraints.ColoringFreshInterval = 100000; // no step from scratch in this test
+                constraints.PinColoring(AvbdGraphColoring.MaxColors, 0);
+
+                var gpuColors = new uint[buffers.Capacity];
+                buffers.Color.GetData(gpuColors);
+                for (int s = 0; s < scene.bodyCount; s++)
+                    if (solved[s])
+                        gpuColors[s] = (uint)drifted[s];
+                buffers.Color.SetData(gpuColors);
+                constraints.ColorStepForTests(); // keeps them, so the work buffer holds their number of colors
+
+                int[] previous = drifted;
+                constraints.ColoringCompactClasses = 3;
+                for (int step = 0; step < 40; step++)
+                {
+                    constraints.ColorStepForTests();
+                    buffers.Color.GetData(gpuColors);
+                    int[] now = ReadColors(gpuColors, scene.bodyCount, solved);
+                    AssertProper(scene.constraints, scene.constraintCount, solved, now, "step " + step);
+                    for (int s = 0; s < scene.bodyCount; s++)
+                        Assert.LessOrEqual(now[s], previous[s], "step " + step + ": body " + s + " must not go up");
+                    previous = now;
+                }
+                Assert.Less(Max(previous), Max(drifted), "the number of colors came down");
+            }
+        }
+
         // ---- the tuner ------------------------------------------------------------------------------------------------------
 
         static ColoringSample Sample(bool fresh, int rounds, int cap, uint leftover, uint forced, uint colors, uint lastRound)
@@ -704,6 +874,35 @@ namespace McKrill.Avbd.Tests
 
             tuner.Observe(Sample(true, 16, tuner.Cap, 0u, 0u, 6u, 2u));
             Assert.AreEqual(6 + ColoringTuner.Headroom, tuner.Cap);
+        }
+
+        [Test]
+        public void Tuner_WithCompaction_LowersTheCapSlowly_AlsoInStepsThatKeepColors()
+        {
+            var tuner = new ColoringTuner { CompactionOn = true };
+            tuner.Reset(12);
+            int cap = tuner.Cap;
+
+            for (int i = 0; i < ColoringTuner.Window - 1; i++)
+                tuner.Observe(Sample(false, 8, tuner.Cap, 0u, 0u, 6u, 2u));
+            Assert.AreEqual(cap, tuner.Cap, "not before a whole window of samples agrees");
+
+            tuner.Observe(Sample(false, 8, tuner.Cap, 0u, 0u, 6u, 2u));
+            Assert.AreEqual(6 + ColoringTuner.Headroom, tuner.Cap);
+
+            // One step that needs more raises it at once, and the window starts again.
+            tuner.Observe(Sample(false, 8, tuner.Cap, 0u, 0u, 9u, 2u));
+            Assert.AreEqual(9 + ColoringTuner.Headroom, tuner.Cap);
+            for (int i = 0; i < ColoringTuner.Window - 1; i++)
+                tuner.Observe(Sample(false, 8, tuner.Cap, 0u, 0u, 5u, 2u));
+            Assert.AreEqual(9 + ColoringTuner.Headroom, tuner.Cap, "the window needs Window samples after the rise");
+
+            // Without compaction the cap only comes down with a coloring from scratch (see the test above).
+            var plain = new ColoringTuner();
+            plain.Reset(12);
+            for (int i = 0; i < 3 * ColoringTuner.Window; i++)
+                plain.Observe(Sample(false, 8, plain.Cap, 0u, 0u, 6u, 2u));
+            Assert.AreEqual(12 + ColoringTuner.Headroom, plain.Cap);
         }
 
         [Test]

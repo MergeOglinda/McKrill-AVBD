@@ -121,6 +121,10 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Range(1, 30)] int iterations = 30;
         [Tooltip("Passes of color reduction after each coloring from scratch (AvbdConstraintBuffers.ColoringReductionPasses). Every graph color is one dispatch of the primal sweep, and for a few thousand voxels per color a dispatch costs the latency of one body, not its work, so fewer colors are a faster sweep: about a sixth fewer colors on a voxel lattice with 4 passes. Zero is off. Takes effect at Reset.")]
         [SerializeField, Range(0, 8)] int colorReductionPasses = 4;
+        [Tooltip("Color classes that every step with contacts compacts (AvbdConstraintBuffers.ColoringCompactClasses): the bodies of the highest classes take the lowest color their neighbors do not have, so the colors that drift upward come down a little every step. Zero is off. Not measured: try 1 or 2 together with a long Color Fresh Interval and compare the step time in a GPU trace. Takes effect at Reset.")]
+        [SerializeField, Range(0, 8)] int colorCompactClasses = 0;
+        [Tooltip("Steps with persistent colors between two colorings from scratch (AvbdConstraintBuffers.ColoringFreshInterval; the package's default is 64). With Color Compact Classes above zero it can be much longer. Takes effect at Reset.")]
+        [SerializeField, Min(1)] int colorFreshInterval = 64;
         [SerializeField, Range(0f, 1f)] float alpha = 0.925f;
         [SerializeField, Min(0f)] float betaLin = 1e4f;
         [SerializeField, Min(0f)] float betaAng = 100f;
@@ -957,6 +961,8 @@ namespace McKrill.Avbd.Samples
             int jointCapacity = jointsInFiles + hingeExtra + 8;
             constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, (plasticJoints || (linearYield && rigidJoints) || setsPlastic) ? jointCapacity : 0);
             constraints.ColoringReductionPasses = colorReductionPasses;
+            constraints.ColoringCompactClasses = colorCompactClasses;
+            constraints.ColoringFreshInterval = colorFreshInterval;
             solver = new AvbdSolver(bodies, settings, null, constraints);
             // With spheres for voxels the rays (the explosion, the selection of a throw and the grab) hit the cube that is drawn around each sphere: a ray that goes
             // through the gaps between the spheres would hit something far behind the surface that is on the screen. The only spheres of the demo are the voxels.
