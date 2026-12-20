@@ -254,7 +254,7 @@ Walks from the master over the intact joints and marks the bodies that it reache
 | --- | --- |
 | `Master` | The master body that you gave to the last `SetObject`. |
 | `HasObject` | `true` after `SetObject`. |
-| `MaxIterations` | The number of iterations that `Refresh` issues. At least 1. The default is 32. If the iterations are not enough, the marks are a subset of the connected bodies. `ReadStatus` tells you. |
+| `MaxIterations` | The number of iterations that `Refresh` issues. At least 1. The default is 3. If the iterations are not enough, the marks are a subset of the connected bodies. `ReadStatus` tells you. |
 | `CompressPasses` | The number of pointer-jumping passes after each iteration. At least 1. The default is 4. A higher number only adds dispatches. The result does not depend on it. |
 | `ReadMarks()` | Returns a `BodySelection` of the bodies that the last `Refresh` marked. It reads the GPU and waits. Use it for tests, not in every frame. |
 | `ReadStatus()` | Returns `(bool valid, bool limitHit)`. `valid` is `true` if a `Refresh` has run. `limitHit` is `true` if the search stopped at its limit of iterations. The marks can then be incomplete. It reads the GPU and waits. |

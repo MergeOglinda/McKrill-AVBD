@@ -64,7 +64,7 @@ namespace McKrill.Avbd
 
         /// <summary>
         /// How many iterations of hook, compress and check <see cref="Refresh"/> issues (the first hooks with MarkHook, the others with MarkHookUpdate; no-ops once the work is done). An object is done
-        /// in a few of them in practice (not proven, not measured); if the iterations run out first the marks are a subset of the connected bodies and <see cref="ReadStatus"/> says so. At least 1; default 32.
+        /// in a few of them in practice (not proven, not measured); if the iterations run out first the marks are a subset of the connected bodies and <see cref="ReadStatus"/> says so. At least 1; default 3.
         /// </summary>
         public int MaxIterations
         {
