@@ -104,7 +104,7 @@ namespace McKrill.Avbd
         const int RoundsPerBatch = 8;
 
         /// <summary>Steps with persistent colors between two colorings from scratch (colors drift upward while they are kept).</summary>
-        public const int DefaultFreshInterval = 64;
+        public const int DefaultFreshInterval = 1000;
 
         // Statistics requests in flight at most; a step issues no new one while this many wait (the readback takes a few frames).
         const int MaxStatsRequests = 3;
@@ -160,7 +160,7 @@ namespace McKrill.Avbd
         public int FreshInterval { get; set; } = DefaultFreshInterval;
 
         /// <summary>
-        /// Color classes that every <see cref="RunPersistent"/> step compacts, the highest colors first; zero (the default) is off. A body that keeps its color
+        /// Color classes that every <see cref="RunPersistent"/> step compacts, the highest colors first; zero is off, the default is <see cref="DefaultCompactClasses"/>. A body that keeps its color
         /// while it can makes the colors drift upward, which a coloring from scratch every <see cref="FreshInterval"/> steps undoes, with a step that costs more than
         /// the others. Compaction does it a little every step instead: the bodies of a class have no constraint between them, so the whole class takes the lowest
         /// color that none of its neighbors has (never a higher one than before) in one dispatch over the bodies, and when the top class is empty the sweep dispatches one
@@ -172,7 +172,10 @@ namespace McKrill.Avbd
             get => compactClasses;
             set => compactClasses = Math.Max(0, Math.Min(MaxColors - 1, value));
         }
-        int compactClasses;
+        int compactClasses = DefaultCompactClasses;
+
+        /// <summary>Color classes compacted per step by default (see <see cref="CompactClasses"/>).</summary>
+        public const int DefaultCompactClasses = 2;
 
         /// <summary>
         /// Passes of color reduction after every coloring from scratch (<see cref="Run"/>, and the steps of <see cref="RunPersistent"/> that color from scratch);

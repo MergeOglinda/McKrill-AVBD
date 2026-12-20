@@ -121,10 +121,10 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Range(1, 30)] int iterations = 30;
         [Tooltip("Passes of color reduction after each coloring from scratch (AvbdConstraintBuffers.ColoringReductionPasses). Every graph color is one dispatch of the primal sweep, and for a few thousand voxels per color a dispatch costs the latency of one body, not its work, so fewer colors are a faster sweep: about a sixth fewer colors on a voxel lattice with 4 passes. Zero is off. Takes effect at Reset.")]
         [SerializeField, Range(0, 8)] int colorReductionPasses = 4;
-        [Tooltip("Color classes that every step with contacts compacts (AvbdConstraintBuffers.ColoringCompactClasses): the bodies of the highest classes take the lowest color their neighbors do not have, so the colors that drift upward come down a little every step. Zero is off. Not measured: try 1 or 2 together with a long Color Fresh Interval and compare the step time in a GPU trace. Takes effect at Reset.")]
-        [SerializeField, Range(0, 8)] int colorCompactClasses = 0;
-        [Tooltip("Steps with persistent colors between two colorings from scratch (AvbdConstraintBuffers.ColoringFreshInterval; the package's default is 64). With Color Compact Classes above zero it can be much longer. Takes effect at Reset.")]
-        [SerializeField, Min(1)] int colorFreshInterval = 64;
+        [Tooltip("Color classes that every step with contacts compacts (AvbdConstraintBuffers.ColoringCompactClasses): the bodies of the highest classes take the lowest color their neighbors do not have, so the colors that drift upward come down a little every step. Zero is off; the package's default is 2. Not measured: compare the step time in a GPU trace. Takes effect at Reset.")]
+        [SerializeField, Range(0, 8)] int colorCompactClasses = 2;
+        [Tooltip("Steps with persistent colors between two colorings from scratch (AvbdConstraintBuffers.ColoringFreshInterval; the package's default is 1000, which suits compaction; with Color Compact Classes at zero a shorter interval such as 64 keeps the colors from drifting). Takes effect at Reset.")]
+        [SerializeField, Min(1)] int colorFreshInterval = 1000;
         [SerializeField, Range(0f, 1f)] float alpha = 0.925f;
         [SerializeField, Min(0f)] float betaLin = 1e4f;
         [SerializeField, Min(0f)] float betaAng = 100f;

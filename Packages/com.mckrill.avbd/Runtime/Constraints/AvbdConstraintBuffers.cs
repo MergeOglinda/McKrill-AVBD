@@ -366,10 +366,10 @@ namespace McKrill.Avbd
         }
 
         /// <summary>
-        /// Color classes that every step with persistent coloring compacts (<see cref="AvbdGraphColoring.CompactClasses"/>); zero, the default, is off. The highest
+        /// Color classes that every step with persistent coloring compacts (<see cref="AvbdGraphColoring.CompactClasses"/>); the default is 2, zero is off. The highest
         /// colors are tried first: the bodies of a class take the lowest color that no neighbor has, in one dispatch, so the colors that drift upward come down a
         /// little every step and a coloring from scratch is needed much more rarely (a longer <see cref="ColoringFreshInterval"/>). Each class costs one small dispatch
-        /// over the bodies. Not measured: try 1 or 2 and compare <see cref="ColorCount"/> and the step time.
+        /// over the bodies. Not measured: compare <see cref="ColorCount"/> and the step time with 0.
         /// </summary>
         public int ColoringCompactClasses
         {

@@ -398,6 +398,7 @@ namespace McKrill.Avbd.Tests
                     for (int i = 0; i < scene.constraintCount; i++)
                         constraints.AddRecord(scene.constraints[i]);
                     constraints.Rebuild();
+                    constraints.ColoringCompactClasses = 0; // these compare with the oracle's persistent coloring, which does not compact
                     int exactColors = constraints.ColorCount;
                     constraints.ColoringFreshInterval = 1000;
 
@@ -433,6 +434,7 @@ namespace McKrill.Avbd.Tests
                     for (int i = 0; i < scene.constraintCount; i++)
                         constraints.AddRecord(scene.constraints[i]);
                     constraints.Rebuild();
+                    constraints.ColoringCompactClasses = 0; // these compare with the oracle's persistent coloring, which does not compact
                     constraints.ColoringFreshInterval = 1000;
                     constraints.ColorStepForTests(); // the step from scratch that follows a rebuild
 
@@ -478,6 +480,7 @@ namespace McKrill.Avbd.Tests
                     for (int j = i + 1; j < clique; j++)
                         constraints.AddJoint(handles[i], handles[j], float3.zero, float3.zero);
                 constraints.Rebuild();
+                constraints.ColoringCompactClasses = 0; // these compare with the oracle's persistent coloring, which does not compact
                 Assert.AreEqual(clique, constraints.ColorCount);
 
                 constraints.PinColoring(3, 0);
@@ -519,6 +522,7 @@ namespace McKrill.Avbd.Tests
                 for (int i = 0; i < scene.constraintCount; i++)
                     constraints.AddRecord(scene.constraints[i]);
                 constraints.Rebuild();
+                constraints.ColoringCompactClasses = 0; // these compare with the oracle's persistent coloring, which does not compact
                 constraints.ColoringFreshInterval = 2;
 
                 var gpuColors = new uint[buffers.Capacity];
@@ -541,13 +545,14 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
-        public void CompactClasses_IsOffByDefault_AndIsClamped()
+        public void CompactClasses_HasADefault_AndIsClamped()
         {
             RequireCompute();
             using (var buffers = new AvbdBodyBuffers(16))
             using (var constraints = new AvbdConstraintBuffers(buffers, 16))
             {
-                Assert.AreEqual(0, constraints.ColoringCompactClasses);
+                Assert.AreEqual(2, constraints.ColoringCompactClasses, "the default");
+                Assert.AreEqual(1000, constraints.ColoringFreshInterval, "the default");
                 constraints.ColoringCompactClasses = -3;
                 Assert.AreEqual(0, constraints.ColoringCompactClasses);
                 constraints.ColoringCompactClasses = 1000;
@@ -637,6 +642,7 @@ namespace McKrill.Avbd.Tests
                 for (int i = 1; i < links; i++)
                     constraints.AddJoint(handles[i - 1], handles[i], new float3(1f, 0f, 0f), new float3(-1f, 0f, 0f));
                 constraints.Rebuild();
+                constraints.ColoringCompactClasses = 0; // these compare with the oracle's persistent coloring, which does not compact
                 constraints.ColorStepForTests(); // from scratch
                 constraints.FlushColoringStatistics();
                 Assert.AreEqual(1, constraints.ColoringSamplesSeen);
