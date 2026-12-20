@@ -122,19 +122,14 @@ bool IsSphere(uint slot)
     return AvbdBodyKind(_BodyFlags[slot]) == AVBD_KIND_SPHERE;
 }
 
-// The radius of the bounding sphere: half the diagonal of a box, the radius of a sphere (half of its diameter, which is in size.x). The kind is an
-// argument so that the candidate loop can take it from the grid word (AVBD_BP_SPHERE_FLAG) instead of reading the flags word of every candidate.
-float RadiusOf(uint slot, bool sphere)
-{
-    float3 size = _BodyShape[slot].sizeFriction.xyz;
-    if (sphere)
-        return size.x * 0.5;
-    return length(size * 0.5);
-}
-
+// The radius of the bounding sphere: half the diagonal of a box, the radius of a sphere (half of its diameter, which is in size.x). Only the passes that
+// build the grid read it: the candidate loop takes the radius from the sphere record (_BodySphere).
 float Radius(uint slot)
 {
-    return RadiusOf(slot, IsSphere(slot));
+    float3 size = _BodyShape[slot].sizeFriction.xyz;
+    if (IsSphere(slot))
+        return size.x * 0.5;
+    return length(size * 0.5);
 }
 
 // The radius bin of a radius: AVBD_BP_BINS_PER_OCTAVE bins per doubling, centered on 1 m.
@@ -669,11 +664,6 @@ void TestPairWith(BpProbe probe, uint other, uint otherWord, float4 otherRecord)
     }
 }
 
-void TestPair(BpProbe probe, uint other)
-{
-    TestPairWith(probe, other, _BodyCell[other].w, _BodySphere[other]);
-}
-
 // The large bodies (at most AVBD_BP_MAX_LARGE) are the same list for every body that looks for pairs, and a body reads each of them, its grid word and its sphere: the group
 // loads them once into groupshared memory (slot, grid word, sphere: 24 B each) and its threads read them from there. Every thread of the group calls this before it can return
 // (it has a barrier). A list longer than the staging, which the classification does not make, is read from global memory past the staged ones.
@@ -815,9 +805,10 @@ void BpPairs(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
         uint large = _LargeList[k2];
         if (large == self)
             continue;
-        if (selfLarge && large < self && (_BodyCell[large].w & AVBD_BP_STATIC_FLAG) == 0u)
+        uint largeWord = _BodyCell[large].w;
+        if (selfLarge && large < self && (largeWord & AVBD_BP_STATIC_FLAG) == 0u)
             continue;
-        TestPair(probe, large);
+        TestPairWith(probe, large, largeWord, _BodySphere[large]);
     }
 }
 
@@ -857,7 +848,8 @@ void BpPairsFixed(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
     for (uint k2 = staged; k2 < largeCount; k2++) // not reached with the classification's at most AVBD_BP_MAX_LARGE
     {
         uint large = _LargeList[k2];
-        if ((_BodyCell[large].w & AVBD_BP_STATIC_FLAG) == 0u)
-            TestPair(probe, large);
+        uint largeWord = _BodyCell[large].w;
+        if ((largeWord & AVBD_BP_STATIC_FLAG) == 0u)
+            TestPairWith(probe, large, largeWord, _BodySphere[large]);
     }
 }

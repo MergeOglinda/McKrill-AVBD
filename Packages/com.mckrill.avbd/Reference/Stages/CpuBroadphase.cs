@@ -89,7 +89,7 @@ namespace McKrill.Avbd.Reference
         }
 
         /// <summary>
-        /// The shape test of the shader's TestPair on the bodies as the GPU holds them (position and rotation of the state record, full size): two spheres are never
+        /// The shape test of the shader's TestPairWith on the bodies as the GPU holds them (position and rotation of the state record, full size): two spheres are never
         /// separated by it (the sphere test is the exact one), a sphere and a box are tested exactly, two boxes by <see cref="BoxesSeparated(float3, quaternion, float3, float3, quaternion, float3)"/>.
         /// </summary>
         public static bool BoxesSeparated(CpuBodyArrays bodies, int a, int b)

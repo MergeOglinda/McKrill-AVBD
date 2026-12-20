@@ -79,7 +79,9 @@ StructuredBuffer<BodyMassRecord>    _BodyMass;
 StructuredBuffer<BodyRangeRecord>   _BodyRange;
 StructuredBuffer<ConstraintRecord>  _Constraints;
 StructuredBuffer<uint>              _ConstraintList;
-StructuredBuffer<uint>              _ConstraintOther; // per list entry: the body on the other side (stage G)
+StructuredBuffer<uint>              _ConstraintOther; // per list entry: the body on the other side, AVBD_INVALID for a world pin (stage G writes it next to the list, so a round reads a
+                                                                // contiguous array and not a constraint record per entry; the contacts of a pair are consecutive entries with
+                                                                // the same body, and the loops skip the repeats of the entry before)
 RWStructuredBuffer<uint>            _ColorBodies;
 RWStructuredBuffer<uint>            _ColorWork;
 RWByteAddressBuffer                 _ColorArgs;  // AVBD_COLOR_MAX x (groups x, groups y, 1): an indirect arguments buffer
@@ -112,14 +114,6 @@ bool ColorsBefore(uint other, uint self)
     uint hashOther = HashSlot(other);
     uint hashSelf = HashSlot(self);
     return hashOther != hashSelf ? hashOther > hashSelf : other > self;
-}
-
-// The other body of list entry `entry`, or AVBD_INVALID for a world pin. Stage G writes it next to the list, so a round reads a contiguous
-// array and not a constraint record per entry. The contacts of a pair are consecutive entries with the same body, and the loops skip the
-// repeats of the entry before.
-uint OtherBody(uint entry)
-{
-    return _ConstraintOther[entry];
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -179,7 +173,7 @@ void ColorMark(uint3 id : SV_DispatchThreadID)
         [loop]
         for (uint e = 0u; e < range.y && flag == 0u; e++)
         {
-            uint other = OtherBody(range.x + e);
+            uint other = _ConstraintOther[range.x + e];
             if (other == previous)
                 continue;
             previous = other;
@@ -242,7 +236,7 @@ void ColorRound(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         uint previous = AVBD_INVALID;
         for (uint e = begin; e < end; e++)
         {
-            uint other = OtherBody(range.x + e);
+            uint other = _ConstraintOther[range.x + e];
             if (other == previous)
                 continue;
             previous = other;
@@ -295,7 +289,7 @@ void ColorRound(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         uint last = AVBD_INVALID;
         for (uint f = 0; f < range.y; f++)
         {
-            uint other = OtherBody(range.x + f);
+            uint other = _ConstraintOther[range.x + f];
             if (other == last)
                 continue;
             last = other;
@@ -344,7 +338,7 @@ uint FirstFreeColor(uint2 range)
     uint previous = AVBD_INVALID;
     for (uint e = 0u; e < range.y; e++)
     {
-        uint other = OtherBody(range.x + e);
+        uint other = _ConstraintOther[range.x + e];
         if (other == previous)
             continue;
         previous = other;
@@ -395,7 +389,7 @@ uint FirstFreeNewColor(uint2 range)
     uint previous = AVBD_INVALID;
     for (uint e = 0u; e < range.y; e++)
     {
-        uint other = OtherBody(range.x + e);
+        uint other = _ConstraintOther[range.x + e];
         if (other == previous)
             continue;
         previous = other;

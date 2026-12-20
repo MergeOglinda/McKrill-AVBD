@@ -24,11 +24,6 @@ static float3 g_contactPenalty[AVBD_BOX_MAX_CONTACTS];
 static float3 g_contactLambda[AVBD_BOX_MAX_CONTACTS];
 static bool   g_contactStick[AVBD_BOX_MAX_CONTACTS];
 
-float3 AvbdClamp3(float3 v, float lo, float hi)
-{
-    return float3(clamp(v.x, lo, hi), clamp(v.y, lo, hi), clamp(v.z, lo, hi));
-}
-
 void AvbdInitContacts(float alpha, float gamma, float penaltyMin, float penaltyMax)
 {
     float3 normal = g_normalBA;
@@ -67,7 +62,7 @@ void AvbdInitContacts(float alpha, float gamma, float penaltyMin, float penaltyM
 
         // Warm start the multipliers and penalties (Eq. 19); the penalty is clamped to a safe range.
         g_contactLambda[i] = lambda * alpha * gamma;
-        g_contactPenalty[i] = AvbdClamp3(penalty * gamma, penaltyMin, penaltyMax);
+        g_contactPenalty[i] = clamp(penalty * gamma, penaltyMin, penaltyMax);
         g_contactStick[i] = stick;
     }
 }
