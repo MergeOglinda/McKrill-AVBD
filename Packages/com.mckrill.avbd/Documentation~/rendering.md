@@ -1,0 +1,134 @@
+# Rendering
+
+This page describes how to draw the bodies: `AvbdShaderSet`, the box shader, `AvbdBodyBuffers.RenderState` and `AvbdRenderGraphFeature`. It also describes the asynchronous compute modes of the solver.
+
+The solver does not draw. The poses of the bodies are in a GPU buffer. Draw them with a shader that reads this buffer. No read-back to the CPU is necessary.
+
+## AvbdShaderSet
+
+`AvbdShaderSet` is a `ScriptableObject`. It holds a reference to each compute shader and each draw shader of the package. The asset is in a `Resources` folder of the package. So it is always in a player build.
+
+All classes of the package load this asset when you give them `null` as the shader set. You can also load it yourself.
+
+### Load
+
+```csharp
+public static AvbdShaderSet Load()
+```
+
+Loads the shader set. Returns `null` if the asset is missing.
+
+### ResourcePath
+
+```csharp
+public const string ResourcePath
+```
+
+The path of the asset, relative to any `Resources` folder.
+
+### Draw shaders
+
+| Field | Description |
+| --- | --- |
+| `InstancedBoxes` | The shader `McKrill/AVBD Instanced Boxes`. It draws one box for each instance. It reads the poses from the body buffers. See below. |
+| `BlockChunks` | A shader that draws the smooth surface pieces of voxel blocks. The vertices of a piece are relative to its block. The shader moves them with the pose of the block. The samples use it. |
+
+### Compute shaders
+
+The other fields are the compute shaders of the solver stages and tools: `Smoke`, `BodyEdits`, `Predict`, `Primal`, `Dual`, `Velocity`, `Narrowphase`, `Coloring`, `Broadphase`, `Lists`, `Raycast`, `GroupLabel`, `GroupMove` and `GroupRotate`. The classes of the package use them. You do not need them in your own code.
+
+## The box shader
+
+The shader `McKrill/AVBD Instanced Boxes` draws boxes from the body buffer. Use it with `Graphics.RenderMeshPrimitives`. The mesh must be a unit cube (from -0.5 to 0.5 on each axis).
+
+The shader needs two structured buffers on the material.
+
+| Material buffer | Content |
+| --- | --- |
+| `_Poses` | The pose buffer of the solver. Give it `AvbdBodyBuffers.RenderState`. |
+| `_Instances` | One entry for each box that you draw. You make this buffer. |
+
+One entry of `_Instances` is 32 bytes:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `slot` | `uint` | The slot of the body (`BodyHandle.Slot`). |
+| `sizeX`, `sizeY`, `sizeZ` | `float` | The size of the box, in meters. |
+| `color` | `float4` | The color. These are the final colors. If the project uses the linear color space, convert the colors to linear first. |
+
+The shader also reads these material values: `_LightDirection` (a unit vector that points to the light), `_LightColor` and `_AmbientColor`. The shader has one fixed directional light and ambient light. Set these values on the material.
+
+Notes:
+
+- The shader draws a sphere as a cube. The side of the cube is the diameter.
+- One instance draws one body. You decide which bodies you draw. You can use a different `_Instances` buffer for each group of bodies.
+- The shader has two sub-shaders. The sub-shader for URP has a lit pass and a shadow caster pass. The boxes cast shadows and receive the shadows of the main light. To get shadows, set `shadowCastingMode` to `On` and `receiveShadows` to `true` in the `RenderParams` of the draw.
+- The sub-shader for the built-in pipeline has one pass. It does not cast or receive shadows.
+- If you remove a body, remove its entry from `_Instances`. The slot can hold a new body later.
+
+See [Getting started](getting-started.md) for a complete example.
+
+## RenderState
+
+```csharp
+public GraphicsBuffer RenderState { get; }
+public bool RenderStateIsCopy { get; }
+```
+
+`AvbdBodyBuffers.RenderState` is the buffer to draw from. Its layout is the layout of `AvbdBodyBuffers.State`.
+
+- If `OverlapStepWithRendering` is off, `RenderState` is `State` itself.
+- If `OverlapStepWithRendering` is on, `RenderState` is a copy of `State`. The solver makes the copy at the start of each step, before the physics of the step runs. The copy holds the poses of the end of the last step. The GPU draws this copy while the physics of the new step runs on the asynchronous compute queue. The picture is one frame behind the physics.
+
+The buffer changes when you change the option. Bind it to the material every frame, or when `RenderStateIsCopy` changes. Do not bind it only one time.
+
+## Asynchronous compute modes
+
+The solver can run parts of a step on the asynchronous compute queue. Then the compute work and the rendering work overlap on the GPU. Both options are off by default. See [Solver](api-solver.md) for the properties.
+
+| Option | What runs on the compute queue | Use it when |
+| --- | --- | --- |
+| `OverlapTailWithRendering` | The final dual update and the velocity update. | URP shadows are on. These tasks then overlap the shadow passes. |
+| `OverlapStepWithRendering` | The complete step. | You accept a picture that is one frame behind the physics, and a measurement shows a gain. |
+
+Rules for the options:
+
+- The options have an effect only if `AvbdSolver.AsyncComputeSupported` is `true`.
+- When work can still run on the GPU after `Step` returns, call `AvbdBodyBuffers.WaitForAsyncWork` before you read a body buffer back or write one yourself.
+- Measure the result on your scene and your GPU. The overlap gives a gain only if the GPU has free shader cores.
+
+### RenderStateReady
+
+If you use `OverlapStepWithRendering`, you can draw from a handler. Set `AvbdSolver.RenderStateReady`. The solver calls the handler when the copy of the poses is issued and before it records the step. Issue the draw calls in the handler. The GPU then starts the rendering while the CPU records the step. In the handler, do not call a function that waits for the GPU, writes the buffers or reads the buffers back.
+
+## AvbdRenderGraphFeature
+
+`AvbdRenderGraphFeature` is a URP renderer feature. It runs the step of a solver inside the URP render graph, in front of the shadow pass. Use it together with `OverlapStepWithRendering`.
+
+### Set up
+
+1. Select the URP renderer asset.
+2. Select **Add Renderer Feature**.
+3. Select **AVBD Step**.
+4. Set `OverlapStepWithRendering` to `true` on the solver.
+
+The feature does nothing for solvers that do not use the option. If the feature is not in the renderer, or if no camera renders in a frame, the solver runs the step from `AvbdSolver.Step` as usual. `AvbdSolver.LastStepUsedRenderGraph` tells you if the render graph ran the last step.
+
+### What the feature does
+
+In each rendered frame, the feature adds three passes for each solver whose step is queued.
+
+1. **Copy** (graphics queue, before the shadow passes). It copies the poses of the end of the last step to `RenderState`.
+2. **Step** (asynchronous compute queue). It runs all dispatches of the step. It waits for the copy.
+3. **Join** (graphics queue, after the rendering). The graphics queue waits for the step here, in the same frame. No fence goes across frames.
+
+The shadow pass and the main pass read only `RenderState`. The step does not write it. Thus the passes run at the same time as the step.
+
+## Problems with drawing
+
+| Problem | Cause and action |
+| --- | --- |
+| Nothing is drawn. | The bounds of the draw are wrong. The CPU does not know where the bodies are. Set `RenderParams.worldBounds` to a large box. |
+| Bodies are at the wrong place or jump. | The slot in `_Instances` is not the slot of the body. Use `BodyHandle.Slot`. Bind `RenderState` every frame. |
+| The colors are too bright. | The project uses the linear color space. Convert the colors to linear. |
+| No shadows. | Set `shadowCastingMode` to `On` and `receiveShadows` to `true`. Use the URP sub-shader (a URP project). |
