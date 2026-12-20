@@ -28,5 +28,7 @@ namespace McKrill.Avbd
         public PairKind Kind => (PairKind)pair.z;
         public bool BodyAIsSphere => (pair.w & AvbdBroadphase.PairSphereA) != 0u;
         public bool BodyBIsSphere => (pair.w & AvbdBroadphase.PairSphereB) != 0u;
+        public bool BodyAIsHeightfield => (pair.w & AvbdBroadphase.PairHeightfieldA) != 0u;
+        public bool BodyBIsHeightfield => (pair.w & AvbdBroadphase.PairHeightfieldB) != 0u;
     }
 }

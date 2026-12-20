@@ -44,6 +44,7 @@
 #define AVBD_BP_LARGE_FLAG  0x00000002u // a large body (in the large list, not in the grid)
 #define AVBD_BP_COARSE_FLAG 0x00000001u // a body of the coarse level
 #define AVBD_BP_SPHERE_FLAG 0x00000004u // a sphere body: the candidate loop reads the shape kind from the word it reads anyway, not from _BodyMeta
+#define AVBD_BP_HEIGHTFIELD_FLAG 0x00000008u // the heightfield body: always in the large list (so it never has a rank, which uses these bits in the grid), tested by its terrain and not by its bounding sphere
 // Bits 3 to 30 of the grid word of a grid body hold its rank in its cell: how many bodies of the same table index BpCount counted before it. BpScatter writes the
 // body at the start of the cell's range plus its rank, so it needs no atomic and no fill cursor. A large body has no rank. In the record that BpScatter writes in the order of the
 // cell lists (_GridRecords) the same bits hold the slot of the body instead (the same shift and mask).
@@ -66,11 +67,13 @@
 // 16 B. One candidate pair. Body A is the body with the higher slot, like the reference solver's pair loop.
 struct PairRecord
 {
-    uint4 pair; // x = body A, y = body B, z = AVBD_PAIR_*, w = AVBD_PAIR_SPHERE_* bits (zero for two boxes)
+    uint4 pair; // x = body A, y = body B, z = AVBD_PAIR_*, w = AVBD_PAIR_SPHERE_* and AVBD_PAIR_HEIGHTFIELD_* bits (zero for two boxes)
 };
 
 // Bits of PairRecord.pair.w: the shape kind of the two bodies, so that the narrowphase picks its collision function without reading _BodyMeta.
 #define AVBD_PAIR_SPHERE_A 1u // body A is a sphere
 #define AVBD_PAIR_SPHERE_B 2u // body B is a sphere
+#define AVBD_PAIR_HEIGHTFIELD_A 4u // body A is the heightfield (a static terrain; its pair kind is dynamic-static)
+#define AVBD_PAIR_HEIGHTFIELD_B 8u // body B is the heightfield
 
 #endif // MCKRILL_AVBD_BROADPHASE_PARAMS_INCLUDED

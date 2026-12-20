@@ -42,6 +42,13 @@ namespace McKrill.Avbd
         /// inertia is that of a solid sphere, and the rotation does not change what it collides with, only where its contact anchors are.
         /// </summary>
         Sphere = 1,
+
+        /// <summary>
+        /// A terrain: a static body whose surface is a grid of heights (<see cref="HeightfieldData"/>) in its local frame, solid and without a bottom below it. The heights are
+        /// not in the body records: there is one heightfield at a time, in a buffer of its own that the broadphase, narrow phase and ray cast read (<see cref="AvbdBodyBuffers.Heightfield"/>).
+        /// The shape record holds a box around the whole terrain (<see cref="HeightfieldData.BoundingSize"/>), which makes the body a large one.
+        /// </summary>
+        Heightfield = 2,
     }
 
     /// <summary>Packing of the flags word: low 24 bits are flags, high 8 bits are the shape kind.</summary>

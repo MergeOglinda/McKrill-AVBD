@@ -16,6 +16,7 @@
 
 #define AVBD_KIND_BOX    0u
 #define AVBD_KIND_SPHERE 1u // the shape record holds the diameter in x, y and z
+#define AVBD_KIND_HEIGHTFIELD 2u // a static terrain; the shape record holds a box around the whole grid, the heights are in _Heightfield (AvbdHeightfield.hlsl)
 
 // The shape kind of a body, from the flags word (_BodyFlags[slot]).
 uint AvbdBodyKind(uint flagsWord)

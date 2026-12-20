@@ -101,6 +101,8 @@ namespace McKrill.Avbd.Reference
             float3 posB = stateB.startPosition.xyz;
 
             // A new manifold needs overlapping bounding spheres and no force between the bodies; an existing one skips both tests.
+            bool heightfieldA = CpuBroadphase.IsHeightfield(bodies, a);
+            bool heightfieldB = CpuBroadphase.IsHeightfield(bodies, b);
             if (oldCount == 0)
             {
                 if (excluded[pair])
@@ -110,7 +112,8 @@ namespace McKrill.Avbd.Reference
                 }
                 float3 dp = posA - posB;
                 float r = CpuBroadphase.Radius(bodies, a) + CpuBroadphase.Radius(bodies, b);
-                if (!(math.dot(dp, dp) <= r * r))
+                // The terrain's bounding sphere decides nothing (its collision does).
+                if (!heightfieldA && !heightfieldB && !(math.dot(dp, dp) <= r * r))
                 {
                     PairCounts[pair] = 0;
                     return;
@@ -128,9 +131,11 @@ namespace McKrill.Avbd.Reference
             float3x3 basis = float3x3.identity;
             bool sphereA = CpuBroadphase.IsSphere(bodies, a);
             bool sphereB = CpuBroadphase.IsSphere(bodies, b);
-            int count = sphereA || sphereB
-                ? CpuSphereCollision.Collide(sphereA, sphereB, bodyA, bodyB, scratch, ref basis)
-                : BoxCollision.Collide(bodyA, bodyB, scratch, ref basis);
+            int count = heightfieldA || heightfieldB
+                ? CpuHeightfieldCollision.Collide(bodies.Heightfield, heightfieldA, heightfieldA ? !sphereB : !sphereA, bodyA, bodyB, scratch, ref basis)
+                : sphereA || sphereB
+                    ? CpuSphereCollision.Collide(sphereA, sphereB, bodyA, bodyB, scratch, ref basis)
+                    : BoxCollision.Collide(bodyA, bodyB, scratch, ref basis);
             if (count == 0)
             {
                 PairCounts[pair] = 0;

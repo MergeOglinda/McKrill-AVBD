@@ -41,6 +41,7 @@ namespace McKrill.Avbd
         static readonly int BodyFlagsId = Shader.PropertyToID("_BodyFlags");
         static readonly int BodyColorId = Shader.PropertyToID("_BodyColor");
         static readonly int BodySolveId = Shader.PropertyToID("_BodySolve");
+        static readonly int HeightfieldId = Shader.PropertyToID("_Heightfield");
 
         readonly BodyEditQueue queue;
         readonly ComputeShader shader;
@@ -63,6 +64,9 @@ namespace McKrill.Avbd
         GraphicsBuffer color;
         GraphicsBuffer solve;
         GraphicsBuffer commands;
+        GraphicsBuffer heightfield;
+        HeightfieldData heightfieldData;
+        BodyHandle heightfieldBody;
         bool disposed;
 
         /// <param name="capacity">Number of body slots. Fixed for the lifetime of the object.</param>
@@ -100,6 +104,7 @@ namespace McKrill.Avbd
                 color = Create(capacity, BodyRecordStrides.Color);
                 solve = Create(capacity, BodyRecordStrides.Solve);
                 commands = Create(commandBatchSize, EditCommandStride.Size);
+                ReplaceHeightfield(null);
             }
             catch
             {
@@ -183,6 +188,46 @@ namespace McKrill.Avbd
         /// <summary>The primal sweep's view of every body (<see cref="BodySolveRecord"/>), derived once per step by <see cref="AvbdSolver.DispatchSolveHeader"/>. Stale between edits and that dispatch.</summary>
         public GraphicsBuffer Solve => solve;
 
+        /// <summary>
+        /// The terrain that the broadphase, the narrow phase and the ray cast read (<see cref="HeightfieldData.HeaderWords"/> header floats, then the heights; see
+        /// AvbdHeightfield.hlsl). One buffer for the one heightfield body there can be: while there is none it holds a header that says so, and it is never null. It is a new
+        /// buffer after a heightfield is spawned or removed, so bind it for every dispatch (<see cref="BindTo"/> does).
+        /// </summary>
+        public GraphicsBuffer Heightfield => heightfield;
+
+        /// <summary>The terrain of the heightfield body that is alive, or null.</summary>
+        public HeightfieldData HeightfieldTerrain => heightfieldData;
+
+        /// <summary>The handle of the heightfield body, invalid if there is none (and after it was removed).</summary>
+        public BodyHandle HeightfieldBody => heightfieldBody;
+
+        void RequireNoHeightfield()
+        {
+            if (heightfieldBody.IsValid && queue.IsAlive(heightfieldBody))
+                throw new InvalidOperationException("There is a heightfield body already: only one can exist at a time. Remove it first.");
+        }
+
+        // The terrain goes to the GPU when its body is spawned (not with ApplyEdits: the buffer is not part of the edit commands). The kernels that read it are not running: the
+        // async work is finished first, and a step that is being recorded cannot be changed under its own feet.
+        void AttachHeightfield(BodyHandle handle, HeightfieldData terrain)
+        {
+            if (AvbdRecording.Current != null)
+                throw new InvalidOperationException("A heightfield cannot be spawned while the solver records a step for the async compute queue.");
+            WaitForAsyncWork();
+            heightfieldBody = handle;
+            ReplaceHeightfield(terrain);
+        }
+
+        // A buffer of the size of the terrain; for none, the header alone with a zero vertex count.
+        void ReplaceHeightfield(HeightfieldData terrain)
+        {
+            Release(ref heightfield);
+            heightfieldData = terrain;
+            float[] words = terrain != null ? terrain.ToGpuWords() : new float[HeightfieldData.HeaderWords];
+            heightfield = new GraphicsBuffer(GraphicsBuffer.Target.Structured, words.Length, sizeof(float));
+            heightfield.SetData(words);
+        }
+
         // ---- edits (recorded now, applied by ApplyEdits) ------------------------------------------------
 
         /// <summary>
@@ -192,7 +237,12 @@ namespace McKrill.Avbd
         public BodyHandle Spawn(in BodyDescriptor descriptor)
         {
             ThrowIfDisposed();
-            return queue.Spawn(descriptor);
+            if (descriptor.heightfield != null)
+                RequireNoHeightfield();
+            BodyHandle handle = queue.Spawn(descriptor);
+            if (descriptor.heightfield != null && handle.IsValid)
+                AttachHeightfield(handle, descriptor.heightfield);
+            return handle;
         }
 
         /// <summary>
@@ -207,14 +257,41 @@ namespace McKrill.Avbd
         public void SpawnBatch(IReadOnlyList<BodyDescriptor> descriptors, BodyHandle[] handles, bool spatialOrder = true)
         {
             ThrowIfDisposed();
+            int heightfields = 0;
+            for (int i = 0; i < descriptors.Count; i++)
+            {
+                if (descriptors[i].heightfield != null)
+                    heightfields++;
+            }
+            if (heightfields > 1)
+                throw new ArgumentException("A batch can hold only one heightfield.", nameof(descriptors));
+            if (heightfields == 1)
+                RequireNoHeightfield();
+
             queue.SpawnBatch(descriptors, handles, spatialOrder);
+
+            if (heightfields == 1)
+            {
+                for (int i = 0; i < descriptors.Count; i++)
+                {
+                    if (descriptors[i].heightfield != null && handles[i].IsValid)
+                        AttachHeightfield(handles[i], descriptors[i].heightfield);
+                }
+            }
         }
 
         /// <summary>Frees the body. Returns false for an invalid or stale handle.</summary>
         public bool Remove(BodyHandle handle)
         {
             ThrowIfDisposed();
-            return queue.Remove(handle);
+            bool removed = queue.Remove(handle);
+            if (removed && handle == heightfieldBody)
+            {
+                WaitForAsyncWork();
+                heightfieldBody = BodyHandle.Invalid;
+                ReplaceHeightfield(null);
+            }
+            return removed;
         }
 
         /// <summary>Teleports the body; also resets its step-start pose. Returns false for an invalid or stale handle.</summary>
@@ -235,6 +312,8 @@ namespace McKrill.Avbd
         public bool SetShape(BodyHandle handle, float3 size, float density)
         {
             ThrowIfDisposed();
+            if (handle == heightfieldBody && handle.IsValid)
+                return false; // the shape of a terrain is its heights: spawn another heightfield
             return queue.SetShape(handle, size, density);
         }
 
@@ -242,6 +321,8 @@ namespace McKrill.Avbd
         public bool SetRadius(BodyHandle handle, float radius, float density)
         {
             ThrowIfDisposed();
+            if (handle == heightfieldBody && handle.IsValid)
+                return false;
             return queue.SetRadius(handle, radius, density);
         }
 
@@ -449,7 +530,7 @@ namespace McKrill.Avbd
 
         /// <summary>
         /// Binds all eleven body arrays to a kernel under the standard names (_BodyState, _BodyPose, _BodyInertial, _BodyMass,
-        /// _BodyMotion, _BodyShape, _BodyMeta, _BodyRange, _BodyFlags, _BodyColor, _BodySolve). A kernel that does not declare one of them ignores it.
+        /// _BodyMotion, _BodyShape, _BodyMeta, _BodyRange, _BodyFlags, _BodyColor, _BodySolve), and the terrain as _Heightfield. A kernel that does not declare one of them ignores it.
         /// </summary>
         internal void BindTo(Cs target, int kernel)
         {
@@ -464,6 +545,7 @@ namespace McKrill.Avbd
             target.SetBuffer(kernel, BodyFlagsId, flags);
             target.SetBuffer(kernel, BodyColorId, color);
             target.SetBuffer(kernel, BodySolveId, solve);
+            target.SetBuffer(kernel, HeightfieldId, heightfield);
         }
 
         void ThrowIfDisposed()
@@ -493,6 +575,7 @@ namespace McKrill.Avbd
             Release(ref color);
             Release(ref solve);
             Release(ref commands);
+            Release(ref heightfield);
         }
 
         static void Release(ref GraphicsBuffer buffer)

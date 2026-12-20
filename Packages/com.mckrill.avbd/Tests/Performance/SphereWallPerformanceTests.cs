@@ -11,7 +11,7 @@ namespace McKrill.Avbd.Tests.Performance
     /// <c>Tools/PerfCompare/compare_perf.py</c> lines a sphere scenario up with its box twin (match them by the scenario name: the test names differ by the class).
     ///
     /// See <see cref="FractureWallPerformanceTests"/> for what is measured. What differs is the shape of the bodies: the wall has sphere-sphere contacts and
-    /// the shots and the ground have sphere-box contacts, and the wall is a hexagonal packing (see <see cref="SphereWallScene"/>), so it is about 66 m high.
+    /// the shots have sphere-box contacts and the ground (a heightfield) sphere-terrain ones, and the wall is a hexagonal packing (see <see cref="SphereWallScene"/>), so it is about 66 m high.
     /// </summary>
     [TestFixture]
     [Category("Performance")]
