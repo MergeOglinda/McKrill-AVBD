@@ -140,6 +140,7 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)BodyFlagLayout.KindShift, d["AVBD_BODY_KIND_SHIFT"]);
             Assert.AreEqual((uint)ShapeKind.Box, d["AVBD_KIND_BOX"]);
             Assert.AreEqual((uint)ShapeKind.Sphere, d["AVBD_KIND_SPHERE"]);
+            Assert.AreEqual((uint)ShapeKind.Heightfield, d["AVBD_KIND_HEIGHTFIELD"]);
 
             Assert.AreEqual((uint)EditKind.Spawn, d["AVBD_EDIT_SPAWN"]);
             Assert.AreEqual((uint)EditKind.Remove, d["AVBD_EDIT_REMOVE"]);
@@ -665,6 +666,21 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
+        public void Hlsl_HeightfieldHeaderMatchesTheCSharpMirror()
+        {
+            Dictionary<string, uint> d = ReadDefines("AvbdHeightfield.hlsl");
+            Assert.AreEqual((uint)HeightfieldData.HeaderWords, d["AVBD_HF_HEADER_WORDS"]);
+
+            // The header that the GPU buffer starts with, word by word.
+            HeightfieldData terrain = HeightfieldData.Create(3, 4, 0.5f, new Unity.Mathematics.float2(-1f, 2f), new float[12] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 });
+            float[] words = terrain.ToGpuWords();
+            Assert.AreEqual(HeightfieldData.HeaderWords + 12, words.Length);
+            Assert.AreEqual(new float[] { 3f, 4f, 0.5f, -1f, 2f, 0f, 11f }, new[] { words[0], words[1], words[2], words[3], words[4], words[5], words[6] });
+            Assert.GreaterOrEqual(words[7], 1f, "the reach scale");
+            Assert.AreEqual(5f, words[HeightfieldData.HeaderWords + 5], "heights follow the header, row by row");
+        }
+
+        [Test]
         public void Hlsl_BroadphaseConstantsMatchTheCSharpMirrors()
         {
             Dictionary<string, uint> d = ReadDefines("AvbdBroadphaseParams.hlsl");
@@ -697,10 +713,13 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(AvbdBroadphase.LargeCellFlag, d["AVBD_BP_LARGE_FLAG"]);
             Assert.AreEqual(AvbdBroadphase.CoarseCellFlag, d["AVBD_BP_COARSE_FLAG"]);
             Assert.AreEqual(AvbdBroadphase.SphereCellFlag, d["AVBD_BP_SPHERE_FLAG"]);
+            Assert.AreEqual(AvbdBroadphase.HeightfieldCellFlag, d["AVBD_BP_HEIGHTFIELD_FLAG"]);
             Assert.AreEqual((uint)AvbdBroadphase.CellRankShift, d["AVBD_BP_RANK_SHIFT"]);
             Assert.AreEqual(AvbdBroadphase.CellRankMask, d["AVBD_BP_RANK_MASK"]);
             Assert.AreEqual(AvbdBroadphase.PairSphereA, d["AVBD_PAIR_SPHERE_A"]);
             Assert.AreEqual(AvbdBroadphase.PairSphereB, d["AVBD_PAIR_SPHERE_B"]);
+            Assert.AreEqual(AvbdBroadphase.PairHeightfieldA, d["AVBD_PAIR_HEIGHTFIELD_A"]);
+            Assert.AreEqual(AvbdBroadphase.PairHeightfieldB, d["AVBD_PAIR_HEIGHTFIELD_B"]);
             StringAssert.Contains("AVBD_BP_CELL_MARGIN " + AvbdBroadphase.CellMargin.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture),
                 ReadInclude("AvbdBroadphaseParams.hlsl"));
 

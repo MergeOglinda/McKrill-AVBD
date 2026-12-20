@@ -52,7 +52,7 @@ namespace McKrill.Avbd.Tests.Performance
 
             float extent = Radius + Rows;
             float ground = Mathf.Max(200f, 4f * extent); // as in the original: room for the debris to scatter
-            Bodies.Spawn(BodyDescriptor.Box(new float3(ground, 1f, ground), 0f, new float3(0f, -0.5f, 0f)));
+            Bodies.Spawn(PerformanceHarness.Ground(ground));
 
             for (int c = 0; c < Courses; c++)
             {

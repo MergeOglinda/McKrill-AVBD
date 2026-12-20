@@ -77,8 +77,8 @@ namespace McKrill.Avbd.Tests.Performance
     /// package's public API. It is the fracture wall of <see cref="FractureWallScene"/> with a sphere in place of every brick: the spheres of a row touch, the
     /// odd rows are shifted by half a sphere (the spheres of a row then rest in the gaps of the row under it, a hexagonal packing, so the rows are
     /// sqrt(3) / 2 of a sphere apart), the bottom row is immobile, and every sphere is joined to the sphere on its left and to the two spheres under it by a
-    /// ball-socket joint with a rigid angle lock that breaks above the fracture threshold (and yields first, if the joints are plastic). The ground is still a
-    /// static box, and the shots are cubes: the scene has sphere-sphere contacts (the wall) and sphere-box contacts (the shots, the ground).
+    /// ball-socket joint with a rigid angle lock that breaks above the fracture threshold (and yields first, if the joints are plastic). The ground is a flat heightfield
+    /// body, and the shots are cubes: the scene has sphere-sphere contacts (the wall), sphere-box contacts (the shots) and sphere-terrain contacts (the ground).
     /// </summary>
     internal sealed class SphereWallScene : IDisposable
     {
@@ -133,8 +133,8 @@ namespace McKrill.Avbd.Tests.Performance
             Constraints = new AvbdConstraintBuffers(Bodies, jointCapacity, null, manifoldSlots, c.plasticJoints ? jointCapacity : 0);
             Solver = new AvbdSolver(Bodies, settings, null, Constraints);
 
-            // Ground: a static slab whose top face is the plane y = 0.
-            Bodies.Spawn(BodyDescriptor.Box(new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f), 0f, new float3(0f, -0.5f, 0f)));
+            // Ground: a flat heightfield whose surface is the plane y = 0.
+            Bodies.Spawn(PerformanceHarness.Ground(GroundHalfExtent * 2f));
 
             float yield = c.plasticJoints ? c.yieldThreshold : float.PositiveInfinity;
             float bendLimit = c.plasticJoints && c.bendBreak ? Mathf.Min(c.bendBreakDegrees * Mathf.Deg2Rad, Mathf.PI) : float.PositiveInfinity;

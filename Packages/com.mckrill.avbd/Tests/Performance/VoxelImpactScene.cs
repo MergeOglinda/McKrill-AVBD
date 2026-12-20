@@ -142,7 +142,7 @@ namespace McKrill.Avbd.Tests.Performance
             // The ground and every voxel go in one batch (the ground first, then the objects one after the other, their voxels in the order of the shape),
             // placed in Z-curve order like the JSON demo does.
             var descriptors = new List<BodyDescriptor>(1 + voxelTotal);
-            descriptors.Add(BodyDescriptor.Box(new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f), 0f, new float3(0f, -0.5f, 0f)));
+            descriptors.Add(PerformanceHarness.Ground(GroundHalfExtent * 2f));
 
             // The box is a little smaller than the cell: neighbors that are not joined (those that touch along an edge or at a corner) start apart.
             float edge = c.voxelSize - Mathf.Min(c.voxelGap, 0.05f * c.voxelSize);

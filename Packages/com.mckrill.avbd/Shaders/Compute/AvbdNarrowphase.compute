@@ -22,7 +22,8 @@
 // NpRetire, NpAllocate and Narrowphase are dispatched indirectly, so the host never needs a count: they run over the slots below the
 // high-water mark and the pairs the broadphase stored, not over the capacity of the pool and of the bins. A thread compares its item with the
 // counts again, because the last group of a dispatch can overshoot.
-// Shapes: a box collides with a box by the SAT, anything with a sphere by one contact point (AvbdSphereCollision.hlsl).
+// Shapes: a box collides with a box by the SAT, anything with a sphere by one contact point (AvbdSphereCollision.hlsl), and the heightfield body (a static terrain, see
+// AvbdHeightfield.hlsl) with a sphere by one contact and with a box by the contacts of its corners that are below the surface (AvbdHeightfieldCollision.hlsl).
 // A thread of the last kernel reads and writes only its own slot, so there is no ordering. Mirrored by Reference/Stages/CpuContacts.cs,
 // which tests every pair of bodies instead and must give the same manifolds.
 
@@ -39,6 +40,7 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdIndirect.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContactWarmStart.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSphereCollision.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdHeightfieldCollision.hlsl"
 
 StructuredBuffer<BodyStateRecord>    _BodyState;
 StructuredBuffer<BodyMassRecord>     _BodyMass;
@@ -62,10 +64,15 @@ uint _TableMask;           // size of _PairTable (a power of two) minus one
 uint _DynamicPairCapacity; // capacity of the broadphase's bins, to find the pairs in _Pairs
 uint _StaticPairCapacity;
 
-// Collides two bodies of any kind (AVBD_KIND_BOX, AVBD_KIND_SPHERE): boxes with the SAT of AvbdCollideBoxes, anything with a sphere by one contact.
+// Collides two bodies of any kind (AVBD_KIND_BOX, AVBD_KIND_SPHERE, AVBD_KIND_HEIGHTFIELD): boxes with the SAT of AvbdCollideBoxes, anything with a sphere by one contact, the
+// terrain with a box or a sphere by AvbdCollideHeightfield (the other body of a heightfield is never a heightfield: it is static, and there is one).
 // Sizes are the full sizes of the shape record (a sphere: its diameter in every component). Returns the number of contacts and leaves them in the statics.
 int AvbdCollideShapes(uint kindA, float3 posA, float4 rotA, float3 sizeA, uint kindB, float3 posB, float4 rotB, float3 sizeB)
 {
+    if (kindA == AVBD_KIND_HEIGHTFIELD)
+        return AvbdCollideHeightfield(true, kindB != AVBD_KIND_SPHERE, posA, rotA, sizeA, posB, rotB, sizeB);
+    if (kindB == AVBD_KIND_HEIGHTFIELD)
+        return AvbdCollideHeightfield(false, kindA != AVBD_KIND_SPHERE, posA, rotA, sizeA, posB, rotB, sizeB);
     if (kindA == AVBD_KIND_SPHERE)
     {
         if (kindB == AVBD_KIND_SPHERE)
@@ -203,15 +210,15 @@ void NpAllocate(uint3 id : SV_DispatchThreadID)
     // A candidate is a pair of overlapping bounding spheres, far more often than a pair of touching boxes: only a pair whose boxes collide takes a
     // slot, or the slots would be spent on candidates that the next kernel frees again. (The collision is computed twice for a new pair, once
     // here and once in Narrowphase; pairs that have a slot are only collided there.)
-    // The shape kinds come with the pair (AVBD_PAIR_SPHERE_*), so that a pair does not read _BodyFlags here. Two spheres are not collided: the broadphase
+    // The shape kinds come with the pair (AVBD_PAIR_SPHERE_* and AVBD_PAIR_HEIGHTFIELD_*), so that a pair does not read _BodyFlags here. Two spheres are not collided: the broadphase
     // passed the pair with the test that this one repeats (the distance of the centers against the sum of the radii, on the same poses), so the slot is
     // taken for it, and if rounding made the two disagree, Narrowphase frees the slot again, as for any pair that has one.
     if ((pairWord.w & (AVBD_PAIR_SPHERE_A | AVBD_PAIR_SPHERE_B)) != (AVBD_PAIR_SPHERE_A | AVBD_PAIR_SPHERE_B))
     {
         BodyStateRecord stateA = _BodyState[bodies.x];
         BodyStateRecord stateB = _BodyState[bodies.y];
-        uint kindA = (pairWord.w & AVBD_PAIR_SPHERE_A) != 0u ? AVBD_KIND_SPHERE : AVBD_KIND_BOX;
-        uint kindB = (pairWord.w & AVBD_PAIR_SPHERE_B) != 0u ? AVBD_KIND_SPHERE : AVBD_KIND_BOX;
+        uint kindA = (pairWord.w & AVBD_PAIR_HEIGHTFIELD_A) != 0u ? AVBD_KIND_HEIGHTFIELD : ((pairWord.w & AVBD_PAIR_SPHERE_A) != 0u ? AVBD_KIND_SPHERE : AVBD_KIND_BOX);
+        uint kindB = (pairWord.w & AVBD_PAIR_HEIGHTFIELD_B) != 0u ? AVBD_KIND_HEIGHTFIELD : ((pairWord.w & AVBD_PAIR_SPHERE_B) != 0u ? AVBD_KIND_SPHERE : AVBD_KIND_BOX);
         if (AvbdCollideShapes(kindA, stateA.startPosition.xyz, stateA.startRotation, _BodyShape[bodies.x].sizeFriction.xyz,
                               kindB, stateB.startPosition.xyz, stateB.startRotation, _BodyShape[bodies.y].sizeFriction.xyz) == 0)
             return;

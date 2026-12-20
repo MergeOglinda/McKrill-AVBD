@@ -27,6 +27,15 @@ namespace McKrill.Avbd.Tests.Performance
         public static SampleGroup StepGroup(string phase) => new SampleGroup("Step, " + phase, SampleUnit.Millisecond);
 
         /// <summary>A single value of a scenario that is not a time (a count).</summary>
+        /// <summary>Cell size of the ground terrain of the scenes (meters). The ground is flat, so the size changes only how many vertices the grid has.</summary>
+        public const float GroundCellSize = 10f;
+
+        /// <summary>
+        /// The ground of the scenes: a flat heightfield body <paramref name="size"/> meters wide and deep, centered on the origin, whose surface is the plane y = 0
+        /// (the scenes had a static slab with its top face there before the heightfield shape existed).
+        /// </summary>
+        public static BodyDescriptor Ground(float size) => BodyDescriptor.Heightfield(HeightfieldData.CreateFlat(size, size, GroundCellSize), new Unity.Mathematics.float3(0f, 0f, 0f));
+
         public static SampleGroup CountGroup(string name) => new SampleGroup(name, SampleUnit.Undefined);
 
         /// <summary>Skips the test on a device without compute shaders (the package cannot run there).</summary>

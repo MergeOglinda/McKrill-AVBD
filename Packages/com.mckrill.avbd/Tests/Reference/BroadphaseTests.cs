@@ -1029,6 +1029,7 @@ namespace McKrill.Avbd.Tests
             buffers.Shape.GetData(bodies.Shape);
             buffers.Meta.GetData(bodies.Meta);
             buffers.Flags.GetData(bodies.Flags);
+            bodies.Heightfield = buffers.HeightfieldTerrain;
             return bodies;
         }
 

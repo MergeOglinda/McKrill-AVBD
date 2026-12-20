@@ -36,6 +36,38 @@ namespace McKrill.Avbd.Reference
         /// <summary>True if the body is a sphere (the shape kind in the flags word).</summary>
         public static bool IsSphere(CpuBodyArrays bodies, int slot) => BodyFlagLayout.KindOf(bodies.Flags[slot]) == ShapeKind.Sphere;
 
+        /// <summary>True if the body is the heightfield (the shape kind in the flags word).</summary>
+        public static bool IsHeightfield(CpuBodyArrays bodies, int slot) => BodyFlagLayout.KindOf(bodies.Flags[slot]) == ShapeKind.Heightfield;
+
+        /// <summary>
+        /// Mirrors HeightfieldSeparated in the shader: true if a body (its center, rotation, full size; a sphere by its radius) is above the terrain of the heightfield body, apart
+        /// by more than <see cref="AvbdBroadphase.SeparationPad"/>: the lowest point of the body against the highest surface under its footprint, in the frame of the heightfield.
+        /// </summary>
+        public static bool HeightfieldSeparated(HeightfieldData terrain, float3 heightfieldPosition, quaternion heightfieldRotation, bool sphere, float3 center, quaternion rotation, float3 size)
+        {
+            quaternion inverse = AvbdQuat.Conjugate(heightfieldRotation);
+            float3 c = AvbdQuat.Rotate(inverse, center - heightfieldPosition);
+            float3 e;
+            float reach = 1f;
+            if (sphere)
+            {
+                float radius = size.x * 0.5f;
+                e = new float3(radius);
+                reach = terrain.ReachScale;
+            }
+            else
+            {
+                float3 half = size * 0.5f;
+                float3 a0 = AvbdQuat.Rotate(inverse, AvbdQuat.Rotate(rotation, new float3(1f, 0f, 0f)));
+                float3 a1 = AvbdQuat.Rotate(inverse, AvbdQuat.Rotate(rotation, new float3(0f, 1f, 0f)));
+                float3 a2 = AvbdQuat.Rotate(inverse, AvbdQuat.Rotate(rotation, new float3(0f, 0f, 1f)));
+                e = math.abs(a0) * half.x + math.abs(a1) * half.y + math.abs(a2) * half.z;
+            }
+            float lowest = c.y - e.y * reach;
+            float top = terrain.MaxOver(c.x - e.x, c.x + e.x, c.z - e.z, c.z + e.z);
+            return lowest > top + AvbdBroadphase.SeparationPad;
+        }
+
         /// <summary>The radius of the bounding sphere: half the diagonal of a box, the radius of a sphere (half of size.x, its diameter).</summary>
         public static float Radius(CpuBodyArrays bodies, int slot)
         {
@@ -185,6 +217,11 @@ namespace McKrill.Avbd.Reference
                 float radius = Radius(bodies, s);
                 if (kind == BodyClass.Free || !float.IsFinite(radius))
                     continue;
+                if (IsHeightfield(bodies, s))
+                {
+                    model.LargeCount++; // always a large body, outside the statistics (BpHistogram skips it)
+                    continue;
+                }
                 int bin = RadiusBin(radius);
                 all[bin]++;
                 model.LiveCount++;
@@ -196,6 +233,7 @@ namespace McKrill.Avbd.Reference
             }
             if (model.LiveCount == 0)
             {
+                // (the heightfield, if there is one, is in LargeCount)
                 model.CoarseCell = 1f;
                 model.FineCell = 1f;
                 return model;
@@ -262,12 +300,26 @@ namespace McKrill.Avbd.Reference
                     if (!math.all(math.isfinite(positionB)))
                         continue;
 
-                    float3 dp = positionA - positionB;
-                    float r = Radius(bodies, a) + Radius(bodies, b);
-                    if (!(math.dot(dp, dp) <= r * r))
-                        continue;
-                    if (BoxesSeparated(bodies, a, b))
-                        continue;
+                    bool heightfieldA = IsHeightfield(bodies, a);
+                    bool heightfieldB = IsHeightfield(bodies, b);
+                    if (heightfieldA || heightfieldB)
+                    {
+                        // The terrain is tested by its surface, not by its bounding sphere. It is static, so the other body is solved.
+                        int terrainSlot = heightfieldA ? a : b;
+                        int other = heightfieldA ? b : a;
+                        if (HeightfieldSeparated(bodies.Heightfield, bodies.State[terrainSlot].position.xyz, new quaternion(bodies.State[terrainSlot].rotation), IsSphere(bodies, other),
+                                                 bodies.State[other].position.xyz, new quaternion(bodies.State[other].rotation), bodies.Shape[other].sizeFriction.xyz))
+                            continue;
+                    }
+                    else
+                    {
+                        float3 dp = positionA - positionB;
+                        float r = Radius(bodies, a) + Radius(bodies, b);
+                        if (!(math.dot(dp, dp) <= r * r))
+                            continue;
+                        if (BoxesSeparated(bodies, a, b))
+                            continue;
+                    }
                     if (joined.Contains(Key((uint)a, (uint)b, PairKind.DynamicDynamic)))
                         continue;
 

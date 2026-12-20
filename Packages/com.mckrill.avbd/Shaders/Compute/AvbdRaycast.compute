@@ -1,4 +1,4 @@
-// Ray against every body's shape (a box, or a sphere), on the GPU. The nearest hit distance is kept as the bits of a float in a uint buffer: for floats
+// Ray against every body's shape (a box, a sphere, or the terrain of the heightfield body), on the GPU. The nearest hit distance is kept as the bits of a float in a uint buffer: for floats
 // from 0 up the bits sort like the values, so InterlockedMin finds the nearest hit without a sort. Then the body that was hit is found, and the hit
 // point and the ray direction in its frame. Used by AvbdRaycaster.
 
@@ -10,6 +10,7 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSolverParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdMath.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdHeightfield.hlsl"
 
 StructuredBuffer<BodyPoseRecord>  _BodyPose;
 StructuredBuffer<BodyShapeRecord> _BodyShape;
@@ -43,6 +44,142 @@ void Clear(uint3 id : SV_DispatchThreadID)
         _RayHit[i] = 0u;
 }
 
+// The ray against a triangle (Moeller-Trumbore, both sides): the distance along the ray, or -1 for a miss. A hair of tolerance on the edges, so that a ray through the shared edge of two
+// triangles hits at least one of them.
+float RayTriangle(float3 o, float3 d, float3 a, float3 b, float3 c)
+{
+    float3 e1 = b - a;
+    float3 e2 = c - a;
+    float3 p = cross(d, e2);
+    float det = dot(e1, p);
+    if (abs(det) < 1e-12)
+        return -1.0;
+    float inverse = 1.0 / det;
+    float3 s = o - a;
+    float u = dot(s, p) * inverse;
+    if (u < -1e-6 || u > 1.0 + 1e-6)
+        return -1.0;
+    float3 q = cross(s, e1);
+    float v = dot(d, q) * inverse;
+    if (v < -1e-6 || u + v > 1.0 + 1e-6)
+        return -1.0;
+    return dot(e2, q) * inverse;
+}
+
+// The ray (o, d: in the frame of the heightfield body, d a unit vector) against the terrain: solid below the surface without a bottom, nothing beyond the grid. The ray is clipped to the
+// footprint of the grid (an infinite prism), and the cells under it are visited in order of distance (a grid walk): the first cell with a hit has the nearest one, and its two triangles
+// are the ones of AvbdHfSample. A ray that starts below the surface, or enters the footprint below it, hits at once (at the distance where it is inside, 0 if it starts inside).
+bool RayHeightfield(float3 o, float3 d, out float t, out float3 localHit, out float3 localDirection)
+{
+    t = 0.0;
+    localHit = float3(0.0, 0.0, 0.0);
+    localDirection = float3(0.0, 0.0, 0.0);
+
+    HfGrid g = AvbdHfLoad();
+    if (!(g.countX >= 2.0 && g.countZ >= 2.0))
+        return false;
+    float2 lo = g.origin;
+    float2 hi = g.origin + (float2(g.countX, g.countZ) - 1.0) * g.cell;
+
+    float tNear = 0.0;
+    float tFar = _RayOrigin.w;
+    if (abs(d.x) < 1e-8)
+    {
+        if (o.x < lo.x || o.x > hi.x)
+            return false;
+    }
+    else
+    {
+        float t1 = (lo.x - o.x) / d.x;
+        float t2 = (hi.x - o.x) / d.x;
+        tNear = max(tNear, min(t1, t2));
+        tFar = min(tFar, max(t1, t2));
+    }
+    if (abs(d.z) < 1e-8)
+    {
+        if (o.z < lo.y || o.z > hi.y)
+            return false;
+    }
+    else
+    {
+        float t1 = (lo.y - o.z) / d.z;
+        float t2 = (hi.y - o.z) / d.z;
+        tNear = max(tNear, min(t1, t2));
+        tFar = min(tFar, max(t1, t2));
+    }
+    if (tNear > tFar || !(tNear < _RayOrigin.w))
+        return false;
+
+    float3 p = o + d * tNear;
+    p.x = clamp(p.x, lo.x, hi.x);
+    p.z = clamp(p.z, lo.y, hi.y);
+    if (p.y > g.maxHeight && d.y >= 0.0)
+        return false; // above everything and rising
+
+    float height;
+    float3 normal;
+    if (AvbdHfSample(g, p.x, p.z, height, normal) && p.y <= height)
+    {
+        t = tNear;
+        localHit = o + d * t;
+        localDirection = d;
+        return true;
+    }
+
+    // The walk over the cells under the ray, starting in the cell of p.
+    float cellsX = g.countX - 1.0;
+    float cellsZ = g.countZ - 1.0;
+    float ci = clamp(floor((p.x - lo.x) / g.cell), 0.0, cellsX - 1.0);
+    float cj = clamp(floor((p.z - lo.y) / g.cell), 0.0, cellsZ - 1.0);
+    float stepX = d.x > 0.0 ? 1.0 : -1.0;
+    float stepZ = d.z > 0.0 ? 1.0 : -1.0;
+    float tMaxX = abs(d.x) < 1e-8 ? 1e30 : (lo.x + (d.x > 0.0 ? ci + 1.0 : ci) * g.cell - o.x) / d.x;
+    float tMaxZ = abs(d.z) < 1e-8 ? 1e30 : (lo.y + (d.z > 0.0 ? cj + 1.0 : cj) * g.cell - o.z) / d.z;
+    float tDeltaX = abs(d.x) < 1e-8 ? 1e30 : g.cell / abs(d.x);
+    float tDeltaZ = abs(d.z) < 1e-8 ? 1e30 : g.cell / abs(d.z);
+
+    float steps = g.countX + g.countZ;
+    [loop]
+    for (float visit = 0.0; visit < steps; visit += 1.0)
+    {
+        float3 v00 = float3(lo.x + ci * g.cell,         AvbdHfVertex(g, ci, cj),             lo.y + cj * g.cell);
+        float3 v10 = float3(lo.x + (ci + 1.0) * g.cell, AvbdHfVertex(g, ci + 1.0, cj),       lo.y + cj * g.cell);
+        float3 v01 = float3(lo.x + ci * g.cell,         AvbdHfVertex(g, ci, cj + 1.0),       lo.y + (cj + 1.0) * g.cell);
+        float3 v11 = float3(lo.x + (ci + 1.0) * g.cell, AvbdHfVertex(g, ci + 1.0, cj + 1.0), lo.y + (cj + 1.0) * g.cell);
+        float tA = RayTriangle(o, d, v00, v10, v01);
+        float tB = RayTriangle(o, d, v11, v01, v10);
+        float tHit = 1e30;
+        if (tA >= 0.0)
+            tHit = tA;
+        if (tB >= 0.0)
+            tHit = min(tHit, tB);
+        if (tHit < 1e30)
+        {
+            if (!(tHit < _RayOrigin.w))
+                return false;
+            t = max(tHit, tNear);
+            localHit = o + d * t;
+            localDirection = d;
+            return true;
+        }
+
+        float tEnter = min(tMaxX, tMaxZ); // where the ray leaves this cell: the next one starts there
+        if (tMaxX < tMaxZ)
+        {
+            ci += stepX;
+            tMaxX += tDeltaX;
+        }
+        else
+        {
+            cj += stepZ;
+            tMaxZ += tDeltaZ;
+        }
+        if (ci < 0.0 || ci > cellsX - 1.0 || cj < 0.0 || cj > cellsZ - 1.0 || tEnter > tFar)
+            break;
+    }
+    return false;
+}
+
 // The ray against the shape of a body (a box, or a sphere; a sphere as the cube around it with _RaySpheresAsBoxes), in the body's frame; for a box, where the box is axis-aligned and centered at the origin: the slab method. On a hit, t is the
 // distance along the ray (0 if it starts inside the box), localHit the hit point and localDirection the unit direction, both in the box's frame.
 bool RayBox(uint slot, out float t, out float3 localHit, out float3 localDirection)
@@ -58,6 +195,9 @@ bool RayBox(uint slot, out float t, out float3 localHit, out float3 localDirecti
     float4 inverse = AvbdQuatConjugate(s.rotation);
     float3 o = AvbdQuatRotate(inverse, _RayOrigin.xyz - s.position.xyz);
     float3 d = AvbdQuatRotate(inverse, _RayDirection.xyz);
+    if (AvbdBodyKind(_BodyFlags[slot]) == AVBD_KIND_HEIGHTFIELD)
+        return RayHeightfield(o, d, t, localHit, localDirection);
+
     float3 halfSize = _BodyShape[slot].sizeFriction.xyz * 0.5;
     bool sphere = AvbdBodyKind(_BodyFlags[slot]) == AVBD_KIND_SPHERE;
 

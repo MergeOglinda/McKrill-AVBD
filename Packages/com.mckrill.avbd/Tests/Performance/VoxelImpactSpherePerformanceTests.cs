@@ -10,7 +10,7 @@ namespace McKrill.Avbd.Tests.Performance
     /// replaces and whose mass is the voxel mass (<see cref="VoxelImpactConfig.sphereVoxels"/>). The phases and the sample group names are those of the box
     /// scenario, and so is the test name, so that <c>Tools/PerfCompare/compare_perf.py</c> lines the two up (match them by the scenario name: the test names
     /// differ by the class). The joints are the same; what differs is the contacts: sphere-sphere ones between the voxels of different objects, one point per
-    /// pair, and sphere-box ones with the ground.
+    /// pair, and sphere-terrain ones with the ground.
     ///
     /// See <see cref="VoxelImpactPerformanceTests"/> for what is measured. It runs in the Play Mode tab of the Test Runner on a GPU.
     /// </summary>
