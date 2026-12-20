@@ -21,6 +21,10 @@ https://github.com/MergeOglinda/McKrill-AVBD.git?path=/Packages/com.mckrill.avbd
 
 Append `#0.1.0` (or another tag) to pin a version.
 
+## Documentation
+
+The user documentation is in [Documentation~/index.md](Documentation~/index.md). It has a getting-started guide, the concepts, the API pages and a troubleshooting page. It follows ASD-STE100 Simplified Technical English as far as the subject allows.
+
 ## Samples
 
 Open **Window > Package Manager > McKrill AVBD > Samples** and import **Reference Solver Demo**. It runs the CPU reference solver live on the upstream demo scenes. See the sample's README for controls.

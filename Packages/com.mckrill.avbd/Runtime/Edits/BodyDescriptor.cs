@@ -35,7 +35,7 @@ namespace McKrill.Avbd
         public bool kinematic;
 
         /// <summary>
-        /// A solid sphere at rest with identity rotation, friction 0.5 and every collision group bit set. <paramref name="radius"/> must be positive; the mass
+        /// A solid sphere at rest with identity rotation, friction 0.8 and every collision group bit set. <paramref name="radius"/> must be positive; the mass
         /// is 4/3 pi r^3 times <paramref name="density"/>. A sphere collides with boxes and with other spheres by one contact point per pair.
         /// </summary>
         public static BodyDescriptor Sphere(float radius, float density, float3 position)
