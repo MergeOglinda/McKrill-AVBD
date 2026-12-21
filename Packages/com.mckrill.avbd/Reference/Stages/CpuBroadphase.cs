@@ -218,10 +218,7 @@ namespace McKrill.Avbd.Reference
                 if (kind == BodyClass.Free || !float.IsFinite(radius))
                     continue;
                 if (IsHeightfield(bodies, s))
-                {
-                    model.LargeCount++; // always a large body, outside the statistics (BpHistogram skips it)
-                    continue;
-                }
+                    continue; // not in the broadphase (Classify of the shader treats it like a free slot): the heightfield stage finds its pairs
                 int bin = RadiusBin(radius);
                 all[bin]++;
                 model.LiveCount++;
@@ -233,7 +230,6 @@ namespace McKrill.Avbd.Reference
             }
             if (model.LiveCount == 0)
             {
-                // (the heightfield, if there is one, is in LargeCount)
                 model.CoarseCell = 1f;
                 model.FineCell = 1f;
                 return model;
@@ -264,8 +260,8 @@ namespace McKrill.Avbd.Reference
         /// </summary>
         public static bool UsesHalfShell(int liveCount, int solvedCount) => 14L * liveCount < 27L * solvedCount;
 
-        /// <param name="constraints">Constraint records; contacts and the ones with a world end exclude nothing.</param>
-        public static SortedSet<ulong> Pairs(CpuBodyArrays bodies, int bodyCount, ConstraintRecord[] constraints, int constraintCount)
+        // The pairs that a joint or spring joins (contacts and the constraints with a world end join nothing), as keys with the kind DynamicDynamic.
+        static HashSet<ulong> JoinedPairs(ConstraintRecord[] constraints, int constraintCount)
         {
             var joined = new HashSet<ulong>();
             for (int i = 0; i < constraintCount; i++)
@@ -280,6 +276,45 @@ namespace McKrill.Avbd.Reference
                     continue; // the reference solver removes a broken joint at the next step's initialize
                 joined.Add(Key(System.Math.Max(a, b), System.Math.Min(a, b), PairKind.DynamicDynamic));
             }
+            return joined;
+        }
+
+        /// <summary>
+        /// The candidates of the heightfield stage (HfAllocate in the shader): the slots of the solved bodies that are not joined to the terrain by a joint or spring and not
+        /// <see cref="HeightfieldSeparated"/> from it. The terrain is not in <see cref="Pairs"/>; empty with no heightfield body.
+        /// </summary>
+        public static SortedSet<int> HeightfieldCandidates(CpuBodyArrays bodies, int bodyCount, ConstraintRecord[] constraints, int constraintCount)
+        {
+            var result = new SortedSet<int>();
+            int terrain = -1;
+            for (int s = 0; s < bodyCount; s++)
+                if (IsHeightfield(bodies, s) && Classify(bodies, s) != BodyClass.Free)
+                    terrain = s;
+            if (terrain < 0)
+                return result;
+
+            HashSet<ulong> joined = JoinedPairs(constraints, constraintCount);
+            for (int s = 0; s < bodyCount; s++)
+            {
+                if (s == terrain || Classify(bodies, s) != BodyClass.Solved)
+                    continue;
+                float3 position = bodies.State[s].position.xyz;
+                if (!math.all(math.isfinite(position)))
+                    continue;
+                if (HeightfieldSeparated(bodies.Heightfield, bodies.State[terrain].position.xyz, new quaternion(bodies.State[terrain].rotation), IsSphere(bodies, s),
+                                         position, new quaternion(bodies.State[s].rotation), bodies.Shape[s].sizeFriction.xyz))
+                    continue;
+                if (joined.Contains(Key((uint)System.Math.Max(s, terrain), (uint)System.Math.Min(s, terrain), PairKind.DynamicDynamic)))
+                    continue;
+                result.Add(s);
+            }
+            return result;
+        }
+
+        /// <param name="constraints">Constraint records; contacts and the ones with a world end exclude nothing.</param>
+        public static SortedSet<ulong> Pairs(CpuBodyArrays bodies, int bodyCount, ConstraintRecord[] constraints, int constraintCount)
+        {
+            HashSet<ulong> joined = JoinedPairs(constraints, constraintCount);
 
             var result = new SortedSet<ulong>();
             for (int a = bodyCount - 1; a >= 0; a--)
@@ -300,26 +335,15 @@ namespace McKrill.Avbd.Reference
                     if (!math.all(math.isfinite(positionB)))
                         continue;
 
-                    bool heightfieldA = IsHeightfield(bodies, a);
-                    bool heightfieldB = IsHeightfield(bodies, b);
-                    if (heightfieldA || heightfieldB)
-                    {
-                        // The terrain is tested by its surface, not by its bounding sphere. It is static, so the other body is solved.
-                        int terrainSlot = heightfieldA ? a : b;
-                        int other = heightfieldA ? b : a;
-                        if (HeightfieldSeparated(bodies.Heightfield, bodies.State[terrainSlot].position.xyz, new quaternion(bodies.State[terrainSlot].rotation), IsSphere(bodies, other),
-                                                 bodies.State[other].position.xyz, new quaternion(bodies.State[other].rotation), bodies.Shape[other].sizeFriction.xyz))
-                            continue;
-                    }
-                    else
-                    {
-                        float3 dp = positionA - positionB;
-                        float r = Radius(bodies, a) + Radius(bodies, b);
-                        if (!(math.dot(dp, dp) <= r * r))
-                            continue;
-                        if (BoxesSeparated(bodies, a, b))
-                            continue;
-                    }
+                    if (IsHeightfield(bodies, a) || IsHeightfield(bodies, b))
+                        continue; // the terrain is not in the broadphase (HeightfieldCandidates)
+
+                    float3 dp = positionA - positionB;
+                    float r = Radius(bodies, a) + Radius(bodies, b);
+                    if (!(math.dot(dp, dp) <= r * r))
+                        continue;
+                    if (BoxesSeparated(bodies, a, b))
+                        continue;
                     if (joined.Contains(Key((uint)a, (uint)b, PairKind.DynamicDynamic)))
                         continue;
 

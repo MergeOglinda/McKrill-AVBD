@@ -22,8 +22,10 @@
 // NpRetire, NpAllocate and Narrowphase are dispatched indirectly, so the host never needs a count: they run over the slots below the
 // high-water mark and the pairs the broadphase stored, not over the capacity of the pool and of the bins. A thread compares its item with the
 // counts again, because the last group of a dispatch can overshoot.
-// Shapes: a box collides with a box by the SAT, anything with a sphere by one contact point (AvbdSphereCollision.hlsl), and the heightfield body (a static terrain, see
-// AvbdHeightfield.hlsl) with a sphere by one contact and with a box by the contacts of its corners that are below the surface (AvbdHeightfieldCollision.hlsl).
+// Shapes: a box collides with a box by the SAT, anything with a sphere by one contact point (AvbdSphereCollision.hlsl).
+// The heightfield body (a static terrain) is not handled here: it is not in the broadphase either. Its pairs take their slots from this pool in a stage of their own
+// (AvbdHeightfieldNarrowphase.compute: HfAllocate after NpAllocate, HfNarrowphase after Narrowphase), and this file's Narrowphase leaves a slot of the terrain alone. NpRetire
+// still frees the slots of recycled bodies and enters every used slot in the table, the terrain's too.
 // A thread of the last kernel reads and writes only its own slot, so there is no ordering. Mirrored by Reference/Stages/CpuContacts.cs,
 // which tests every pair of bodies instead and must give the same manifolds.
 
@@ -33,24 +35,16 @@
 #pragma kernel NpAllocate
 #pragma kernel Narrowphase
 
-#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
-#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContactRecords.hlsl"
-#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSolverParams.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdManifoldPool.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBroadphaseParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdIndirect.hlsl"
-#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContactWarmStart.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSphereCollision.hlsl"
-#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdHeightfieldCollision.hlsl"
 
 StructuredBuffer<BodyStateRecord>    _BodyState;
 StructuredBuffer<BodyMassRecord>     _BodyMass;
 StructuredBuffer<BodyShapeRecord>    _BodyShape;
 StructuredBuffer<uint>                _BodyFlags;
-RWStructuredBuffer<ContactPairRecord>  _ContactPairs;  // per manifold slot: the bodies (AVBD_INVALID: free slot), the contact count, the stick bits, the normal and the friction
-RWStructuredBuffer<ContactPointRecord> _ContactPoints; // AVBD_MAX_CONTACTS points per slot
-RWStructuredBuffer<uint>             _PairTable;    // pair hash table: a slot index, or AVBD_INVALID
-RWStructuredBuffer<uint>             _FreeList;     // stack of free slots
-RWStructuredBuffer<uint>             _NpControl;    // AVBD_NP_*
+// The pool (_ContactPairs, _ContactPoints, _PairTable, _FreeList, _NpControl) is declared in AvbdManifoldPool.hlsl.
 StructuredBuffer<uint>               _DirtySlots;   // bit per body slot: the slot was spawned or removed since the last step
 StructuredBuffer<PairRecord>         _Pairs;        // candidate pairs of the broadphase: dynamic-dynamic bin, then dynamic-static bin
 StructuredBuffer<uint>               _BpControl;    // counters of the broadphase (AVBD_BP_*)
@@ -59,20 +53,13 @@ RWByteAddressBuffer                  _NpArgs;       // AVBD_NP_ARGS_COUNT x (gro
 uint _Base;                // NpClearTable: first item to process
 uint _Count;               // NpClearTable: end of the range, items [_Base, _Count)
 uint _Bin;                 // NpAllocate: 0 = the dynamic-dynamic bin of the broadphase, 1 = the dynamic-static bin
-uint _SlotCapacity;        // manifold slots
-uint _TableMask;           // size of _PairTable (a power of two) minus one
 uint _DynamicPairCapacity; // capacity of the broadphase's bins, to find the pairs in _Pairs
 uint _StaticPairCapacity;
 
-// Collides two bodies of any kind (AVBD_KIND_BOX, AVBD_KIND_SPHERE, AVBD_KIND_HEIGHTFIELD): boxes with the SAT of AvbdCollideBoxes, anything with a sphere by one contact, the
-// terrain with a box or a sphere by AvbdCollideHeightfield (the other body of a heightfield is never a heightfield: it is static, and there is one).
+// Collides two bodies of any kind (AVBD_KIND_BOX, AVBD_KIND_SPHERE): boxes with the SAT of AvbdCollideBoxes, anything with a sphere by one contact.
 // Sizes are the full sizes of the shape record (a sphere: its diameter in every component). Returns the number of contacts and leaves them in the statics.
 int AvbdCollideShapes(uint kindA, float3 posA, float4 rotA, float3 sizeA, uint kindB, float3 posB, float4 rotB, float3 sizeB)
 {
-    if (kindA == AVBD_KIND_HEIGHTFIELD)
-        return AvbdCollideHeightfield(true, kindB != AVBD_KIND_SPHERE, posA, rotA, sizeA, posB, rotB, sizeB);
-    if (kindB == AVBD_KIND_HEIGHTFIELD)
-        return AvbdCollideHeightfield(false, kindA != AVBD_KIND_SPHERE, posA, rotA, sizeA, posB, rotB, sizeB);
     if (kindA == AVBD_KIND_SPHERE)
     {
         if (kindB == AVBD_KIND_SPHERE)
@@ -90,27 +77,6 @@ bool BitIsSet(uint word, uint index)
     return (word & (1u << (index & 31u))) != 0u;
 }
 
-// A body the primal stage solves: not free, not kinematic, mass above zero.
-bool IsSolved(uint meta, float mass)
-{
-    return (meta & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_KINEMATIC)) == 0u && mass > 0.0;
-}
-
-uint HashPair(uint a, uint b)
-{
-    uint h = (a * 0x9E3779B1u) ^ ((b + 0x7F4A7C15u) * 0x85EBCA6Bu);
-    h ^= h >> 15;
-    h *= 0x2c1b3c6du;
-    h ^= h >> 12;
-    return h & _TableMask;
-}
-
-// Slots a dispatch has to cover: below the high-water mark every used slot is.
-uint SlotsInUse()
-{
-    return min(_NpControl[AVBD_NP_HIGH_WATER], _SlotCapacity);
-}
-
 // Pairs the broadphase stored in a bin: its counters can be above its capacity.
 uint StoredPairs(uint bin)
 {
@@ -121,15 +87,6 @@ uint StoredPairs(uint bin)
 void WriteArgs(uint entry, uint count)
 {
     _NpArgs.Store3(entry * AVBD_INDIRECT_ARGS_STRIDE, AvbdIndirectGroups(count));
-}
-
-// Gives a slot back: no pair, no contacts, and it goes on the free stack. Only the kernels of this file push, and never while NpAllocate pops.
-void FreeSlot(uint slot)
-{
-    _ContactPairs[slot] = FreeContactPair();
-    uint top;
-    InterlockedAdd(_NpControl[AVBD_NP_FREE_TOP], 1u, top);
-    _FreeList[top] = slot;
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -195,52 +152,27 @@ void NpAllocate(uint3 id : SV_DispatchThreadID)
     uint2 bodies = pairWord.xy;
 
     // Does the pair have a slot already?
-    uint entry = HashPair(bodies.x, bodies.y);
-    for (uint probe = 0u; probe <= _TableMask; probe++)
-    {
-        uint slot = _PairTable[entry];
-        if (slot == AVBD_INVALID)
-            break;
-        uint4 held = _ContactPairs[slot].ident;
-        if (held.x == bodies.x && held.y == bodies.y)
-            return;
-        entry = (entry + 1u) & _TableMask;
-    }
+    if (PairHasSlot(bodies.x, bodies.y))
+        return;
 
     // A candidate is a pair of overlapping bounding spheres, far more often than a pair of touching boxes: only a pair whose boxes collide takes a
     // slot, or the slots would be spent on candidates that the next kernel frees again. (The collision is computed twice for a new pair, once
     // here and once in Narrowphase; pairs that have a slot are only collided there.)
-    // The shape kinds come with the pair (AVBD_PAIR_SPHERE_* and AVBD_PAIR_HEIGHTFIELD_*), so that a pair does not read _BodyFlags here. Two spheres are not collided: the broadphase
+    // The shape kinds come with the pair (AVBD_PAIR_SPHERE_*), so that a pair does not read _BodyFlags here. Two spheres are not collided: the broadphase
     // passed the pair with the test that this one repeats (the distance of the centers against the sum of the radii, on the same poses), so the slot is
     // taken for it, and if rounding made the two disagree, Narrowphase frees the slot again, as for any pair that has one.
     if ((pairWord.w & (AVBD_PAIR_SPHERE_A | AVBD_PAIR_SPHERE_B)) != (AVBD_PAIR_SPHERE_A | AVBD_PAIR_SPHERE_B))
     {
         BodyStateRecord stateA = _BodyState[bodies.x];
         BodyStateRecord stateB = _BodyState[bodies.y];
-        uint kindA = (pairWord.w & AVBD_PAIR_HEIGHTFIELD_A) != 0u ? AVBD_KIND_HEIGHTFIELD : ((pairWord.w & AVBD_PAIR_SPHERE_A) != 0u ? AVBD_KIND_SPHERE : AVBD_KIND_BOX);
-        uint kindB = (pairWord.w & AVBD_PAIR_HEIGHTFIELD_B) != 0u ? AVBD_KIND_HEIGHTFIELD : ((pairWord.w & AVBD_PAIR_SPHERE_B) != 0u ? AVBD_KIND_SPHERE : AVBD_KIND_BOX);
+        uint kindA = (pairWord.w & AVBD_PAIR_SPHERE_A) != 0u ? AVBD_KIND_SPHERE : AVBD_KIND_BOX;
+        uint kindB = (pairWord.w & AVBD_PAIR_SPHERE_B) != 0u ? AVBD_KIND_SPHERE : AVBD_KIND_BOX;
         if (AvbdCollideShapes(kindA, stateA.startPosition.xyz, stateA.startRotation, _BodyShape[bodies.x].sizeFriction.xyz,
                               kindB, stateB.startPosition.xyz, stateB.startRotation, _BodyShape[bodies.y].sizeFriction.xyz) == 0)
             return;
     }
 
-    // Pop a free slot. An empty stack wraps the counter below zero: the thread that sees that puts it back, and so does every thread
-    // that popped after it, so the counter is zero again when they are all done.
-    uint top;
-    InterlockedAdd(_NpControl[AVBD_NP_FREE_TOP], 0xFFFFFFFFu, top);
-    if (top == 0u || top > _SlotCapacity)
-    {
-        uint ignored;
-        InterlockedAdd(_NpControl[AVBD_NP_FREE_TOP], 1u, ignored);
-        InterlockedAdd(_NpControl[AVBD_NP_OVERFLOW], 1u, ignored);
-        return;
-    }
-
-    uint newSlot = _FreeList[top - 1u];
-    ContactPairRecord fresh = FreeContactPair();
-    fresh.ident = uint4(bodies.x, bodies.y, 0u, 0u);
-    _ContactPairs[newSlot] = fresh;
-    InterlockedMax(_NpControl[AVBD_NP_HIGH_WATER], newSlot + 1u);
+    TakeSlot(bodies.x, bodies.y);
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -263,6 +195,8 @@ void Narrowphase(uint3 id : SV_DispatchThreadID)
 
     uint metaA = _BodyFlags[a];
     uint metaB = _BodyFlags[b];
+    if (AvbdBodyKind(metaA) == AVBD_KIND_HEIGHTFIELD || AvbdBodyKind(metaB) == AVBD_KIND_HEIGHTFIELD)
+        return; // the manifolds of the terrain belong to the heightfield stage (AvbdHeightfieldNarrowphase.compute)
     float massA = _BodyMass[a].momentMass.w;
     float massB = _BodyMass[b].momentMass.w;
 
@@ -289,32 +223,5 @@ void Narrowphase(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    // The manifold of the last step.
-    uint firstPoint = slot * AVBD_MAX_CONTACTS;
-    g_oldCount = (int)oldCount;
-    for (uint k = 0; k < oldCount; k++)
-    {
-        ContactPointRecord old = _ContactPoints[firstPoint + k];
-        g_oldKey[k] = ContactPointKey(old);
-        g_oldRA[k] = old.anchorA.xyz;
-        g_oldRB[k] = old.anchorB.xyz;
-        g_oldPenalty[k] = ContactPointPenalty(old);
-        g_oldLambda[k] = ContactPointLambda(old);
-        g_oldStick[k] = (oldStick & (1u << k)) != 0u;
-    }
-
-    AvbdInitContacts(AVBD_ALPHA, AVBD_GAMMA, AVBD_PENALTY_MIN, AVBD_PENALTY_MAX);
-
-    uint stickBits = 0u;
-    for (uint i = 0; i < count; i++)
-    {
-        _ContactPoints[firstPoint + i] = MakeContactPoint(g_contactRA[i], g_contactRB[i], g_contactKey[i], g_contactC0[i], g_contactPenalty[i], g_contactLambda[i]);
-        if (g_contactStick[i])
-            stickBits |= 1u << i;
-    }
-
-    ContactPairRecord written;
-    written.ident = uint4(a, b, count, stickBits);
-    written.normalFriction = float4(g_normalBA, sqrt(shapeA.w * shapeB.w));
-    _ContactPairs[slot] = written;
+    WriteManifold(slot, a, b, oldCount, oldStick, count, shapeA.w, shapeB.w);
 }

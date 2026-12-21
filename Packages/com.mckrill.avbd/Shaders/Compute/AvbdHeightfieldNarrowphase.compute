@@ -1,0 +1,171 @@
+// Stage N for the heightfield body (a static terrain, AvbdHeightfield.hlsl), as a stage of its own. The terrain is not in the broadphase (AvbdBroadphase.compute treats its body like a free slot)
+// and not in the kernels of AvbdNarrowphase.compute, which leave a slot of the terrain alone; the kernels here take their slots from the same pool and write the same manifolds, so the
+// dual update, the lists and the primal sweep need to know nothing about the terrain. Keeping it apart means the kernels of the boxes and spheres carry none of its code (its collision
+// samples the grid at 17 points, which would otherwise be inlined into them), and a scene with no terrain dispatches none of this.
+//
+// Run by AvbdSolver.DispatchNarrowphase, only while there is a heightfield body:
+//   HfAllocate      after NpAllocate (and so after NpRetire, which fills the pair table): one thread per body slot (AvbdDispatch.Linear). A solved body that has no manifold with the terrain yet, is not joined to
+//                   it by a joint or spring and whose collision with it finds contacts takes a slot from the pool. Candidates are found here, from the terrain: a body is skipped if its
+//                   lowest point is above the highest surface under its footprint (HeightfieldSeparated), before the collision is computed at all
+//   HfNarrowphase   after Narrowphase, over the same slots: one thread per slot. A slot whose pair is the terrain and a body is collided at the start-of-step poses, merged with the manifold of
+//                   the last step and written, or freed with no contacts (WriteManifold, as in Narrowphase). A manifold that exists is tested every step, like any other
+// Both collide through one call of AvbdCollideHeightfield each (the terrain is body A when its slot is higher, which the call takes as an argument), so the grid sampling is in the
+// kernel once (CollideTerrain). The pair is (A = the higher slot, B), like every pair. Mirrored by Reference/Stages/CpuContacts.cs and CpuHeightfieldCollision.cs, which test every pair of bodies instead.
+
+#pragma kernel HfAllocate
+#pragma kernel HfNarrowphase
+
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdManifoldPool.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBroadphaseParams.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdIndirect.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdHeightfieldCollision.hlsl"
+
+StructuredBuffer<BodyStateRecord>  _BodyState;
+StructuredBuffer<BodyMassRecord>   _BodyMass;
+StructuredBuffer<BodyShapeRecord>  _BodyShape;
+StructuredBuffer<BodyRangeRecord>  _BodyRange;
+StructuredBuffer<uint>             _BodyFlags;
+StructuredBuffer<uint>             _ConstraintOther; // per entry of the constraint lists: the body on the other side (the layout of stage G, as in AvbdBroadphase.compute)
+
+uint _Base;            // HfAllocate: first body slot to process (AvbdDispatch.Linear)
+uint _Count;           // HfAllocate: end of the range, the body slots [_Base, _Count): all the slots in use (the high-water mark)
+uint _HeightfieldBody; // the slot of the heightfield body
+
+// True if a joint or spring joins the body to the terrain: such a pair is not a candidate (like AvbdBody.ConstrainedTo and the broadphase). The contacts are the first range.z entries of
+// the body's list and do not count.
+bool Constrained(uint solvedBody, uint other)
+{
+    uint3 range = _BodyRange[solvedBody].range.xyz;
+    for (uint e = range.z; e < range.y; e++)
+    {
+        if (_ConstraintOther[range.x + e] == other)
+            return true;
+    }
+    return false;
+}
+
+// A body (its center, rotation and full size; a sphere by its radius) against the terrain, everything in the frame of the heightfield: the lowest point of the body against the highest
+// surface under its footprint. A sphere is as far above the surface as its radius times the reach scale (a slope lets its center be higher than the radius and still touch the triangle
+// under it); a box has its lowest point at its center's height minus the half extent of its bounding box in the terrain's y direction, which is exact. The footprint is the bounding box in
+// the terrain's x and z. The collision finds contacts only for a sphere whose center is over the grid and for corners of a box that are below the surface, and all of those are inside
+// these bounds. Mirrored by CpuBroadphase.HeightfieldSeparated.
+bool HeightfieldSeparated(float3 position, float4 rotation, float3 size, bool sphere, float3 terrainPosition, float4 terrainRotation)
+{
+    HfGrid grid = AvbdHfLoad();
+    float4 inverse = AvbdQuatConjugate(terrainRotation);
+    float3 c = AvbdQuatRotate(inverse, position - terrainPosition);
+
+    float3 e;
+    float reach = 1.0;
+    if (sphere)
+    {
+        float radius = size.x * 0.5;
+        e = float3(radius, radius, radius);
+        reach = grid.reach;
+    }
+    else
+    {
+        float3 a0 = AvbdQuatRotate(inverse, AvbdQuatRotate(rotation, float3(1.0, 0.0, 0.0)));
+        float3 a1 = AvbdQuatRotate(inverse, AvbdQuatRotate(rotation, float3(0.0, 1.0, 0.0)));
+        float3 a2 = AvbdQuatRotate(inverse, AvbdQuatRotate(rotation, float3(0.0, 0.0, 1.0)));
+        float3 half = size * 0.5;
+        e = abs(a0) * half.x + abs(a1) * half.y + abs(a2) * half.z;
+    }
+
+    float lowest = c.y - e.y * reach;
+    float top = AvbdHfMaxOver(grid, c.x - e.x, c.x + e.x, c.z - e.z, c.z + e.z);
+    return lowest > top + AVBD_BP_SEPARATION_PAD;
+}
+
+// Collides the terrain with the body at `other`, in the pair order (A = the higher slot). The arguments are chosen first and the call is made once, so that the grid sampling is
+// in the kernel once, whichever of the two is body A (a select between two calls could run both).
+int CollideTerrain(uint terrain, uint other, uint otherKind)
+{
+    BodyStateRecord stateT = _BodyState[terrain];
+    BodyStateRecord stateO = _BodyState[other];
+    bool terrainIsA = terrain > other;
+    float3 sizeT = _BodyShape[terrain].sizeFriction.xyz;
+    float3 sizeO = _BodyShape[other].sizeFriction.xyz;
+    float3 posA = terrainIsA ? stateT.startPosition.xyz : stateO.startPosition.xyz;
+    float4 rotA = terrainIsA ? stateT.startRotation : stateO.startRotation;
+    float3 sizeA = terrainIsA ? sizeT : sizeO;
+    float3 posB = terrainIsA ? stateO.startPosition.xyz : stateT.startPosition.xyz;
+    float4 rotB = terrainIsA ? stateO.startRotation : stateT.startRotation;
+    float3 sizeB = terrainIsA ? sizeO : sizeT;
+    return AvbdCollideHeightfield(terrainIsA, otherKind != AVBD_KIND_SPHERE, posA, rotA, sizeA, posB, rotB, sizeB);
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void HfAllocate(uint3 id : SV_DispatchThreadID)
+{
+    uint body = _Base + id.x;
+    if (body >= _Count || body == _HeightfieldBody)
+        return;
+
+    uint meta = _BodyFlags[body];
+    if (!IsSolved(meta, _BodyMass[body].momentMass.w))
+        return; // the terrain is static: a pair needs a solved body
+
+    uint a = max(body, _HeightfieldBody); // the higher slot is body A
+    uint b = min(body, _HeightfieldBody);
+    if (PairHasSlot(a, b))
+        return; // Narrowphase of this stage tests it
+
+    BodyStateRecord state = _BodyState[body];
+    BodyStateRecord stateT = _BodyState[_HeightfieldBody];
+    uint kind = AvbdBodyKind(meta);
+    float3 position = state.startPosition.xyz;
+    if (!all(isfinite(position)))
+        return;
+    if (HeightfieldSeparated(position, state.startRotation, _BodyShape[body].sizeFriction.xyz, kind == AVBD_KIND_SPHERE, stateT.startPosition.xyz, stateT.startRotation))
+        return;
+    if (Constrained(body, _HeightfieldBody))
+        return;
+
+    // Only a body whose collision finds contacts takes a slot (the same reason as in NpAllocate).
+    if (CollideTerrain(_HeightfieldBody, body, kind) == 0)
+        return;
+
+    TakeSlot(a, b);
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void HfNarrowphase(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = AvbdIndirectItem(id);
+    if (slot >= SlotsInUse())
+        return;
+
+    uint4 pair = _ContactPairs[slot].ident;
+    if (pair.x == AVBD_INVALID)
+        return;
+    uint a = pair.x;
+    uint b = pair.y;
+    uint terrain = a == _HeightfieldBody ? a : b;
+    if (a != _HeightfieldBody && b != _HeightfieldBody)
+        return; // a manifold of Narrowphase
+    uint other = a == _HeightfieldBody ? b : a;
+
+    uint oldCount = pair.z;
+    uint oldStick = pair.w & AVBD_CONTACT_STICK_MASK;
+    if (oldCount > AVBD_MAX_CONTACTS)
+        oldCount = 0u;
+
+    uint metaOther = _BodyFlags[other];
+    if ((metaOther & AVBD_BODY_FLAG_FREE) || !IsSolved(metaOther, _BodyMass[other].momentMass.w))
+    {
+        FreeSlot(slot); // the terrain is static: with no solved body the contacts would change nothing
+        return;
+    }
+
+    uint count = (uint)CollideTerrain(terrain, other, AvbdBodyKind(metaOther));
+    if (count == 0u)
+    {
+        FreeSlot(slot); // the manifold is removed, and with it the multipliers and penalties
+        return;
+    }
+
+    float frictionA = _BodyShape[a].sizeFriction.w;
+    float frictionB = _BodyShape[b].sizeFriction.w;
+    WriteManifold(slot, a, b, oldCount, oldStick, count, frictionA, frictionB);
+}

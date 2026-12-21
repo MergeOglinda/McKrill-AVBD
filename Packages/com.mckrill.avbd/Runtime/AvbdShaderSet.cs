@@ -20,6 +20,7 @@ namespace McKrill.Avbd
         [SerializeField] ComputeShader dual;
         [SerializeField] ComputeShader velocity;
         [SerializeField] ComputeShader narrowphase;
+        [SerializeField] ComputeShader heightfieldNarrowphase;
         [SerializeField] ComputeShader coloring;
         [SerializeField] ComputeShader broadphase;
         [SerializeField] ComputeShader lists;
@@ -50,6 +51,9 @@ namespace McKrill.Avbd
 
         /// <summary>Stage N: box-box narrow phase over every pair of bodies, with the contact warm start.</summary>
         public ComputeShader Narrowphase => narrowphase;
+
+        /// <summary>Stage N for the heightfield body: its candidates and its manifolds, taken from the same pool as <see cref="Narrowphase"/>. Only dispatched while there is a heightfield body.</summary>
+        public ComputeShader HeightfieldNarrowphase => heightfieldNarrowphase;
 
         /// <summary>Stage C: graph coloring of the solved bodies and bucketing by color.</summary>
         public ComputeShader Coloring => coloring;

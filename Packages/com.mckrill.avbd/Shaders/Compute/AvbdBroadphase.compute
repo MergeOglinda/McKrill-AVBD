@@ -47,6 +47,7 @@
 //   large bodies            every solved body is tested against the large list; a large solved body against the other large bodies and
 //                           nothing else (it looks at no grid); a fixed body against the large solved bodies (BpPairsFixed).
 //   static-static pairs     are not generated.
+//   the heightfield body    is not in the broadphase (Classify treats it like a free slot): the heightfield stage (AvbdHeightfieldNarrowphase.compute) finds its pairs.
 //
 // Pairs go into two bins of one buffer (pair kinds). Body A of a pair is the one with the higher slot, like the reference solver's pair
 // loop. Pairs joined by a joint or spring are left out, like AvbdBody.ConstrainedTo.
@@ -80,7 +81,6 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBroadphaseParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdQuaternion.hlsl"
-#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdHeightfield.hlsl"
 
 StructuredBuffer<BodyPoseRecord>    _BodyPose;    // position and rotation, 32 B per body (the broadphase never needs the start-of-step pose)
 StructuredBuffer<BodyMassRecord>    _BodyMass;
@@ -111,7 +111,9 @@ uint _StaticPairCapacity;
 uint Classify(uint slot)
 {
     uint flags = _BodyFlags[slot];
-    if (flags & AVBD_BODY_FLAG_FREE)
+    // The heightfield body (a static terrain) is not in the broadphase at all, like a free slot: its candidates are found by its own stage (AvbdHeightfieldNarrowphase.compute),
+    // from the terrain and not from a bounding sphere, which for a terrain would be huge and say nothing.
+    if ((flags & AVBD_BODY_FLAG_FREE) || AvbdBodyKind(flags) == AVBD_KIND_HEIGHTFIELD)
         return CLASS_FREE;
     if (!(flags & AVBD_BODY_FLAG_KINEMATIC) && _BodyMass[slot].momentMass.w > 0.0)
         return CLASS_SOLVED;
@@ -121,13 +123,6 @@ uint Classify(uint slot)
 bool IsSphere(uint slot)
 {
     return AvbdBodyKind(_BodyFlags[slot]) == AVBD_KIND_SPHERE;
-}
-
-// The heightfield body (a static terrain). Its bounding sphere is huge and says nothing: it is always a large body, outside the radius statistics, and TestPairWith tests the
-// body that looks for pairs against its terrain (HeightfieldSeparated).
-bool IsHeightfield(uint slot)
-{
-    return AvbdBodyKind(_BodyFlags[slot]) == AVBD_KIND_HEIGHTFIELD;
 }
 
 // The radius of the bounding sphere: half the diagonal of a box, the radius of a sphere (half of its diameter, which is in size.x). Only the passes that
@@ -404,7 +399,7 @@ void BpHistogram(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
     if (slot < _Count)
     {
         uint kind = Classify(slot);
-        if (kind != CLASS_FREE && !IsHeightfield(slot)) // the heightfield is a large body whatever the others are: it does not count in the statistics
+        if (kind != CLASS_FREE)
         {
             float radius = Radius(slot);
             if (isfinite(radius))
@@ -530,17 +525,15 @@ void BpCount(uint3 id : SV_DispatchThreadID)
     _BodySphere[slot] = float4(position, radius);
 
     BpGrid grid = LoadGrid();
-    bool heightfield = IsHeightfield(slot);
     uint flags = (kind == CLASS_STATIC ? AVBD_BP_STATIC_FLAG : 0u) | (IsSphere(slot) ? AVBD_BP_SPHERE_FLAG : 0u);
     uint bin = RadiusBin(radius);
-    if (heightfield || bin > grid.smallBin)
+    if (bin > grid.smallBin)
     {
-        // Large: too big for a cell. Every body that looks for pairs is tested against these. The heightfield is one whatever its radius, with its own flag (a large body has no rank,
-        // so the bits are free).
+        // Large: too big for a cell. Every body that looks for pairs is tested against these.
         uint listIndex;
         InterlockedAdd(_BpControl[AVBD_BP_LARGE_COUNT], 1u, listIndex);
         _LargeList[listIndex] = slot;
-        _BodyCell[slot] = uint4(0u, 0u, 0u, flags | AVBD_BP_LARGE_FLAG | (heightfield ? AVBD_BP_HEIGHTFIELD_FLAG : 0u));
+        _BodyCell[slot] = uint4(0u, 0u, 0u, flags | AVBD_BP_LARGE_FLAG);
         return;
     }
 
@@ -631,37 +624,6 @@ BpProbe MakeProbe(uint slot, bool solved)
     return probe;
 }
 
-// The probe against the terrain of the heightfield body (everything in the frame of the heightfield): the lowest point of the probe against the highest surface under its footprint.
-// A sphere is as far above the surface as its radius times the reach scale (a slope lets its center be higher than the radius and still touch the triangle under it); a box has its
-// lowest point at its center's height minus the half extent of its bounding box in the terrain's y direction, which is exact. The footprint is the bounding box in the terrain's x and z.
-// The narrow phase finds contacts only for a sphere whose center is over the grid and for corners of a box that are below the surface, and all of those are inside these bounds.
-bool HeightfieldSeparated(BpProbe probe, uint heightfield)
-{
-    HfGrid grid = AvbdHfLoad();
-    BodyPoseRecord pose = _BodyPose[heightfield];
-    float4 inverse = AvbdQuatConjugate(pose.rotation);
-    float3 c = AvbdQuatRotate(inverse, probe.position - pose.position.xyz);
-
-    float3 e;
-    float reach = 1.0;
-    if (probe.sphere)
-    {
-        e = float3(probe.radius, probe.radius, probe.radius);
-        reach = grid.reach;
-    }
-    else
-    {
-        float3 a0 = AvbdQuatRotate(inverse, probe.box.axis0);
-        float3 a1 = AvbdQuatRotate(inverse, probe.box.axis1);
-        float3 a2 = AvbdQuatRotate(inverse, probe.box.axis2);
-        e = abs(a0) * probe.box.halfSize.x + abs(a1) * probe.box.halfSize.y + abs(a2) * probe.box.halfSize.z;
-    }
-
-    float lowest = c.y - e.y * reach;
-    float top = AvbdHfMaxOver(grid, c.x - e.x, c.x + e.x, c.z - e.z, c.z + e.z);
-    return lowest > top + AVBD_BP_SEPARATION_PAD;
-}
-
 // `other` is a body of the grid or of the large list (live, finite position). Emits the pair if the tests pass. The tests nest, so that the box
 // tests are only evaluated for a pair whose spheres overlap, whether or not && short-circuits, and the lists only for a pair whose boxes touch (a pair of two
 // spheres has no box test, see below).
@@ -672,18 +634,6 @@ void TestPairWith(BpProbe probe, uint other, uint otherWord, float4 otherRecord)
     bool otherStatic = (otherWord & AVBD_BP_STATIC_FLAG) != 0u;
     if (!probe.solved && otherStatic)
         return; // two static bodies make no pair
-
-    if ((otherWord & AVBD_BP_HEIGHTFIELD_FLAG) != 0u)
-    {
-        // The terrain: static, so the probe is solved here. Its bounding sphere is no test; the terrain under the probe is.
-        if (!HeightfieldSeparated(probe, other) && !Constrained(probe.slot, other))
-        {
-            bool probeIsA = probe.slot > other;
-            Emit(max(probe.slot, other), min(probe.slot, other), AVBD_PAIR_DYNAMIC_STATIC,
-                 probeIsA ? ((probe.sphere ? AVBD_PAIR_SPHERE_A : 0u) | AVBD_PAIR_HEIGHTFIELD_B) : ((probe.sphere ? AVBD_PAIR_SPHERE_B : 0u) | AVBD_PAIR_HEIGHTFIELD_A));
-        }
-        return;
-    }
 
     bool otherSphere = (otherWord & AVBD_BP_SPHERE_FLAG) != 0u; // from the grid word: no flags read per candidate
     if (SpheresOverlap(probe.position, probe.radius, otherRecord.xyz, otherRecord.w))

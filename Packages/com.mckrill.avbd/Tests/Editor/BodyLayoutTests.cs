@@ -713,13 +713,10 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(AvbdBroadphase.LargeCellFlag, d["AVBD_BP_LARGE_FLAG"]);
             Assert.AreEqual(AvbdBroadphase.CoarseCellFlag, d["AVBD_BP_COARSE_FLAG"]);
             Assert.AreEqual(AvbdBroadphase.SphereCellFlag, d["AVBD_BP_SPHERE_FLAG"]);
-            Assert.AreEqual(AvbdBroadphase.HeightfieldCellFlag, d["AVBD_BP_HEIGHTFIELD_FLAG"]);
             Assert.AreEqual((uint)AvbdBroadphase.CellRankShift, d["AVBD_BP_RANK_SHIFT"]);
             Assert.AreEqual(AvbdBroadphase.CellRankMask, d["AVBD_BP_RANK_MASK"]);
             Assert.AreEqual(AvbdBroadphase.PairSphereA, d["AVBD_PAIR_SPHERE_A"]);
             Assert.AreEqual(AvbdBroadphase.PairSphereB, d["AVBD_PAIR_SPHERE_B"]);
-            Assert.AreEqual(AvbdBroadphase.PairHeightfieldA, d["AVBD_PAIR_HEIGHTFIELD_A"]);
-            Assert.AreEqual(AvbdBroadphase.PairHeightfieldB, d["AVBD_PAIR_HEIGHTFIELD_B"]);
             StringAssert.Contains("AVBD_BP_CELL_MARGIN " + AvbdBroadphase.CellMargin.ToString("0.0#", System.Globalization.CultureInfo.InvariantCulture),
                 ReadInclude("AvbdBroadphaseParams.hlsl"));
 
