@@ -43,6 +43,17 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
+        public void Settings_IslandIterationsDefaultAndValidation()
+        {
+            Assert.AreEqual(6, AvbdSolverSettings.Default.islandIterations);
+            AvbdSolverSettings s = AvbdSolverSettings.Default;
+            s.islandIterations = -1;
+            Assert.Throws<ArgumentException>(s.Validate); // checked with or without sleeping: an AvbdConnectivity uses the islands too
+            s.islandIterations = 0; // what a settings value made with new has: leaves the iterations of the AvbdIslands as they are
+            Assert.DoesNotThrow(s.Validate);
+        }
+
+        [Test]
         public void Wake_IsASetCommandWithTheWakeField()
         {
             var queue = new BodyEditQueue(8);
@@ -68,36 +79,6 @@ namespace McKrill.Avbd.Tests
             queue.Drain(new List<EditCommand>());
 
             Assert.IsFalse(queue.Wake(handle));
-        }
-
-        [Test]
-        public void Island_IsInTheSpawnCommand()
-        {
-            var queue = new BodyEditQueue(8);
-            BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, float3.zero);
-            d.island = 7u;
-            queue.Spawn(d);
-            queue.Spawn(BodyDescriptor.Box(new float3(1f), 1f, float3.zero));
-            var commands = new List<EditCommand>();
-            queue.Drain(commands);
-
-            Assert.AreEqual(2, commands.Count);
-            Assert.AreEqual(7u, commands[0].meta.w);
-            Assert.AreEqual(0u, commands[1].meta.w, "no island by default");
-            Assert.AreEqual(7u, queue.LargestIslandId);
-        }
-
-        [Test]
-        public void Island_NumberAboveTheLimitIsRefusedAndUsesNoSlot()
-        {
-            var queue = new BodyEditQueue(8);
-            BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, float3.zero);
-            d.island = BodyEditQueue.MaxIslandId;
-            Assert.DoesNotThrow(() => queue.Spawn(d));
-            d.island = BodyEditQueue.MaxIslandId + 1u;
-            Assert.Throws<ArgumentException>(() => queue.Spawn(d));
-            Assert.AreEqual(1, queue.AliveCount);
-            Assert.AreEqual(BodyEditQueue.MaxIslandId, queue.LargestIslandId);
         }
 
         [Test]

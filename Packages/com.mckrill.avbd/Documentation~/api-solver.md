@@ -25,6 +25,13 @@ settings.iterations = 20;
 | `penaltyMin` | 1 | The lowest penalty that a constraint row can have. It must be finite and above 0. |
 | `penaltyMax` | 1e10 | The highest penalty that a constraint row can have. It must be finite and not less than `penaltyMin`. |
 | `sphereContactAngularDamping` | 0 | The rolling resistance of spheres. See below. |
+| `enableSleeping` | false | Lets bodies fall asleep. See "Sleeping and islands" below. |
+| `sleepMinSteps` | 30 | The number of steps in a row that a body must be quiet before it can sleep. It must be at least 1 if sleeping is on. |
+| `sleepDistance` | 0.01 | How far, in meters, a body can move in `sleepMinSteps` steps and be quiet. It must be finite and not negative if sleeping is on. |
+| `sleepForce` | 0.05 | The force limit for a driven body, as the speed that the force gives in one step. It must be finite and not negative if sleeping is on. |
+| `sleepCheckInterval` | 2 | The sleep test runs in every this number of steps. It must be at least 1 if sleeping is on. |
+| `sleepWakeRounds` | 2 | The number of wake passes in each step. A pass wakes the bodies that are next to a body that is awake and not quiet. It must not be negative if sleeping is on. |
+| `islandIterations` | 6 | The number of iterations of the islands computation. 0 keeps the number that `AvbdIslands` has. It must not be negative. |
 
 The defaults of `alpha`, `betaLin`, `betaAng`, `gamma`, `penaltyMin` and `penaltyMax` are the values of the upstream avbd-demo3d solver. Change them only if you know the AVBD method.
 
@@ -34,6 +41,27 @@ The defaults of `alpha`, `betaLin`, `betaAng`, `gamma`, `penaltyMin` and `penalt
 
 - The value 0 switches the damping off. This is the default.
 - The damping does not act on boxes.
+
+### Sleeping and islands
+
+If `enableSleeping` is on, a body that is quiet for `sleepMinSteps` steps can go to sleep. A body that sleeps leaves the solve. It is a fixed body for the other bodies.
+
+Sleeping is for each **island**. An island is a group of bodies that intact joints hold together. The solver finds the islands on the GPU in every step. You do not number them. A body without a joint is an island of its own. A joint to the world, to a static body or to a kinematic body does not join islands. A spring and a contact do not join islands, too.
+
+The bodies of an island go to sleep together, when each awake body of the island is quiet. They wake together, when one of them wakes. A body wakes when an awake body touches it, when a neighbor that is not quiet pulls on it, after an edit, an explosion or a force field, or when you add a joint to it. When a joint breaks, the island splits in the next step.
+
+The solver finds the islands in every step, with no check for a change of the joints. It does this only if sleeping is on or an `AvbdConnectivity` exists. If the iterations of the computation are not enough, no body goes to sleep in that step. Make `islandIterations` higher.
+
+### AvbdIslands
+
+`AvbdConstraintBuffers.Islands` gives the `AvbdIslands` object of the scene. The solver uses it. You need it only to read the islands or to find them outside a step.
+
+| Member | Description |
+| --- | --- |
+| `Compute(AvbdConstraintBuffers constraints)` | Finds the islands again, from the start, with no check for a change. The solver calls it in each step when sleeping is on or an `AvbdConnectivity` exists. Call it yourself only outside a step. |
+| `MaxIterations` | The number of iterations. At least 1. The default is 6. `AvbdSolverSettings.islandIterations` sets it in each step. |
+| `ReadLabels()` | Returns one `uint` for each body slot. The label is the smallest slot of the bodies of the island. Two bodies are in one island if their labels are equal. It reads the GPU and waits. |
+| `ReadStatus()` | Returns `(bool published, bool lastDone, bool ranOut)`. `published` is `true` if labels exist. `lastDone` is `true` if the last computation finished. `ranOut` is `true` if it did not finish in `MaxIterations` iterations. It reads the GPU and waits. |
 
 ### Validate
 

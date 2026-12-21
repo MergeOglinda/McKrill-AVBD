@@ -151,6 +151,7 @@ namespace McKrill.Avbd
             AvbdShaderSet shaders = shaderSet != null ? shaderSet : AvbdShaderSet.Load();
             if (shaders == null)
                 throw new InvalidOperationException("The AvbdShaderSet asset was not found.");
+            islandShaders = shaders;
             coloring = new AvbdGraphColoring(shaders.Coloring);
             lists = new AvbdConstraintLists(shaders.Lists, bodies.Capacity, (capacity + contactSlots) * 2); // a joint or a manifold is listed for at most two bodies
 
@@ -228,6 +229,18 @@ namespace McKrill.Avbd
 
         /// <summary>True if constraints were added since the last <see cref="Rebuild"/>.</summary>
         public bool HasPendingChanges => topologyDirty;
+
+        readonly AvbdShaderSet islandShaders;
+        AvbdIslands islands;
+
+        // Whether something needs the islands every step besides sleeping (an AvbdConnectivity registers itself).
+        internal bool HasIslandUsers => islands != null && islands.Users > 0;
+
+        /// <summary>
+        /// The islands of these bodies and joints (the connected components of the joint graph, found on the GPU): made on the first use. <see cref="AvbdSolver.Step"/> computes them every step
+        /// when sleeping is on or an <see cref="AvbdConnectivity"/> uses them; sleeping and <see cref="AvbdConnectivity"/> read the labels it leaves, and nothing computes them a second time.
+        /// </summary>
+        public AvbdIslands Islands => islands ?? (islands = new AvbdIslands(bodies, islandShaders));
 
         /// <summary>
         /// True if the lists or the color buckets are out of date: constraints were added, or bodies were spawned, removed or
@@ -1185,6 +1198,8 @@ namespace McKrill.Avbd
             Release(ref plasticColdBuffer);
             coloring?.Dispose();
             lists?.Dispose();
+            islands?.Dispose();
+            islands = null;
         }
 
         static void Release(ref GraphicsBuffer buffer)

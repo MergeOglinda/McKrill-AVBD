@@ -6,16 +6,17 @@ namespace McKrill.Avbd
     /// <summary>
     /// Stage Z: sleeping, per island (<c>AvbdSleep.compute</c>; the rules are in its header). Owns what the stage needs besides the body arrays: the residual of the last primal
     /// sweep (the measure of the unbalanced force on a driven body, written by <c>AvbdPrimal.compute</c> and read by the velocity update, which counts the steps a body is quiet), the
-    /// taint flags of the sleep test, the words of the islands (<see cref="BodyDescriptor.island"/>) and the reference poses (anchors) of the distance test. They only exist with
+    /// words of the islands (one per body slot, indexed by the label that <see cref="AvbdIslands"/> gives the island) and the reference poses (anchors) of the distance test. The islands
+    /// themselves are not made here: <see cref="AvbdIslands"/> finds them every step, and the labels are only read. They only exist with
     /// <see cref="AvbdSolverSettings.enableSleeping"/>; without it the residual and the anchors are small buffers that the kernels need bound and never touch. Every dispatch is recordable
     /// (<see cref="Cs"/>) and needs no readback.
     /// </summary>
     internal sealed class AvbdSleep : IDisposable
     {
         static readonly int BodyResidualId = Shader.PropertyToID("_BodyResidual");
-        static readonly int TaintId = Shader.PropertyToID("_SleepTaint");
         static readonly int IslandId = Shader.PropertyToID("_SleepIsland");
-        static readonly int IslandCountId = Shader.PropertyToID("_IslandCount");
+        static readonly int IslandLabelId = Shader.PropertyToID("_IslandLabel");
+        static readonly int IslandStateId = Shader.PropertyToID("_IslandState");
         static readonly int RecordsId = Shader.PropertyToID("_Constraints");
         static readonly int ContactPairsId = Shader.PropertyToID("_ContactPairs");
         static readonly int NpControlId = Shader.PropertyToID("_NpControl");
@@ -29,7 +30,6 @@ namespace McKrill.Avbd
         readonly int islandClearKernel = -1;
         readonly int islandReadyKernel = -1;
         readonly int wakeIslandsKernel = -1;
-        readonly int taintClearKernel = -1;
         readonly int taintJointsKernel = -1;
         readonly int taintContactsKernel = -1;
         readonly int sleepApplyKernel = -1;
@@ -39,9 +39,8 @@ namespace McKrill.Avbd
         readonly int wakeApplyKernel = -1;
 
         GraphicsBuffer residual;      // float2 per body: x = linear (m/s), y = angular (rad/s)
-        GraphicsBuffer taint;         // uint per body
-        GraphicsBuffer islands;       // uint per island number below islandCapacity (the AVBD_ISLAND_* bits of AvbdSleep.compute)
-        int islandCapacity;
+        GraphicsBuffer islands;       // uint per body slot, indexed by island label (the AVBD_ISLAND_* bits of AvbdSleep.compute)
+        AvbdIslands labelSource;      // where the labels and their state come from, for the dispatch that is being recorded
         GraphicsBuffer anchor;        // two float4 per body: the position and the rotation that the sleep test compares the body with (zeros until the body is first seen)
         readonly GraphicsBuffer dummyResidual;
         readonly GraphicsBuffer dummyAnchor;
@@ -60,7 +59,6 @@ namespace McKrill.Avbd
             islandClearKernel = shader.FindKernel("IslandClear");
             islandReadyKernel = shader.FindKernel("IslandReady");
             wakeIslandsKernel = shader.FindKernel("WakeIslands");
-            taintClearKernel = shader.FindKernel("TaintClear");
             taintJointsKernel = shader.FindKernel("TaintJoints");
             taintContactsKernel = shader.FindKernel("TaintContacts");
             sleepApplyKernel = shader.FindKernel("SleepApply");
@@ -77,8 +75,8 @@ namespace McKrill.Avbd
         public GraphicsBuffer Anchor => anchor ?? dummyAnchor;
 
         /// <summary>
-        /// Makes the buffers for the bodies when sleeping is on (zeroed: a new buffer is never assumed to be). Does nothing once they exist, except that the words of the islands grow when
-        /// a spawn used a larger island number (their contents are rebuilt by every use).
+        /// Makes the buffers for the bodies when sleeping is on (zeroed: a new buffer is never assumed to be). Does nothing once they exist. The words of the islands are one per body slot (a
+        /// label is a slot); their contents are rebuilt by every use.
         /// </summary>
         public void Prepare(bool enabled, AvbdBodyBuffers bodies)
         {
@@ -93,25 +91,15 @@ namespace McKrill.Avbd
             if (residual == null || capacity != bodyCapacity)
             {
                 residual?.Release();
-                taint?.Release();
+                islands?.Release();
                 anchor?.Release();
                 capacity = bodyCapacity;
                 residual = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, 2 * sizeof(float));
                 residual.SetData(new float[2 * bodyCapacity]);
-                taint = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, sizeof(uint));
-                taint.SetData(new uint[bodyCapacity]);
+                islands = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, sizeof(uint));
+                islands.SetData(new uint[bodyCapacity]);
                 anchor = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2 * bodyCapacity, 4 * sizeof(float));
                 anchor.SetData(new float[8 * bodyCapacity]);
-            }
-
-            // One word for every island number up to the largest one used; at least one word, which the kernels need bound. Doubled when it grows, so that spawns of new islands do not remake it every time.
-            int wanted = (int)Math.Min((long)bodies.LargestIslandId + 1L, (long)BodyEditQueue.MaxIslandId + 1L);
-            if (islands == null || wanted > islandCapacity)
-            {
-                islands?.Release();
-                islandCapacity = Math.Max(Math.Max(wanted, 2 * islandCapacity), 1);
-                islands = new GraphicsBuffer(GraphicsBuffer.Target.Structured, islandCapacity, sizeof(uint));
-                islands.SetData(new uint[islandCapacity]);
             }
         }
 
@@ -119,12 +107,10 @@ namespace McKrill.Avbd
         void Bind(AvbdBodyBuffers bodies, in AvbdSolverSettings settings, int kernel)
         {
             bodies.BindTo(shader, kernel);
-            shader.SetBuffer(kernel, TaintId, taint);
             shader.SetBuffer(kernel, IslandId, islands);
+            shader.SetBuffer(kernel, IslandLabelId, labelSource.Labels);
+            shader.SetBuffer(kernel, IslandStateId, labelSource.State);
         }
-
-        // The number of island words that this dispatch works on: the island numbers below it are islands (a body with a larger number has none), and 0 skips all the island work.
-        int IslandWords(AvbdBodyBuffers bodies) => bodies.LargestIslandId == 0u ? 0 : islandCapacity;
 
         /// <summary>
         /// Before the predict of a step: applies the requests to wake bodies (made by the broadphase and the edits since the last application), adds the bodies that an
@@ -132,7 +118,7 @@ namespace McKrill.Avbd
         /// centers must be resolved (an anchored explosion has its world center).
         /// </summary>
         public void DispatchWake(AvbdBodyBuffers bodies, AvbdConstraintBuffers constraints, in AvbdSolverSettings settings,
-                                 GraphicsBuffer explosions, int explosionCount, GraphicsBuffer forceFields, int forceFieldSlots)
+                                 AvbdIslands islandSet, GraphicsBuffer explosions, int explosionCount, GraphicsBuffer forceFields, int forceFieldSlots)
         {
             Prepare(true, bodies);
             int count = bodies.HighWaterMark;
@@ -140,9 +126,8 @@ namespace McKrill.Avbd
                 return;
 
             Cs cs = shader;
+            labelSource = islandSet;
             SolverUniforms.Bind(cs, settings);
-            int islandWords = IslandWords(bodies);
-            cs.SetInt(IslandCountId, islandWords);
 
             if (explosions != null && explosionCount > 0)
             {
@@ -159,7 +144,7 @@ namespace McKrill.Avbd
                 AvbdDispatch.Linear(cs, wakeFieldsKernel, count);
             }
 
-            DispatchWakeApply(bodies, settings, count, islandWords);
+            DispatchWakeApply(bodies, settings, count);
 
             if (constraints != null && constraints.RecordCount > 0)
             {
@@ -169,22 +154,19 @@ namespace McKrill.Avbd
                     cs.SetBuffer(wakeJointsKernel, RecordsId, constraints.Records);
                     AvbdDispatch.Linear(cs, wakeJointsKernel, constraints.RecordCount);
 
-                    DispatchWakeApply(bodies, settings, count, islandWords);
+                    DispatchWakeApply(bodies, settings, count);
                 }
             }
         }
 
         // The requests become wakes: first the islands that have a body with a request (their words zeroed, then marked), then the bodies.
-        void DispatchWakeApply(AvbdBodyBuffers bodies, in AvbdSolverSettings settings, int count, int islandWords)
+        void DispatchWakeApply(AvbdBodyBuffers bodies, in AvbdSolverSettings settings, int count)
         {
             Cs cs = shader;
-            if (islandWords > 0)
-            {
-                Bind(bodies, settings, islandClearKernel);
-                AvbdDispatch.Linear(cs, islandClearKernel, islandWords);
-                Bind(bodies, settings, wakeIslandsKernel);
-                AvbdDispatch.Linear(cs, wakeIslandsKernel, count);
-            }
+            Bind(bodies, settings, islandClearKernel);
+            AvbdDispatch.Linear(cs, islandClearKernel, count);
+            Bind(bodies, settings, wakeIslandsKernel);
+            AvbdDispatch.Linear(cs, wakeIslandsKernel, count);
             Bind(bodies, settings, wakeApplyKernel);
             AvbdDispatch.Linear(cs, wakeApplyKernel, count);
         }
@@ -193,7 +175,7 @@ namespace McKrill.Avbd
         /// After the velocity update: the sleep test. Marks the islands that have a body that is not a candidate, taints the candidates and islands that have an awake neighbor in another island that is not ready, and puts the others to sleep. No kernel waits for
         /// another one to be read back: the dispatches are in order, and the arguments of the contact kernel were planned by the narrow phase of this step.
         /// </summary>
-        public void DispatchSleep(AvbdBodyBuffers bodies, AvbdConstraintBuffers constraints, in AvbdSolverSettings settings)
+        public void DispatchSleep(AvbdBodyBuffers bodies, AvbdConstraintBuffers constraints, in AvbdSolverSettings settings, AvbdIslands islandSet)
         {
             Prepare(true, bodies);
             int count = bodies.HighWaterMark;
@@ -201,20 +183,13 @@ namespace McKrill.Avbd
                 return;
 
             Cs cs = shader;
+            labelSource = islandSet;
             SolverUniforms.Bind(cs, settings);
-            int islandWords = IslandWords(bodies);
-            cs.SetInt(IslandCountId, islandWords);
 
-            if (islandWords > 0)
-            {
-                Bind(bodies, settings, islandClearKernel);
-                AvbdDispatch.Linear(cs, islandClearKernel, islandWords);
-                Bind(bodies, settings, islandReadyKernel);
-                AvbdDispatch.Linear(cs, islandReadyKernel, count);
-            }
-
-            Bind(bodies, settings, taintClearKernel);
-            AvbdDispatch.Linear(cs, taintClearKernel, count);
+            Bind(bodies, settings, islandClearKernel);
+            AvbdDispatch.Linear(cs, islandClearKernel, count);
+            Bind(bodies, settings, islandReadyKernel);
+            AvbdDispatch.Linear(cs, islandReadyKernel, count);
 
             if (constraints != null && constraints.RecordCount > 0)
             {
@@ -242,8 +217,6 @@ namespace McKrill.Avbd
             disposed = true;
             residual?.Release();
             residual = null;
-            taint?.Release();
-            taint = null;
             islands?.Release();
             islands = null;
             anchor?.Release();

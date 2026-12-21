@@ -29,6 +29,7 @@ namespace McKrill.Avbd
         [SerializeField] ComputeShader groupRotate;
         [SerializeField] ComputeShader voxelSurface;
         [SerializeField] ComputeShader sleep;
+        [SerializeField] ComputeShader islands;
         [SerializeField] Shader instancedBoxes;
         [SerializeField] Shader blockChunks;
 
@@ -80,6 +81,9 @@ namespace McKrill.Avbd
 
         /// <summary>Stage Z: bodies fall asleep and wake (<c>AvbdSleep.compute</c>, used when <see cref="AvbdSolverSettings.enableSleeping"/> is on).</summary>
         public ComputeShader Sleep => sleep;
+
+        /// <summary>The islands: the connected components of the joint graph, found every step (<c>AvbdIslands.compute</c>, <see cref="AvbdIslands"/>). Sleeping and <see cref="AvbdConnectivity"/> read them.</summary>
+        public ComputeShader Islands => islands;
 
         /// <summary>
         /// Draw shader for boxes read straight from the body state buffer, one instance per box (<c>Shaders/Rendering/AvbdInstancedBoxes.shader</c>).

@@ -56,8 +56,8 @@ namespace McKrill.Avbd.Reference
         }
 
         /// <summary>
-        /// Oracle of the <c>Mark*</c> kernels (<see cref="AvbdConnectivity.Refresh"/>): the master body and every body joined to it through intact joints of <paramref name="links"/>. A link is intact if it is a joint that is not broken, between two
-        /// slots below the capacity that are not free. Nothing is marked if the master is not alive (not below the capacity, or free).
+        /// Oracle of the marks (<see cref="AvbdConnectivity.Refresh()"/>, kernel IslandMarks): the master body and every body joined to it through intact joints of <paramref name="links"/> (the island of the master, if the list holds every joint of the object). A link is intact if it is a joint that is not broken, between two
+        /// dynamic bodies (see <see cref="CpuIslands.IsEdge"/>). Nothing is marked if the master is not alive (not below the capacity, or free).
         /// </summary>
         /// <param name="records">The joints in the CPU form, by constraint index.</param>
         public static BodySelection MarkConnected(CpuBodyArrays bodies, int masterSlot, ConstraintRecord[] records, IReadOnlyList<int> links)
@@ -77,9 +77,7 @@ namespace McKrill.Avbd.Reference
                     if ((uint)j >= (uint)records.Length)
                         continue;
                     ConstraintRecord c = records[j];
-                    if (ConstraintFlagLayout.KindOf(c.ident.z) != ConstraintKind.Joint || (ConstraintFlagLayout.FlagsOf(c.ident.z) & ConstraintFlags.Broken) != 0)
-                        continue;
-                    if (c.ident.x >= (uint)capacity || c.ident.y >= (uint)capacity || bodies.IsFree((int)c.ident.x) || bodies.IsFree((int)c.ident.y))
+                    if (!CpuIslands.IsEdge(bodies, c)) // an intact joint between two dynamic bodies: the edges of AvbdIslands
                         continue;
                     bool a = marked.Contains((int)c.ident.x);
                     bool b = marked.Contains((int)c.ident.y);

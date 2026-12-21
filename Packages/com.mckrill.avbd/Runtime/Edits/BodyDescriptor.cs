@@ -31,13 +31,6 @@ namespace McKrill.Avbd
         /// <summary>Index into the user's appearance table. 0xFFFFFFFF is reserved.</summary>
         public uint appearanceId;
 
-        /// <summary>
-        /// The island of the body for sleeping (<see cref="AvbdSolverSettings.enableSleeping"/>): the bodies that have the same non-zero number fall asleep together, when every one of them is
-        /// quiet, and wake together (an object's voxels, say). 0, the default, is no island: the body sleeps and wakes alone. At most 1048576 (1 &lt;&lt; 20); the numbers are
-        /// small integers that the caller hands out, and they cost one word each while sleeping is on. Fixed at the spawn.
-        /// </summary>
-        public uint island;
-
         /// <summary>A kinematic body is moved by the user and not solved.</summary>
         public bool kinematic;
 

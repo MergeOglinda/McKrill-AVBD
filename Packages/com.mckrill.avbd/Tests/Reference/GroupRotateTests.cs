@@ -609,36 +609,36 @@ namespace McKrill.Avbd.Tests
                 constraints.ReadRecords(records);
 
                 Assert.IsFalse(connectivity.HasObject);
-                connectivity.SetObject(h[0], new[] { j0, j1 });
+                connectivity.SetObject(h[0]);
                 Assert.IsFalse(connectivity.ReadStatus().valid, "nothing is marked before the first Refresh");
                 Assert.AreEqual(0, connectivity.ReadMarks().Count);
 
-                connectivity.Refresh();
+                connectivity.Refresh(true);
                 Assert.IsTrue(connectivity.ReadStatus().valid);
                 Assert.AreEqual(3, connectivity.ReadMarks().Count);
 
                 records[j1].ident.z |= (uint)ConstraintFlags.Broken;
                 constraints.WriteRecords(records);
                 Assert.AreEqual(3, connectivity.ReadMarks().Count, "the marks are a snapshot: they change at the next Refresh");
-                connectivity.Refresh();
+                connectivity.Refresh(true);
                 var marks = connectivity.ReadMarks();
                 Assert.IsTrue(marks.Contains(h[0]));
                 Assert.IsTrue(marks.Contains(h[1]));
                 Assert.IsFalse(marks.Contains(h[2]), "the joint to body 2 broke");
 
-                connectivity.Refresh();
+                connectivity.Refresh(true);
                 Assert.AreEqual(2, connectivity.ReadMarks().Count, "a second Refresh of the same state gives the same marks");
 
                 records[j1].ident.z &= ~(uint)ConstraintFlags.Broken;
                 constraints.WriteRecords(records);
-                connectivity.Refresh();
+                connectivity.Refresh(true);
                 Assert.AreEqual(3, connectivity.ReadMarks().Count, "the joint is whole again");
                 Assert.IsFalse(connectivity.ReadStatus().limitHit);
             }
         }
 
         [Test]
-        public void Connectivity_PathWithManyLocalMinima_NeedsMoreThanOneHook_AndIsFoundWithTheDefaults()
+        public void Islands_PathWithManyLocalMinima_NeedsMoreThanOneHook_AndIsFoundWithTheDefaults()
         {
             RequireCompute();
             using (var buffers = new AvbdBodyBuffers(16))
@@ -655,32 +655,136 @@ namespace McKrill.Avbd.Tests
                 // A path through the slots 0, 8, 1, 9, 2, 10, ...: every small slot is a local minimum (both its neighbors are larger), so one hook leaves eight roots.
                 var path = new[] { 0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15 };
                 var half = new float3(0.5f, 0f, 0f);
-                var joints = new List<int>();
                 for (int i = 0; i < 15; i++)
-                    joints.Add(constraints.AddJoint(h[path[i]], h[path[i + 1]], half, -half));
+                    constraints.AddJoint(h[path[i]], h[path[i + 1]], half, -half);
                 buffers.ApplyEdits();
                 constraints.Rebuild();
+                AvbdIslands islands = constraints.Islands;
 
-                // The master is the far end of the path. One iteration is the first hook and the compress after it: the master is only joined to the slot 7 and what hung on it.
-                connectivity.MaxIterations = 1;
-                connectivity.SetObject(h[15], joints);
-                connectivity.Refresh();
-                Assert.IsTrue(connectivity.ReadStatus().limitHit, "one hook is not enough, and the search says so");
-                var partial = connectivity.ReadMarks();
-                Assert.IsTrue(partial.Contains(h[15]));
-                Assert.Less(partial.Count, 16, "the marks of a search that ran out are some of the connected bodies");
+                // One iteration is a hook that finds work: the pass cannot know it is done, and publishes nothing.
+                islands.MaxIterations = 1;
+                connectivity.SetObject(h[15]);
+                connectivity.Refresh(true);
+                var status = islands.ReadStatus();
+                Assert.IsFalse(status.lastDone, "one hook is not enough, and the pass says so");
+                Assert.IsTrue(status.ranOut);
+                Assert.IsFalse(status.published, "nothing is published by a pass that ran out");
+                Assert.IsTrue(connectivity.ReadStatus().limitHit);
+                Assert.IsFalse(connectivity.ReadStatus().valid, "there are no labels yet");
+                Assert.AreEqual(0, connectivity.ReadMarks().Count);
 
-                connectivity.MaxIterations = 32;
-                connectivity.SetObject(h[15], joints);
-                connectivity.Refresh();
+                islands.MaxIterations = 32;
+                connectivity.Refresh(true);
+                status = islands.ReadStatus();
+                Assert.IsTrue(status.lastDone);
+                Assert.IsFalse(status.ranOut);
                 Assert.IsFalse(connectivity.ReadStatus().limitHit);
-                Assert.AreEqual(16, connectivity.ReadMarks().Count, "every body of the path is joined to the master");
+                Assert.AreEqual(16, connectivity.ReadMarks().Count, "every body of the path is in the island of the master");
+                foreach (uint label in islands.ReadLabels())
+                    Assert.AreEqual(0u, label, "the label is the smallest slot of the island");
 
-                connectivity.CompressPasses = 1;
-                connectivity.SetObject(h[0], joints);
-                connectivity.Refresh();
-                Assert.IsFalse(connectivity.ReadStatus().limitHit, "the number of compress passes only changes how many iterations it takes");
+                // The defaults find it too.
+                islands.MaxIterations = AvbdSolverSettings.Default.islandIterations;
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
+                Assert.IsFalse(connectivity.ReadStatus().limitHit, "a path of 16 bodies is done within the default number of iterations");
                 Assert.AreEqual(16, connectivity.ReadMarks().Count);
+            }
+        }
+
+        [Test]
+        public void Islands_LabelsAgreeWithTheCpuOracle_ForRandomGraphsWithKinematicBodiesSpringsAndBrokenJoints()
+        {
+            RequireCompute();
+            const int Capacity = 64;
+            for (int seed = 0; seed < 4; seed++)
+            {
+                var rng = new System.Random(seed);
+                using (var buffers = new AvbdBodyBuffers(Capacity))
+                using (var constraints = new AvbdConstraintBuffers(buffers, 128, null, 0, 128))
+                {
+                    var h = new BodyHandle[Capacity - 8]; // some slots stay unused
+                    for (int i = 0; i < h.Length; i++)
+                    {
+                        var d = BodyDescriptor.Box(new float3(1f), i % 7 == 3 ? 0f : 1f, new float3(i, 0f, 0f)); // every seventh is static
+                        d.kinematic = i % 9 == 5;
+                        h[i] = buffers.Spawn(d);
+                    }
+                    var applied = new List<EditCommand>();
+                    buffers.ApplyEdits(applied);
+                    var oracle = new CpuBodyArrays(Capacity);
+                    oracle.Apply(applied);
+
+                    var half = new float3(0.5f, 0f, 0f);
+                    for (int i = 0; i < 70; i++)
+                    {
+                        int a = rng.Next(h.Length), b = rng.Next(h.Length);
+                        if (a == b)
+                            continue;
+                        if (rng.Next(5) == 0)
+                            constraints.AddSpring(h[a], h[b], half, -half, 100f);
+                        else
+                            constraints.AddJoint(h[a], h[b], half, -half);
+                    }
+                    constraints.AddJoint(BodyHandle.Invalid, h[0], new float3(0f, 0.5f, 0f), -half); // a joint to the world is no edge
+                    constraints.Rebuild();
+                    var records = new ConstraintRecord[constraints.Count];
+                    constraints.ReadRecords(records);
+                    for (int i = 0; i < records.Length; i++)
+                        if (rng.Next(6) == 0)
+                            records[i].ident.z |= (uint)ConstraintFlags.Broken;
+                    constraints.WriteRecords(records);
+
+                    constraints.Islands.Prepare();
+                    constraints.Islands.Compute(constraints);
+                    uint[] gpu = constraints.Islands.ReadLabels();
+                    uint[] cpu = CpuIslands.Label(oracle, records);
+                    Assert.IsTrue(constraints.Islands.ReadStatus().lastDone, "seed " + seed);
+                    for (int slot = 0; slot < Capacity; slot++)
+                        Assert.AreEqual(cpu[slot], gpu[slot], "label of slot " + slot + ", seed " + seed);
+                }
+            }
+        }
+
+        [Test]
+        public void Islands_AreFoundAgainByEveryCompute_WithoutLookingForAChange()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(16))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 16, null, 0, 16))
+            {
+                var h = new BodyHandle[4];
+                for (int i = 0; i < 4; i++)
+                    h[i] = Spawn(buffers, new float3(i, 0f, 0f), 1f, 1u, float3.zero);
+                var half = new float3(0.5f, 0f, 0f);
+                constraints.AddJoint(h[0], h[1], half, -half);
+                int bridge = constraints.AddJoint(h[1], h[2], half, -half);
+                constraints.AddJoint(h[2], h[3], half, -half);
+                buffers.ApplyEdits();
+                constraints.Rebuild();
+                var records = new ConstraintRecord[constraints.Count];
+                constraints.ReadRecords(records);
+
+                AvbdIslands islands = constraints.Islands;
+                islands.Prepare();
+                islands.Compute(constraints);
+                uint[] labels = islands.ReadLabels();
+                Assert.AreEqual(labels[h[0].Slot], labels[h[3].Slot], "one island");
+
+                records[bridge].ident.z |= (uint)ConstraintFlags.Broken;
+                constraints.WriteRecords(records);
+                islands.Compute(constraints);
+                labels = islands.ReadLabels();
+                Assert.AreEqual(labels[h[0].Slot], labels[h[1].Slot]);
+                Assert.AreEqual(labels[h[2].Slot], labels[h[3].Slot]);
+                Assert.AreNotEqual(labels[h[1].Slot], labels[h[2].Slot], "the joint broke: two islands");
+
+                records[bridge].ident.z &= ~(uint)ConstraintFlags.Broken;
+                constraints.WriteRecords(records);
+                islands.Compute(constraints);
+                labels = islands.ReadLabels();
+                Assert.AreEqual(labels[h[0].Slot], labels[h[3].Slot], "repaired: one island again");
+                Assert.AreEqual(3, islands.ComputeCount);
             }
         }
 
@@ -721,10 +825,10 @@ namespace McKrill.Avbd.Tests
                     candidatesB.Set(b[i]);
                 }
                 var patched = new List<int> { jointsA[0] };
-                connectivityA.SetObject(a[0], jointsA);
-                connectivityB.SetObject(b[0], jointsB);
-                connectivityA.Refresh();
-                connectivityB.Refresh();
+                connectivityA.SetObject(a[0]);
+                connectivityB.SetObject(b[0]);
+                connectivityA.Refresh(true);
+                connectivityB.Refresh(true);
                 Snapshot before = Read(buffersA);
 
                 var up = new float3(0f, 0f, 1f);
@@ -772,7 +876,7 @@ namespace McKrill.Avbd.Tests
             using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 MakeRow(buffers, constraints, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
+                connectivity.SetObject(h[0]);
                 var candidates = new BodySelection(buffers.Capacity);
                 candidates.Set(h[1]);
                 var up = new float3(0f, 0f, 1f);
@@ -829,8 +933,8 @@ namespace McKrill.Avbd.Tests
             using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
-                connectivity.Refresh();
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
                 var up = new float3(0f, 0f, 1f);
                 var local = new float3(0.25f, 0f, 0f);
                 int slot = h[3].Slot;
@@ -875,7 +979,7 @@ namespace McKrill.Avbd.Tests
             using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
+                connectivity.SetObject(h[0]);
                 using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
                 using (var driver = new AvbdGroupRotationDriver(solver, rotator))
                 {
@@ -930,7 +1034,7 @@ namespace McKrill.Avbd.Tests
                 constraints.ReadRecords(records);
                 records[joints[0]].ident.z |= (uint)ConstraintFlags.Broken; // the only joint between the master and the plate
                 constraints.WriteRecords(records);
-                connectivity.SetObject(h[0], joints);
+                connectivity.SetObject(h[0]);
                 using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
                 using (var driver = new AvbdGroupRotationDriver(solver, rotator))
                 {
@@ -958,8 +1062,8 @@ namespace McKrill.Avbd.Tests
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] a, out List<int> jointsA);
                 MakeStillRow(buffers, constraints, 20f, out BodyHandle[] b, out List<int> jointsB);
-                connectivityA.SetObject(a[0], jointsA);
-                connectivityB.SetObject(b[0], jointsB);
+                connectivityA.SetObject(a[0]);
+                connectivityB.SetObject(b[0]);
                 var axis = new float3(0f, 0f, 1f);
                 var local = new float3(0.25f, 0f, 0f);
                 using (GroupRotateSet setA = rotator.CreateSet(Plate(buffers, a), new[] { jointsA[0] }))
@@ -1003,8 +1107,8 @@ namespace McKrill.Avbd.Tests
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] a, out List<int> jointsA);
                 MakeStillRow(buffers, constraints, 20f, out BodyHandle[] b, out List<int> jointsB);
-                connectivityA.SetObject(a[0], jointsA);
-                connectivityB.SetObject(b[0], jointsB);
+                connectivityA.SetObject(a[0]);
+                connectivityB.SetObject(b[0]);
                 var axis = new float3(0f, 0f, 1f);
                 var local = new float3(0.25f, 0f, 0f);
                 using (GroupRotateSet setA = rotator.CreateSet(Plate(buffers, a), new[] { jointsA[0] }))
@@ -1041,7 +1145,7 @@ namespace McKrill.Avbd.Tests
             using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
+                connectivity.SetObject(h[0]);
                 using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
                 {
                     var driver = new AvbdGroupRotationDriver(solver, rotator);
@@ -1080,7 +1184,7 @@ namespace McKrill.Avbd.Tests
             using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
+                connectivity.SetObject(h[0]);
                 var axis = new float3(0f, 0f, 1f);
                 Assert.Throws<ArgumentNullException>(() => new AvbdGroupRotationDriver(null, rotator));
                 Assert.Throws<ArgumentNullException>(() => new AvbdGroupRotationDriver(solver, null));
@@ -1125,8 +1229,8 @@ namespace McKrill.Avbd.Tests
                 int j1 = constraints.AddJoint(h[1], h[2], half, -half);
                 buffers.ApplyEdits();
                 constraints.Rebuild();
-                connectivity.SetObject(h[0], new[] { j0, j1 });
-                connectivity.Refresh();
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
                 Assert.AreEqual(3, connectivity.ReadMarks().Count);
 
                 var candidates = new BodySelection(buffers.Capacity);
@@ -1135,7 +1239,7 @@ namespace McKrill.Avbd.Tests
                 Snapshot before = Read(buffers);
 
                 buffers.Remove(h[0]);
-                connectivity.Refresh();
+                connectivity.Refresh(true);
                 Assert.AreEqual(0, connectivity.ReadMarks().Count, "without its master the object has no connected bodies");
                 rotator.RotateConnectedAboutLocalAxis(connectivity, candidates, h[1], float3.zero, new float3(0f, 0f, 1f), 1f);
                 Snapshot after = Read(buffers);
@@ -1163,23 +1267,20 @@ namespace McKrill.Avbd.Tests
                 other.ApplyEdits();
                 var half = new float3(0.5f, 0f, 0f);
                 int joint = constraints.AddJoint(a, b, half, -half);
-                int spring = constraints.AddSpring(a, b, half, -half, 100f);
+                constraints.AddSpring(a, b, half, -half, 100f); // a spring is no edge of the islands
                 var up = new float3(0f, 0f, 1f);
                 var group = new BodySelection(buffers.Capacity);
                 group.Set(b);
 
-                Assert.Throws<InvalidOperationException>(() => connectivity.SetObject(a, new[] { joint }), "not rebuilt yet");
                 constraints.Rebuild();
                 Assert.Throws<InvalidOperationException>(() => connectivity.Refresh(), "no object yet");
-                Assert.Throws<ArgumentNullException>(() => connectivity.SetObject(a, null));
-                Assert.Throws<ArgumentException>(() => connectivity.SetObject(BodyHandle.Invalid, new[] { joint }));
-                Assert.Throws<ArgumentOutOfRangeException>(() => connectivity.SetObject(a, new[] { 9 }), "no such joint");
+                Assert.Throws<ArgumentException>(() => connectivity.SetObject(BodyHandle.Invalid));
                 Assert.Throws<ArgumentNullException>(() => new AvbdConnectivity(null, constraints));
                 Assert.Throws<ArgumentNullException>(() => new AvbdConnectivity(buffers, null));
 
                 Assert.Throws<InvalidOperationException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, group, a, float3.zero, up, 1f), "the connectivity has no object");
-                connectivity.SetObject(a, new[] { joint, spring });
-                connectivity.Refresh();
+                connectivity.SetObject(a);
+                connectivity.Refresh(true);
                 Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(null, group, a, float3.zero, up, 1f));
                 Assert.Throws<ArgumentNullException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, null, a, float3.zero, up, 1f));
                 Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(connectivity, group, a, float3.zero, float3.zero, 1f), "no axis");
@@ -1190,7 +1291,7 @@ namespace McKrill.Avbd.Tests
                 Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(connectivity, group, a, float3.zero, up, 1f, new[] { joint }));
                 Assert.DoesNotThrow(() => rotator.RotateConnectedAboutLocalAxis(connectivity, group, a, float3.zero, up, 1f), "no joints to patch");
 
-                otherConnectivity.SetObject(otherBody, new int[0]);
+                otherConnectivity.SetObject(otherBody);
                 Assert.Throws<ArgumentException>(() => rotator.RotateConnectedAboutLocalAxis(otherConnectivity, group, a, float3.zero, up, 1f), "the marks are for other bodies");
             }
         }
@@ -1248,8 +1349,8 @@ namespace McKrill.Avbd.Tests
                 bool oracleRotated = CpuGroupRotate.RunMarkedAboutLocalAxis(oracle, buffers.HighWaterMark, candidates, marksOracle, h[pivotIndex].Slot, local, axis, Angle, GroupRotateOptions.None,
                     recordsOracle, plasticOracle, listed);
 
-                connectivity.SetObject(h[masterIndex], links);
-                connectivity.Refresh();
+                connectivity.SetObject(h[masterIndex]);
+                connectivity.Refresh(true);
                 rotator.RotateConnectedAboutLocalAxis(connectivity, candidates, h[pivotIndex], local, axis, Angle, listed);
                 var marksGpu = connectivity.ReadMarks();
                 var status = connectivity.ReadStatus();
@@ -1382,8 +1483,8 @@ namespace McKrill.Avbd.Tests
             using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
-                connectivity.Refresh();
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
                 var up = new float3(0f, 0.5f, 0f);
                 using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
                 {
@@ -1409,7 +1510,7 @@ namespace McKrill.Avbd.Tests
                     constraints.ReadRecords(records);
                     records[joints[1]].ident.z |= (uint)ConstraintFlags.Broken;
                     constraints.WriteRecords(records);
-                    connectivity.Refresh();
+                    connectivity.Refresh(true);
                     rotator.TranslateConnectedSet(connectivity, set, BodyHandle.Invalid, up);
                     Snapshot cut = Read(buffers);
                     AssertNear(kept.State[h[1].Slot].position.xyz + up, cut.State[h[1].Slot].position.xyz, "body 1 is still joined to the master");
@@ -1429,8 +1530,8 @@ namespace McKrill.Avbd.Tests
             using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
-                connectivity.Refresh();
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
                 using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
                 {
                     // The plate (body 1 included) turns a quarter about the z axis through its first body: the x axis of that body is the world y axis now.
@@ -1446,7 +1547,7 @@ namespace McKrill.Avbd.Tests
                     constraints.ReadRecords(records);
                     records[joints[2]].ident.z |= (uint)ConstraintFlags.Broken; // between bodies 2 and 3
                     constraints.WriteRecords(records);
-                    connectivity.Refresh();
+                    connectivity.Refresh(true);
                     rotator.TranslateConnectedSet(connectivity, set, h[3], new float3(2f, 0f, 0f));
                     Snapshot after = Read(buffers);
                     for (int i = 1; i < 5; i++)
@@ -1468,8 +1569,8 @@ namespace McKrill.Avbd.Tests
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] a, out List<int> jointsA);
                 MakeStillRow(buffers, constraints, 20f, out BodyHandle[] b, out List<int> jointsB);
-                connectivityA.SetObject(a[0], jointsA);
-                connectivityB.SetObject(b[0], jointsB);
+                connectivityA.SetObject(a[0]);
+                connectivityB.SetObject(b[0]);
                 using (GroupRotateSet setA = rotator.CreateSet(Plate(buffers, a), new[] { jointsA[0] }))
                 using (GroupRotateSet setB = rotator.CreateSet(Plate(buffers, b), new[] { jointsB[0] }))
                 using (var driver = new AvbdGroupRotationDriver(solver, rotator))
@@ -1509,6 +1610,43 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        [Test]
+        public void Solver_FindsTheIslandsOncePerStep_ForEveryConnectivity_AndNothingWithoutUsers()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(32))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 32, null, 0, 32))
+            using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
+            {
+                MakeStillRow(buffers, constraints, 0f, out BodyHandle[] a, out List<int> jointsA);
+                MakeStillRow(buffers, constraints, 20f, out BodyHandle[] b, out List<int> jointsB);
+
+                solver.Step();
+                Assert.AreEqual(0, constraints.Islands.ComputeCount, "no sleeping and no connectivity: nobody needs the islands");
+
+                using (var connectivityA = new AvbdConnectivity(buffers, constraints))
+                using (var connectivityB = new AvbdConnectivity(buffers, constraints))
+                {
+                    connectivityA.SetObject(a[0]);
+                    connectivityB.SetObject(b[0]);
+                    solver.Step();
+                    solver.Step();
+                    Assert.AreEqual(2, constraints.Islands.ComputeCount, "once per step, for both objects");
+
+                    // Refresh() uses the labels of the step: no computation of its own.
+                    connectivityA.Refresh();
+                    connectivityB.Refresh();
+                    Assert.AreEqual(2, constraints.Islands.ComputeCount);
+                    Assert.AreEqual(5, connectivityA.ReadMarks().Count);
+                    Assert.AreEqual(5, connectivityB.ReadMarks().Count);
+                    Assert.IsFalse(connectivityA.ReadMarks().Contains(b[0]), "the other row is another island");
+                }
+
+                solver.Step();
+                Assert.AreEqual(2, constraints.Islands.ComputeCount, "the connectivities are gone: the islands are not found any more");
+            }
+        }
+
         // One object with a turn of its plate and two moves (the plate, and the whole row) and a second object with a move: each object is refreshed once per step, however many drives it has.
         [Test]
         public void Driver_RefreshesOncePerObjectAndStep_AndAppliesTheDrivesInTheOrderTheyWereAdded()
@@ -1523,8 +1661,8 @@ namespace McKrill.Avbd.Tests
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] a, out List<int> jointsA);
                 MakeStillRow(buffers, constraints, 20f, out BodyHandle[] b, out List<int> jointsB);
-                connectivityA.SetObject(a[0], jointsA);
-                connectivityB.SetObject(b[0], jointsB);
+                connectivityA.SetObject(a[0]);
+                connectivityB.SetObject(b[0]);
                 var all = new BodySelection(buffers.Capacity);
                 for (int i = 0; i < 5; i++)
                     all.Set(a[i]);
@@ -1578,7 +1716,7 @@ namespace McKrill.Avbd.Tests
             using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
+                connectivity.SetObject(h[0]);
                 using (GroupRotateSet set = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
                 using (var driver = new AvbdGroupRotationDriver(solver, rotator))
                 {
@@ -1633,8 +1771,8 @@ namespace McKrill.Avbd.Tests
             using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
-                connectivity.Refresh();
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
                 BodySelection plate = Plate(buffers, h);
                 var t = new float3(0f, 1f, 0f);
                 Assert.Throws<ArgumentNullException>(() => rotator.Translate(null, t));
@@ -1754,8 +1892,8 @@ namespace McKrill.Avbd.Tests
             using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
-                connectivity.Refresh();
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
                 BodySelection plate = Plate(buffers, h);
                 var up = new float3(0f, 0.5f, 0f);
                 var z = new float3(0f, 0f, 1f);
@@ -1853,8 +1991,8 @@ namespace McKrill.Avbd.Tests
             using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
-                connectivity.Refresh();
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
                 var local = new float3(0.25f, 0f, 0f);
                 var target = new float3(3f, 2f, -1f);
                 using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
@@ -1902,8 +2040,8 @@ namespace McKrill.Avbd.Tests
             using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
-                connectivity.Refresh();
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
                 var local = new float3(3f, 1f, 0f);
                 using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
                 {
@@ -1930,8 +2068,8 @@ namespace McKrill.Avbd.Tests
             using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
-                connectivity.Refresh();
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
                 using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
                 using (GroupRotateSet plate = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
                 {
@@ -1947,7 +2085,7 @@ namespace McKrill.Avbd.Tests
                     constraints.ReadRecords(records);
                     records[joints[0]].ident.z |= (uint)ConstraintFlags.Broken;
                     constraints.WriteRecords(records);
-                    connectivity.Refresh();
+                    connectivity.Refresh(true);
                     Snapshot before = Read(buffers);
                     rotator.MoveToConnectedSet(connectivity, plate, h[2], float3.zero, new float3(5f, 5f, 5f));
                     Snapshot after = Read(buffers);
@@ -1968,8 +2106,8 @@ namespace McKrill.Avbd.Tests
             using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
-                connectivity.Refresh();
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
                 var local = new float3(0.25f, 0f, 0f);
                 var z = new float3(0f, 0f, 1f);
                 using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
@@ -2017,8 +2155,8 @@ namespace McKrill.Avbd.Tests
             using (var connectivity = new AvbdConnectivity(buffers, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
-                connectivity.Refresh();
+                connectivity.SetObject(h[0]);
+                connectivity.Refresh(true);
                 using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
                 {
                     float3 ok = new float3(1f, 0f, 0f);
@@ -2057,7 +2195,7 @@ namespace McKrill.Avbd.Tests
             using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
+                connectivity.SetObject(h[0]);
                 using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
                 using (var driver = new AvbdGroupRotationDriver(solver, rotator))
                 {
@@ -2116,7 +2254,7 @@ namespace McKrill.Avbd.Tests
             using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
+                connectivity.SetObject(h[0]);
                 using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
                 using (GroupRotateSet plate = rotator.CreateSet(Plate(buffers, h), new[] { joints[0] }))
                 using (var driver = new AvbdGroupRotationDriver(solver, rotator))
@@ -2157,7 +2295,7 @@ namespace McKrill.Avbd.Tests
             using (var solver = new AvbdSolver(buffers, NoGravity(), null, constraints))
             {
                 MakeStillRow(buffers, constraints, 0f, out BodyHandle[] h, out List<int> joints);
-                connectivity.SetObject(h[0], joints);
+                connectivity.SetObject(h[0]);
                 using (GroupRotateSet whole = rotator.CreateSet(WholeRow(buffers, h)))
                 using (var driver = new AvbdGroupRotationDriver(solver, rotator))
                 {
