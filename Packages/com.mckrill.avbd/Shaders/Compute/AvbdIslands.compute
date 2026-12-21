@@ -1,0 +1,194 @@
+// Islands: the connected components of the joint graph, found on the GPU. Run by AvbdIslands.Compute, once per step (AvbdSolver.Step) with no check for a change of the topology: the whole
+// computation is done again every time, so a joint that broke, a body that was removed or a joint that was added is seen at the next one.
+//
+// The graph: the bodies are the nodes. An edge is a joint (not a spring, not a contact) that is not broken, between two dynamic bodies: live (not free), not kinematic, with mass. A sleeping body is
+// dynamic: the island of a sleeping body is known. A joint to the world (AVBD_INVALID), to a static or a kinematic body, and a joint to a free slot are no edges: such a body does not hold two
+// islands together (a kinematic anchor with ten objects hung on it does not make one island of them). A body without an edge is an island of its own.
+//
+// The result is a label per body slot: the smallest slot of the island's bodies (so an island is named by one of its bodies, and the labels are below the capacity of the body arrays). The
+// computation is min-label hooking with pointer chasing:
+//   IslandBegin     the flags of the pass are cleared.
+//   IslandInit      parent[body] = body.
+//   IslandHook      for each edge: if the two bodies have different parents, the larger parent gets the smaller one (an atomic min). A parent only ever goes down, and it is always the slot of a
+//                   body of the same island, so a parent is never below the smallest slot of the island.
+//   IslandCompress  parent[body] = the root of its tree (the parent that is its own parent): follows the chain, which strictly goes down, and writes the result. A thread that reads what another
+//                   writes in the same dispatch still finds an ancestor, so the order of the threads does not matter. After it the forest is made of stars, up to the writes that raced.
+//   IslandCheck     if the last hook found no edge with different parents at its two ends, the parent is the same for every body of an island: it is the smallest slot, since the body of the
+//                   smallest slot has itself for parent and nothing can go below that. Done. The kernels of the iterations after that leave at once.
+//   IslandPublish   if the pass is done the parents are copied to the labels. If it ran out of iterations (AvbdIslands.MaxIterations) nothing is published: the labels stay those of the last pass
+//                   that was done, and the state says so (_IslandState[2]). Stale labels are safe for sleeping: they only ever hold more bodies together than there are (a joint that broke
+//                   since splits an island, which the stale labels do not show) or a new body is in the island of the body that had its slot; sleeping skips the sleep test when the pass of the
+//                   step was not done (_IslandState[1] is 0), so nothing falls asleep on stale labels.
+//   IslandMarks     for an AvbdConnectivity: the bodies with the label of its master, one bit per body slot.
+//
+// _IslandState (8 words): [0] labels have been published (once, never cleared), [1] the pass of this step was done and published, [2] the pass ran out of iterations, [4] the last hook found
+// something to do, [5] done.
+
+#pragma kernel IslandBegin
+#pragma kernel IslandInit
+#pragma kernel IslandHook
+#pragma kernel IslandCompress
+#pragma kernel IslandCheck
+#pragma kernel IslandPublish
+#pragma kernel IslandMarks
+
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
+
+StructuredBuffer<uint>             _BodyFlags;
+StructuredBuffer<BodyMassRecord>   _BodyMass;
+StructuredBuffer<ConstraintRecord> _Constraints;
+RWStructuredBuffer<uint>           _IslandParent;  // the forest of the pass: one word per body slot
+RWStructuredBuffer<uint>           _IslandLabel;   // the published labels: one word per body slot
+RWStructuredBuffer<uint>           _IslandState;
+RWStructuredBuffer<uint>           _IslandMarks;   // IslandMarks: one bit per body slot, the layout of BodySelection
+RWStructuredBuffer<uint>           _IslandMarkState; // IslandMarks: [0] the marks are valid (the labels exist), [1] the pass of the last Compute ran out of iterations
+
+uint4 _IslandControl; // x: capacity of the body arrays, y: slot of the master body of IslandMarks (the capacity if there is none)
+uint _Base;
+uint _Count;
+
+#define AVBD_ISLAND_STATE_PUBLISHED 0
+#define AVBD_ISLAND_STATE_DONE_NOW  1
+#define AVBD_ISLAND_STATE_RAN_OUT   2
+#define AVBD_ISLAND_STATE_HOOKED    4
+#define AVBD_ISLAND_STATE_FINISHED  5
+
+// A body that holds an island together: live, not kinematic, with mass (asleep or not).
+bool IsDynamic(uint slot)
+{
+    uint flags = _BodyFlags[slot];
+    return (flags & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_KINEMATIC)) == 0u && _BodyMass[slot].momentMass.w > 0.0;
+}
+
+// An edge of the graph: an intact joint between two dynamic bodies. Returns its bodies.
+bool Edge(uint index, out uint a, out uint b)
+{
+    uint4 ident = _Constraints[index].ident;
+    a = ident.x;
+    b = ident.y;
+    if ((ident.z >> AVBD_CONSTRAINT_KIND_SHIFT) != AVBD_CONSTRAINT_KIND_JOINT || ((ident.z & AVBD_CONSTRAINT_FLAGS_MASK) & AVBD_CONSTRAINT_FLAG_BROKEN))
+        return false;
+    uint capacity = _IslandControl.x;
+    if (a >= capacity || b >= capacity) // the world is AVBD_INVALID
+        return false;
+    return IsDynamic(a) && IsDynamic(b);
+}
+
+[numthreads(1, 1, 1)]
+void IslandBegin(uint3 id : SV_DispatchThreadID)
+{
+    _IslandState[AVBD_ISLAND_STATE_DONE_NOW] = 0u;
+    _IslandState[AVBD_ISLAND_STATE_RAN_OUT] = 0u;
+    _IslandState[AVBD_ISLAND_STATE_HOOKED] = 0u;
+    _IslandState[AVBD_ISLAND_STATE_FINISHED] = 0u;
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void IslandInit(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+    _IslandParent[slot] = slot;
+}
+
+// One thread per constraint record.
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void IslandHook(uint3 id : SV_DispatchThreadID)
+{
+    uint index = _Base + id.x;
+    if (index >= _Count || _IslandState[AVBD_ISLAND_STATE_FINISHED] != 0u)
+        return;
+
+    uint a, b;
+    if (!Edge(index, a, b))
+        return;
+
+    uint pa = _IslandParent[a];
+    uint pb = _IslandParent[b];
+    if (pa == pb)
+        return;
+
+    uint before;
+    InterlockedMin(_IslandParent[max(pa, pb)], min(pa, pb), before);
+    _IslandState[AVBD_ISLAND_STATE_HOOKED] = 1u; // every thread that gets here writes the same value
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void IslandCompress(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count || _IslandState[AVBD_ISLAND_STATE_FINISHED] != 0u)
+        return;
+
+    uint root = _IslandParent[slot];
+    for (uint guard = 0u; guard < _Count; guard++) // the chain goes strictly down; the guard is for a state that is not a forest
+    {
+        uint next = _IslandParent[root];
+        if (next == root)
+            break;
+        root = next;
+    }
+    _IslandParent[slot] = root; // only this thread writes the slot in this dispatch
+}
+
+[numthreads(1, 1, 1)]
+void IslandCheck(uint3 id : SV_DispatchThreadID)
+{
+    if (_IslandState[AVBD_ISLAND_STATE_FINISHED] != 0u)
+        return;
+    if (_IslandState[AVBD_ISLAND_STATE_HOOKED] == 0u)
+        _IslandState[AVBD_ISLAND_STATE_FINISHED] = 1u; // the hooks of the last iteration found every edge with the same parent at both ends
+    _IslandState[AVBD_ISLAND_STATE_HOOKED] = 0u;
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void IslandPublish(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    bool done = _IslandState[AVBD_ISLAND_STATE_FINISHED] != 0u;
+    if (slot == 0u)
+    {
+        _IslandState[AVBD_ISLAND_STATE_RAN_OUT] = done ? 0u : 1u;
+        _IslandState[AVBD_ISLAND_STATE_DONE_NOW] = done ? 1u : 0u;
+        if (done)
+            _IslandState[AVBD_ISLAND_STATE_PUBLISHED] = 1u;
+    }
+    if (slot >= _Count || !done)
+        return;
+    _IslandLabel[slot] = _IslandParent[slot];
+}
+
+// One thread per word of the marks. The marks are the bodies that are in the island of the master. Nothing is marked if there are no labels yet, if there is no master or if it is free.
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void IslandMarks(uint3 id : SV_DispatchThreadID)
+{
+    uint word = _Base + id.x;
+    if (word >= _Count)
+        return;
+
+    uint capacity = _IslandControl.x;
+    uint master = _IslandControl.y;
+    bool published = _IslandState[AVBD_ISLAND_STATE_PUBLISHED] != 0u;
+    bool alive = published && master < capacity && (_BodyFlags[master] & AVBD_BODY_FLAG_FREE) == 0u;
+
+    uint bits = 0u;
+    if (alive)
+    {
+        uint label = _IslandLabel[master];
+        for (uint i = 0u; i < 32u; i++)
+        {
+            uint slot = (word << 5) + i;
+            if (slot < capacity && _IslandLabel[slot] == label && (_BodyFlags[slot] & AVBD_BODY_FLAG_FREE) == 0u)
+                bits |= 1u << i;
+        }
+    }
+    _IslandMarks[word] = bits;
+
+    if (word == 0u)
+    {
+        _IslandMarkState[0] = published ? 1u : 0u;
+        _IslandMarkState[1] = _IslandState[AVBD_ISLAND_STATE_RAN_OUT];
+    }
+}

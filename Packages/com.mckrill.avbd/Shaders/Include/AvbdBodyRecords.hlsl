@@ -79,7 +79,7 @@ struct BodyShapeRecord
 // state.y is the sleep counter: the number of consecutive steps the body has been quiet (stage Z, written by the velocity update).
 struct BodyMetaRecord
 {
-    uint4 ident; // x = unused (the flags word is _BodyFlags), y = group mask, z = appearance id, w = island number for sleeping (0 = none; set at the spawn)
+    uint4 ident; // x = unused (the flags word is _BodyFlags), y = group mask, z = appearance id, w = unused (always 0; the islands for sleeping are found on the GPU, AvbdIslands)
     uint4 state; // x = unused (the graph color is _BodyColor), y = sleep counter, z = was driven at the last velocity update, w = moved by a driver since then (1)
 };
 

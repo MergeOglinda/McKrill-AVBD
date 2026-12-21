@@ -51,9 +51,10 @@ namespace McKrill.Avbd
         /// the force on it is below <see cref="sleepForce"/>. A body that has been quiet for <see cref="sleepMinSteps"/> steps in a row, and whose neighbors (its joints and its
         /// contacts) that are awake in other islands are all as quiet, goes to sleep: it leaves the solve and is a fixed body to the others.
         /// <para>
-        /// Sleeping is per island: the bodies of a <see cref="BodyDescriptor.island"/> (the voxels of an object) fall asleep together, when every awake one of them is quiet, and wake together
-        /// when any of them wakes. A body without island (0) sleeps and wakes alone. It wakes when an awake body touches it, when a joint neighbor that is not quiet pulls on it, by an edit,
-        /// an explosion, a force field, or a joint added to it. Moving a body with the group mover or the group rotator does not wake it.
+        /// Sleeping is per island: an island is a connected component of the joint graph (<see cref="AvbdIslands"/>: the bodies that a chain of intact joints holds together, found on the GPU
+        /// every step; a body without a joint is an island of its own). The bodies of an island fall asleep together, when every awake one of them is quiet, and wake together when any of them
+        /// wakes. It wakes when an awake body touches it, when a joint neighbor that is not quiet pulls on it, by an edit, an explosion, a force field, or a joint added to it. Moving a body
+        /// with the group mover or the group rotator does not wake it.
         /// </para>
         /// </summary>
         public bool enableSleeping;
@@ -81,6 +82,13 @@ namespace McKrill.Avbd
         public int sleepWakeRounds;
 
         /// <summary>
+        /// Iterations of the islands computation (<see cref="AvbdIslands.MaxIterations"/>), which runs every step when sleeping is on or an <see cref="AvbdConnectivity"/> uses it. 0, the
+        /// default of a settings value made with <c>new</c>, leaves the number the <see cref="AvbdIslands"/> has (6 at first). If the iterations run out, no new labels are published for that step
+        /// and nothing falls asleep on it (<see cref="AvbdIslands.ReadStatus"/> tells).
+        /// </summary>
+        public int islandIterations;
+
+        /// <summary>
         /// 60 Hz, 10 iterations, upstream's stabilization constants, and gravity (0, -10, 0) for Unity's y-up world.
         /// Upstream's demo scenes are z-up and need gravity (0, 0, -10).
         /// </summary>
@@ -102,6 +110,7 @@ namespace McKrill.Avbd
             sleepForce = 0.05f,
             sleepCheckInterval = 2,
             sleepWakeRounds = 2,
+            islandIterations = 6,
         };
 
         /// <summary>Throws ArgumentException if a value is out of range.</summary>
@@ -127,6 +136,8 @@ namespace McKrill.Avbd
                 throw new ArgumentException("penaltyMax must be finite and at least penaltyMin.", nameof(penaltyMax));
             if (!(sphereContactAngularDamping >= 0f) || !math.isfinite(sphereContactAngularDamping))
                 throw new ArgumentException("sphereContactAngularDamping must be finite and not negative.", nameof(sphereContactAngularDamping));
+            if (islandIterations < 0)
+                throw new ArgumentException("islandIterations must not be negative.", nameof(islandIterations));
             if (enableSleeping)
             {
                 if (sleepMinSteps < 1)

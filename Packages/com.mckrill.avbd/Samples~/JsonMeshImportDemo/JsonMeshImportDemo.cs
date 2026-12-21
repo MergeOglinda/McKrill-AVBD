@@ -129,7 +129,7 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(1e-3f)] float penaltyMax = 1e10f;
         [Tooltip("Rolling resistance of spheres (AvbdSolverSettings.sphereContactAngularDamping), in 1/s: the spin of every sphere decays at this rate, so a ball comes to rest instead of rolling for a long time; a rolling ball slows down at about a third of it. Every sphere is damped, in the air or not, also the voxels of an object (which brakes its rotation), and only with Spheres instead of boxes. 0 is off.")]
         [SerializeField, Min(0f)] float sphereRollingDamping = 5f;
-        [Tooltip("Lets quiet objects fall asleep (AvbdSolverSettings.enableSleeping): an object is one island, so all its voxels sleep together, when every awake one of them is quiet, and wake together. A sleeping voxel leaves the solve and is a fixed body to the others until something wakes it. The demo builds the settings from these fields every frame, so set the sleeping values here or in the panel, not on the solver.")]
+        [Tooltip("Lets quiet objects fall asleep (AvbdSolverSettings.enableSleeping): an object is one island (the joints hold its voxels together; the solver finds the islands on the GPU every step), so all its voxels sleep together, when every awake one of them is quiet, and wake together. A sleeping voxel leaves the solve and is a fixed body to the others until something wakes it. The demo builds the settings from these fields every frame, so set the sleeping values here or in the panel, not on the solver.")]
         [SerializeField] bool enableSleeping;
         [Tooltip("Steps in a row that a voxel has to be quiet before it can sleep (AvbdSolverSettings.sleepMinSteps).")]
         [SerializeField, Min(1)] int sleepMinSteps = 30;
@@ -336,7 +336,6 @@ namespace McKrill.Avbd.Samples
         AvbdConnectivity connectivity;                       // which voxels of the flying airplane are joined to its master voxel
         AvbdVoxelSurface surface;                            // the shared corners of the voxel objects, for drawing
         BodyHandle masterHandle = BodyHandle.Invalid;        // the master voxel of the flying airplane
-        readonly List<int> objectJoints = new List<int>();   // every joint of the flying airplane: what the walk from the master follows
         readonly BodySelection[] plateSelection = new BodySelection[2]; // the voxels of each plate: the candidates of its rotation
         readonly GroupRotateSet[] plateSets = new GroupRotateSet[2];    // the candidates and the joints to patch of each plate, on the GPU: uploaded once, when the model is built
         GroupRotateSet bodySet;                                         // every voxel of the flying airplane (no joint crosses its border), on the GPU
@@ -1065,7 +1064,6 @@ namespace McKrill.Avbd.Samples
                     BodyDescriptor voxelBody = sphereVoxels ? DemoSphere(0.5f * edge, voxelDensity, position) : DemoBox(size, voxelDensity, position);
                     if (voxelFriction.HasValue)
                         voxelBody.friction = voxelFriction.Value;
-                    voxelBody.island = (uint)(i + 1); // every object is an island for sleeping: its voxels sleep and wake together (the ground and the shots are no island)
                     descriptors.Add(voxelBody);
                     instanceSizes.Add(size);
                     instanceColors.Add(elevatorSide[first + n] >= 0
@@ -1149,7 +1147,6 @@ namespace McKrill.Avbd.Samples
             jointCount = 0;
             elevatorJoints[0].Clear();
             elevatorJoints[1].Clear();
-            objectJoints.Clear();
             var surfaceJoints = new List<int>(); // the joints across which the drawn surface is one piece
             JointParameters demoParameters = DemoJointParameters();
             for (int m = 0; m < pairCount; m++)
@@ -1183,9 +1180,6 @@ namespace McKrill.Avbd.Samples
                 // Not the joints between an elevator and the rest: the plate turns against the fuselage, so the two are not one surface. (Hinges are not Join's.)
                 if (elevatorSide[a] == elevatorSide[b])
                     surfaceJoints.Add(joint);
-                // Every joint of the airplane is a link of the walk from its master voxel (the file's joints never join two objects).
-                if (a >= masterObjectFirst && a < masterObjectFirst + masterObjectCount)
-                    objectJoints.Add(joint);
                 // The joints between a plate and the fuselage (a voxel that is in no elevator) are the ones the plate's rotation patches: the plate is the group, so they cross its border.
                 if (a >= masterObjectFirst && a < masterObjectFirst + masterObjectCount && (elevatorSide[a] >= 0) != (elevatorSide[b] >= 0))
                     elevatorJoints[elevatorSide[a] >= 0 ? elevatorSide[a] : elevatorSide[b]].Add(joint);
@@ -1311,7 +1305,7 @@ namespace McKrill.Avbd.Samples
                 constraints.Rebuild();
             if (!bodies.IsAlive(masterHandle))
                 return;
-            connectivity.SetObject(masterHandle, objectJoints);
+            connectivity.SetObject(masterHandle); // the voxels of the island of the master (the file's joints never join two objects)
 
             // The drives, in the order in which they are applied in a step (with the start poses as they are set here the order does not matter: see the comment at the fields). No joint crosses the border of the whole airplane (the file's joints never join two objects), so its set has no joints to patch.
             flightDriver = new AvbdGroupRotationDriver(solver, rotator);
@@ -1741,6 +1735,7 @@ namespace McKrill.Avbd.Samples
                 sleepForce = Mathf.Max(sleepForce, 0f),
                 sleepCheckInterval = AvbdSolverSettings.Default.sleepCheckInterval,
                 sleepWakeRounds = AvbdSolverSettings.Default.sleepWakeRounds,
+                islandIterations = AvbdSolverSettings.Default.islandIterations,
             };
         }
 

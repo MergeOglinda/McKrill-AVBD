@@ -1,26 +1,28 @@
 // Stage Z: sleeping, per island. A sleeping body (AVBD_BODY_FLAG_ASLEEP) is solved by no stage and is a fixed body to the others (AvbdIsSolved in AvbdBodyRecords.hlsl).
 //
-// An island is the bodies with the same non-zero island number (BodyMetaRecord.ident.w, set at the spawn: the voxels of one object). An island falls asleep together, when every awake
-// solved body of it is quiet, and wakes together. A body with island number 0 is an island of its own.
+// An island is a connected component of the joint graph, found on the GPU every step (AvbdIslands, AvbdIslands.compute: the bodies that a chain of intact joints between dynamic bodies
+// holds together; a body without such a joint is an island of its own). The island of a body is its label, the smallest slot of the island's bodies, in _IslandLabel. An island falls asleep
+// together, when every awake solved body of it is quiet, and wakes together. The labels are those of the last pass that was done; on a step whose pass was not done (the iterations ran out)
+// no body falls asleep.
 //
 // Falling asleep (after the velocity update, every sleepCheckInterval steps):
-//   IslandClear                              the island words are zeroed.
+//   IslandClear                              the island words (one per body slot, indexed by label) are zeroed.
 //   IslandReady                              a body whose sleep counter (BodyMetaRecord.state.y, counted by the velocity update) has not reached sleepMinSteps makes its island
 //                                            NOT_READY: an island is ready when each of its awake solved bodies is a candidate (counter >= sleepMinSteps).
-//   TaintClear, TaintJoints, TaintContacts   A ready island (or a candidate that is an island of its own) with an awake solved neighbor in another island that is not ready (across a joint,
-//                                            a spring or a manifold) is tainted: the island word gets TAINTED, a body without island has its word in _SleepTaint. The readiness that the
-//                                            neighbors are judged by is the one of IslandReady alone (the taint does not spread), so the order of the threads does not matter.
-//   SleepApply                               A body of a ready island that is not tainted goes to sleep, and so does a candidate without island that is not tainted: the flag, zero
-//                                            velocity, and the counter set to AVBD_SLEPT_MARK, which asks WakeApply of the next step to move the step-start pose onto the pose (the tail of
-//                                            a step does not write the state record). The dispatches are separate, so the whole island, and the islands next to each other that are all
-//                                            ready, go to sleep together.
+//   TaintJoints, TaintContacts               A ready island with an awake solved neighbor in another island that is not ready (across a spring, a joint to a kinematic body, or a
+//                                            manifold) is tainted: the island word gets TAINTED. The readiness that the neighbors are judged by is the one of IslandReady alone
+//                                            (the taint does not spread), so the order of the threads does not matter.
+//   SleepApply                               A body of a ready island that is not tainted goes to sleep: the flag, zero velocity, and the counter set to AVBD_SLEPT_MARK, which asks
+//                                            WakeApply of the next step to move the step-start pose onto the pose (the tail of a step does not write the state record). The dispatches are
+//                                            separate, so the whole island, and the islands next to each other that are all ready, go to sleep together.
 //
 // Waking (before the predict of every step, after the broadphase and the edits):
 //   the requests are a WAKE bit in the flags of a sleeping body, ORed by the broadphase (an awake solved body whose box tests pass against it), by the edit kernel
 //   (an edit of the body, or a call of AvbdBodyBuffers.Wake: also made for the joints added to it), and by these kernels:
 //   WakeBlasts   a body inside the radius of an explosion of the step.
 //   WakeFields   a body of a group that a force field of the step acts on (a drag or wing field of a still air, and a constant one of no force, do not count).
-//   WakeJoints   a body joined (joint or spring) to an awake solved body that is not quiet (its counter is 0): the wake spreads a voxel per round, or an island per round.
+//   WakeJoints   a body joined (joint or spring) to an awake solved body that is not quiet (its counter is 0): the wake spreads a voxel per round, or an island per round (a spring or a
+//                joint to a kinematic body do not make one island of the two ends, so this is how the wake crosses from an island to the one next to it).
 //   WakeIslands  an island has a body with a request: the island words get WAKE, and WakeApply wakes every sleeping body of the island.
 //   WakeApply    clears ASLEEP and WAKE of the bodies that have WAKE or whose island has it, and the counter, so that they count as not quiet.
 // Moving a body with the group mover is not a request: driving does not wake. A driver moves a sleeping body like any other (its joints to the bodies that stay are patched as for an
@@ -28,7 +30,6 @@
 
 #pragma kernel IslandClear
 #pragma kernel IslandReady
-#pragma kernel TaintClear
 #pragma kernel TaintJoints
 #pragma kernel TaintContacts
 #pragma kernel SleepApply
@@ -56,8 +57,9 @@ RWStructuredBuffer<BodyMotionRecord>  _BodyMotion;
 StructuredBuffer<BodyMassRecord>      _BodyMass;
 RWStructuredBuffer<uint>              _BodyFlags;
 RWStructuredBuffer<BodyMetaRecord>    _BodyMeta;
-RWStructuredBuffer<uint>              _SleepTaint;    // one word per body: 1 = a candidate (that has no island) with an awake neighbor that is not one
-RWStructuredBuffer<uint>              _SleepIsland;   // one word per island number (AvbdSleep.islands): the AVBD_ISLAND_* bits
+RWStructuredBuffer<uint>              _SleepIsland;   // one word per body slot, indexed by island label (AvbdSleep.islands): the AVBD_ISLAND_* bits
+StructuredBuffer<uint>                _IslandLabel;   // the label of every body slot (AvbdIslands.Labels)
+StructuredBuffer<uint>                _IslandState;   // the state words of AvbdIslands: [1] is 1 if the pass of the last step was done and published
 StructuredBuffer<ConstraintRecord>    _Constraints;
 StructuredBuffer<ContactPairRecord>   _ContactPairs;
 StructuredBuffer<uint>                _NpControl;     // the manifold pool's control words (the high-water mark)
@@ -70,16 +72,16 @@ StructuredBuffer<ForceFieldRecord>    _ForceFields;
 
 uint _Base;
 uint _Count;         // end of the range: items [_Base, _Count)
-uint _IslandCount;   // the island numbers below it have a word in _SleepIsland (the number of words of that buffer); IslandClear and the kernels of the island words use it
 uint _SlotCapacity;  // manifold slots
 uint _ExplosionCount;
 uint _ForceFieldCount;
 
-// The island of a body: its number (BodyMetaRecord.ident.w), or 0 if it has none or the number has no word in _SleepIsland.
+#define AVBD_ISLAND_STATE_DONE_NOW 1 // _IslandState: the pass of this step was done
+
+// The island of a body: its label, the smallest slot of the island's bodies (a slot, so it has a word in _SleepIsland).
 uint IslandOf(uint slot)
 {
-    uint island = _BodyMeta[slot].ident.w;
-    return island < _IslandCount ? island : 0u;
+    return _IslandLabel[slot];
 }
 
 void IslandOr(uint island, uint bits)
@@ -88,8 +90,9 @@ void IslandOr(uint island, uint bits)
     InterlockedOr(_SleepIsland[island], bits, ignored);
 }
 
-// What an end of a constraint is to the sleep test: 0 = not a solved body (the world, a free, kinematic, static or sleeping body), 1 = a solved body that is not ready (a body without
-// island whose counter has not reached the minimum, or one of an island that has a body like that), 2 = ready. `island` gets the island of a solved body.
+// What an end of a constraint is to the sleep test: 0 = not a solved body (the world, a free, kinematic, static or sleeping body), 1 = a solved body whose island is not ready (some awake
+// solved body of it has not been quiet for sleepMinSteps), 2 = a solved body of a ready island. `island` gets the island of a solved body (and 0 for the others, which is a label too:
+// use it only when the kind is not 0).
 uint EndKind(uint slot, out uint island)
 {
     island = 0u;
@@ -98,35 +101,25 @@ uint EndKind(uint slot, out uint island)
     if (!AvbdIsSolved(_BodyFlags[slot], _BodyMass[slot].momentMass.w))
         return 0u;
     island = IslandOf(slot);
-    if (island != 0u)
-        return (_SleepIsland[island] & AVBD_ISLAND_NOT_READY) != 0u ? 1u : 2u;
-    return _BodyMeta[slot].state.y >= AVBD_SLEEP_MIN_STEPS ? 2u : 1u;
+    return (_SleepIsland[island] & AVBD_ISLAND_NOT_READY) != 0u ? 1u : 2u;
 }
 
-void Taint(uint slot, uint island)
-{
-    if (island != 0u)
-        IslandOr(island, AVBD_ISLAND_TAINTED);
-    else
-        _SleepTaint[slot] = 1u;
-}
-
-// Every thread that taints writes the same word or ORs the same bit, so the order of the threads does not matter. The end of an edge that is in the same island as the other is no
-// neighbor: the island is judged by the counters of all its bodies.
+// Every thread that taints ORs the same bit, so the order of the threads does not matter. The end of an edge that is in the same island as the other is no neighbor: the island is judged
+// by the counters of all its bodies.
 void TaintEdge(uint a, uint b)
 {
     uint islandA, islandB;
     uint kindA = EndKind(a, islandA);
     uint kindB = EndKind(b, islandB);
-    if (islandA != 0u && islandA == islandB)
+    if (kindA == 0u || kindB == 0u || islandA == islandB)
         return;
     if (kindA == 2u && kindB == 1u)
-        Taint(a, islandA);
+        IslandOr(islandA, AVBD_ISLAND_TAINTED);
     if (kindB == 2u && kindA == 1u)
-        Taint(b, islandB);
+        IslandOr(islandB, AVBD_ISLAND_TAINTED);
 }
 
-// One thread per island number below _IslandCount.
+// One thread per body slot below the high-water mark: the words of the labels (a label is a slot).
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void IslandClear(uint3 id : SV_DispatchThreadID)
 {
@@ -144,18 +137,8 @@ void IslandReady(uint3 id : SV_DispatchThreadID)
         return;
     if (!AvbdIsSolved(_BodyFlags[slot], _BodyMass[slot].momentMass.w))
         return;
-    uint island = IslandOf(slot);
-    if (island != 0u && _BodyMeta[slot].state.y < AVBD_SLEEP_MIN_STEPS)
-        IslandOr(island, AVBD_ISLAND_NOT_READY);
-}
-
-[numthreads(AVBD_GROUP_SIZE, 1, 1)]
-void TaintClear(uint3 id : SV_DispatchThreadID)
-{
-    uint slot = _Base + id.x;
-    if (slot >= _Count)
-        return;
-    _SleepTaint[slot] = 0u;
+    if (_BodyMeta[slot].state.y < AVBD_SLEEP_MIN_STEPS)
+        IslandOr(IslandOf(slot), AVBD_ISLAND_NOT_READY);
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -192,19 +175,14 @@ void SleepApply(uint3 id : SV_DispatchThreadID)
     if (slot >= _Count)
         return;
 
+    if (_IslandState[AVBD_ISLAND_STATE_DONE_NOW] == 0u)
+        return; // the islands of this step were not found (the iterations ran out): the labels are those of an earlier step, which are no ground for putting anything to sleep
+
     uint flags = _BodyFlags[slot];
     if (!AvbdIsSolved(flags, _BodyMass[slot].momentMass.w))
         return;
-    uint island = IslandOf(slot);
-    if (island != 0u)
-    {
-        if (_SleepIsland[island] != 0u)
-            return; // some body of it is not a candidate, or it is next to an awake body that is not ready
-    }
-    else if (_BodyMeta[slot].state.y < AVBD_SLEEP_MIN_STEPS || _SleepTaint[slot] != 0u)
-    {
-        return;
-    }
+    if (_SleepIsland[IslandOf(slot)] != 0u)
+        return; // some body of its island is not a candidate, or the island is next to an awake body that is not ready
 
     _BodyFlags[slot] = (flags | AVBD_BODY_FLAG_ASLEEP) & ~AVBD_BODY_FLAG_WAKE;
     _BodyMeta[slot].state.y = AVBD_SLEPT_MARK;
@@ -310,9 +288,7 @@ void WakeIslands(uint3 id : SV_DispatchThreadID)
     uint flags = _BodyFlags[slot];
     if ((flags & (AVBD_BODY_FLAG_ASLEEP | AVBD_BODY_FLAG_WAKE)) != (AVBD_BODY_FLAG_ASLEEP | AVBD_BODY_FLAG_WAKE))
         return;
-    uint island = IslandOf(slot);
-    if (island != 0u)
-        IslandOr(island, AVBD_ISLAND_WAKE);
+    IslandOr(IslandOf(slot), AVBD_ISLAND_WAKE);
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -328,8 +304,7 @@ void WakeApply(uint3 id : SV_DispatchThreadID)
 
     if (flags & AVBD_BODY_FLAG_ASLEEP)
     {
-        uint island = IslandOf(slot);
-        bool islandWakes = island != 0u && (_SleepIsland[island] & AVBD_ISLAND_WAKE) != 0u; // only meaningful after IslandClear and WakeIslands of this round
+        bool islandWakes = (_SleepIsland[IslandOf(slot)] & AVBD_ISLAND_WAKE) != 0u; // only meaningful after IslandClear and WakeIslands of this round
         if ((flags & AVBD_BODY_FLAG_WAKE) || islandWakes)
         {
             _BodyFlags[slot] = flags & ~(AVBD_BODY_FLAG_ASLEEP | AVBD_BODY_FLAG_WAKE);
