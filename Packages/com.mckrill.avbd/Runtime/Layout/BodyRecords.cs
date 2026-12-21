@@ -167,7 +167,7 @@ namespace McKrill.Avbd
     [StructLayout(LayoutKind.Sequential)]
     internal struct BodyMetaRecord
     {
-        /// <summary>x = unused (always 0: the flags word is in <c>_BodyFlags</c>), y = group mask, z = appearance id, w = island number for sleeping (0 = none; set at the spawn, <see cref="BodyDescriptor.island"/>).</summary>
+        /// <summary>x = unused (always 0: the flags word is in <c>_BodyFlags</c>), y = group mask, z = appearance id, w = unused (always 0; the islands of sleeping are found on the GPU, see <see cref="AvbdIslands"/>).</summary>
         public uint4 ident;
 
         /// <summary>x = unused (always 0: the graph color is in <c>_BodyColor</c>), y = sleep counter, z = whether the body was driven at the last velocity update, w = 1 if a driver moved it since then (set by the group rotator, taken off by the velocity update). Written by stage Z.</summary>

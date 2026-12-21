@@ -41,22 +41,6 @@ namespace McKrill.Avbd.Tests
         // ---- spawn ------------------------------------------------------------------------------------
 
         [Test]
-        public void Spawn_KeepsTheIslandInTheMetaRecord()
-        {
-            var arrays = new CpuBodyArrays(Capacity);
-            var queue = new BodyEditQueue(Capacity);
-            BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, float3.zero);
-            d.island = 7u;
-            BodyHandle inIsland = queue.Spawn(d);
-            BodyHandle alone = queue.Spawn(BodyDescriptor.Box(new float3(1f), 1f, float3.zero));
-
-            Run(arrays, queue);
-
-            Assert.AreEqual(7u, arrays.Meta[inIsland.Slot].ident.w, "the island of the spawn command");
-            Assert.AreEqual(0u, arrays.Meta[alone.Slot].ident.w, "no island by default");
-        }
-
-        [Test]
         public void Spawn_WritesEveryPersistentField()
         {
             var arrays = new CpuBodyArrays(Capacity);

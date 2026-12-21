@@ -274,6 +274,8 @@ namespace McKrill.Avbd
             }
             if (constraints.NeedsRebuild)
                 constraints.Rebuild();
+            if (IslandsWanted)
+                constraints.Islands.Prepare(); // makes the buffers (an upload): before anything of the step is recorded
 
             // The renderer reads a copy of the poses made here, before this step moves anything: one frame behind, and free of the step's writes.
             bool delayedRendering = OverlapStepWithRendering && AsyncComputeSupported;
@@ -433,6 +435,7 @@ namespace McKrill.Avbd
             }
             if (finalDual)
                 DispatchFinalDual(); // the update of the last sweep, which no sweep follows, and the marks of the sweeps
+            DispatchIslands(); // after the last dual update, where a joint breaks: what BeforeVelocityUpdate (the rotation driver) and the sleep test of this step read
             try
             {
                 BeforeVelocityUpdate?.Invoke();
@@ -722,12 +725,27 @@ namespace McKrill.Avbd
             return sleep.Residual;
         }
 
+        // Whether the islands are computed every step: sleeping reads them, and so does every AvbdConnectivity of the constraint buffers.
+        bool IslandsWanted => constraints != null && (settings.enableSleeping || constraints.HasIslandUsers);
+
+        // The islands (AvbdIslands): the connected components of the joint graph, from scratch, once per step, with no check for a change. After the last dual update of the step (where a joint
+        // can break) and before the velocity update, so that the sleep test of the step and the AvbdConnectivity.Refresh of BeforeVelocityUpdate see the joints as the solve left them.
+        internal void DispatchIslands()
+        {
+            if (!IslandsWanted)
+                return;
+            AvbdIslands islands = constraints.Islands;
+            if (settings.islandIterations > 0)
+                islands.MaxIterations = settings.islandIterations;
+            islands.Compute(constraints);
+        }
+
         // Stage Z, after the velocity update: the sleep test. Does nothing without sleeping.
         internal void DispatchSleep()
         {
             if (!settings.enableSleeping || constraints == null)
                 return;
-            sleep.DispatchSleep(bodies, constraints, settings);
+            sleep.DispatchSleep(bodies, constraints, settings, constraints.Islands);
         }
 
         // Stage Z, before the predict: applies the requests to wake bodies and adds the bodies that the explosions and the force fields of this step reach (their world
@@ -736,7 +754,7 @@ namespace McKrill.Avbd
         {
             if (!settings.enableSleeping || constraints == null)
                 return;
-            sleep.DispatchWake(bodies, constraints, settings,
+            sleep.DispatchWake(bodies, constraints, settings, constraints.Islands,
                                blasts ? explosionBuffer : null, blasts ? pendingExplosionCount : 0,
                                forces ? forceFieldBuffer : null, forces ? forceFieldSlots : 0);
         }
@@ -863,6 +881,7 @@ namespace McKrill.Avbd
             {
                 if (finalDual)
                     DispatchFinalDual();
+                DispatchIslands();
                 DispatchVelocity();
                 if (sleepNow)
                     DispatchSleep();
