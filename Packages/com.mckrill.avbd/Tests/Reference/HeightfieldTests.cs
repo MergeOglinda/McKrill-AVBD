@@ -361,7 +361,7 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
-        public void Gpu_Broadphase_MatchesTheOracle_AndPairsCarryTheHeightfieldKind()
+        public void Gpu_Broadphase_MatchesTheOracle_AndHasNoPairWithTheTerrain()
         {
             RequireCompute();
             AvbdShaderSet set = AvbdShaderSet.Load();
@@ -383,31 +383,16 @@ namespace McKrill.Avbd.Tests
                     SortedSet<ulong> got = ToSet(pairs);
 
                     Assert.IsTrue(expected.SetEquals(got), "seed " + seed + ": expected " + expected.Count + " pairs, got " + got.Count);
-
-                    int withTerrain = 0;
                     foreach (PairRecord pair in pairs)
-                    {
-                        Assert.AreEqual(pair.BodyA == 0u, pair.BodyAIsHeightfield, "seed " + seed + " pair (" + pair.BodyA + ", " + pair.BodyB + "): body A");
-                        Assert.AreEqual(pair.BodyB == 0u, pair.BodyBIsHeightfield, "seed " + seed + " pair (" + pair.BodyA + ", " + pair.BodyB + "): body B");
-                        if (pair.BodyB == 0u)
-                            withTerrain++;
-                    }
-                    Assert.Greater(withTerrain, 5, "seed " + seed + ": bodies near the surface must be candidates");
-                    int solved = 0;
-                    for (int i = 1; i < bodies.Count; i++)
-                        if (bodies[i].density > 0f)
-                            solved++;
-                    Assert.Less(withTerrain, solved, "seed " + seed + ": bodies high above the surface must be dropped (the terrain's bounding sphere would keep them all)");
-                    Assert.AreEqual(CpuBroadphase.Classification(held, buffers.HighWaterMark).LargeCount, broadphase.ReadClassification().LargeCount, "seed " + seed + ": the terrain is a large body, counted the same by the oracle");
-                    Assert.GreaterOrEqual(broadphase.ReadClassification().LargeCount, 1);
+                        Assert.IsTrue(pair.BodyA != 0u && pair.BodyB != 0u, "seed " + seed + " pair (" + pair.BodyA + ", " + pair.BodyB + "): the terrain is not in the broadphase");
+                    Assert.AreEqual(CpuBroadphase.Classification(held, buffers.HighWaterMark).LargeCount, broadphase.ReadClassification().LargeCount, "seed " + seed + ": the terrain is not a large body either");
                 }
             }
         }
 
         [Test]
-        public void Gpu_Broadphase_TheTerrainIsALargeBody_EvenWhenItIsHalfOfTheBodies()
+        public void Gpu_Broadphase_TheTerrainIsNotInTheBroadphase_EvenWhenItIsHalfOfTheBodies()
         {
-            // With a second body the median radius is the terrain's: it still has to be a large body, outside the statistics.
             RequireCompute();
             AvbdShaderSet set = AvbdShaderSet.Load();
             using (var buffers = new AvbdBodyBuffers(Capacity))
@@ -417,14 +402,36 @@ namespace McKrill.Avbd.Tests
                 buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, new float3(0f, 0.45f, 0f)));
 
                 broadphase.Run(buffers, null);
-                PairRecord[] pairs = broadphase.ReadPairs();
-                Assert.AreEqual(1, pairs.Length);
-                Assert.AreEqual(1u, pairs[0].BodyA);
-                Assert.AreEqual(0u, pairs[0].BodyB);
-                Assert.IsTrue(pairs[0].BodyBIsHeightfield);
-                Assert.AreEqual(PairKind.DynamicStatic, pairs[0].Kind);
-                Assert.AreEqual(1, broadphase.ReadClassification().LargeCount);
+                Assert.AreEqual(0, broadphase.ReadPairs().Length, "the box touches the terrain only, which the heightfield stage handles");
+                Assert.AreEqual(0, broadphase.ReadClassification().LargeCount);
             }
+        }
+
+        [Test]
+        public void Oracle_HeightfieldCandidates_CoverEveryBodyThatTouchesTheTerrain_AndDropTheOnesHighAbove()
+        {
+            List<BodyDescriptor> bodies = BumpyScene(11, quaternion.Euler(math.radians(4f), math.radians(25f), math.radians(-3f)));
+            SceneArrays arrays = ConstraintTestScenes.FromDescriptors(bodies, Capacity);
+            CpuContacts contacts = ContactTests.Oracle(arrays, out ConstraintRecord[] oracleRecords);
+            // The candidates come from the poses before the predict, the contacts from the start-of-step poses it stores.
+            SortedSet<int> candidates = CpuBroadphase.HeightfieldCandidates(arrays.bodies, arrays.bodyCount, new ConstraintRecord[0], 0);
+            CpuPredict.Run(arrays.bodies, AvbdSolverSettings.Default, arrays.bodyCount);
+            contacts.Narrowphase(arrays.bodies, oracleRecords, AvbdSolverSettings.Default, arrays.bodyCount);
+
+            int touching = 0;
+            int solved = 0;
+            for (int a = 1; a < arrays.bodyCount; a++)
+            {
+                if (arrays.bodies.Mass[a].momentMass.w > 0f)
+                    solved++;
+                if (contacts.PairCounts[(int)ContactLayout.PairIndex(a, 0)] > 0u)
+                {
+                    touching++;
+                    Assert.IsTrue(candidates.Contains(a), "body " + a + " touches the terrain and must be a candidate");
+                }
+            }
+            Assert.Greater(touching, 5);
+            Assert.Less(candidates.Count, solved, "bodies high above the surface must be dropped");
         }
 
         // ---- the ray cast ---------------------------------------------------------------------------------------------

@@ -37,6 +37,8 @@ namespace McKrill.Avbd
         readonly int npPlanKernel = -1;
         readonly int npRetireKernel = -1;
         readonly int npAllocateKernel = -1;
+        readonly int hfAllocateKernel = -1;
+        readonly int hfNarrowphaseKernel = -1;
         readonly int dualContactKernel = -1;
         AvbdSolverSettings settings;
         /// <summary>The largest id of a sweep that runs a fused dual update. It must fit the mark of a contact pair (<c>AVBD_CONTACT_MARK_MASK</c>, 24 bits above the stick bits); the ids count up and wrap to 1.</summary>
@@ -145,6 +147,8 @@ namespace McKrill.Avbd
         static readonly int DynamicPairCapacityId = Shader.PropertyToID("_DynamicPairCapacity");
         static readonly int StaticPairCapacityId = Shader.PropertyToID("_StaticPairCapacity");
         static readonly int DirtySlotsId = Shader.PropertyToID("_DirtySlots");
+        static readonly int ConstraintOtherId = Shader.PropertyToID("_ConstraintOther");
+        static readonly int HeightfieldBodyId = Shader.PropertyToID("_HeightfieldBody");
         static readonly int ExplosionsId = Shader.PropertyToID("_Explosions");
         static readonly int ExplosionCountId = Shader.PropertyToID("_ExplosionCount");
         static readonly int ForceFieldsId = Shader.PropertyToID("_ForceFields");
@@ -221,6 +225,11 @@ namespace McKrill.Avbd
                 npRetireKernel = shaders.Narrowphase.FindKernel("NpRetire");
                 npAllocateKernel = shaders.Narrowphase.FindKernel("NpAllocate");
                 narrowphaseKernel = shaders.Narrowphase.FindKernel("Narrowphase");
+            }
+            if (shaders.HeightfieldNarrowphase != null)
+            {
+                hfAllocateKernel = shaders.HeightfieldNarrowphase.FindKernel("HfAllocate");
+                hfNarrowphaseKernel = shaders.HeightfieldNarrowphase.FindKernel("HfNarrowphase");
             }
             if (constraints != null && constraints.HasContacts)
             {
@@ -985,8 +994,59 @@ namespace McKrill.Avbd
             shader.SetInt(BinId, 1);
             shader.DispatchIndirect(npAllocateKernel, constraints.NpArgsBuffer, NpArgsOffset(ContactLayout.PoolArgsAllocateStatic));
 
+            bool terrain = bodies.HeightfieldBody.IsValid && bodies.IsAlive(bodies.HeightfieldBody);
+            if (terrain)
+                DispatchHeightfieldAllocate();
+
             shader.Dispatch(npPlanKernel, 1, 1, 1); // the high-water mark may have grown
             shader.DispatchIndirect(narrowphaseKernel, constraints.NpArgsBuffer, NpArgsOffset(ContactLayout.PoolArgsNarrowphase));
+            if (terrain)
+                DispatchHeightfieldNarrowphase();
+        }
+
+        // The heightfield stage (AvbdHeightfieldNarrowphase.compute), a separate shader that shares the manifold pool with stage N: HfAllocate takes the slots of the bodies that touch the
+        // terrain after NpAllocate, HfNarrowphase collides the slots of the terrain after Narrowphase (over the sizes of its second NpPlan). Neither is dispatched without a heightfield body.
+        Cs HeightfieldShader()
+        {
+            Cs shader = shaders.HeightfieldNarrowphase;
+            if (shader == null)
+                throw new System.InvalidOperationException("The AvbdShaderSet has no heightfield narrowphase shader, and there is a heightfield body.");
+            return shader;
+        }
+
+        void BindHeightfieldStage(Cs shader, int kernel)
+        {
+            bodies.BindTo(shader, kernel);
+            shader.SetBuffer(kernel, ContactPairsId, constraints.ContactPairsBuffer);
+            shader.SetBuffer(kernel, ContactPointsId, constraints.ContactPointsBuffer);
+            shader.SetBuffer(kernel, PairTableId, constraints.PairTableBuffer);
+            shader.SetBuffer(kernel, FreeListId, constraints.FreeListBuffer);
+            shader.SetBuffer(kernel, NpControlId, constraints.PoolControlBuffer);
+            shader.SetBuffer(kernel, ConstraintOtherId, constraints.ListOther);
+        }
+
+        void SetHeightfieldUniforms(Cs shader)
+        {
+            SolverUniforms.Bind(shader, settings);
+            shader.SetInt(SlotCapacityId, constraints.ContactCapacity);
+            shader.SetInt(TableMaskId, constraints.PairTableSize - 1);
+            shader.SetInt(HeightfieldBodyId, bodies.HeightfieldBody.Slot);
+        }
+
+        void DispatchHeightfieldAllocate()
+        {
+            Cs shader = HeightfieldShader();
+            BindHeightfieldStage(shader, hfAllocateKernel);
+            SetHeightfieldUniforms(shader);
+            AvbdDispatch.Linear(shader, hfAllocateKernel, bodies.HighWaterMark);
+        }
+
+        void DispatchHeightfieldNarrowphase()
+        {
+            Cs shader = HeightfieldShader();
+            BindHeightfieldStage(shader, hfNarrowphaseKernel);
+            SetHeightfieldUniforms(shader);
+            shader.DispatchIndirect(hfNarrowphaseKernel, constraints.NpArgsBuffer, NpArgsOffset(ContactLayout.PoolArgsNarrowphase));
         }
 
         static uint NpArgsOffset(int entry) => (uint)(entry * AvbdIndirect.ArgsStride);
