@@ -74,9 +74,6 @@ namespace McKrill.Avbd
         public const uint CoarseCellFlag = 1u;
         public const uint SphereCellFlag = 4u;
 
-        /// <summary>Mirrors AVBD_BP_HEIGHTFIELD_FLAG: the heightfield body (always a large body, so its grid word has no rank in these bits).</summary>
-        public const uint HeightfieldCellFlag = 8u;
-
         /// <summary>Mirrors AVBD_BP_RANK_SHIFT and AVBD_BP_RANK_MASK: the rank of a grid body in its cell is in bits 3 to 30 of its grid word.</summary>
         public const int CellRankShift = 3;
         public const uint CellRankMask = 0x0FFFFFFFu;
@@ -84,10 +81,6 @@ namespace McKrill.Avbd
         /// <summary>Mirrors AVBD_PAIR_SPHERE_A and AVBD_PAIR_SPHERE_B: the bits of <c>PairRecord.pair.w</c>, set when body A (B) of the pair is a sphere.</summary>
         public const uint PairSphereA = 1u;
         public const uint PairSphereB = 2u;
-
-        /// <summary>Mirrors AVBD_PAIR_HEIGHTFIELD_A and AVBD_PAIR_HEIGHTFIELD_B: set when body A (B) of the pair is the heightfield.</summary>
-        public const uint PairHeightfieldA = 4u;
-        public const uint PairHeightfieldB = 8u;
 
         /// <summary>Bytes of one <see cref="PairRecord"/>.</summary>
         public const int PairStride = 16;
@@ -122,10 +115,9 @@ namespace McKrill.Avbd
             Shape = 1 << 11,
             Flags = 1 << 12,
             Range = 1 << 13,
-            Heightfield = 1 << 14,
         }
 
-        const Uses PairKernelUses = Uses.Control | Uses.GridStart | Uses.GridRecords | Uses.Sphere | Uses.Cell | Uses.Large | Uses.Pairs | Uses.Other | Uses.Pose | Uses.Shape | Uses.Flags | Uses.Range | Uses.Heightfield;
+        const Uses PairKernelUses = Uses.Control | Uses.GridStart | Uses.GridRecords | Uses.Sphere | Uses.Cell | Uses.Large | Uses.Pairs | Uses.Other | Uses.Pose | Uses.Shape | Uses.Flags | Uses.Range;
 
         readonly Cs shader;
         readonly int clearGridKernel, histogramKernel, classifyKernel, countKernel, scanBlockKernel, scanTopKernel, scanApplyKernel, scatterKernel, pairsKernel, pairsFixedKernel;
@@ -153,7 +145,6 @@ namespace McKrill.Avbd
         static readonly int BodyShapeId = Shader.PropertyToID("_BodyShape");
         static readonly int BodyFlagsId = Shader.PropertyToID("_BodyFlags");
         static readonly int BodyRangeId = Shader.PropertyToID("_BodyRange");
-        static readonly int HeightfieldId = Shader.PropertyToID("_Heightfield");
         static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ControlId = Shader.PropertyToID("_BpControl");
         static readonly int GridStartId = Shader.PropertyToID("_GridStart");
@@ -325,7 +316,6 @@ namespace McKrill.Avbd
             if ((uses & Uses.Shape) != 0) shader.SetBuffer(kernel, BodyShapeId, bodies.Shape);
             if ((uses & Uses.Flags) != 0) shader.SetBuffer(kernel, BodyFlagsId, bodies.Flags);
             if ((uses & Uses.Range) != 0) shader.SetBuffer(kernel, BodyRangeId, bodies.Range);
-            if ((uses & Uses.Heightfield) != 0) shader.SetBuffer(kernel, HeightfieldId, bodies.Heightfield);
         }
 
         /// <summary>Reads the pair counts of the last <see cref="Run"/> back from the GPU (this waits for the GPU).</summary>
