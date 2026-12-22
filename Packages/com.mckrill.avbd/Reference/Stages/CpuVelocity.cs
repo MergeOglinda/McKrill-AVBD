@@ -8,12 +8,11 @@ namespace McKrill.Avbd.Reference
     /// </summary>
     internal static class CpuVelocity
     {
-        public static void Run(CpuBodyArrays bodies, in AvbdSolverSettings settings, int count, bool[] touching = null)
+        public static void Run(CpuBodyArrays bodies, in AvbdSolverSettings settings, int count)
         {
             float dt = settings.dt;
-            // The rolling resistance of spheres (settings.sphereContactAngularDamping): a sphere that touches another body (touching[slot], from
-            // CpuContacts.Touching) loses spin at that rate. Without the mask there is no contact data, and nothing is damped.
-            float spinKeep = touching != null && settings.sphereContactAngularDamping > 0f ? math.exp(-settings.sphereContactAngularDamping * dt) : 1f;
+            // The rolling resistance of spheres (settings.sphereContactAngularDamping): every sphere that the solver moved loses spin at that rate.
+            float spinKeep = settings.sphereContactAngularDamping > 0f ? math.exp(-settings.sphereContactAngularDamping * dt) : 1f;
 
             for (int slot = 0; slot < count; slot++)
             {
@@ -29,7 +28,7 @@ namespace McKrill.Avbd.Reference
                     BodyStateRecord s = bodies.State[slot];
                     v.linearVel = new float4((s.position.xyz - s.startPosition.xyz) / dt, 0f);
                     v.angularVel = new float4(AvbdQuat.DifferenceRaw(new quaternion(s.rotation), new quaternion(s.startRotation)) / dt, 0f);
-                    if (spinKeep != 1f && touching[slot] && BodyFlagLayout.KindOf(flags) == ShapeKind.Sphere)
+                    if (spinKeep != 1f && BodyFlagLayout.KindOf(flags) == ShapeKind.Sphere)
                         v.angularVel = new float4(v.angularVel.xyz * spinKeep, 0f);
                 }
 
