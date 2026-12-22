@@ -2,15 +2,15 @@
 //
 // An island is a contact island (AvbdIslands, AvbdIslands.compute, found on the GPU every step): the bodies that a chain of intact joints and manifolds with contact points between dynamic
 // bodies holds together; a body with neither is an island of its own. The island of a body is its label, the smallest slot of the island's bodies, in _IslandLabel (bound to the contact labels).
-// An island falls asleep together, when every awake solved body of it is quiet, and wakes together: a pile sleeps as one, and is woken as one by whatever touches it. The labels are those of
-// the last pass that was done; on a step whose contact pass was not done (the iterations ran out) no body falls asleep.
+// An island falls asleep together, when every awake solved body of it is quiet, and wakes together: a pile sleeps as one, and is woken as one by whatever touches it. The labels are used
+// as the contact pass of the step left them, done or not: if its iterations ran out, a part of a pile may have a label of its own and then sleeps and wakes on its own.
 //
 // Falling asleep (after the velocity update, every sleepCheckInterval steps):
 //   IslandClear                              the island words (one per body slot, indexed by label) are zeroed.
 //   IslandReady                              a body whose sleep counter (BodyMetaRecord.state.y, counted by the velocity update) has not reached sleepMinSteps makes its island
 //                                            NOT_READY: an island is ready when each of its awake solved bodies is a candidate (counter >= sleepMinSteps).
-//   TaintJoints                              A ready island with an awake solved neighbor in another island that is not ready (across a spring: joints and manifolds between solved
-//                                            bodies are inside an island) is tainted: the island word gets TAINTED. The readiness that the neighbors are judged by is the one of
+//   TaintJoints                              A ready island with an awake solved neighbor in another island that is not ready (across a spring, or a joint that the islands pass did
+//                                            not get to) is tainted: the island word gets TAINTED. The readiness that the neighbors are judged by is the one of
 //                                            IslandReady alone (the taint does not spread), so the order of the threads does not matter.
 //   SleepApply                               A body of a ready island that is not tainted goes to sleep: the flag, zero velocity, and the counter set to AVBD_SLEPT_MARK, which asks
 //                                            WakeApply of the next step to move the step-start pose onto the pose (the tail of a step does not write the state record). The dispatches are
@@ -55,7 +55,6 @@ RWStructuredBuffer<uint>              _BodyFlags;
 RWStructuredBuffer<BodyMetaRecord>    _BodyMeta;
 RWStructuredBuffer<uint>              _SleepIsland;   // one word per body slot, indexed by island label (AvbdSleep.islands): the AVBD_ISLAND_* bits
 StructuredBuffer<uint>                _IslandLabel;   // the contact island label of every body slot (AvbdIslands.ContactLabels)
-StructuredBuffer<uint>                _IslandState;   // the state words of AvbdIslands: [3] is 1 if the contact pass of the last step was done and published
 StructuredBuffer<ConstraintRecord>    _Constraints;
 StructuredBuffer<ExplosionRecord>     _Explosions;
 StructuredBuffer<ForceFieldRecord>    _ForceFields;
@@ -68,8 +67,6 @@ uint _Base;
 uint _Count;         // end of the range: items [_Base, _Count)
 uint _ExplosionCount;
 uint _ForceFieldCount;
-
-#define AVBD_ISLAND_STATE_CONTACT_DONE_NOW 3 // _IslandState: the contact pass of this step was done
 
 // The island of a body: its label, the smallest slot of the island's bodies (a slot, so it has a word in _SleepIsland).
 uint IslandOf(uint slot)
@@ -153,9 +150,6 @@ void SleepApply(uint3 id : SV_DispatchThreadID)
     uint slot = _Base + id.x;
     if (slot >= _Count)
         return;
-
-    if (_IslandState[AVBD_ISLAND_STATE_CONTACT_DONE_NOW] == 0u)
-        return; // the islands of this step were not found (the iterations ran out): the labels are those of an earlier step, which are no ground for putting anything to sleep
 
     uint flags = _BodyFlags[slot];
     if (!AvbdIsSolved(flags, _BodyMass[slot].momentMass.w))

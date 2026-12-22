@@ -14,9 +14,8 @@ namespace McKrill.Avbd
     /// once per <see cref="AvbdSolver.Step"/>, after the final dual update (where a joint can break), when something uses the islands: sleeping (<see cref="AvbdSolverSettings.enableSleeping"/>,
     /// which reads the contact islands) or an <see cref="AvbdConnectivity"/> (which reads the joint islands). There is no readback. Without a step, call it yourself.
     ///
-    /// A pass may run out of <see cref="MaxIterations"/> before it has verified that it is done; <see cref="ReadStatus"/> (or <see cref="ReadContactStatus"/>) says so. The <b>joint</b> labels
-    /// are published all the same: bodies with the same label are always joined, but a part of an island may still have a label of its own. The <b>contact</b> labels are those of the last pass
-    /// that was done, and sleeping does not put a body to sleep on a step that has no new ones.
+    /// A pass may run out of <see cref="MaxIterations"/> before it has verified that it is done; <see cref="ReadStatus"/> (or <see cref="ReadContactStatus"/>) says so. Its labels
+    /// are published all the same: bodies with the same label are always joined, but a part of an island may still have a label of its own (and, in the contact islands, sleep on its own).
     /// One instance per set of constraint buffers: <see cref="AvbdConstraintBuffers.Islands"/>.
     /// </summary>
     public sealed class AvbdIslands : IDisposable
@@ -250,7 +249,7 @@ namespace McKrill.Avbd
             return result;
         }
 
-        /// <summary>The contact labels of the last contact pass that was done, one per body slot. Reads the GPU, so it waits: for tests and diagnostics, not for every frame.</summary>
+        /// <summary>The contact labels of the last <see cref="Compute"/> that asked for them, one per body slot. Reads the GPU, so it waits: for tests and diagnostics, not for every frame.</summary>
         public uint[] ReadContactLabels()
         {
             if (disposed)
@@ -261,7 +260,7 @@ namespace McKrill.Avbd
             return result;
         }
 
-        /// <summary>Whether the contact islands of the last <see cref="Compute"/> were done (their labels are published), and whether they ran out of <see cref="MaxIterations"/>. Both false if it did not ask for them. Reads the GPU, so it waits.</summary>
+        /// <summary>Whether the contact islands of the last <see cref="Compute"/> were done (verified), and whether they ran out of <see cref="MaxIterations"/>. Both false if it did not ask for them. Reads the GPU, so it waits.</summary>
         public (bool lastDone, bool ranOut) ReadContactStatus()
         {
             if (disposed)
