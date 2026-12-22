@@ -26,17 +26,15 @@
 //                         the body of the smallest slot has itself for parent and nothing can go below that. Done. The kernels of the iterations after that leave at once.
 //   IslandPublish         the parents are copied to the joint labels, whether or not the joint pass is done (see below).
 //   IslandBeginContacts   the flags of the hooks are cleared for the contact pass (the parents are kept).
-//   IslandPublishContacts if the contact pass is done the parents are copied to the contact labels.
-// The two passes differ in what they do when they run out of iterations (AvbdIslands.MaxIterations) before the check could say they are done; the state says so for both.
-//   The joint pass publishes what it has. Two bodies with the same parent are always joined (a parent is only ever a body of the same island), so the labels can only be too fine: a part of an
-//   island may still have a label of its own. The last iteration of a pass only verifies, so a pass that is one short often has every label right (a CPU model of the default scene of the JSON
-//   mesh demo: all right after 3 iterations if threads see each other's writes; if they see none, 317 voxels of the F-18 need the 4th).
-//   The contact pass publishes nothing: its labels stay those of the last pass that was done, and sleeping skips the sleep test (_IslandState[3] is 0), so that no part of an island falls
-//   asleep on its own.
+//   IslandPublishContacts the parents are copied to the contact labels, done or not.
+// A pass that runs out of iterations (AvbdIslands.MaxIterations) before the check could say it is done publishes what it has all the same; the state says so. Two bodies with the same
+// parent are always joined (a parent is only ever a body of the same island), so the labels can only be too fine: a part of an island may still have a label of its own, which in the contact
+// pass means that it can fall asleep on its own. The last iteration of a pass only verifies, so a pass that is one short often has every label right (a CPU model of the default scene of the
+// JSON mesh demo: the joint pass all right after 3 iterations if threads see each other's writes; if they see none, 317 voxels of the F-18 need the 4th).
 //   IslandMarks           for an AvbdConnectivity: the bodies with the joint label of its master, one bit per body slot.
 //
 // _IslandState (8 words): [0] joint labels have been published (once, never cleared), [1] the joint pass of this step was done (verified), [2] it ran out of iterations, [3] the contact
-// pass of this step was done and published, [4] the last hooks found something to do, [5] the pass that is running is done, [6] the contact pass ran out of iterations.
+// pass of this step was done (verified), [4] the last hooks found something to do, [5] the pass that is running is done, [6] the contact pass ran out of iterations.
 
 #pragma kernel IslandBegin
 #pragma kernel IslandInit
@@ -273,7 +271,7 @@ void IslandPublishContacts(uint3 id : SV_DispatchThreadID)
         _IslandState[AVBD_ISLAND_STATE_CONTACT_RAN_OUT] = done ? 0u : 1u;
         _IslandState[AVBD_ISLAND_STATE_CONTACT_DONE_NOW] = done ? 1u : 0u;
     }
-    if (slot >= _Count || !done)
+    if (slot >= _Count)
         return;
     _IslandContactLabel[slot] = _IslandParent[slot];
 }

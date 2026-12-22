@@ -16,7 +16,6 @@ namespace McKrill.Avbd
         static readonly int BodyResidualId = Shader.PropertyToID("_BodyResidual");
         static readonly int IslandId = Shader.PropertyToID("_SleepIsland");
         static readonly int IslandLabelId = Shader.PropertyToID("_IslandLabel");
-        static readonly int IslandStateId = Shader.PropertyToID("_IslandState");
         static readonly int RecordsId = Shader.PropertyToID("_Constraints");
         static readonly int ExplosionsId = Shader.PropertyToID("_Explosions");
         static readonly int ExplosionCountId = Shader.PropertyToID("_ExplosionCount");
@@ -104,7 +103,6 @@ namespace McKrill.Avbd
             bodies.BindTo(shader, kernel);
             shader.SetBuffer(kernel, IslandId, islands);
             shader.SetBuffer(kernel, IslandLabelId, labelSource.ContactLabels);
-            shader.SetBuffer(kernel, IslandStateId, labelSource.State);
         }
 
         /// <summary>

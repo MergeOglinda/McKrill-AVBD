@@ -84,9 +84,8 @@ namespace McKrill.Avbd
 
         /// <summary>
         /// Iterations of the islands computation (<see cref="AvbdIslands.MaxIterations"/>), which runs every step when sleeping is on or an <see cref="AvbdConnectivity"/> uses it. 0, the
-        /// default of a settings value made with <c>new</c>, leaves the number the <see cref="AvbdIslands"/> has (3 at first). If the iterations run out, the joint labels are published as far as
-        /// they got (a part of an island may keep a label of its own), no contact labels are published and nothing falls asleep on that step
-        /// (<see cref="AvbdIslands.ReadStatus"/> and <see cref="AvbdIslands.ReadContactStatus"/> tell).
+        /// default of a settings value made with <c>new</c>, leaves the number the <see cref="AvbdIslands"/> has (3 at first). If the iterations run out, the labels are published as far as
+        /// they got: a part of an island may keep a label of its own, and sleep on its own (<see cref="AvbdIslands.ReadStatus"/> and <see cref="AvbdIslands.ReadContactStatus"/> tell).
         /// </summary>
         public int islandIterations;
 
