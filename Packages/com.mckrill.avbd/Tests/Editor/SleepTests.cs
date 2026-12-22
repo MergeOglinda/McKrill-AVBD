@@ -45,7 +45,7 @@ namespace McKrill.Avbd.Tests
         [Test]
         public void Settings_IslandIterationsDefaultAndValidation()
         {
-            Assert.AreEqual(6, AvbdSolverSettings.Default.islandIterations);
+            Assert.AreEqual(3, AvbdSolverSettings.Default.islandIterations);
             AvbdSolverSettings s = AvbdSolverSettings.Default;
             s.islandIterations = -1;
             Assert.Throws<ArgumentException>(s.Validate); // checked with or without sleeping: an AvbdConnectivity uses the islands too
