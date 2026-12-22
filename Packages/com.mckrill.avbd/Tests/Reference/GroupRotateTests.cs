@@ -661,17 +661,20 @@ namespace McKrill.Avbd.Tests
                 constraints.Rebuild();
                 AvbdIslands islands = constraints.Islands;
 
-                // One iteration is a hook that finds work: the pass cannot know it is done, and publishes nothing.
+                // One iteration is a hook that finds work: the pass cannot know it is done. It publishes what it has, which can only be too fine, never too coarse.
                 islands.MaxIterations = 1;
                 connectivity.SetObject(h[15]);
                 connectivity.Refresh(true);
                 var status = islands.ReadStatus();
                 Assert.IsFalse(status.lastDone, "one hook is not enough, and the pass says so");
                 Assert.IsTrue(status.ranOut);
-                Assert.IsFalse(status.published, "nothing is published by a pass that ran out");
+                Assert.IsTrue(status.published, "the joint labels are published by a pass that ran out too");
                 Assert.IsTrue(connectivity.ReadStatus().limitHit);
-                Assert.IsFalse(connectivity.ReadStatus().valid, "there are no labels yet");
-                Assert.AreEqual(0, connectivity.ReadMarks().Count);
+                Assert.IsTrue(connectivity.ReadStatus().valid);
+                Assert.IsTrue(connectivity.ReadMarks().Contains(h[15]), "the master is marked; how much of the path is depends on the order of the threads");
+                uint[] partial = islands.ReadLabels();
+                for (int i = 0; i < 16; i++)
+                    Assert.LessOrEqual(partial[i], (uint)i, "a label only goes down from the body's own slot, to a slot of the path");
 
                 islands.MaxIterations = 32;
                 connectivity.Refresh(true);
