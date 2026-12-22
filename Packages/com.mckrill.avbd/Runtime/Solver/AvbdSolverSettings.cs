@@ -45,13 +45,13 @@ namespace McKrill.Avbd
         public float sphereContactAngularDamping;
 
         /// <summary>
-        /// Lets bodies fall asleep (off by default: every other stage then runs exactly as without sleeping). A body is quiet in a step if its position has not moved further than
-        /// <see cref="sleepDistance"/> from where it was <c>n</c> steps ago, where <c>n</c> counts the steps since it last was further. A driven body (one that the group rotator
+        /// Lets bodies fall asleep (off by default: every other stage then runs exactly as without sleeping). A body is quiet in a step while the mass-normalized kinetic energy of the velocity,
+        /// added up over the steps of its quiet run, is at most <see cref="sleepThreshold"/>. A driven body (one that the group rotator
         /// moved in this step, or that has the flag set by <c>AvbdGroupMover.SetDriven</c>) moves by the driver, so for it the test is the unbalanced force instead: it is quiet if
         /// the force on it is below <see cref="sleepForce"/>. A body that has been quiet for <see cref="sleepMinSteps"/> steps in a row, and whose neighbors (its joints and its
         /// contacts) that are awake in other islands are all as quiet, goes to sleep: it leaves the solve and is a fixed body to the others.
         /// <para>
-        /// Only the position counts, not the rotation: a body that turns on the spot is quiet.
+        /// Both the linear and the angular velocity count, so a body that turns on the spot is not quiet.
         /// Sleeping is per <b>contact island</b> (<see cref="AvbdIslands"/>: the bodies that a chain of intact joints and contacts holds together, found on the GPU every step; a body with
         /// neither is an island of its own; static and kinematic bodies join nothing). The bodies of an island fall asleep together, when every awake one of them is quiet, and wake together when
         /// any of them wakes. It wakes when an awake body touches it, when a joint neighbor that is not quiet pulls on it, by an edit, an explosion, a force field, or a joint added to it. Moving
@@ -60,19 +60,21 @@ namespace McKrill.Avbd
         /// </summary>
         public bool enableSleeping;
 
-        /// <summary>Steps a body has to be quiet in a row before it can sleep: the length of the window in which it must not move further than <see cref="sleepDistance"/>.</summary>
+        /// <summary>Steps a body has to be quiet in a row before it can sleep: the length of the window over which the velocity of the energy test is added up.</summary>
         public int sleepMinSteps;
 
         /// <summary>
-        /// How far the position of a body may move, in meters, in <see cref="sleepMinSteps"/> steps and still be quiet. The position is compared with a reference position that is set when the
-        /// body is first seen and every time it has moved further or is not quiet. Its rotation is not looked at.
+        /// The sleep threshold in m^2/s^2: the most mass-normalized kinetic energy, <c>0.5 (|V|^2 + W . I W / m)</c>, that a quiet body may have, where <c>V</c> and <c>W</c> are its linear and angular
+        /// velocity added up (as vectors) over the steps of its quiet run, <c>I</c> its principal moments of inertia and <c>m</c> its mass. Back and forth motion cancels in the sums. The default is
+        /// that of PhysX (5e-5 times its speed tolerance of 10 m/s squared). A body that only moves stays under it while it gets no further than <c>sqrt(2 sleepThreshold) dt</c> from where the run
+        /// began: 1.7 mm at the default and 60 steps per second. It is the same for every body, whatever touches or joins it. 0: only a body that does not move at all is quiet.
         /// </summary>
-        public float sleepDistance;
+        public float sleepThreshold;
 
         /// <summary>
         /// Unbalanced force below which a driven body is quiet, as the speed (m/s) that the force would give the body in one step: the size of the primal stage's right-hand side
         /// (the inertia term plus the forces of the constraints) times dt over the mass, and the angular part times the bounding radius. Only a driven body is tested with it: a driver
-        /// moves such a body, so the distance it moved says nothing about whether it is at rest, and the force on it does. Every other body only has the distance test.
+        /// moves such a body, so its velocity says nothing about whether it is at rest, and the force on it does. Every other body only has the energy test.
         /// </summary>
         public float sleepForce;
 
@@ -107,7 +109,7 @@ namespace McKrill.Avbd
             sphereContactAngularDamping = 0f,
             enableSleeping = false,
             sleepMinSteps = 30,
-            sleepDistance = 0.01f,
+            sleepThreshold = 5e-3f,
             sleepForce = 0.05f,
             sleepCheckInterval = 2,
             sleepWakeRounds = 2,
@@ -143,8 +145,8 @@ namespace McKrill.Avbd
             {
                 if (sleepMinSteps < 1)
                     throw new ArgumentException("sleepMinSteps must be at least 1.", nameof(sleepMinSteps));
-                if (!(sleepDistance >= 0f) || !math.isfinite(sleepDistance))
-                    throw new ArgumentException("sleepDistance must be finite and not negative.", nameof(sleepDistance));
+                if (!(sleepThreshold >= 0f) || !math.isfinite(sleepThreshold))
+                    throw new ArgumentException("sleepThreshold must be finite and not negative.", nameof(sleepThreshold));
                 if (!(sleepForce >= 0f) || !math.isfinite(sleepForce))
                     throw new ArgumentException("sleepForce must be finite and not negative.", nameof(sleepForce));
                 if (sleepCheckInterval < 1)

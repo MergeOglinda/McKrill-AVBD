@@ -134,7 +134,7 @@ namespace McKrill.Avbd
         static readonly int StatusId = Shader.PropertyToID("_Status");
         static readonly int BodyResidualId = Shader.PropertyToID("_BodyResidual");
         static readonly int ResidualWriteId = Shader.PropertyToID("_ResidualWrite");
-        static readonly int SleepAnchorId = Shader.PropertyToID("_SleepAnchor");
+        static readonly int SleepVelocitySumId = Shader.PropertyToID("_SleepVelocitySum");
         static readonly int ContactPairsId = Shader.PropertyToID("_ContactPairs");
         static readonly int ContactPointsId = Shader.PropertyToID("_ContactPoints");
         static readonly int PairTableId = Shader.PropertyToID("_PairTable");
@@ -853,7 +853,7 @@ namespace McKrill.Avbd
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, velocityKernel);
             shader.SetBuffer(velocityKernel, BodyResidualId, ResidualBuffer()); // read with sleeping on only, bound always
-            shader.SetBuffer(velocityKernel, SleepAnchorId, sleep.Anchor);      // (made by the call above)
+            shader.SetBuffer(velocityKernel, SleepVelocitySumId, sleep.VelocitySum); // (made by the call above)
             AvbdDispatch.Linear(shader, velocityKernel, bodies.HighWaterMark);
         }
 

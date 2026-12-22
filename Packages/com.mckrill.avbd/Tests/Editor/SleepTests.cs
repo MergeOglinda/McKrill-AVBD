@@ -27,9 +27,9 @@ namespace McKrill.Avbd.Tests
             Assert.Throws<ArgumentException>(s.Validate);
 
             s.sleepMinSteps = 10;
-            s.sleepDistance = -1f;
+            s.sleepThreshold = -1f;
             Assert.Throws<ArgumentException>(s.Validate);
-            s.sleepDistance = 0.01f;
+            s.sleepThreshold = 5e-3f;
             s.sleepForce = float.NaN;
             Assert.Throws<ArgumentException>(s.Validate);
             s.sleepForce = 0.05f;

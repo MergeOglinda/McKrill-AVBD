@@ -6,9 +6,9 @@ namespace McKrill.Avbd
     /// <summary>
     /// Stage Z: sleeping, per island (<c>AvbdSleep.compute</c>; the rules are in its header). Owns what the stage needs besides the body arrays: the residual of the last primal
     /// sweep (the measure of the unbalanced force on a driven body, written by <c>AvbdPrimal.compute</c> and read by the velocity update, which counts the steps a body is quiet), the
-    /// words of the islands (one per body slot, indexed by the label that <see cref="AvbdIslands"/> gives the contact island) and the reference positions (anchors) of the distance test. The islands
+    /// words of the islands (one per body slot, indexed by the label that <see cref="AvbdIslands"/> gives the contact island) and the summed velocities of the energy test. The islands
     /// themselves are not made here: <see cref="AvbdIslands"/> finds them every step, and the labels are only read. They only exist with
-    /// <see cref="AvbdSolverSettings.enableSleeping"/>; without it the residual and the anchors are small buffers that the kernels need bound and never touch. Every dispatch is recordable
+    /// <see cref="AvbdSolverSettings.enableSleeping"/>; without it the residual and the sums are small buffers that the kernels need bound and never touch. Every dispatch is recordable
     /// (<see cref="Cs"/>) and needs no readback.
     /// </summary>
     internal sealed class AvbdSleep : IDisposable
@@ -36,9 +36,9 @@ namespace McKrill.Avbd
         GraphicsBuffer residual;      // float2 per body: x = linear (m/s), y = angular (rad/s)
         GraphicsBuffer islands;       // uint per body slot, indexed by island label (the AVBD_ISLAND_* bits of AvbdSleep.compute)
         AvbdIslands labelSource;      // where the labels and their state come from, for the dispatch that is being recorded
-        GraphicsBuffer anchor;        // one float4 per body: the position that the sleep test compares the body with, w = 1 once written (zeros until the body is first seen)
+        GraphicsBuffer velocitySum;   // two float4 per body: the linear and the angular velocity added up over the body's quiet run (see AvbdVelocity.compute)
         readonly GraphicsBuffer dummyResidual;
-        readonly GraphicsBuffer dummyAnchor;
+        readonly GraphicsBuffer dummyVelocitySum;
         int capacity;
         bool disposed;
 
@@ -47,8 +47,8 @@ namespace McKrill.Avbd
             shader = sleepShader;
             dummyResidual = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 2 * sizeof(float));
             dummyResidual.SetData(new float[2]);
-            dummyAnchor = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4 * sizeof(float));
-            dummyAnchor.SetData(new float[4]);
+            dummyVelocitySum = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2, 4 * sizeof(float));
+            dummyVelocitySum.SetData(new float[8]);
             if (shader == null)
                 return;
             islandClearKernel = shader.FindKernel("IslandClear");
@@ -65,8 +65,8 @@ namespace McKrill.Avbd
         /// <summary>The buffer the primal sweep writes and the velocity update reads: the real one with sleeping on, a dummy otherwise.</summary>
         public GraphicsBuffer Residual => residual ?? dummyResidual;
 
-        /// <summary>The buffer of reference positions that the velocity update writes (see <c>AvbdVelocity.compute</c>): the real one with sleeping on, a dummy otherwise.</summary>
-        public GraphicsBuffer Anchor => anchor ?? dummyAnchor;
+        /// <summary>The buffer of summed velocities that the velocity update keeps (see <c>AvbdVelocity.compute</c>): the real one with sleeping on, a dummy otherwise.</summary>
+        public GraphicsBuffer VelocitySum => velocitySum ?? dummyVelocitySum;
 
         /// <summary>
         /// Makes the buffers for the bodies when sleeping is on (zeroed: a new buffer is never assumed to be). Does nothing once they exist. The words of the islands are one per body slot (a
@@ -86,14 +86,14 @@ namespace McKrill.Avbd
             {
                 residual?.Release();
                 islands?.Release();
-                anchor?.Release();
+                velocitySum?.Release();
                 capacity = bodyCapacity;
                 residual = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, 2 * sizeof(float));
                 residual.SetData(new float[2 * bodyCapacity]);
                 islands = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, sizeof(uint));
                 islands.SetData(new uint[bodyCapacity]);
-                anchor = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, 4 * sizeof(float));
-                anchor.SetData(new float[4 * bodyCapacity]);
+                velocitySum = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 2 * bodyCapacity, 4 * sizeof(float));
+                velocitySum.SetData(new float[8 * bodyCapacity]);
             }
         }
 
@@ -204,10 +204,10 @@ namespace McKrill.Avbd
             residual = null;
             islands?.Release();
             islands = null;
-            anchor?.Release();
-            anchor = null;
+            velocitySum?.Release();
+            velocitySum = null;
             dummyResidual.Release();
-            dummyAnchor.Release();
+            dummyVelocitySum.Release();
         }
     }
 }
