@@ -116,8 +116,8 @@ namespace McKrill.Avbd
         }
 
         /// <summary>
-        /// Whether the marks are valid (a <see cref="Refresh"/> has run and the islands had labels) and whether the last islands pass ran out of <see cref="AvbdIslands.MaxIterations"/>, in which
-        /// case the marks are those of an earlier pass (not expected). Reads the GPU, so it waits.
+        /// Whether the marks are valid (a <see cref="Refresh"/> has run and the islands had labels) and whether the last islands pass ran out of <see cref="AvbdIslands.MaxIterations"/> before
+        /// it could verify its result, in which case the marks may be a subset of the joined bodies (often they are all of them). Reads the GPU, so it waits.
         /// </summary>
         public (bool valid, bool limitHit) ReadStatus()
         {

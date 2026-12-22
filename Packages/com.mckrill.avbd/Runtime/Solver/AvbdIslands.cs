@@ -14,8 +14,9 @@ namespace McKrill.Avbd
     /// once per <see cref="AvbdSolver.Step"/>, after the final dual update (where a joint can break), when something uses the islands: sleeping (<see cref="AvbdSolverSettings.enableSleeping"/>,
     /// which reads the contact islands) or an <see cref="AvbdConnectivity"/> (which reads the joint islands). There is no readback. Without a step, call it yourself.
     ///
-    /// The labels are those of the last pass that was <b>done</b>. If a pass runs out of <see cref="MaxIterations"/> before it is done, nothing is published by it,
-    /// <see cref="ReadStatus"/> (or <see cref="ReadContactStatus"/>) says so, and the next computation starts again; sleeping does not put a body to sleep on a step that has no new contact labels.
+    /// A pass may run out of <see cref="MaxIterations"/> before it has verified that it is done; <see cref="ReadStatus"/> (or <see cref="ReadContactStatus"/>) says so. The <b>joint</b> labels
+    /// are published all the same: bodies with the same label are always joined, but a part of an island may still have a label of its own. The <b>contact</b> labels are those of the last pass
+    /// that was done, and sleeping does not put a body to sleep on a step that has no new ones.
     /// One instance per set of constraint buffers: <see cref="AvbdConstraintBuffers.Islands"/>.
     /// </summary>
     public sealed class AvbdIslands : IDisposable
@@ -70,8 +71,8 @@ namespace McKrill.Avbd
         /// <summary>
         /// How many iterations of hook, compress and check each pass of <see cref="Compute"/> issues (the first hooks with IslandHook, the others with IslandHookUpdate; no-ops once the pass is
         /// done). The last iteration that hooks something is not the last one that is needed (the check needs a hook that finds nothing to do). A pass is done in a few of them in practice when
-        /// the slots follow the places of the bodies; with slots in no order it can take more (not proven, not measured on a GPU), and then nothing is published and
-        /// <see cref="ReadStatus"/> or <see cref="ReadContactStatus"/> says so. At least 1; default 3.
+        /// the slots follow the places of the bodies; with slots in no order it can take more (not proven, not measured on a GPU). See the class remarks for what a pass that runs out
+        /// publishes. At least 1; default 3.
         /// </summary>
         public int MaxIterations
         {
@@ -129,7 +130,7 @@ namespace McKrill.Avbd
             }
         }
 
-        /// <summary>The words of the state, see <c>AvbdIslands.compute</c>: [1] (joint islands) and [3] (contact islands) are 1 if that pass of the last <see cref="Compute"/> was done and its labels are published.</summary>
+        /// <summary>The words of the state, see <c>AvbdIslands.compute</c>: [1] (joint islands) and [3] (contact islands) are 1 if that pass of the last <see cref="Compute"/> was done.</summary>
         internal GraphicsBuffer State
         {
             get
@@ -238,7 +239,7 @@ namespace McKrill.Avbd
             AvbdDispatch.Linear(shader, marksKernel, marks.count);
         }
 
-        /// <summary>The labels of the last pass that was done, one per body slot (the smallest slot of the bodies of the island). Reads the GPU, so it waits: for tests and diagnostics, not for every frame.</summary>
+        /// <summary>The joint labels of the last <see cref="Compute"/>, one per body slot (the smallest slot of the bodies of the island, if the pass was done). Reads the GPU, so it waits: for tests and diagnostics, not for every frame.</summary>
         public uint[] ReadLabels()
         {
             if (disposed)
@@ -272,7 +273,8 @@ namespace McKrill.Avbd
         }
 
         /// <summary>
-        /// Whether joint labels have been published at all, whether the last <see cref="Compute"/> was done (its labels are the ones to use), and whether it ran out of <see cref="MaxIterations"/>.
+        /// Whether joint labels have been published at all, whether the joint pass of the last <see cref="Compute"/> was done (verified), and whether it ran out of <see cref="MaxIterations"/>
+        /// (its labels are published then too, and may be too fine).
         /// Reads the GPU, so it waits.
         /// </summary>
         public (bool published, bool lastDone, bool ranOut) ReadStatus()
