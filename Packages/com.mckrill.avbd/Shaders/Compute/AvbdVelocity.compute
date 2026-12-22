@@ -20,7 +20,7 @@ StructuredBuffer<uint>               _BodyFlags;
 StructuredBuffer<BodyShapeRecord>   _BodyShape;
 RWStructuredBuffer<BodyMetaRecord>  _BodyMeta;
 StructuredBuffer<float2>            _BodyResidual;
-// Two float4 per body (AvbdSleep.Anchor): the position and the rotation that the sleep test compares the body with. Written when the body is not quiet.
+// One float4 per body (AvbdSleep.Anchor): xyz = the position that the sleep test compares the body with, w = 1 once it has been written (0: never seen). Written when the body is not quiet.
 RWStructuredBuffer<float4>          _SleepAnchor;
 
 uint _Base;
@@ -64,11 +64,11 @@ void UpdateVelocity(uint slot)
 
     _BodyMotion[slot] = v;
 
-    // The sleep counter (stage Z): the steps in a row that the body was quiet. A body that nothing drives is quiet when it has not moved further than a distance from a reference pose
-    // (the anchor; the distance counts the turn of the body as well, as the way that a point of its bounding sphere moves). It does not look at forces. A body that is driven moves by
+    // The sleep counter (stage Z): the steps in a row that the body was quiet. A body that nothing drives is quiet when its position has not moved further than a distance from a reference
+    // position (the anchor). Only the position counts: the rotation does not, so a body that turns on the spot is quiet. It does not look at forces. A body that is driven moves by
     // the driver, so the distance says nothing about it: it is quiet when the unbalanced force on it is small (the residual of the last sweep, which is already a speed: what the force
-    // would give the body in one step). A body that moves further, or is not quiet, makes its current pose the anchor and starts counting again, and so does every step of a driven body, so the
-    // distance test of a body whose driving stops starts from where it is; the anchor of a body that was never seen is not a pose (its rotation has no length) and is replaced at once.
+    // would give the body in one step). A body that moves further, or is not quiet, makes its current position the anchor and starts counting again, and so does every step of a driven body,
+    // so the distance test of a body whose driving stops starts from where it is; the anchor of a body that was never seen is not a position (its w is 0) and is replaced at once.
     // The counter also starts again when the body starts or stops being driven (state.z remembers whether it was). Only a body the solver moves counts: kinematic and static bodies never sleep.
     if (AVBD_SLEEP_ENABLED && !(flags & AVBD_BODY_FLAG_KINEMATIC) && _BodyMass[slot].momentMass.w > 0.0)
     {
@@ -78,11 +78,8 @@ void UpdateVelocity(uint slot)
         float2 residual = _BodyResidual[slot];
         bool forceOk = residual.x <= AVBD_SLEEP_FORCE && residual.y * radius <= AVBD_SLEEP_FORCE; // false for a NaN
 
-        float4 anchorPosition = _SleepAnchor[2u * slot];
-        float4 anchorRotation = _SleepAnchor[2u * slot + 1u];
-        float moved = length(pose.position.xyz - anchorPosition.xyz);
-        float turned = length(AvbdQuatDifference(pose.rotation, anchorRotation)) * radius;
-        bool still = dot(anchorRotation, anchorRotation) > 0.5 && moved <= AVBD_SLEEP_DISTANCE && turned <= AVBD_SLEEP_DISTANCE; // false for a NaN
+        float4 anchor = _SleepAnchor[slot];
+        bool still = anchor.w > 0.5 && length(pose.position.xyz - anchor.xyz) <= AVBD_SLEEP_DISTANCE; // false for a NaN
 
         bool quiet = driven ? forceOk : still;
         uint counter = _BodyMeta[slot].state.y;
@@ -92,8 +89,7 @@ void UpdateVelocity(uint slot)
         _BodyMeta[slot].state.z = driven ? 1u : 0u;
         if (!quiet || driven)
         {
-            _SleepAnchor[2u * slot] = float4(pose.position.xyz, 0.0);
-            _SleepAnchor[2u * slot + 1u] = pose.rotation;
+            _SleepAnchor[slot] = float4(pose.position.xyz, 1.0);
         }
     }
 }

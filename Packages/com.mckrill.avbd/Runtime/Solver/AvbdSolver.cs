@@ -726,7 +726,7 @@ namespace McKrill.Avbd
         // Whether the islands are computed every step: sleeping reads them, and so does every AvbdConnectivity of the constraint buffers.
         bool IslandsWanted => constraints != null && (settings.enableSleeping || constraints.HasIslandUsers);
 
-        // The islands (AvbdIslands): the connected components of the joint graph, from scratch, once per step, with no check for a change. After the last dual update of the step (where a joint
+        // The islands (AvbdIslands): the connected components of the joint graph (and, for sleeping, of the joints and contacts), from scratch, once per step, with no check for a change. After the last dual update of the step (where a joint
         // can break) and before the velocity update, so that the sleep test of the step and the AvbdConnectivity.Refresh of BeforeVelocityUpdate see the joints as the solve left them.
         internal void DispatchIslands()
         {
@@ -735,7 +735,7 @@ namespace McKrill.Avbd
             AvbdIslands islands = constraints.Islands;
             if (settings.islandIterations > 0)
                 islands.MaxIterations = settings.islandIterations;
-            islands.Compute(constraints);
+            islands.Compute(constraints, settings.enableSleeping); // sleeping reads the contact islands
         }
 
         // Stage Z, after the velocity update: the sleep test. Does nothing without sleeping.
