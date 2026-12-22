@@ -736,6 +736,7 @@ namespace McKrill.Avbd.Tests
                     constraints.WriteRecords(records);
 
                     constraints.Islands.Prepare();
+                    constraints.Islands.MaxIterations = 32; // the joints join slots in no order: this test is of the labels, not of how many iterations the default is enough for
                     constraints.Islands.Compute(constraints);
                     uint[] gpu = constraints.Islands.ReadLabels();
                     uint[] cpu = CpuIslands.Label(oracle, records);
@@ -785,6 +786,62 @@ namespace McKrill.Avbd.Tests
                 labels = islands.ReadLabels();
                 Assert.AreEqual(labels[h[0].Slot], labels[h[3].Slot], "repaired: one island again");
                 Assert.AreEqual(3, islands.ComputeCount);
+            }
+        }
+
+        [Test]
+        public void Islands_TheContactIslandsHoldAPileTogether_AndTheJointIslandsDoNot()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(8))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 4, null, 32))
+            {
+                BodyHandle ground = buffers.Spawn(BodyDescriptor.Box(new float3(20f, 1f, 20f), 0f, new float3(0f, -0.5f, 0f)));
+                BodyHandle lower = buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, new float3(0f, 0.495f, 0f)));
+                BodyHandle upper = buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, new float3(0f, 1.485f, 0f)));
+                BodyHandle apart = buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, new float3(5f, 0.495f, 0f)));
+                AvbdSolverSettings settings = AvbdSolverSettings.Default;
+                settings.enableSleeping = true;
+                settings.sleepMinSteps = 1000; // nothing falls asleep in this test
+                using (var solver = new AvbdSolver(buffers, settings, null, constraints))
+                {
+                    for (int i = 0; i < 3; i++)
+                        solver.Step();
+
+                    AvbdIslands islands = constraints.Islands;
+                    Assert.IsTrue(islands.ReadContactStatus().lastDone);
+                    uint[] contact = islands.ReadContactLabels();
+                    uint[] joint = islands.ReadLabels();
+                    Assert.AreEqual(contact[lower.Slot], contact[upper.Slot], "the box on the box: one contact island");
+                    Assert.AreNotEqual(contact[lower.Slot], contact[apart.Slot], "the static ground joins nothing");
+                    Assert.AreEqual((uint)ground.Slot, contact[ground.Slot]);
+                    Assert.AreNotEqual(joint[lower.Slot], joint[upper.Slot], "a contact is no joint");
+                }
+            }
+        }
+
+        [Test]
+        public void Sleeping_LooksAtThePositionOnly_ABodySpinningOnTheSpotFallsAsleep()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(4))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 4, null, 8))
+            {
+                BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, float3.zero);
+                d.angularVelocity = new float3(0f, 2f, 0f);
+                BodyHandle spinning = buffers.Spawn(d);
+                AvbdSolverSettings settings = AvbdSolverSettings.Default;
+                settings.gravity = float3.zero;
+                settings.enableSleeping = true;
+                settings.sleepMinSteps = 5;
+                using (var solver = new AvbdSolver(buffers, settings, null, constraints))
+                {
+                    for (int i = 0; i < 20; i++)
+                        solver.Step();
+                    var flags = new uint[buffers.Capacity];
+                    buffers.Flags.GetData(flags);
+                    Assert.AreNotEqual(0u, flags[spinning.Slot] & (uint)BodyFlags.Asleep);
+                }
             }
         }
 

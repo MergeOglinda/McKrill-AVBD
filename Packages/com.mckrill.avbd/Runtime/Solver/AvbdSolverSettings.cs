@@ -45,16 +45,17 @@ namespace McKrill.Avbd
         public float sphereContactAngularDamping;
 
         /// <summary>
-        /// Lets bodies fall asleep (off by default: every other stage then runs exactly as without sleeping). A body is quiet in a step if it has not moved further than
+        /// Lets bodies fall asleep (off by default: every other stage then runs exactly as without sleeping). A body is quiet in a step if its position has not moved further than
         /// <see cref="sleepDistance"/> from where it was <c>n</c> steps ago, where <c>n</c> counts the steps since it last was further. A driven body (one that the group rotator
         /// moved in this step, or that has the flag set by <c>AvbdGroupMover.SetDriven</c>) moves by the driver, so for it the test is the unbalanced force instead: it is quiet if
         /// the force on it is below <see cref="sleepForce"/>. A body that has been quiet for <see cref="sleepMinSteps"/> steps in a row, and whose neighbors (its joints and its
         /// contacts) that are awake in other islands are all as quiet, goes to sleep: it leaves the solve and is a fixed body to the others.
         /// <para>
-        /// Sleeping is per island: an island is a connected component of the joint graph (<see cref="AvbdIslands"/>: the bodies that a chain of intact joints holds together, found on the GPU
-        /// every step; a body without a joint is an island of its own). The bodies of an island fall asleep together, when every awake one of them is quiet, and wake together when any of them
-        /// wakes. It wakes when an awake body touches it, when a joint neighbor that is not quiet pulls on it, by an edit, an explosion, a force field, or a joint added to it. Moving a body
-        /// with the group mover or the group rotator does not wake it.
+        /// Only the position counts, not the rotation: a body that turns on the spot is quiet.
+        /// Sleeping is per <b>contact island</b> (<see cref="AvbdIslands"/>: the bodies that a chain of intact joints and contacts holds together, found on the GPU every step; a body with
+        /// neither is an island of its own; static and kinematic bodies join nothing). The bodies of an island fall asleep together, when every awake one of them is quiet, and wake together when
+        /// any of them wakes. It wakes when an awake body touches it, when a joint neighbor that is not quiet pulls on it, by an edit, an explosion, a force field, or a joint added to it. Moving
+        /// a body with the group mover or the group rotator does not wake it.
         /// </para>
         /// </summary>
         public bool enableSleeping;
@@ -63,8 +64,8 @@ namespace McKrill.Avbd
         public int sleepMinSteps;
 
         /// <summary>
-        /// How far a body may move, in meters, in <see cref="sleepMinSteps"/> steps and still be quiet. The position is compared with a reference position that is set when the body
-        /// is first seen and every time it has moved further or is not quiet; the turn of the body counts too, as the distance that a point of its bounding sphere moves.
+        /// How far the position of a body may move, in meters, in <see cref="sleepMinSteps"/> steps and still be quiet. The position is compared with a reference position that is set when the
+        /// body is first seen and every time it has moved further or is not quiet. Its rotation is not looked at.
         /// </summary>
         public float sleepDistance;
 
@@ -83,7 +84,7 @@ namespace McKrill.Avbd
 
         /// <summary>
         /// Iterations of the islands computation (<see cref="AvbdIslands.MaxIterations"/>), which runs every step when sleeping is on or an <see cref="AvbdConnectivity"/> uses it. 0, the
-        /// default of a settings value made with <c>new</c>, leaves the number the <see cref="AvbdIslands"/> has (6 at first). If the iterations run out, no new labels are published for that step
+        /// default of a settings value made with <c>new</c>, leaves the number the <see cref="AvbdIslands"/> has (3 at first). If the iterations run out, no new labels are published for that step
         /// and nothing falls asleep on it (<see cref="AvbdIslands.ReadStatus"/> tells).
         /// </summary>
         public int islandIterations;
@@ -110,7 +111,7 @@ namespace McKrill.Avbd
             sleepForce = 0.05f,
             sleepCheckInterval = 2,
             sleepWakeRounds = 2,
-            islandIterations = 6,
+            islandIterations = 3,
         };
 
         /// <summary>Throws ArgumentException if a value is out of range.</summary>
