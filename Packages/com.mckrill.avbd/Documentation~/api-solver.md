@@ -34,8 +34,6 @@ The defaults of `alpha`, `betaLin`, `betaAng`, `gamma`, `penaltyMin` and `penalt
 
 - The value 0 switches the damping off. This is the default.
 - The damping does not act on boxes.
-- The damping acts on a sphere in the air. The sphere does not have to touch another body.
-- The damping acts on a sphere that has a joint or a spring. This slows the rotation of a jointed object that is made of spheres.
 
 ### Validate
 
