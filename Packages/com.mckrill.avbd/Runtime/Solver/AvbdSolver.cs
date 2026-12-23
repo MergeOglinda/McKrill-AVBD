@@ -20,7 +20,8 @@ namespace McKrill.Avbd
         bool ownsConstraints;
         AvbdBroadphase broadphase;
         readonly AvbdSleep sleep;             // stage Z
-        long sleepStepCounter;                // steps recorded or run, for sleepCheckInterval
+        long sleepStepCounter;                // steps recorded or run with sleeping on, for sleepCheckInterval and the rebase
+        bool sleepRebase;                     // the step being run or recorded moves the sleep anchors and restarts the quiet counters
         readonly int predictKernel;
         readonly int predictExplosionsKernel;
         readonly int resolveExplosionsKernel;
@@ -135,6 +136,7 @@ namespace McKrill.Avbd
         static readonly int BodyResidualId = Shader.PropertyToID("_BodyResidual");
         static readonly int ResidualWriteId = Shader.PropertyToID("_ResidualWrite");
         static readonly int SleepAnchorId = Shader.PropertyToID("_SleepAnchor");
+        static readonly int SleepRebaseId = Shader.PropertyToID("_SleepRebase");
         static readonly int ContactPairsId = Shader.PropertyToID("_ContactPairs");
         static readonly int ContactPointsId = Shader.PropertyToID("_ContactPoints");
         static readonly int PairTableId = Shader.PropertyToID("_PairTable");
@@ -410,7 +412,17 @@ namespace McKrill.Avbd
             }
             DispatchConstraintInit();
             DispatchSolveHeader();
-            bool sleepNow = settings.enableSleeping && sleepStepCounter++ % settings.sleepCheckInterval == 0;
+            bool sleepNow = false;
+            sleepRebase = false;
+            if (settings.enableSleeping)
+            {
+                long step = sleepStepCounter++;
+                long period = 2L * settings.sleepMinSteps;
+                sleepRebase = step % period == 0;
+                // The last step before a rebase is tested whatever the interval: with an interval above sleepMinSteps + 1 the other tests can all miss the steps of a period in which
+                // the counters are high enough.
+                sleepNow = step % settings.sleepCheckInterval == 0 || step % period == period - 1;
+            }
             bool fused = FuseDualUpdate && (constraints.RecordCount > 0 || constraints.HasContacts);
             lastDualSweep = 0u;
             for (int it = 0; it < settings.iterations; it++)
@@ -854,6 +866,7 @@ namespace McKrill.Avbd
             bodies.BindTo(shader, velocityKernel);
             shader.SetBuffer(velocityKernel, BodyResidualId, ResidualBuffer()); // read with sleeping on only, bound always
             shader.SetBuffer(velocityKernel, SleepAnchorId, sleep.Anchor);      // (made by the call above)
+            shader.SetInt(SleepRebaseId, sleepRebase ? 1 : 0);
             AvbdDispatch.Linear(shader, velocityKernel, bodies.HighWaterMark);
         }
 

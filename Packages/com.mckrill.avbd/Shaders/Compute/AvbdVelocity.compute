@@ -25,6 +25,7 @@ RWStructuredBuffer<float4>          _SleepAnchor;
 
 uint _Base;
 uint _Count; // slots to process: [0, _Count)
+uint _SleepRebase; // 1 in every (2 * sleepMinSteps)th step with sleeping on: the awake bodies take a new anchor and count from the start again
 
 void UpdateVelocity(uint slot)
 {
@@ -70,6 +71,9 @@ void UpdateVelocity(uint slot)
     // would give the body in one step). A body that moves further, or is not quiet, makes its current position the anchor and starts counting again, and so does every step of a driven body,
     // so the distance test of a body whose driving stops starts from where it is; the anchor of a body that was never seen is not a position (its w is 0) and is replaced at once.
     // The counter also starts again when the body starts or stops being driven (state.z remembers whether it was). Only a body the solver moves counts: kinematic and static bodies never sleep.
+    // Every 2 * sleepMinSteps steps (_SleepRebase) every awake body takes its current position as the anchor and its counter starts again, all in the same step, so the counts of a pile
+    // stay in step and a distance is measured over less than 2 * sleepMinSteps steps. The step itself is judged as usual and is the first of the new count: a quiet body gets 1, not 0,
+    // because 0 means "not quiet" to the wake test of the sleep stage, which would wake the sleeping joint neighbors. A sleeping body left above and keeps both.
     if (AVBD_SLEEP_ENABLED && !(flags & AVBD_BODY_FLAG_KINEMATIC) && _BodyMass[slot].momentMass.w > 0.0)
     {
         BodyStateRecord pose = _BodyState[slot];
@@ -83,11 +87,12 @@ void UpdateVelocity(uint slot)
 
         bool quiet = driven ? forceOk : still;
         uint counter = _BodyMeta[slot].state.y;
-        if (driven != (_BodyMeta[slot].state.z != 0u))
+        bool rebase = _SleepRebase != 0u;
+        if (rebase || driven != (_BodyMeta[slot].state.z != 0u))
             counter = 0u;
         _BodyMeta[slot].state.y = quiet ? min(counter + 1u, 65535u) : 0u;
         _BodyMeta[slot].state.z = driven ? 1u : 0u;
-        if (!quiet || driven)
+        if (!quiet || driven || rebase)
         {
             _SleepAnchor[slot] = float4(pose.position.xyz, 1.0);
         }

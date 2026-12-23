@@ -131,9 +131,9 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(0f)] float sphereRollingDamping = 5f;
         [Tooltip("Lets quiet objects fall asleep (AvbdSolverSettings.enableSleeping): bodies that joints or contacts hold together are one island (the solver finds the islands on the GPU every step; the ground joins nothing), so an object, and the objects piled on it, sleep together, when every awake voxel of the island is quiet (only its position counts, not its rotation), and wake together. A sleeping voxel leaves the solve and is a fixed body to the others until something wakes it. The demo builds the settings from these fields every frame, so set the sleeping values here or in the panel, not on the solver.")]
         [SerializeField] bool enableSleeping;
-        [Tooltip("Steps in a row that a voxel has to be quiet before it can sleep (AvbdSolverSettings.sleepMinSteps).")]
+        [Tooltip("Steps in a row that a voxel has to be quiet before it can sleep (AvbdSolverSettings.sleepMinSteps). Every twice this many steps the awake voxels take a new reference position and count again.")]
         [SerializeField, Min(1)] int sleepMinSteps = 30;
-        [Tooltip("How far in meters a voxel may move (or turn, as the way a point of its surface moves) within those steps and still be quiet (AvbdSolverSettings.sleepDistance).")]
+        [Tooltip("How far in meters a voxel may move within those steps and still be quiet (AvbdSolverSettings.sleepDistance).")]
         [SerializeField, Min(0f)] float sleepDistance = 0.01f;
         [Tooltip("Unbalanced force below which a driven voxel (one that a group drive of the airplane moves) is quiet, as the speed in m/s that it would give the voxel in one step (AvbdSolverSettings.sleepForce). The other voxels only have the distance test.")]
         [SerializeField, Min(0f)] float sleepForce = 0.05f;
