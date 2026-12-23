@@ -27,6 +27,7 @@ namespace McKrill.Avbd
         [SerializeField] ComputeShader groupLabel;
         [SerializeField] ComputeShader groupMove;
         [SerializeField] ComputeShader groupRotate;
+        [SerializeField] ComputeShader voxelSurface;
         [SerializeField] Shader instancedBoxes;
         [SerializeField] Shader blockChunks;
 
@@ -71,6 +72,9 @@ namespace McKrill.Avbd
 
         /// <summary>Rotates the bodies of a group about a point, with the joints that cross the border of the group (<see cref="AvbdGroupRotator"/>).</summary>
         public ComputeShader GroupRotate => groupRotate;
+
+        /// <summary>Computes the shared corners of voxel objects for drawing (<see cref="AvbdVoxelSurface"/>).</summary>
+        public ComputeShader VoxelSurface => voxelSurface;
 
         /// <summary>
         /// Draw shader for boxes read straight from the body state buffer, one instance per box (<c>Shaders/Rendering/AvbdInstancedBoxes.shader</c>).

@@ -181,6 +181,8 @@ namespace McKrill.Avbd.Samples
         [SerializeField] bool controlCamera = true;
         [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade. With shadows on, the last two dispatches of a step (the final dual update and the velocity update) run on the async compute queue, overlapping the shadow pass, where the GPU supports it (AvbdSolver.OverlapTailWithRendering).")]
         [SerializeField] bool shadows = true;
+        [Tooltip("Draws every voxel object with a continuous surface (AvbdVoxelSurface): the voxels share the corners of their lattice while they are joined, so a voxel that moves or bends against its neighbors makes a slope, not a step, and a broken joint opens a crack. Drawing only: the physics and the picking are the same. Off: every voxel is drawn rigidly with its body.")]
+        [SerializeField] bool continuousSurface = true;
         [Tooltip("Runs the whole physics step on the GPU's async compute queue while the graphics queue draws the previous step: the picture is one frame behind the physics (AvbdSolver.OverlapStepWithRendering, drawing from AvbdBodyBuffers.RenderState). Only where the GPU and graphics API have an async compute queue and graphics fences (DX12, Vulkan, Metal; not in every editor setup); elsewhere the step runs as usual. Whether it is faster depends on how much of the frame the rendering takes: compare in a GPU trace.")]
         [SerializeField] bool asyncPhysics = false;
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
@@ -314,6 +316,7 @@ namespace McKrill.Avbd.Samples
         static readonly float3 NoseDirection = new float3(-1f, 0f, 0f); // the nose of f18.json in the world (the voxels start unrotated)
         AvbdGroupRotator rotator;
         AvbdConnectivity connectivity;                       // which voxels of the flying airplane are joined to its master voxel
+        AvbdVoxelSurface surface;                            // the shared corners of the voxel objects, for drawing
         BodyHandle masterHandle = BodyHandle.Invalid;        // the master voxel of the flying airplane
         readonly List<int> objectJoints = new List<int>();   // every joint of the flying airplane: what the walk from the master follows
         readonly BodySelection[] plateSelection = new BodySelection[2]; // the voxels of each plate: the candidates of its rotation
@@ -664,6 +667,10 @@ namespace McKrill.Avbd.Samples
 
             // Make spawns and removals visible to the readback below, also while paused.
             bodies.ApplyEdits();
+
+            // Which voxels are still joined, as of the steps before this frame: before the steps below (it waits for the end of the last one).
+            if (surface != null && continuousSurface)
+                surface.Refresh();
 
             // With asyncPhysics the camera is rendered by hand, from inside the step (RenderFrameNow), so it must not render by itself as well.
             bool renderFromStep = RenderFromStep;
@@ -1113,6 +1120,7 @@ namespace McKrill.Avbd.Samples
             elevatorJoints[0].Clear();
             elevatorJoints[1].Clear();
             objectJoints.Clear();
+            var surfaceJoints = new List<int>(); // the joints across which the drawn surface is one piece
             JointParameters demoParameters = DemoJointParameters();
             for (int m = 0; m < pairCount; m++)
             {
@@ -1142,6 +1150,9 @@ namespace McKrill.Avbd.Samples
                 int joint = Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b], parameters);
                 if (joint < 0)
                     continue;
+                // Not the joints between an elevator and the rest: the plate turns against the fuselage, so the two are not one surface. (Hinges are not Join's.)
+                if (elevatorSide[a] == elevatorSide[b])
+                    surfaceJoints.Add(joint);
                 // Every joint of the airplane is a link of the walk from its master voxel (the file's joints never join two objects).
                 if (a >= masterObjectFirst && a < masterObjectFirst + masterObjectCount)
                     objectJoints.Add(joint);
@@ -1151,11 +1162,34 @@ namespace McKrill.Avbd.Samples
             }
             bodies.ApplyEdits();
             BuildFlight(spawned, positions, elevatorSide, rootRow, masterVoxel, masterObjectFirst, masterObjectCount);
+            BuildSurface(spawned, surfaceJoints);
 
             CreateInstanceBuffer();
 
             accumulator = 0f;
             stepMs = 0f;
+        }
+
+        // The shared corners of every object, from the cells of its file. The voxels are spawned unrotated, so the axes of the file's lattice are the axes of the boxes.
+        void BuildSurface(BodyHandle[] spawned, List<int> joints)
+        {
+            if (constraints.HasPendingChanges)
+                constraints.Rebuild();
+            surface = new AvbdVoxelSurface(bodies, constraints);
+            int first = 0;
+            foreach (VoxelObject o in objects)
+            {
+                VoxelMeshData data = o.data;
+                var voxelBodies = new BodyHandle[data.voxelCount];
+                var cells = new int3[data.voxelCount];
+                for (int n = 0; n < data.voxelCount; n++)
+                {
+                    voxelBodies[n] = spawned[1 + first + n];
+                    cells[n] = new int3(data.voxels[3 * n], data.voxels[3 * n + 1], data.voxels[3 * n + 2]);
+                }
+                surface.Add(voxelBodies, cells, data.voxelSize, joints);
+                first += data.voxelCount;
+            }
         }
 
         // The flying airplane: the first F-18 (its voxels are bodyFirst to bodyFirst + bodyCount - 1 in the scene's numbering). Its master voxel, the candidates (all of its voxels, and the voxels of each
@@ -1688,6 +1722,8 @@ namespace McKrill.Avbd.Samples
             rotator = null;
             if (connectivity != null) connectivity.Dispose();
             connectivity = null;
+            if (surface != null) surface.Dispose();
+            surface = null;
             masterHandle = BodyHandle.Invalid;
             hasFlyer = false;
             flying = false;
@@ -2225,6 +2261,21 @@ namespace McKrill.Avbd.Samples
             if (chunkMaterial != null)
                 chunkMaterial.SetBuffer("_Poses", bodies.RenderState);
 
+            // The corners of the surface from the poses that are drawn; off, the materials draw every body rigidly.
+            if (surface != null && continuousSurface)
+            {
+                surface.Update();
+                surface.Bind(boxMaterial);
+                if (chunkMaterial != null)
+                    surface.Bind(chunkMaterial);
+            }
+            else
+            {
+                AvbdVoxelSurface.Unbind(boxMaterial);
+                if (chunkMaterial != null)
+                    AvbdVoxelSurface.Unbind(chunkMaterial);
+            }
+
             if (shotsChanged)
             {
                 for (int i = 0; i < shots.Count; i++)
@@ -2585,6 +2636,7 @@ namespace McKrill.Avbd.Samples
         void DrawBlockSettings()
         {
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
+            continuousSurface = GUILayout.Toggle(continuousSurface, "Continuous surface (joined voxels share corners)");
             shadows = GUILayout.Toggle(shadows, "Shadows (URP)");
             asyncPhysics = GUILayout.Toggle(asyncPhysics, "Physics on the async compute queue, drawing one frame behind" + (SolverSupportsAsync ? "" : "   (not supported here)"));
             if (asyncPhysics && SolverSupportsAsync)

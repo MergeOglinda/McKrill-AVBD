@@ -100,6 +100,8 @@ namespace McKrill.Avbd.Samples
         [SerializeField] bool controlCamera = true;
         [Tooltip("The voxels or blocks cast shadows and receive them (the Universal Render Pipeline only, from the main light of the scene; the built-in pipeline draws none). Costs one more draw of every box for each shadow cascade. With shadows on, the last two dispatches of a step (the final dual update and the velocity update) run on the async compute queue, overlapping the shadow pass, where the GPU supports it (AvbdSolver.OverlapTailWithRendering).")]
         [SerializeField] bool shadows = true;
+        [Tooltip("Draws every voxel object with a continuous surface (AvbdVoxelSurface): the voxels share the corners of their lattice while they are joined, so a voxel that moves or bends against its neighbors makes a slope, not a step, and a broken joint opens a crack. Drawing only: the physics and the picking are the same. Off: every voxel is drawn rigidly with its body.")]
+        [SerializeField] bool continuousSurface = true;
         [SerializeField, Min(0.1f)] float moveSpeed = 12f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
@@ -121,6 +123,7 @@ namespace McKrill.Avbd.Samples
         AvbdBodyBuffers bodies;
         AvbdConstraintBuffers constraints;
         AvbdSolver solver;
+        AvbdVoxelSurface surface; // the shared corners of the voxel objects, for drawing
         // Drawing: one instance per body. The first staticCount instances (the ground, the voxels) are written once per Reset, the shots follow.
         InstanceData[] instances;
         GraphicsBuffer instanceBuffer;
@@ -266,6 +269,10 @@ namespace McKrill.Avbd.Samples
 
             // Make spawns and removals visible to the readback below, also while paused.
             bodies.ApplyEdits();
+
+            // Which voxels are still joined, as of the steps before this frame: before the steps below.
+            if (surface != null && continuousSurface)
+                surface.Refresh();
 
             if (requestStep)
             {
@@ -425,13 +432,29 @@ namespace McKrill.Avbd.Samples
             }
             System.Array.Sort(pairKeys, pairIds);
             jointCount = 0;
+            var surfaceJoints = new List<int>(jointTotal);
             for (int m = 0; m < jointTotal; m++)
             {
                 int a = pairA[pairIds[m]];
                 int b = pairB[pairIds[m]];
-                Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b]);
+                int joint = Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b]);
+                if (joint >= 0)
+                    surfaceJoints.Add(joint);
             }
             bodies.ApplyEdits();
+
+            // The shared corners of every object, from the cells of its shape. The voxels are spawned unrotated, so the axes of the cells are the axes of the boxes.
+            constraints.Rebuild();
+            surface = new AvbdVoxelSurface(bodies, constraints);
+            first = 0;
+            for (int o = 0; o < ObjectCount; o++)
+            {
+                VoxelShape shape = shapes[(int)Ring[o]];
+                var voxelBodies = new BodyHandle[shape.Count];
+                System.Array.Copy(spawned, 1 + first, voxelBodies, 0, shape.Count);
+                surface.Add(voxelBodies, shape.cells, VoxelSize, surfaceJoints);
+                first += shape.Count;
+            }
 
             CreateInstanceBuffer();
 
@@ -445,19 +468,22 @@ namespace McKrill.Avbd.Samples
 
         // A ball-socket joint at the middle between the two voxels, with a rigid angle lock. Both anchors are that point, so the joint starts satisfied.
         // The objects are not rotated, so a local anchor is the offset from the voxel's center to that point.
-        void Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB)
+        // Returns the constraint index, or -1 if no joint was made.
+        int Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB)
         {
             if (!a.IsValid || !b.IsValid)
-                return;
+                return -1;
             float3 anchor = (positionA + positionB) * 0.5f;
             float yield = plasticJoints ? yieldThreshold : float.PositiveInfinity;
             float bendLimit = plasticJoints && bendBreak ? Mathf.Min(bendBreakDegrees * Mathf.Deg2Rad, Mathf.PI) : float.PositiveInfinity;
             float fractureLinear = linearFracture ? linearFractureThreshold : float.PositiveInfinity;
             float yieldLinear = linearYield ? linearYieldThreshold : float.PositiveInfinity;
             float stretchLimit = linearYield && stretchBreak ? stretchBreakMeters : float.PositiveInfinity;
-            if (constraints.AddJoint(a, b, anchor - positionA, anchor - positionB, float.PositiveInfinity, float.PositiveInfinity, fractureThreshold, yield,
-                    bendLimit, fractureLinear, yieldLinear, stretchLimit) >= 0)
+            int index = constraints.AddJoint(a, b, anchor - positionA, anchor - positionB, float.PositiveInfinity, float.PositiveInfinity, fractureThreshold, yield,
+                bendLimit, fractureLinear, yieldLinear, stretchLimit);
+            if (index >= 0)
                 jointCount++;
+            return index;
         }
 
         // Each object has its own hue, and the voxels alternate a little in brightness so that you can see them.
@@ -493,6 +519,8 @@ namespace McKrill.Avbd.Samples
         {
             shots.Clear();
             staticInstances.Clear();
+            if (surface != null) surface.Dispose();
+            surface = null;
             if (instanceBuffer != null) instanceBuffer.Release();
             instanceBuffer = null;
             instances = null;
@@ -558,6 +586,15 @@ namespace McKrill.Avbd.Samples
         // when a shot was fired or removed.
         void DrawBodies()
         {
+            // The corners of the surface from the poses that are drawn; off, the material draws every body rigidly.
+            if (surface != null && continuousSurface)
+            {
+                surface.Update();
+                surface.Bind(boxMaterial);
+            }
+            else
+                AvbdVoxelSurface.Unbind(boxMaterial);
+
             if (shotsChanged)
             {
                 for (int i = 0; i < shots.Count; i++)
@@ -704,6 +741,7 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Iterations: " + iterations);
             iterations = Mathf.RoundToInt(GUILayout.HorizontalSlider(iterations, 1, 30));
             fuseDualUpdate = GUILayout.Toggle(fuseDualUpdate, "Fuse the dual update into the next primal sweep");
+            continuousSurface = GUILayout.Toggle(continuousSurface, "Continuous surface (joined voxels share corners)");
 
             GUILayout.Space(4f);
             GUILayout.Label("Impact and joints (Reset to apply)", boldLabel);

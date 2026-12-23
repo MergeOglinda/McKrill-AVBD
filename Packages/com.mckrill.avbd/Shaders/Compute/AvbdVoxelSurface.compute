@@ -1,0 +1,186 @@
+// The shared corners of voxel objects, for drawing (AvbdVoxelSurface). A voxel object is a set of bodies that sit on a lattice; each corner of the lattice is
+// shared by up to 8 voxels. A corner is computed once from all of its voxels, so voxels that are still joined there get the very same point and frame, and their
+// drawn surfaces meet. The physics is not touched: nothing here writes a body or a constraint array.
+//
+//   SurfaceLabels   which of the voxels around a corner are still joined there: they are the parts of the graph of the unbroken joints among them. One label (3 bits)
+//                   per voxel. Reads the constraint records, so it is dispatched when no step writes them (AvbdVoxelSurface.Refresh).
+//   SurfaceCorners  the point of the corner, for every voxel: the mean of where the voxels with its label put it with the poses they have now.
+//   SurfaceFrames   the deformation at the corner, for every voxel: the mean over the voxels with its label of the three edges of the voxel that start or end at
+//                   the corner, per meter at rest. The vertex shader makes the normals from these, so the shading is continuous where the surface is.
+//
+// The layout of the buffers is made by Runtime/Rendering/AvbdVoxelSurface.cs, and the reader of the last two is Include/AvbdVoxelSurface.hlsl.
+//
+// Corner c of a voxel has the offset ((c & 1) ? +1 : -1, (c & 2) ? +1 : -1, (c & 4) ? +1 : -1) * cellSize / 2 from the center, in the frame of the body. Everything
+// that is per voxel corner is at voxel * 8 + c.
+
+#pragma kernel SurfaceLabels
+#pragma kernel SurfaceCorners
+#pragma kernel SurfaceFrames
+
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdCommon.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdQuaternion.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
+
+// Mirrors AvbdVoxelSurface.VoxelRecord.
+struct SurfaceVoxel
+{
+    uint slot;      // body slot, AVBD_INVALID once the body was removed
+    float cellSize; // edge of a cell of the object's lattice
+    uint2 reserved;
+};
+
+StructuredBuffer<uint4> _SurfaceCorners;  // per corner: x = first member, y = member count (1 to 8), z = first link, w = link count
+StructuredBuffer<uint> _SurfaceMembers;   // voxel << 3 | the corner of that voxel that is here
+StructuredBuffer<uint2> _SurfaceLinks;    // x = constraint index of a joint, y = member a | member b << 8 (both counted from the corner's first member)
+StructuredBuffer<SurfaceVoxel> _SurfaceVoxels;
+
+RWStructuredBuffer<uint> _SurfaceLabels;            // per corner: 3 bits per member
+RWStructuredBuffer<float4> _SurfaceCornerPositions; // per voxel corner: xyz = world position, w = cell size
+RWStructuredBuffer<float4> _SurfaceCornerFrames;    // per voxel corner, 3 entries: the world edge along x, y, z per meter at rest
+
+StructuredBuffer<BodyStateRecord> _BodyState;
+StructuredBuffer<uint> _BodyFlags;
+StructuredBuffer<ConstraintRecord> _Constraints;
+
+uint _Base;
+uint _Count;
+
+uint LabelOf(uint labels, uint member)
+{
+    return (labels >> (3u * member)) & 7u;
+}
+
+bool SurfaceVoxelIsAlive(uint member)
+{
+    uint slot = _SurfaceVoxels[_SurfaceMembers[member] >> 3].slot;
+    return slot != AVBD_INVALID && (_BodyFlags[slot] & AVBD_BODY_FLAG_FREE) == 0u;
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void SurfaceLabels(uint3 id : SV_DispatchThreadID)
+{
+    uint corner = _Base + id.x;
+    if (corner >= _Count)
+        return;
+    uint4 range = _SurfaceCorners[corner];
+
+    uint labels = 0xFAC688u; // every member its own: member i has the label i
+    for (uint l = range.z; l < range.z + range.w; l++)
+    {
+        uint2 link = _SurfaceLinks[l];
+        uint memberA = link.y & 0xFFu;
+        uint memberB = link.y >> 8;
+        uint a = LabelOf(labels, memberA);
+        uint b = LabelOf(labels, memberB);
+        if (a == b)
+            continue;
+        uint flags = _Constraints[link.x].ident.z;
+        if ((flags & AVBD_CONSTRAINT_FLAG_BROKEN) != 0u)
+            continue;
+        if (!SurfaceVoxelIsAlive(range.x + memberA) || !SurfaceVoxelIsAlive(range.x + memberB))
+            continue;
+
+        uint keep = min(a, b);
+        uint drop = max(a, b);
+        for (uint i = 0u; i < 8u; i++)
+        {
+            if (LabelOf(labels, i) == drop)
+                labels = (labels & ~(7u << (3u * i))) | (keep << (3u * i));
+        }
+    }
+    _SurfaceLabels[corner] = labels;
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void SurfaceCorners(uint3 id : SV_DispatchThreadID)
+{
+    uint corner = _Base + id.x;
+    if (corner >= _Count)
+        return;
+    uint4 range = _SurfaceCorners[corner];
+    uint labels = _SurfaceLabels[corner];
+
+    uint member[8];
+    float3 world[8];
+    float cell[8];
+    uint count = min(range.y, 8u);
+    for (uint m = 0u; m < count; m++)
+    {
+        member[m] = _SurfaceMembers[range.x + m];
+        SurfaceVoxel voxel = _SurfaceVoxels[member[m] >> 3];
+        cell[m] = voxel.cellSize;
+        world[m] = float3(0.0, 0.0, 0.0);
+        if (voxel.slot != AVBD_INVALID)
+        {
+            uint c = member[m] & 7u;
+            float3 offset = (float3(c & 1u, (c >> 1) & 1u, (c >> 2) & 1u) - 0.5) * voxel.cellSize;
+            BodyStateRecord body = _BodyState[voxel.slot];
+            world[m] = body.position.xyz + AvbdQuatRotate(body.rotation, offset);
+        }
+    }
+
+    for (uint j = 0u; j < count; j++)
+    {
+        uint label = LabelOf(labels, j);
+        float3 sum = float3(0.0, 0.0, 0.0);
+        float n = 0.0;
+        for (uint k = 0u; k < count; k++)
+        {
+            if (LabelOf(labels, k) == label)
+            {
+                sum += world[k];
+                n += 1.0;
+            }
+        }
+        _SurfaceCornerPositions[member[j]] = float4(sum / n, cell[j]);
+    }
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void SurfaceFrames(uint3 id : SV_DispatchThreadID)
+{
+    uint corner = _Base + id.x;
+    if (corner >= _Count)
+        return;
+    uint4 range = _SurfaceCorners[corner];
+    uint labels = _SurfaceLabels[corner];
+
+    uint member[8];
+    float3 edgeX[8];
+    float3 edgeY[8];
+    float3 edgeZ[8];
+    uint count = min(range.y, 8u);
+    for (uint m = 0u; m < count; m++)
+    {
+        member[m] = _SurfaceMembers[range.x + m];
+        uint first = member[m] & ~7u; // the voxel's corner 0
+        uint c = member[m] & 7u;
+        float inverseCell = 1.0 / _SurfaceVoxels[member[m] >> 3].cellSize;
+        edgeX[m] = (_SurfaceCornerPositions[first + (c | 1u)].xyz - _SurfaceCornerPositions[first + (c & 6u)].xyz) * inverseCell;
+        edgeY[m] = (_SurfaceCornerPositions[first + (c | 2u)].xyz - _SurfaceCornerPositions[first + (c & 5u)].xyz) * inverseCell;
+        edgeZ[m] = (_SurfaceCornerPositions[first + (c | 4u)].xyz - _SurfaceCornerPositions[first + (c & 3u)].xyz) * inverseCell;
+    }
+
+    for (uint j = 0u; j < count; j++)
+    {
+        uint label = LabelOf(labels, j);
+        float3 x = float3(0.0, 0.0, 0.0);
+        float3 y = float3(0.0, 0.0, 0.0);
+        float3 z = float3(0.0, 0.0, 0.0);
+        float n = 0.0;
+        for (uint k = 0u; k < count; k++)
+        {
+            if (LabelOf(labels, k) == label)
+            {
+                x += edgeX[k];
+                y += edgeY[k];
+                z += edgeZ[k];
+                n += 1.0;
+            }
+        }
+        _SurfaceCornerFrames[3u * member[j] + 0u] = float4(x / n, 0.0);
+        _SurfaceCornerFrames[3u * member[j] + 1u] = float4(y / n, 0.0);
+        _SurfaceCornerFrames[3u * member[j] + 2u] = float4(z / n, 0.0);
+    }
+}
