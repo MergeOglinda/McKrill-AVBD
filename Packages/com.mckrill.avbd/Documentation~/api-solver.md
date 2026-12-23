@@ -30,12 +30,10 @@ The defaults of `alpha`, `betaLin`, `betaAng`, `gamma`, `penaltyMin` and `penalt
 
 ### Rolling resistance of spheres
 
-`sphereContactAngularDamping` is a rate in 1/s. A sphere body that touches another body loses angular velocity at this rate. At the end of each step, the solver multiplies the angular velocity of the sphere by `exp(-rate * dt)`. A rolling sphere then slips a little on the ground. Friction removes the slip from the linear velocity, and the sphere comes to rest.
+`sphereContactAngularDamping` is a rate in 1/s. A sphere body loses angular velocity at this rate. At the end of each step, the solver multiplies the angular velocity of the sphere by `exp(-rate * dt)`. A rolling sphere then slips a little on the ground. Friction removes the slip from the linear velocity, and the sphere comes to rest.
 
 - The value 0 switches the damping off. This is the default.
 - The damping does not act on boxes.
-- The damping does not act on a sphere in the air.
-- The damping does not act on a sphere that has a joint or a spring. Such a sphere is part of a structure.
 
 ### Validate
 

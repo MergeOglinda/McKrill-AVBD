@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [0.1.0] - Unreleased
 
+### Changed
+
+- `AvbdSolverSettings.sphereContactAngularDamping` now damps every sphere that the solver moves, in every step: the sphere does not have to touch another body, and joints and springs no longer exempt it. The `VelocityContact` kernel and `CpuContacts.Touching` are removed; the `Velocity` kernel does the damping.
+
 ### Added
 
 - User documentation in `Documentation~` (12 pages): getting started, concepts, the API of the solver, the bodies, the constraints, the force fields, the groups, the group rotation and the ray caster, rendering, and troubleshooting. It is written in Simplified Technical English (ASD-STE100) as far as possible. The identifiers were checked against the source, but the code samples were not compiled and not run (no Unity here). Also corrects the XML comment of `BodyDescriptor.Sphere` (the friction is 0.8, not 0.5).
