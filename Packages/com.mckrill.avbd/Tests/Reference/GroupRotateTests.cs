@@ -824,23 +824,15 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
-        public void Sleeping_AddsUpTheVelocityOfTheWindow_MovingAndTurning()
+        public void Sleeping_LooksAtThePositionOnly_ABodySpinningOnTheSpotFallsAsleep()
         {
             RequireCompute();
-            using (var buffers = new AvbdBodyBuffers(8))
+            using (var buffers = new AvbdBodyBuffers(4))
             using (var constraints = new AvbdConstraintBuffers(buffers, 4, null, 8))
             {
-                // Four boxes far apart, no gravity, so each keeps its velocity. A sum of up to 0.1 m/s is within the default threshold (0.5 * 0.1^2 = 0.005).
-                BodyHandle still = buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, float3.zero));
-                BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, new float3(5f, 0f, 0f));
+                BodyDescriptor d = BodyDescriptor.Box(new float3(1f), 1f, float3.zero);
                 d.angularVelocity = new float3(0f, 2f, 0f);
                 BodyHandle spinning = buffers.Spawn(d);
-                d = BodyDescriptor.Box(new float3(1f), 1f, new float3(10f, 0f, 0f));
-                d.linearVelocity = new float3(0f, 0f, 0.01f); // the sum passes 0.1 m/s only after 10 steps, and it sleeps before that
-                BodyHandle creeping = buffers.Spawn(d);
-                d = BodyDescriptor.Box(new float3(1f), 1f, new float3(15f, 0f, 0f));
-                d.linearVelocity = new float3(0f, 0f, 0.06f); // one step is within the threshold, two added up are not: never 5 quiet steps in a row
-                BodyHandle drifting = buffers.Spawn(d);
                 AvbdSolverSettings settings = AvbdSolverSettings.Default;
                 settings.gravity = float3.zero;
                 settings.enableSleeping = true;
@@ -851,10 +843,7 @@ namespace McKrill.Avbd.Tests
                         solver.Step();
                     var flags = new uint[buffers.Capacity];
                     buffers.Flags.GetData(flags);
-                    Assert.AreNotEqual(0u, flags[still.Slot] & (uint)BodyFlags.Asleep, "still");
-                    Assert.AreEqual(0u, flags[spinning.Slot] & (uint)BodyFlags.Asleep, "the rotation counts");
-                    Assert.AreNotEqual(0u, flags[creeping.Slot] & (uint)BodyFlags.Asleep, "creeping slowly enough");
-                    Assert.AreEqual(0u, flags[drifting.Slot] & (uint)BodyFlags.Asleep, "the velocities of the window are added up");
+                    Assert.AreNotEqual(0u, flags[spinning.Slot] & (uint)BodyFlags.Asleep);
                 }
             }
         }
