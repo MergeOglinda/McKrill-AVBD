@@ -108,6 +108,7 @@ namespace McKrill.Avbd
 
         GraphicsBuffer cornersBuffer, membersBuffer, linksBuffer, voxelsBuffer, labelsBuffer, positionsBuffer, framesBuffer, voxelOfSlotBuffer;
         GraphicsBuffer coveredBuffer, hiddenBuffer;
+        bool hiddenWritten; // hiddenBuffer may hold faces to leave out
         VoxelRecord[] voxelData;
         uint[] voxelOfSlotData;
         int seenSolvedSetVersion;
@@ -140,6 +141,12 @@ namespace McKrill.Avbd
         /// A change applies at the next <see cref="Update"/> and <see cref="Bind"/>.
         /// </summary>
         public bool SmoothLighting { get; set; } = true;
+
+        /// <summary>
+        /// Whether faces that nothing can see are left out (default true). Off: <see cref="Refresh"/> skips its two dispatches that find them (SurfaceCoveredCorners
+        /// and SurfaceHiddenFaces), and every face is deformed and drawn. A change applies at the next <see cref="Refresh"/>.
+        /// </summary>
+        public bool HideCoveredFaces { get; set; } = true;
 
         /// <summary>The voxels of all objects.</summary>
         public int VoxelCount => voxels.Count;
@@ -378,7 +385,16 @@ namespace McKrill.Avbd
             shader.SetBuffer(labelsKernel, ConstraintsId, constraints.Records);
             AvbdDispatch.Linear(shader, labelsKernel, cornerMembers.Count);
 
+            if (!HideCoveredFaces)
+            {
+                if (hiddenWritten)
+                    hiddenBuffer.SetData(new uint[voxels.Count]); // show the faces that were left out
+                hiddenWritten = false;
+                return;
+            }
+
             // The faces that nothing can see, from the labels.
+            hiddenWritten = true;
             BindTopology(coveredKernel);
             shader.SetBuffer(coveredKernel, LabelsId, labelsBuffer);
             shader.SetBuffer(coveredKernel, CornerCoveredId, coveredBuffer);
@@ -603,6 +619,7 @@ namespace McKrill.Avbd
             coveredBuffer.SetData(new uint[voxels.Count * 8]);
             hiddenBuffer = NewBuffer(voxels.Count, 4);
             hiddenBuffer.SetData(new uint[voxels.Count]);
+            hiddenWritten = false;
 
             voxelOfSlotData = new uint[bodies.Capacity];
             for (int i = 0; i < voxelOfSlotData.Length; i++)

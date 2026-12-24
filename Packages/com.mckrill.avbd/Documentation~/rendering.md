@@ -92,6 +92,10 @@ While a material is bound, the shaders do not draw the faces that you cannot see
 
 The vertex shader runs for the hidden faces, but it stops early and the GPU does not rasterize them.
 
+### HideCoveredFaces
+
+`HideCoveredFaces` (default `true`) controls the faces that are not drawn. If it is `false`, `Refresh` skips the two compute passes that find these faces (`SurfaceCoveredCorners` and `SurfaceHiddenFaces`), and all faces are drawn. A change applies at the next `Refresh`.
+
 ### Smooth lighting
 
 `SmoothLighting` (default `true`) blends the normals across voxels that are joined, from a frame of half floats (20 bytes) at each voxel corner.

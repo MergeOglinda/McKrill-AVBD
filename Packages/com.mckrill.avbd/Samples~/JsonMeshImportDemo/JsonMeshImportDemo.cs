@@ -185,6 +185,8 @@ namespace McKrill.Avbd.Samples
         [SerializeField] bool continuousSurface = true;
         [Tooltip("With the continuous surface: blend the normals across joined voxels (AvbdVoxelSurface.SmoothLighting). Off is cheaper to draw.")]
         [SerializeField] bool smoothLighting = true;
+        [Tooltip("With the continuous surface: leave out the faces between joined voxels (AvbdVoxelSurface.HideCoveredFaces). Off skips the passes that find them and draws every face.")]
+        [SerializeField] bool hideCoveredFaces = true;
         [Tooltip("Runs the whole physics step on the GPU's async compute queue while the graphics queue draws the previous step: the picture is one frame behind the physics (AvbdSolver.OverlapStepWithRendering, drawing from AvbdBodyBuffers.RenderState). Only where the GPU and graphics API have an async compute queue and graphics fences (DX12, Vulkan, Metal; not in every editor setup); elsewhere the step runs as usual. Whether it is faster depends on how much of the frame the rendering takes: compare in a GPU trace.")]
         [SerializeField] bool asyncPhysics = false;
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
@@ -676,7 +678,10 @@ namespace McKrill.Avbd.Samples
 
             // Which voxels are still joined, as of the steps before this frame: before the steps below (it waits for the end of the last one).
             if (surface != null && continuousSurface)
+            {
+                surface.HideCoveredFaces = hideCoveredFaces;
                 surface.Refresh();
+            }
 
             // With asyncPhysics the camera is rendered by hand, from inside the step (RenderFrameNow), so it must not render by itself as well.
             bool renderFromStep = RenderFromStep;
@@ -2689,7 +2694,10 @@ namespace McKrill.Avbd.Samples
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
             continuousSurface = GUILayout.Toggle(continuousSurface, "Continuous surface (joined voxels share corners)");
             if (continuousSurface)
+            {
                 smoothLighting = GUILayout.Toggle(smoothLighting, "Smooth lighting across voxels (off is cheaper)");
+                hideCoveredFaces = GUILayout.Toggle(hideCoveredFaces, "Hide faces between joined voxels");
+            }
             shadows = GUILayout.Toggle(shadows, "Shadows (URP)");
             asyncPhysics = GUILayout.Toggle(asyncPhysics, "Physics on the async compute queue, drawing one frame behind" + (SolverSupportsAsync ? "" : "   (not supported here)"));
             if (asyncPhysics && SolverSupportsAsync)
