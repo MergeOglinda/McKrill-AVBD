@@ -77,6 +77,7 @@ A voxel object is a set of bodies on a lattice. Each body is drawn at its own po
 - Voxels that are joined share the corners of their common face. Thus their surfaces meet, and a step becomes a slope.
 - When a joint breaks, the voxels get separate corners, and a crack opens.
 - A rigid motion of an object does not change its picture.
+- Where joined voxels are stretched apart or bent, the surface narrows or opens (see [Gaps and narrowing](#gaps-and-narrowing)).
 
 This is for drawing only. The collision shapes, the contacts and the ray caster do not change. Where the deformation is large, a contact can look a little different from the drawn surface.
 
@@ -87,14 +88,30 @@ While a material is bound, the shaders do not draw the faces that you cannot see
 - A face of a voxel is hidden if the voxel across it is joined at all 4 corners of the face.
 - This applies to the faces of the boxes and to the cut faces of the surface chunks.
 - A face of a box is hidden only if the drawing of the neighbor fills its face towards the box.
-- When the joint breaks, the faces are drawn again.
+- When the joint breaks, or a gap opens at a corner of the face, the faces are drawn again.
 - Each box fills its full cell, also if its size is smaller. Thus there are no gaps between joined voxels, and you cannot see into the object through a gap.
 
 The vertex shader runs for the hidden faces, but it stops early and the GPU does not rasterize them.
 
 ### HideCoveredFaces
 
-`HideCoveredFaces` (default `true`) controls the faces that are not drawn. If it is `false`, `Refresh` skips the two compute passes that find these faces (`SurfaceCoveredCorners` and `SurfaceHiddenFaces`), and all faces are drawn. A change applies at the next `Refresh`.
+`HideCoveredFaces` (default `true`) controls the faces that are not drawn. If it is `false`, the two compute passes that find these faces are skipped (`SurfaceCoveredCorners` in `Refresh` and `SurfaceHiddenFaces` in `Update`), and all faces are drawn. A change applies at the next `Refresh`.
+
+### Gaps and narrowing
+
+Both work on two voxels that share a face and are still joined. They change the drawing only.
+
+| Property | Default | Effect |
+| --- | --- | --- |
+| `GapScale` | 1 | The size of the gap on the outer side of a bend. At 1, the sides of the gap are where the bodies put them. Above 1, the gap is exaggerated. At 0, joined voxels always meet. |
+| `Narrowing` | 0.5 | How much the material narrows across the direction of a stretch, like a Poisson's ratio. Voxels that are pressed together widen. At 0, this is off. |
+
+- At each shared corner, each of the two voxels has its own point for the corner. The gap starts to open when the points are 0.03 cells apart along the axis of the face, and it is fully open at 0.15 cells.
+- The inner side of a bend stays closed.
+- A large stretch without a bend opens gaps too.
+- Narrowing moves each side of an object by about `Narrowing` × strain × cell size / 2. A thick object thus narrows less, in proportion, than a thin one.
+- Rigid joints barely stretch or bend. The effects show mostly after plastic yield.
+- Inside an object, small slivers can appear where open and closed corners meet.
 
 ### Smooth lighting
 

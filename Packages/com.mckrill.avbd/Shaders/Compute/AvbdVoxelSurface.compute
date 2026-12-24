@@ -4,15 +4,19 @@
 //
 //   SurfaceLabels   which of the voxels around a corner are still joined there: they are the parts of the graph of the unbroken joints among them. One label (3 bits)
 //                   per voxel. Reads the constraint records, so it is dispatched when no step writes them (AvbdVoxelSurface.Refresh).
-//   SurfaceCorners  the point of the corner, for every voxel: the mean of where the voxels with its label put it with the poses they have now.
+//   SurfaceCorners  the point of the corner, for every voxel: the mean of where the voxels with its label put it with the poses they have now. Where voxels
+//                   that share a face there are stretched apart, the material narrows across the stretch; where their two points for the corner pull apart (the
+//                   outer side of a bend), the voxels leave the mean towards their own points, and a gap opens.
 //   SurfaceFrames   the deformation at the corner, for every voxel: the mean over the voxels with its label of the three edges of the voxel that start or end at
-//                   the corner, per meter at rest. The vertex shader makes the normals from these, so the shading is continuous where the surface is.
+//                   the corner, per meter at rest (towards the voxel's own edges as far as its gap is open). The vertex shader makes the normals from these, so
+//                   the shading is continuous where the surface is.
 //   SurfaceCoveredCorners, SurfaceHiddenFaces
-//                   the faces of each voxel that nothing can see, because the voxel across them is joined at all 4 corners of the face; the draw shaders leave
-//                   them out. Dispatched after SurfaceLabels: first per corner, then per voxel.
+//                   the faces of each voxel that nothing can see, because the voxel across them is joined at all 4 corners of the face and no gap is open there;
+//                   the draw shaders leave them out. SurfaceCoveredCorners (per corner) is dispatched after SurfaceLabels, SurfaceHiddenFaces (per voxel) after
+//                   SurfaceCorners.
 //   SurfaceBoxVertices, SurfaceChunkVertices
 //                   the finished vertices that the draw shaders read: the box mesh of every voxel and the chunk mesh, deformed to the corners. Dispatched after
-//                   SurfaceCorners and SurfaceFrames.
+//                   the kernels above.
 //
 // The layout of the buffers is made by Runtime/Rendering/AvbdVoxelSurface.cs. The deforming itself and the reader of the draw shaders are in
 // Include/AvbdVoxelSurface.hlsl.
@@ -55,6 +59,7 @@ RWStructuredBuffer<uint> _SurfaceLabels;            // per corner: 3 bits per me
 RWStructuredBuffer<float4> _SurfaceCornerPositions; // per voxel corner: xyz = world position, w = cell size
 RWStructuredBuffer<AvbdSurfaceFrame> _SurfaceCornerFrames; // per voxel corner (mirrored by AvbdVoxelSurface.FrameRecord)
 RWStructuredBuffer<uint> _SurfaceCornerCovered;     // per voxel corner: the faces of the voxel that are covered at this corner
+RWStructuredBuffer<float2> _SurfaceCornerOpen;      // per voxel corner: x = how far the voxel left the mean (0 to 1), y = 1 if any voxel joined there did
 RWStructuredBuffer<uint> _SurfaceHiddenFaces;       // per voxel: the faces that are covered at all of their corners
 
 StructuredBuffer<BodyStateRecord> _BodyState;
@@ -63,6 +68,11 @@ StructuredBuffer<ConstraintRecord> _Constraints;
 
 uint _Base;
 uint _Count;
+float4 _SurfaceShape; // x = AvbdVoxelSurface.GapScale, y = AvbdVoxelSurface.Narrowing, zw unused
+
+// How far the two points for a shared corner have to be apart, in cells along the axis of the joined face, for the gap to start opening and to be fully open.
+#define SURFACE_GAP_START 0.03
+#define SURFACE_GAP_FULL 0.15
 
 uint LabelOf(uint labels, uint member)
 {
@@ -120,38 +130,91 @@ void SurfaceCorners(uint3 id : SV_DispatchThreadID)
     uint labels = _SurfaceLabels[corner];
 
     uint member[8];
-    float3 world[8];
+    bool alive[8];
+    float3 center[8];
+    float4 rotation[8];
+    float3 offset[8]; // from the center to the corner, in the frame of the body
+    float3 world[8];  // where the voxel puts the corner
     float cell[8];
+    float3 stretch[8]; // by x, y, z: how far the voxel and its neighbor across the face are stretched apart along that axis, per meter at rest
+    float open[8];     // 0 = the voxel uses the mean, 1 = its own point
     uint count = min(range.y, 8u);
     for (uint m = 0u; m < count; m++)
     {
         member[m] = _SurfaceMembers[range.x + m];
         SurfaceVoxel voxel = _SurfaceVoxels[member[m] >> 3];
         cell[m] = voxel.cellSize;
-        world[m] = float3(0.0, 0.0, 0.0);
-        if (voxel.slot != AVBD_INVALID)
+        alive[m] = voxel.slot != AVBD_INVALID;
+        center[m] = float3(0.0, 0.0, 0.0);
+        rotation[m] = float4(0.0, 0.0, 0.0, 1.0);
+        offset[m] = float3(0.0, 0.0, 0.0);
+        if (alive[m])
         {
             uint c = member[m] & 7u;
-            float3 offset = (float3(c & 1u, (c >> 1) & 1u, (c >> 2) & 1u) - 0.5) * voxel.cellSize;
+            offset[m] = (float3(c & 1u, (c >> 1) & 1u, (c >> 2) & 1u) - 0.5) * voxel.cellSize;
             BodyStateRecord body = _BodyState[voxel.slot];
-            world[m] = body.position.xyz + AvbdQuatRotate(body.rotation, offset);
+            center[m] = body.position.xyz;
+            rotation[m] = body.rotation;
+        }
+        world[m] = center[m] + AvbdQuatRotate(rotation[m], offset[m]);
+        stretch[m] = float3(0.0, 0.0, 0.0);
+        open[m] = 0.0;
+    }
+
+    // The pairs that share a face here and are joined. a is on the low side of the face: the corner is on its high side, so the two differ in that one bit.
+    for (uint a = 0u; a < count; a++)
+    {
+        for (uint b = 0u; b < count; b++)
+        {
+            uint differ = (member[a] ^ member[b]) & 7u;
+            if (differ == 0u || (differ & (differ - 1u)) != 0u || (member[a] & differ) == 0u || LabelOf(labels, a) != LabelOf(labels, b) || !alive[a] || !alive[b])
+                continue;
+            float3 axis = float3(differ & 1u, (differ >> 1) & 1u, (differ >> 2) & 1u);
+            float3 n = AvbdQuatRotate(rotation[a], axis) + AvbdQuatRotate(rotation[b], axis);
+            n *= rsqrt(max(dot(n, n), 1e-12));
+            float inverseCell = 1.0 / cell[a];
+            // Between the centers: the stretch of the material. At this corner: the pull that opens a gap (world is not narrowed yet).
+            float3 along = (dot(center[b] - center[a], n) * inverseCell - 1.0) * axis;
+            float gap = smoothstep(SURFACE_GAP_START, SURFACE_GAP_FULL, dot(world[b] - world[a], n) * inverseCell);
+            stretch[a] += along;
+            stretch[b] += along;
+            open[a] = max(open[a], gap);
+            open[b] = max(open[b], gap);
         }
     }
 
+    // Narrowing: a voxel draws its corner nearer to its center across the stretch. Inside an object the voxels around a corner move against each other and the
+    // mean stays; at the surface the mean moves in.
+    float narrowing = _SurfaceShape.y;
+    if (narrowing > 0.0)
+    {
+        for (uint v = 0u; v < count; v++)
+        {
+            float3 scale = clamp(1.0 - narrowing * (stretch[v].yzx + stretch[v].zxy), 0.5, 1.5);
+            world[v] = center[v] + AvbdQuatRotate(rotation[v], offset[v] * scale);
+        }
+    }
+
+    float gapScale = _SurfaceShape.x;
     for (uint j = 0u; j < count; j++)
     {
         uint label = LabelOf(labels, j);
         float3 sum = float3(0.0, 0.0, 0.0);
         float n = 0.0;
+        bool split = false; // some voxel that is joined here is not at the mean
         for (uint k = 0u; k < count; k++)
         {
             if (LabelOf(labels, k) == label)
             {
                 sum += world[k];
                 n += 1.0;
+                split = split || open[k] > 0.0;
             }
         }
-        _SurfaceCornerPositions[member[j]] = float4(sum / n, cell[j]);
+        // A scale above 1 goes beyond the voxel's own point.
+        float weight = open[j] * gapScale;
+        _SurfaceCornerPositions[member[j]] = float4(lerp(sum / n, world[j], weight), cell[j]);
+        _SurfaceCornerOpen[member[j]] = float2(saturate(weight), split && gapScale > 0.0 ? 1.0 : 0.0);
     }
 }
 
@@ -197,9 +260,11 @@ void SurfaceFrames(uint3 id : SV_DispatchThreadID)
                 n += 1.0;
             }
         }
-        x /= n;
-        y /= n;
-        z /= n;
+        // A voxel that left the mean is shaded by its own shape, as far as it left: the sides of a gap are not smoothed across it.
+        float open = _SurfaceCornerOpen[member[j]].x;
+        x = lerp(x / n, edgeX[j], open);
+        y = lerp(y / n, edgeY[j], open);
+        z = lerp(z / n, edgeZ[j], open);
         AvbdSurfaceFrame frame;
         frame.a = f32tof16(float4(x.x, x.z, y.y, z.x)) | (f32tof16(float4(x.y, y.x, y.z, z.y)) << 16u);
         frame.b = f32tof16(z.z);
@@ -256,7 +321,9 @@ void SurfaceHiddenFaces(uint3 id : SV_DispatchThreadID)
         // The 3 faces that have the corner c.
         uint touching = (1u << (c & 1u)) | (1u << (2u + ((c >> 1) & 1u))) | (1u << (4u + ((c >> 2) & 1u)));
         touching |= touching << 8;
-        hidden &= _SurfaceCornerCovered[voxel * 8u + c] | ~touching;
+        // Where a gap is open the voxels do not meet, so no face is covered there.
+        uint covered = _SurfaceCornerOpen[voxel * 8u + c].y > 0.0 ? 0u : _SurfaceCornerCovered[voxel * 8u + c];
+        hidden &= covered | ~touching;
     }
     _SurfaceHiddenFaces[voxel] = hidden;
 }

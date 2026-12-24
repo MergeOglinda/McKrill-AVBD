@@ -7,7 +7,8 @@
 // u = position / cellSize + 0.5, and it is put at the trilinear interpolation of the corners at u. A rigid motion of an object therefore moves every vertex
 // exactly as the pose of its body does.
 //
-// Faces that nothing can see are left out (AvbdSurfaceFaceHidden): a box face, or a cut face of a chunk, against a voxel that is still joined across it.
+// Faces that nothing can see are left out (AvbdSurfaceFaceHidden): a box face, or a cut face of a chunk, against a voxel that is still joined across it with no
+// gap open between them.
 //
 // No other include is needed, so the file works in HLSLPROGRAM and CGPROGRAM.
 
