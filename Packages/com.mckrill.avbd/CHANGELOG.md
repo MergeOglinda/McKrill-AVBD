@@ -11,7 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
-- `AvbdVoxelSurface.GapScale` (default 1) and `AvbdVoxelSurface.Narrowing` (default 0.5): between voxels that are still joined, a gap opens on the outer side of a bend, and the material narrows where it is stretched (drawing only; 0 turns either off), with sliders for both in the JSON Mesh Import Demo. The faces at an open gap are drawn, so `SurfaceHiddenFaces` now runs in `Update`, not in `Refresh`.
+- `AvbdVoxelSurface.Narrowing` (default 0.5): between voxels that are still joined, the material narrows where it is stretched (drawing only; 0 turns it off), with a slider in the JSON Mesh Import Demo. Not compiled or run.
 - `AvbdVoxelSurface.HideCoveredFaces` (default on; off skips the passes that find the covered faces and draws all of them), with a toggle *Hide faces between joined voxels* in the JSON Mesh Import Demo. Not compiled or run.
 - `AvbdVoxelSurface.SmoothLighting` (default on; off shades each voxel by its own cell and reads half as much per vertex). The corner frames are stored as half floats, 20 bytes per voxel corner instead of 48.
 - `AvbdVoxelSurface.Update` deforms the vertices once per frame in a compute pass (`SetBoxMesh`, `SetChunkVertices`); the main and shadow passes of the box and chunk shaders read the finished vertices. A material that is bound without them draws those bodies rigidly.

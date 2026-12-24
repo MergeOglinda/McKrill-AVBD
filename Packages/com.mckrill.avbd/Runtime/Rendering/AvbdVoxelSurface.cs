@@ -9,11 +9,10 @@ namespace McKrill.Avbd
     /// Draws voxel objects with continuous surfaces. A voxel object is a set of bodies on a lattice. Each corner of the lattice is computed once per frame from the
     /// voxels around it that are still joined, and each voxel is drawn as the cube (or surface chunk) deformed to its 8 corners. A voxel that moves or bends
     /// against its neighbors then makes a slope in the surface, not a step. When a joint breaks, the voxels it held together get their own corners and a crack opens.
-    /// Joined voxels that are stretched apart draw the material narrower (<see cref="Narrowing"/>), and on the outer side of a sharp bend a gap opens between
-    /// them (<see cref="GapScale"/>).
+    /// Joined voxels that are stretched apart draw the material narrower (<see cref="Narrowing"/>).
     ///
     /// Faces that nothing can see are not drawn while the surface is bound: a face of a box, or a cut face of a surface chunk, against a voxel that is joined to it.
-    /// Boxes fill their whole cell then. They show again when the joint breaks or a gap opens.
+    /// Boxes fill their whole cell then. They show again when the joint breaks.
     ///
     /// This is for drawing only. Collision shapes, contacts and ray casts stay the boxes (or spheres) of the bodies.
     ///
@@ -71,8 +70,7 @@ namespace McKrill.Avbd
         static readonly int CornerFramesId = Shader.PropertyToID("_SurfaceCornerFrames");
         static readonly int CornerCoveredId = Shader.PropertyToID("_SurfaceCornerCovered");
         static readonly int HiddenFacesId = Shader.PropertyToID("_SurfaceHiddenFaces");
-        static readonly int CornerOpenId = Shader.PropertyToID("_SurfaceCornerOpen");
-        static readonly int ShapeId = Shader.PropertyToID("_SurfaceShape");
+        static readonly int NarrowingId = Shader.PropertyToID("_SurfaceNarrowing");
         static readonly int BodyStateId = Shader.PropertyToID("_BodyState");
         static readonly int BodyFlagsId = Shader.PropertyToID("_BodyFlags");
         static readonly int ConstraintsId = Shader.PropertyToID("_Constraints");
@@ -111,9 +109,8 @@ namespace McKrill.Avbd
         readonly List<List<uint2>> cornerLinks = new List<List<uint2>>();   // per corner: joint, member a | member b << 8
 
         GraphicsBuffer cornersBuffer, membersBuffer, linksBuffer, voxelsBuffer, labelsBuffer, positionsBuffer, framesBuffer, voxelOfSlotBuffer;
-        GraphicsBuffer coveredBuffer, hiddenBuffer, openBuffer;
-        bool coveredCurrent; // coveredBuffer is of the last Refresh, so Update finds the hidden faces from it
-        bool hiddenWritten;  // hiddenBuffer may hold faces to leave out
+        GraphicsBuffer coveredBuffer, hiddenBuffer;
+        bool hiddenWritten; // hiddenBuffer may hold faces to leave out
         VoxelRecord[] voxelData;
         uint[] voxelOfSlotData;
         int seenSolvedSetVersion;
@@ -148,18 +145,10 @@ namespace McKrill.Avbd
         public bool SmoothLighting { get; set; } = true;
 
         /// <summary>
-        /// Whether faces that nothing can see are left out (default true). Off: <see cref="Refresh"/> and <see cref="Update"/> each skip the dispatch that finds them
-        /// (SurfaceCoveredCorners and SurfaceHiddenFaces), and every face is deformed and drawn. A change applies at the next <see cref="Refresh"/>.
+        /// Whether faces that nothing can see are left out (default true). Off: <see cref="Refresh"/> skips its two dispatches that find them (SurfaceCoveredCorners
+        /// and SurfaceHiddenFaces), and every face is deformed and drawn. A change applies at the next <see cref="Refresh"/>.
         /// </summary>
         public bool HideCoveredFaces { get; set; } = true;
-
-        /// <summary>
-        /// The size of the gaps that open on the outer side of a bend, between voxels that are still joined. 1 (default): the sides of a gap are where the bodies
-        /// put them. Above 1 exaggerates. 0: joined voxels always meet. A gap starts to open where the two voxels' points for a shared corner are 0.03 cells apart
-        /// along the axis of their joined face, and is fully open at 0.15 cells; a large stretch without a bend opens gaps too. A change applies at the next
-        /// <see cref="Update"/>.
-        /// </summary>
-        public float GapScale { get; set; } = 1f;
 
         /// <summary>
         /// How much the material narrows across the direction in which joined voxels are stretched apart, like a Poisson's ratio (default 0.5; 0 = off; voxels that
@@ -405,14 +394,24 @@ namespace McKrill.Avbd
             shader.SetBuffer(labelsKernel, ConstraintsId, constraints.Records);
             AvbdDispatch.Linear(shader, labelsKernel, cornerMembers.Count);
 
-            // Which faces are covered at each corner, from the labels. Update leaves out the faces that are covered at all of their corners and have no gap.
-            coveredCurrent = HideCoveredFaces;
-            if (!coveredCurrent)
+            if (!HideCoveredFaces)
+            {
+                if (hiddenWritten)
+                    hiddenBuffer.SetData(new uint[voxels.Count]); // show the faces that were left out
+                hiddenWritten = false;
                 return;
+            }
+
+            // The faces that nothing can see, from the labels.
+            hiddenWritten = true;
             BindTopology(coveredKernel);
             shader.SetBuffer(coveredKernel, LabelsId, labelsBuffer);
             shader.SetBuffer(coveredKernel, CornerCoveredId, coveredBuffer);
             AvbdDispatch.Linear(shader, coveredKernel, cornerMembers.Count);
+
+            shader.SetBuffer(hiddenKernel, CornerCoveredId, coveredBuffer);
+            shader.SetBuffer(hiddenKernel, HiddenFacesId, hiddenBuffer);
+            AvbdDispatch.Linear(shader, hiddenKernel, voxels.Count);
         }
 
         /// <summary>
@@ -432,24 +431,8 @@ namespace McKrill.Avbd
             shader.SetBuffer(cornersKernel, LabelsId, labelsBuffer);
             shader.SetBuffer(cornersKernel, BodyStateId, bodies.RenderState);
             shader.SetBuffer(cornersKernel, CornerPositionsId, positionsBuffer);
-            shader.SetBuffer(cornersKernel, CornerOpenId, openBuffer);
-            shader.SetVector(ShapeId, new Vector4(Mathf.Max(0f, GapScale), Mathf.Max(0f, Narrowing), 0f, 0f));
+            shader.SetFloat(NarrowingId, Mathf.Max(0f, Narrowing));
             AvbdDispatch.Linear(shader, cornersKernel, cornerMembers.Count);
-
-            // The faces that nothing can see: they depend on the gaps, which the corners just found.
-            if (coveredCurrent)
-            {
-                shader.SetBuffer(hiddenKernel, CornerCoveredId, coveredBuffer);
-                shader.SetBuffer(hiddenKernel, CornerOpenId, openBuffer);
-                shader.SetBuffer(hiddenKernel, HiddenFacesId, hiddenBuffer);
-                AvbdDispatch.Linear(shader, hiddenKernel, voxels.Count);
-                hiddenWritten = true;
-            }
-            else if (hiddenWritten)
-            {
-                hiddenBuffer.SetData(new uint[voxels.Count]); // show the faces that were left out
-                hiddenWritten = false;
-            }
 
             if (SmoothLighting)
             {
@@ -457,7 +440,6 @@ namespace McKrill.Avbd
                 shader.SetBuffer(framesKernel, LabelsId, labelsBuffer);
                 shader.SetBuffer(framesKernel, CornerPositionsId, positionsBuffer);
                 shader.SetBuffer(framesKernel, CornerFramesId, framesBuffer);
-                shader.SetBuffer(framesKernel, CornerOpenId, openBuffer);
                 AvbdDispatch.Linear(shader, framesKernel, cornerMembers.Count);
             }
             DeformVertices();
@@ -642,11 +624,7 @@ namespace McKrill.Avbd
             framesBuffer = NewBuffer(voxels.Count * 8, 20);
             framesBuffer.SetData(new FrameRecord[voxels.Count * 8]);
 
-            openBuffer = NewBuffer(voxels.Count * 8, 8);
-            openBuffer.SetData(new float2[voxels.Count * 8]);
-
             // Nothing is hidden until the first Refresh.
-            coveredCurrent = false;
             coveredBuffer = NewBuffer(voxels.Count * 8, 4);
             coveredBuffer.SetData(new uint[voxels.Count * 8]);
             hiddenBuffer = NewBuffer(voxels.Count, 4);
@@ -680,12 +658,11 @@ namespace McKrill.Avbd
             voxelOfSlotBuffer?.Release();
             coveredBuffer?.Release();
             hiddenBuffer?.Release();
-            openBuffer?.Release();
             boxVerticesBuffer?.Release();
             chunkVerticesBuffer?.Release();
             boxVerticesBuffer = chunkVerticesBuffer = null;
             cornersBuffer = membersBuffer = linksBuffer = voxelsBuffer = labelsBuffer = positionsBuffer = framesBuffer = voxelOfSlotBuffer = null;
-            coveredBuffer = hiddenBuffer = openBuffer = null;
+            coveredBuffer = hiddenBuffer = null;
             built = false;
         }
     }

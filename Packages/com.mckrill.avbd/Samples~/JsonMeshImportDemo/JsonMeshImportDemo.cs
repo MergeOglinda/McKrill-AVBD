@@ -187,8 +187,6 @@ namespace McKrill.Avbd.Samples
         [SerializeField] bool smoothLighting = true;
         [Tooltip("With the continuous surface: leave out the faces between joined voxels (AvbdVoxelSurface.HideCoveredFaces). Off skips the passes that find them and draws every face.")]
         [SerializeField] bool hideCoveredFaces = true;
-        [Tooltip("With the continuous surface: the size of the gaps that open on the outer side of a bend (AvbdVoxelSurface.GapScale). 1 = as far apart as the voxels are, above 1 exaggerates, 0 = joined voxels always meet.")]
-        [SerializeField, Range(0f, 3f)] float surfaceGap = 1f;
         [Tooltip("With the continuous surface: how much the material narrows where it is stretched (AvbdVoxelSurface.Narrowing). 0 = off.")]
         [SerializeField, Range(0f, 1f)] float surfaceNarrowing = 0.5f;
         [Tooltip("Runs the whole physics step on the GPU's async compute queue while the graphics queue draws the previous step: the picture is one frame behind the physics (AvbdSolver.OverlapStepWithRendering, drawing from AvbdBodyBuffers.RenderState). Only where the GPU and graphics API have an async compute queue and graphics fences (DX12, Vulkan, Metal; not in every editor setup); elsewhere the step runs as usual. Whether it is faster depends on how much of the frame the rendering takes: compare in a GPU trace.")]
@@ -2324,7 +2322,6 @@ namespace McKrill.Avbd.Samples
             if (surface != null && continuousSurface)
             {
                 surface.SmoothLighting = smoothLighting;
-                surface.GapScale = surfaceGap;
                 surface.Narrowing = surfaceNarrowing;
                 surface.Update();
                 surface.Bind(boxMaterial);
@@ -2704,8 +2701,6 @@ namespace McKrill.Avbd.Samples
             GUI.enabled = wasEnabled && continuousSurface;
             smoothLighting = GUILayout.Toggle(smoothLighting, "Smooth lighting across voxels (off is cheaper)");
             hideCoveredFaces = GUILayout.Toggle(hideCoveredFaces, "Hide faces between joined voxels");
-            GUILayout.Label("Gap size: " + surfaceGap.ToString("0.00") + "   (on the outer side of a bend; 1 = as the voxels are, 0 = no gaps)");
-            surfaceGap = GUILayout.HorizontalSlider(surfaceGap, 0f, 3f);
             GUILayout.Label("Narrowing when stretched: " + surfaceNarrowing.ToString("0.00"));
             surfaceNarrowing = GUILayout.HorizontalSlider(surfaceNarrowing, 0f, 1f);
             GUI.enabled = wasEnabled;
