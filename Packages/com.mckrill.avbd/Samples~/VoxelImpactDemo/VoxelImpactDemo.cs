@@ -102,6 +102,8 @@ namespace McKrill.Avbd.Samples
         [SerializeField] bool shadows = true;
         [Tooltip("Draws every voxel object with a continuous surface (AvbdVoxelSurface): the voxels share the corners of their lattice while they are joined, so a voxel that moves or bends against its neighbors makes a slope, not a step, and a broken joint opens a crack. Drawing only: the physics and the picking are the same. Off: every voxel is drawn rigidly with its body.")]
         [SerializeField] bool continuousSurface = true;
+        [Tooltip("With the continuous surface: blend the normals across joined voxels (AvbdVoxelSurface.SmoothLighting). Off is cheaper to draw.")]
+        [SerializeField] bool smoothLighting = true;
         [SerializeField, Min(0.1f)] float moveSpeed = 12f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
@@ -589,6 +591,7 @@ namespace McKrill.Avbd.Samples
             // The corners of the surface from the poses that are drawn; off, the material draws every body rigidly.
             if (surface != null && continuousSurface)
             {
+                surface.SmoothLighting = smoothLighting;
                 surface.Update();
                 surface.Bind(boxMaterial);
             }
@@ -742,6 +745,8 @@ namespace McKrill.Avbd.Samples
             iterations = Mathf.RoundToInt(GUILayout.HorizontalSlider(iterations, 1, 30));
             fuseDualUpdate = GUILayout.Toggle(fuseDualUpdate, "Fuse the dual update into the next primal sweep");
             continuousSurface = GUILayout.Toggle(continuousSurface, "Continuous surface (joined voxels share corners)");
+            if (continuousSurface)
+                smoothLighting = GUILayout.Toggle(smoothLighting, "Smooth lighting across voxels (off is cheaper)");
 
             GUILayout.Space(4f);
             GUILayout.Label("Impact and joints (Reset to apply)", boldLabel);

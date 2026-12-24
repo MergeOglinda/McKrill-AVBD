@@ -74,7 +74,7 @@ Shader "McKrill/AVBD Instanced Boxes"
                     local = vertex * (instance.sizeX > 0.0 ? AvbdSurfaceCellSize(voxel) : 0.0);
                     float3 u;
                     AvbdSurfaceVertex(voxel, local, normal, positionWS, normalWS, u);
-                    if (smoothNormal)
+                    if (smoothNormal && AvbdSurfaceSmoothLightingOn())
                         normalWS = AvbdSurfaceSmoothNormal(voxel, u, normal);
                     return true;
                 }
@@ -264,7 +264,8 @@ Shader "McKrill/AVBD Instanced Boxes"
                     local = vertex.xyz * (instance.sizeX > 0.0 ? AvbdSurfaceCellSize(voxel) : 0.0); // the whole cell, as in the URP sub-shader
                     float3 u;
                     AvbdSurfaceVertex(voxel, local, normal, world, worldNormal, u);
-                    worldNormal = AvbdSurfaceSmoothNormal(voxel, u, normal);
+                    if (AvbdSurfaceSmoothLightingOn())
+                        worldNormal = AvbdSurfaceSmoothNormal(voxel, u, normal);
                 }
         #endif
 

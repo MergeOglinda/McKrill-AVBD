@@ -14,7 +14,14 @@
 
 StructuredBuffer<uint> _AvbdVoxelOfSlot;               // body slot -> voxel of the surface, AVBD_SURFACE_NO_VOXEL for a body that is drawn rigidly
 StructuredBuffer<float4> _AvbdSurfaceCornerPositions;  // at voxel * 8 + corner: xyz = world position, w = cell size
-StructuredBuffer<float4> _AvbdSurfaceCornerFrames;     // at 3 * (voxel * 8 + corner): the world edge along x, y, z per meter at rest
+// At voxel * 8 + corner: the world edges along x, y, z per meter at rest, as 9 half floats (x.xyz, y.xyz, z.xyz from the low half of a.x on; the high half of b is unused).
+struct AvbdSurfaceFrame
+{
+    uint4 a;
+    uint b;
+};
+StructuredBuffer<AvbdSurfaceFrame> _AvbdSurfaceCornerFrames;
+int _AvbdSurfaceSmoothLighting;                        // AvbdVoxelSurface.SmoothLighting: 0 = keep the normal of AvbdSurfaceVertex and do not read the frames
 StructuredBuffer<uint> _AvbdSurfaceHiddenFaces;        // per voxel: bit f for a cut face of a chunk, bit 8 + f for a face of a box
 
 // Whether the face of a voxel with that bit is left out. A vertex shader puts all vertices of such a face at one point, so its triangles cover nothing.
@@ -78,6 +85,12 @@ void AvbdSurfaceVertex(uint voxel, float3 position, float3 normal, out float3 po
     normalWS = n * rsqrt(max(dot(n, n), 1e-30));
 }
 
+// Whether the normals come from the frames of the corners (AvbdSurfaceSmoothNormal).
+bool AvbdSurfaceSmoothLightingOn()
+{
+    return _AvbdSurfaceSmoothLighting != 0;
+}
+
 // The normal of a vertex from the frames of the corners, which voxels that are joined share: the shading is continuous across them.
 float3 AvbdSurfaceSmoothNormal(uint voxel, float3 u, float3 normal)
 {
@@ -88,10 +101,12 @@ float3 AvbdSurfaceSmoothNormal(uint voxel, float3 u, float3 normal)
     for (uint c = 0u; c < 8u; c++)
     {
         float weight = ((c & 1u) != 0u ? t.x : 1.0 - t.x) * ((c & 2u) != 0u ? t.y : 1.0 - t.y) * ((c & 4u) != 0u ? t.z : 1.0 - t.z);
-        uint index = 3u * (voxel * 8u + c);
-        ex += _AvbdSurfaceCornerFrames[index + 0u].xyz * weight;
-        ey += _AvbdSurfaceCornerFrames[index + 1u].xyz * weight;
-        ez += _AvbdSurfaceCornerFrames[index + 2u].xyz * weight;
+        AvbdSurfaceFrame frame = _AvbdSurfaceCornerFrames[voxel * 8u + c];
+        float4 low = f16tof32(frame.a);          // x.x, x.z, y.y, z.x
+        float4 high = f16tof32(frame.a >> 16u);  // x.y, y.x, y.z, z.y
+        ex += float3(low.x, high.x, low.y) * weight;
+        ey += float3(high.y, low.z, high.z) * weight;
+        ez += float3(low.w, high.w, f16tof32(frame.b)) * weight;
     }
     float3 n = cross(ey, ez) * normal.x + cross(ez, ex) * normal.y + cross(ex, ey) * normal.z;
     return n * rsqrt(max(dot(n, n), 1e-30));

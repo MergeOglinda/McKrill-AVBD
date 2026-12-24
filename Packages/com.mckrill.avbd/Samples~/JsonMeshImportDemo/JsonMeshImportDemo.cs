@@ -183,6 +183,8 @@ namespace McKrill.Avbd.Samples
         [SerializeField] bool shadows = true;
         [Tooltip("Draws every voxel object with a continuous surface (AvbdVoxelSurface): the voxels share the corners of their lattice while they are joined, so a voxel that moves or bends against its neighbors makes a slope, not a step, and a broken joint opens a crack. Drawing only: the physics and the picking are the same. Off: every voxel is drawn rigidly with its body.")]
         [SerializeField] bool continuousSurface = true;
+        [Tooltip("With the continuous surface: blend the normals across joined voxels (AvbdVoxelSurface.SmoothLighting). Off is cheaper to draw.")]
+        [SerializeField] bool smoothLighting = true;
         [Tooltip("Runs the whole physics step on the GPU's async compute queue while the graphics queue draws the previous step: the picture is one frame behind the physics (AvbdSolver.OverlapStepWithRendering, drawing from AvbdBodyBuffers.RenderState). Only where the GPU and graphics API have an async compute queue and graphics fences (DX12, Vulkan, Metal; not in every editor setup); elsewhere the step runs as usual. Whether it is faster depends on how much of the frame the rendering takes: compare in a GPU trace.")]
         [SerializeField] bool asyncPhysics = false;
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
@@ -2294,6 +2296,7 @@ namespace McKrill.Avbd.Samples
             // The corners of the surface from the poses that are drawn; off, the materials draw every body rigidly.
             if (surface != null && continuousSurface)
             {
+                surface.SmoothLighting = smoothLighting;
                 surface.Update();
                 surface.Bind(boxMaterial);
                 if (chunkMaterial != null)
@@ -2667,6 +2670,8 @@ namespace McKrill.Avbd.Samples
         {
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
             continuousSurface = GUILayout.Toggle(continuousSurface, "Continuous surface (joined voxels share corners)");
+            if (continuousSurface)
+                smoothLighting = GUILayout.Toggle(smoothLighting, "Smooth lighting across voxels (off is cheaper)");
             shadows = GUILayout.Toggle(shadows, "Shadows (URP)");
             asyncPhysics = GUILayout.Toggle(asyncPhysics, "Physics on the async compute queue, drawing one frame behind" + (SolverSupportsAsync ? "" : "   (not supported here)"));
             if (asyncPhysics && SolverSupportsAsync)

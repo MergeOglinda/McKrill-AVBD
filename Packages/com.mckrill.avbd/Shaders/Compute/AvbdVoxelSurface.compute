@@ -46,7 +46,14 @@ StructuredBuffer<SurfaceVoxel> _SurfaceVoxels;
 
 RWStructuredBuffer<uint> _SurfaceLabels;            // per corner: 3 bits per member
 RWStructuredBuffer<float4> _SurfaceCornerPositions; // per voxel corner: xyz = world position, w = cell size
-RWStructuredBuffer<float4> _SurfaceCornerFrames;    // per voxel corner, 3 entries: the world edge along x, y, z per meter at rest
+
+// Mirrors AvbdSurfaceFrame of Include/AvbdVoxelSurface.hlsl and AvbdVoxelSurface.FrameRecord.
+struct SurfaceFrame
+{
+    uint4 a;
+    uint b;
+};
+RWStructuredBuffer<SurfaceFrame> _SurfaceCornerFrames; // per voxel corner: the world edges along x, y, z per meter at rest, as 9 half floats
 RWStructuredBuffer<uint> _SurfaceCornerCovered;     // per voxel corner: the faces of the voxel that are covered at this corner
 RWStructuredBuffer<uint> _SurfaceHiddenFaces;       // per voxel: the faces that are covered at all of their corners
 
@@ -190,9 +197,13 @@ void SurfaceFrames(uint3 id : SV_DispatchThreadID)
                 n += 1.0;
             }
         }
-        _SurfaceCornerFrames[3u * member[j] + 0u] = float4(x / n, 0.0);
-        _SurfaceCornerFrames[3u * member[j] + 1u] = float4(y / n, 0.0);
-        _SurfaceCornerFrames[3u * member[j] + 2u] = float4(z / n, 0.0);
+        x /= n;
+        y /= n;
+        z /= n;
+        SurfaceFrame frame;
+        frame.a = f32tof16(float4(x.x, x.z, y.y, z.x)) | (f32tof16(float4(x.y, y.x, y.z, z.y)) << 16u);
+        frame.b = f32tof16(z.z);
+        _SurfaceCornerFrames[member[j]] = frame;
     }
 }
 

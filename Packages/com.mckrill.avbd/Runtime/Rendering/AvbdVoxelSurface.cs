@@ -33,6 +33,13 @@ namespace McKrill.Avbd
             public uint reserved;
         }
 
+        // Mirrors SurfaceFrame in AvbdVoxelSurface.compute: 9 half floats.
+        struct FrameRecord
+        {
+            public uint4 a;
+            public uint b;
+        }
+
         const uint NoVoxel = 0xFFFFFFFFu; // AVBD_SURFACE_NO_VOXEL
         const int ChunkFaceShift = 29;    // see AvbdBlockChunks.shader
 
@@ -56,6 +63,7 @@ namespace McKrill.Avbd
         static readonly int DrawPositionsId = Shader.PropertyToID("_AvbdSurfaceCornerPositions");
         static readonly int DrawFramesId = Shader.PropertyToID("_AvbdSurfaceCornerFrames");
         static readonly int DrawHiddenFacesId = Shader.PropertyToID("_AvbdSurfaceHiddenFaces");
+        static readonly int DrawSmoothLightingId = Shader.PropertyToID("_AvbdSurfaceSmoothLighting");
 
         readonly AvbdBodyBuffers bodies;
         readonly AvbdConstraintBuffers constraints;
@@ -95,6 +103,13 @@ namespace McKrill.Avbd
             coveredKernel = shader.FindKernel("SurfaceCoveredCorners");
             hiddenKernel = shader.FindKernel("SurfaceHiddenFaces");
         }
+
+        /// <summary>
+        /// Whether the normals are blended across joined voxels (default true). Off: each voxel is shaded by the shape of its own cell, so the shading can change
+        /// abruptly between deformed voxels; a vertex then reads half as much (8 buffer reads for its corners, not 16) and <see cref="Update"/> skips one dispatch.
+        /// A change applies at the next <see cref="Update"/> and <see cref="Bind"/>.
+        /// </summary>
+        public bool SmoothLighting { get; set; } = true;
 
         /// <summary>The voxels of all objects.</summary>
         public int VoxelCount => voxels.Count;
@@ -310,6 +325,8 @@ namespace McKrill.Avbd
             shader.SetBuffer(cornersKernel, CornerPositionsId, positionsBuffer);
             AvbdDispatch.Linear(shader, cornersKernel, cornerMembers.Count);
 
+            if (!SmoothLighting)
+                return;
             BindTopology(framesKernel);
             shader.SetBuffer(framesKernel, LabelsId, labelsBuffer);
             shader.SetBuffer(framesKernel, CornerPositionsId, positionsBuffer);
@@ -335,6 +352,7 @@ namespace McKrill.Avbd
             material.SetBuffer(DrawPositionsId, positionsBuffer);
             material.SetBuffer(DrawFramesId, framesBuffer);
             material.SetBuffer(DrawHiddenFacesId, hiddenBuffer);
+            material.SetInteger(DrawSmoothLightingId, SmoothLighting ? 1 : 0);
             material.EnableKeyword(Keyword);
         }
 
@@ -438,8 +456,8 @@ namespace McKrill.Avbd
             labelsBuffer.SetData(labels);
             positionsBuffer = NewBuffer(voxels.Count * 8, 16);
             positionsBuffer.SetData(new float4[voxels.Count * 8]);
-            framesBuffer = NewBuffer(voxels.Count * 8 * 3, 16);
-            framesBuffer.SetData(new float4[voxels.Count * 8 * 3]);
+            framesBuffer = NewBuffer(voxels.Count * 8, 20);
+            framesBuffer.SetData(new FrameRecord[voxels.Count * 8]);
 
             // Nothing is hidden until the first Refresh.
             coveredBuffer = NewBuffer(voxels.Count * 8, 4);

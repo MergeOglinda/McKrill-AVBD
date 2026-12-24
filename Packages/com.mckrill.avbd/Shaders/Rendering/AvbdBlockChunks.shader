@@ -76,7 +76,7 @@ Shader "McKrill/AVBD Block Chunks"
                     }
                     float3 u;
                     AvbdSurfaceVertex(voxel, vertex, normal, positionWS, normalWS, u);
-                    if (smoothNormal)
+                    if (smoothNormal && AvbdSurfaceSmoothLightingOn())
                         normalWS = AvbdSurfaceSmoothNormal(voxel, u, normal);
                     return true;
                 }
@@ -264,7 +264,8 @@ Shader "McKrill/AVBD Block Chunks"
                     visible = cutFace == 0u || !AvbdSurfaceFaceHidden(voxel, cutFace - 1u);
                     float3 u;
                     AvbdSurfaceVertex(voxel, vertex, normal, world, worldNormal, u);
-                    worldNormal = AvbdSurfaceSmoothNormal(voxel, u, normal);
+                    if (AvbdSurfaceSmoothLightingOn())
+                        worldNormal = AvbdSurfaceSmoothNormal(voxel, u, normal);
                 }
         #endif
 

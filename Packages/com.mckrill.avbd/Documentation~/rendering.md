@@ -92,6 +92,12 @@ While a material is bound, the shaders do not draw the faces that you cannot see
 
 The vertex shader runs for the hidden faces, but it stops early and the GPU does not rasterize them.
 
+### Smooth lighting
+
+`SmoothLighting` (default `true`) blends the normals across voxels that are joined. A vertex then reads 16 buffer elements for its corners: 8 positions, and 8 frames of half floats (20 bytes each).
+
+If it is `false`, each voxel is shaded by the shape of its own cell. A vertex reads only the 8 positions, and `Update` skips one dispatch. The shading can change abruptly between voxels that are deformed against each other. The shadows and the shape of the surface do not change.
+
 ### Use
 
 ```csharp
