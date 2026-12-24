@@ -55,10 +55,10 @@ Shader "McKrill/AVBD Block Chunks"
             #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdVoxelSurface.hlsl"
         #endif
 
-            // The world position and normal and the color of a vertex of the chunk of the block with the number block. smoothNormal: the normal is shaded with
-            // (false in the shadow pass, where it only feeds the bias); it makes a difference for a voxel of a surface only. Returns false for a vertex of a cut
+            // The world position and normal and the color of vertex vertexId, of the chunk of the block with the number block. For a voxel of a surface the position
+            // and the normal were computed once for the frame (AvbdVoxelSurface). Returns false for a vertex of a cut
             // face that is left out: the caller puts it at one point.
-            bool AvbdPlaceChunkVertex(uint tagged, float3 vertex, float3 normal, bool smoothNormal, out float3 positionWS, out float3 normalWS, out float4 color)
+            bool AvbdPlaceChunkVertex(uint tagged, uint vertexId, float3 vertex, float3 normal, out float3 positionWS, out float3 normalWS, out float4 color)
             {
                 uint cutFace = tagged >> 29; // 0, or 1 + the face
                 AvbdInstance instance = _Instances[tagged & 0x1FFFFFFFu];
@@ -66,7 +66,7 @@ Shader "McKrill/AVBD Block Chunks"
 
         #if defined(AVBD_VOXEL_SURFACE)
                 uint voxel = _AvbdVoxelOfSlot[instance.slot];
-                if (voxel != AVBD_SURFACE_NO_VOXEL)
+                if (voxel != AVBD_SURFACE_NO_VOXEL && _AvbdSurfaceChunkVertexCount != 0)
                 {
                     [branch] if (cutFace != 0u && AvbdSurfaceFaceHidden(voxel, cutFace - 1u))
                     {
@@ -74,10 +74,7 @@ Shader "McKrill/AVBD Block Chunks"
                         normalWS = normal;
                         return false;
                     }
-                    float3 u;
-                    AvbdSurfaceVertex(voxel, vertex, normal, positionWS, normalWS, u);
-                    if (smoothNormal && AvbdSurfaceSmoothLightingOn())
-                        normalWS = AvbdSurfaceSmoothNormal(voxel, u, normal);
+                    AvbdSurfaceReadVertex(_AvbdSurfaceChunkVertices[vertexId], positionWS, normalWS);
                     return true;
                 }
         #endif
@@ -123,12 +120,12 @@ Shader "McKrill/AVBD Block Chunks"
                 float4 color : COLOR0;
             };
 
-            Varyings Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0)
+            Varyings Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0, uint vertexId : SV_VertexID)
             {
                 float3 positionWS;
                 float3 normalWS;
                 float4 color;
-                bool visible = AvbdPlaceChunkVertex(block, vertex, normal, true, positionWS, normalWS, color);
+                bool visible = AvbdPlaceChunkVertex(block, vertexId, vertex, normal, positionWS, normalWS, color);
 
                 Varyings o;
                 o.positionCS = visible ? TransformWorldToHClip(positionWS) : float4(0.0, 0.0, 0.0, 0.0);
@@ -171,12 +168,12 @@ Shader "McKrill/AVBD Block Chunks"
             #define AVBD_SHADOW_CASTER_PASS
             #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdUrpShadows.hlsl"
 
-            float4 Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0) : SV_POSITION
+            float4 Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0, uint vertexId : SV_VertexID) : SV_POSITION
             {
                 float3 positionWS;
                 float3 normalWS;
                 float4 color;
-                if (!AvbdPlaceChunkVertex(block, vertex, normal, false, positionWS, normalWS, color))
+                if (!AvbdPlaceChunkVertex(block, vertexId, vertex, normal, positionWS, normalWS, color))
                     return float4(0.0, 0.0, 0.0, 0.0);
                 return AvbdShadowCasterClip(positionWS, normalWS);
             }
@@ -248,7 +245,7 @@ Shader "McKrill/AVBD Block Chunks"
                 return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
             }
 
-            Varyings Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0)
+            Varyings Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0, uint vertexId : SV_VertexID)
             {
                 uint cutFace = block >> 29; // see the top of the file
                 Instance instance = _Instances[block & 0x1FFFFFFFu];
@@ -259,13 +256,11 @@ Shader "McKrill/AVBD Block Chunks"
                 bool visible = true;
         #if defined(AVBD_VOXEL_SURFACE)
                 uint voxel = _AvbdVoxelOfSlot[instance.slot];
-                if (voxel != AVBD_SURFACE_NO_VOXEL)
+                if (voxel != AVBD_SURFACE_NO_VOXEL && _AvbdSurfaceChunkVertexCount != 0)
                 {
                     visible = cutFace == 0u || !AvbdSurfaceFaceHidden(voxel, cutFace - 1u);
-                    float3 u;
-                    AvbdSurfaceVertex(voxel, vertex, normal, world, worldNormal, u);
-                    if (AvbdSurfaceSmoothLightingOn())
-                        worldNormal = AvbdSurfaceSmoothNormal(voxel, u, normal);
+                    if (visible)
+                        AvbdSurfaceReadVertex(_AvbdSurfaceChunkVertices[vertexId], world, worldNormal);
                 }
         #endif
 

@@ -10,8 +10,12 @@
 //   SurfaceCoveredCorners, SurfaceHiddenFaces
 //                   the faces of each voxel that nothing can see, because the voxel across them is joined at all 4 corners of the face; the draw shaders leave
 //                   them out. Dispatched after SurfaceLabels: first per corner, then per voxel.
+//   SurfaceBoxVertices, SurfaceChunkVertices
+//                   the finished vertices that the draw shaders read: the box mesh of every voxel and the chunk mesh, deformed to the corners. Dispatched after
+//                   SurfaceCorners and SurfaceFrames.
 //
-// The layout of the buffers is made by Runtime/Rendering/AvbdVoxelSurface.cs, and the reader of the last two is Include/AvbdVoxelSurface.hlsl.
+// The layout of the buffers is made by Runtime/Rendering/AvbdVoxelSurface.cs. The deforming itself and the reader of the draw shaders are in
+// Include/AvbdVoxelSurface.hlsl.
 //
 // Corner c of a voxel has the offset ((c & 1) ? +1 : -1, (c & 2) ? +1 : -1, (c & 4) ? +1 : -1) * cellSize / 2 from the center, in the frame of the body. Everything
 // that is per voxel corner is at voxel * 8 + c.
@@ -21,11 +25,14 @@
 #pragma kernel SurfaceFrames
 #pragma kernel SurfaceCoveredCorners
 #pragma kernel SurfaceHiddenFaces
+#pragma kernel SurfaceBoxVertices
+#pragma kernel SurfaceChunkVertices
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdCommon.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdQuaternion.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdVoxelSurface.hlsl"
 
 // Mirrors AvbdVoxelSurface.VoxelRecord.
 struct SurfaceVoxel
@@ -46,14 +53,7 @@ StructuredBuffer<SurfaceVoxel> _SurfaceVoxels;
 
 RWStructuredBuffer<uint> _SurfaceLabels;            // per corner: 3 bits per member
 RWStructuredBuffer<float4> _SurfaceCornerPositions; // per voxel corner: xyz = world position, w = cell size
-
-// Mirrors AvbdSurfaceFrame of Include/AvbdVoxelSurface.hlsl and AvbdVoxelSurface.FrameRecord.
-struct SurfaceFrame
-{
-    uint4 a;
-    uint b;
-};
-RWStructuredBuffer<SurfaceFrame> _SurfaceCornerFrames; // per voxel corner: the world edges along x, y, z per meter at rest, as 9 half floats
+RWStructuredBuffer<AvbdSurfaceFrame> _SurfaceCornerFrames; // per voxel corner (mirrored by AvbdVoxelSurface.FrameRecord)
 RWStructuredBuffer<uint> _SurfaceCornerCovered;     // per voxel corner: the faces of the voxel that are covered at this corner
 RWStructuredBuffer<uint> _SurfaceHiddenFaces;       // per voxel: the faces that are covered at all of their corners
 
@@ -200,7 +200,7 @@ void SurfaceFrames(uint3 id : SV_DispatchThreadID)
         x /= n;
         y /= n;
         z /= n;
-        SurfaceFrame frame;
+        AvbdSurfaceFrame frame;
         frame.a = f32tof16(float4(x.x, x.z, y.y, z.x)) | (f32tof16(float4(x.y, y.x, y.z, z.y)) << 16u);
         frame.b = f32tof16(z.z);
         _SurfaceCornerFrames[member[j]] = frame;
@@ -261,3 +261,94 @@ void SurfaceHiddenFaces(uint3 id : SV_DispatchThreadID)
     _SurfaceHiddenFaces[voxel] = hidden;
 }
 
+// A vertex of the box mesh (a cube of edge 1 around the origin) and of the chunk mesh; a block of the chunk mesh, as the chunk draw shader's instance record.
+struct SurfaceBoxMeshVertex
+{
+    float3 position;
+    float3 normal;
+};
+struct SurfaceChunkMeshVertex
+{
+    float3 position;
+    float3 normal;
+    uint block; // AvbdVoxelSurface.ChunkBlock
+};
+struct SurfaceChunkBlock
+{
+    uint slot;
+    float3 size;
+    float4 color;
+};
+
+StructuredBuffer<SurfaceBoxMeshVertex> _SurfaceBoxMesh;
+StructuredBuffer<SurfaceChunkMeshVertex> _SurfaceChunkMesh;
+StructuredBuffer<SurfaceChunkBlock> _SurfaceChunkBlocks;
+RWStructuredBuffer<uint4> _SurfaceBoxVertices;   // at voxel * _AvbdSurfaceBoxVertexCount + vertex
+RWStructuredBuffer<uint4> _SurfaceChunkVertices; // at vertex
+
+// One thread per voxel: a vertex of the box is a corner of the cell, so 8 positions and 8 frames serve all of them. A voxel with all faces hidden costs one read.
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void SurfaceBoxVertices(uint3 id : SV_DispatchThreadID)
+{
+    uint voxel = _Base + id.x;
+    if (voxel >= _Count)
+        return;
+    uint hidden = _AvbdSurfaceHiddenFaces[voxel];
+    if ((hidden & 0x3F00u) == 0x3F00u)
+        return;
+
+    bool smoothLighting = AvbdSurfaceSmoothLightingOn();
+    float3 p[8];
+    float3 ex[8];
+    float3 ey[8];
+    float3 ez[8];
+    for (uint i = 0u; i < 8u; i++)
+        p[i] = _AvbdSurfaceCornerPositions[voxel * 8u + i].xyz;
+    for (uint c = 0u; c < 8u; c++)
+    {
+        if (smoothLighting)
+        {
+            AvbdSurfaceFrameEdges(voxel * 8u + c, ex[c], ey[c], ez[c]);
+        }
+        else
+        {
+            // The edges of this voxel that start or end at the corner: the normal of its own cell there.
+            ex[c] = p[c | 1u] - p[c & 6u];
+            ey[c] = p[c | 2u] - p[c & 5u];
+            ez[c] = p[c | 4u] - p[c & 3u];
+        }
+    }
+
+    uint vertexCount = (uint)_AvbdSurfaceBoxVertexCount;
+    for (uint v = 0u; v < vertexCount; v++)
+    {
+        SurfaceBoxMeshVertex vertex = _SurfaceBoxMesh[v];
+        if ((hidden & (1u << (8u + AvbdSurfaceBoxFace(vertex.normal)))) != 0u)
+            continue; // the draw shader does not read it
+        uint corner = (vertex.position.x > 0.0 ? 1u : 0u) | (vertex.position.y > 0.0 ? 2u : 0u) | (vertex.position.z > 0.0 ? 4u : 0u);
+        _SurfaceBoxVertices[voxel * vertexCount + v] = AvbdSurfaceFinishedVertex(p[corner], AvbdSurfaceCofactorNormal(ex[corner], ey[corner], ez[corner], vertex.normal));
+    }
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void SurfaceChunkVertices(uint3 id : SV_DispatchThreadID)
+{
+    uint index = _Base + id.x;
+    if (index >= _Count)
+        return;
+    SurfaceChunkMeshVertex vertex = _SurfaceChunkMesh[index];
+    uint voxel = _AvbdVoxelOfSlot[_SurfaceChunkBlocks[vertex.block & 0x1FFFFFFFu].slot];
+    if (voxel == AVBD_SURFACE_NO_VOXEL)
+        return;
+    uint cutFace = vertex.block >> 29; // 0, or 1 + the face
+    if (cutFace != 0u && AvbdSurfaceFaceHidden(voxel, cutFace - 1u))
+        return;
+
+    float3 positionWS;
+    float3 normalWS;
+    float3 u;
+    AvbdSurfaceVertex(voxel, vertex.position, vertex.normal, positionWS, normalWS, u);
+    if (AvbdSurfaceSmoothLightingOn())
+        normalWS = AvbdSurfaceSmoothNormal(voxel, u, vertex.normal);
+    _SurfaceChunkVertices[index] = AvbdSurfaceFinishedVertex(positionWS, normalWS);
+}

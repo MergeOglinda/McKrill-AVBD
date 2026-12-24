@@ -94,9 +94,16 @@ The vertex shader runs for the hidden faces, but it stops early and the GPU does
 
 ### Smooth lighting
 
-`SmoothLighting` (default `true`) blends the normals across voxels that are joined. A vertex then reads 16 buffer elements for its corners: 8 positions, and 8 frames of half floats (20 bytes each).
+`SmoothLighting` (default `true`) blends the normals across voxels that are joined, from a frame of half floats (20 bytes) at each voxel corner.
 
-If it is `false`, each voxel is shaded by the shape of its own cell. A vertex reads only the 8 positions, and `Update` skips one dispatch. The shading can change abruptly between voxels that are deformed against each other. The shadows and the shape of the surface do not change.
+If it is `false`, each voxel is shaded by the shape of its own cell, and `Update` skips one dispatch and reads no frames. The shading can change abruptly between voxels that are deformed against each other. The shape of the surface does not change.
+
+### Deformed vertices
+
+`Update` deforms the vertices one time for each frame, on the GPU, and writes the finished positions and normals to a buffer (16 bytes for each vertex). The main pass and all shadow passes read this buffer. The buffer has one entry for each vertex of the box mesh for each voxel (24 for Unity's cube, that is 384 bytes for each voxel), and one entry for each vertex of the chunk mesh.
+
+- Without `SetBoxMesh`, the box shader draws every box rigidly.
+- Without `SetChunkVertices`, the chunk shader draws every chunk rigidly.
 
 ### Use
 
@@ -105,11 +112,13 @@ If it is `false`, each voxel is shaded by the shape of its own cell. A vertex re
 constraints.Rebuild();
 var surface = new AvbdVoxelSurface(bodies, constraints);
 surface.Add(voxelBodies, cells, cellSize, joints); // one time for each object
+surface.SetBoxMesh(cubeMesh);                      // the mesh that draws the voxels
+surface.SetChunkVertices(positions, normals, blocks, chunkInstanceBuffer); // only if you draw chunks
 
 // In each frame.
 surface.Refresh();   // before the steps
 solver.Step();
-surface.Update();    // before the draw
+surface.Update();    // one time, before the draw
 surface.Bind(boxMaterial);
 surface.Bind(chunkMaterial);
 // Then draw the boxes and chunks as usual.

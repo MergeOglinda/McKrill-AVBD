@@ -234,6 +234,10 @@ namespace McKrill.Avbd.Samples
         InstanceData[] chunkBaseInstances;  // the colors without a selection
         int[] chunkBlockOfSlot = new int[0]; // body slot -> number of its record in the chunk buffer, or -1
         Mesh chunkMesh;
+        // The vertices of chunkMesh, for the continuous surface.
+        readonly List<float3> chunkPositions = new List<float3>();
+        readonly List<float3> chunkNormals = new List<float3>();
+        readonly List<uint> chunkBlocks = new List<uint>();
         int chunkBlockCount;
         GameObject meshSource;
 
@@ -1198,6 +1202,11 @@ namespace McKrill.Avbd.Samples
                 surface.Add(voxelBodies, cells, data.voxelSize, joints, filled);
                 first += data.voxelCount;
             }
+
+            // The meshes that the surface deforms once per frame.
+            surface.SetBoxMesh(cubeMesh);
+            if (chunkPositions.Count > 0)
+                surface.SetChunkVertices(chunkPositions, chunkNormals, chunkBlocks, chunkInstanceBuffer);
         }
 
         // The flying airplane: the first F-18 (its voxels are bodyFirst to bodyFirst + bodyCount - 1 in the scene's numbering). Its master voxel, the candidates (all of its voxels, and the voxels of each
@@ -1368,6 +1377,9 @@ namespace McKrill.Avbd.Samples
         {
             var blocks = new List<InstanceData>();
             var vertices = new List<ChunkVertex>();
+            chunkPositions.Clear();
+            chunkNormals.Clear();
+            chunkBlocks.Clear();
             var indices = new List<int>();
             var positions = new List<float3>();               // of the chunk at hand
             var normals = new List<float3>();
@@ -1409,6 +1421,9 @@ namespace McKrill.Avbd.Samples
                         {
                             index = vertices.Count;
                             vertices.Add(new ChunkVertex { position = positions[v], normal = normals[v], block = AvbdVoxelSurface.ChunkBlock(block, face) });
+                            chunkPositions.Add(positions[v]);
+                            chunkNormals.Add(normals[v]);
+                            chunkBlocks.Add(AvbdVoxelSurface.ChunkBlock(block, face));
                             emitted.Add(key, index);
                         }
                         indices.Add(index);
@@ -1726,6 +1741,9 @@ namespace McKrill.Avbd.Samples
             chunkBlockOfSlot = new int[0];
             if (chunkMesh != null) Destroy(chunkMesh);
             chunkMesh = null;
+            chunkPositions.Clear();
+            chunkNormals.Clear();
+            chunkBlocks.Clear();
             chunkBlockCount = 0;
             grabActive = false;
             grabHeld = false;

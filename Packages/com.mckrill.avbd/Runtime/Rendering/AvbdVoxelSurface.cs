@@ -40,6 +40,20 @@ namespace McKrill.Avbd
             public uint b;
         }
 
+        // Mirror SurfaceBoxMeshVertex and SurfaceChunkMeshVertex in AvbdVoxelSurface.compute.
+        struct BoxMeshVertex
+        {
+            public float3 position;
+            public float3 normal;
+        }
+
+        struct ChunkMeshVertex
+        {
+            public float3 position;
+            public float3 normal;
+            public uint block;
+        }
+
         const uint NoVoxel = 0xFFFFFFFFu; // AVBD_SURFACE_NO_VOXEL
         const int ChunkFaceShift = 29;    // see AvbdBlockChunks.shader
 
@@ -64,11 +78,25 @@ namespace McKrill.Avbd
         static readonly int DrawFramesId = Shader.PropertyToID("_AvbdSurfaceCornerFrames");
         static readonly int DrawHiddenFacesId = Shader.PropertyToID("_AvbdSurfaceHiddenFaces");
         static readonly int DrawSmoothLightingId = Shader.PropertyToID("_AvbdSurfaceSmoothLighting");
+        static readonly int DrawBoxVerticesId = Shader.PropertyToID("_AvbdSurfaceBoxVertices");
+        static readonly int DrawChunkVerticesId = Shader.PropertyToID("_AvbdSurfaceChunkVertices");
+        static readonly int BoxVertexCountId = Shader.PropertyToID("_AvbdSurfaceBoxVertexCount");
+        static readonly int ChunkVertexCountId = Shader.PropertyToID("_AvbdSurfaceChunkVertexCount");
+        static readonly int BoxMeshId = Shader.PropertyToID("_SurfaceBoxMesh");
+        static readonly int ChunkMeshId = Shader.PropertyToID("_SurfaceChunkMesh");
+        static readonly int ChunkBlocksId = Shader.PropertyToID("_SurfaceChunkBlocks");
+        static readonly int BoxVerticesId = Shader.PropertyToID("_SurfaceBoxVertices");
+        static readonly int ChunkVerticesId = Shader.PropertyToID("_SurfaceChunkVertices");
 
         readonly AvbdBodyBuffers bodies;
         readonly AvbdConstraintBuffers constraints;
         readonly Cs shader;
-        readonly int labelsKernel, cornersKernel, framesKernel, coveredKernel, hiddenKernel;
+        readonly int labelsKernel, cornersKernel, framesKernel, coveredKernel, hiddenKernel, boxVerticesKernel, chunkVerticesKernel;
+
+        // The meshes to deform (SetBoxMesh, SetChunkVertices) and the finished vertices (made with the other buffers, on demand).
+        GraphicsBuffer boxMeshBuffer, chunkMeshBuffer, chunkBlocksBuffer; // chunkBlocksBuffer belongs to the caller
+        int boxVertexCount, chunkVertexCount;
+        GraphicsBuffer boxVerticesBuffer, chunkVerticesBuffer;
 
         // The topology, as the CPU keeps it.
         readonly List<BodyHandle> handles = new List<BodyHandle>();         // per voxel
@@ -102,6 +130,8 @@ namespace McKrill.Avbd
             framesKernel = shader.FindKernel("SurfaceFrames");
             coveredKernel = shader.FindKernel("SurfaceCoveredCorners");
             hiddenKernel = shader.FindKernel("SurfaceHiddenFaces");
+            boxVerticesKernel = shader.FindKernel("SurfaceBoxVertices");
+            chunkVerticesKernel = shader.FindKernel("SurfaceChunkVertices");
         }
 
         /// <summary>
@@ -219,6 +249,58 @@ namespace McKrill.Avbd
         }
 
         /// <summary>
+        /// Gives the mesh that the box shader draws the voxels with: <see cref="Update"/> deforms it for every voxel. Without it the box shader draws every box
+        /// rigidly. It must be a cube of edge 1 around the origin whose vertices are at the corners (Unity's cube primitive), drawn with a base vertex of 0.
+        /// </summary>
+        public void SetBoxMesh(Mesh mesh)
+        {
+            ThrowIfDisposed();
+            if (mesh == null) throw new ArgumentNullException(nameof(mesh));
+            Vector3[] positions = mesh.vertices;
+            Vector3[] normals = mesh.normals;
+            if (positions.Length == 0 || normals.Length != positions.Length)
+                throw new ArgumentException("The mesh needs vertices with normals, and must be readable.", nameof(mesh));
+            var vertices = new BoxMeshVertex[positions.Length];
+            for (int i = 0; i < vertices.Length; i++)
+                vertices[i] = new BoxMeshVertex { position = positions[i], normal = normals[i] };
+            boxMeshBuffer?.Release();
+            boxMeshBuffer = NewBuffer(vertices.Length, 24);
+            boxMeshBuffer.SetData(vertices);
+            boxVertexCount = vertices.Length;
+            boxVerticesBuffer?.Release();
+            boxVerticesBuffer = null;
+        }
+
+        /// <summary>
+        /// Gives the vertices of the mesh that the block chunk shader draws, in the order of the mesh: <see cref="Update"/> deforms those of the blocks that are
+        /// voxels. Without them the chunk shader draws every chunk rigidly.
+        /// </summary>
+        /// <param name="positions">The position of each vertex, relative to the center of its block.</param>
+        /// <param name="normals">The normal of each vertex.</param>
+        /// <param name="blocks">The TEXCOORD0 of each vertex (<see cref="ChunkBlock"/>).</param>
+        /// <param name="blockInstances">The buffer the chunk material has as _Instances (32 bytes per block, the body slot first). It stays the caller's.</param>
+        public void SetChunkVertices(IReadOnlyList<float3> positions, IReadOnlyList<float3> normals, IReadOnlyList<uint> blocks, GraphicsBuffer blockInstances)
+        {
+            ThrowIfDisposed();
+            if (positions == null) throw new ArgumentNullException(nameof(positions));
+            if (normals == null) throw new ArgumentNullException(nameof(normals));
+            if (blocks == null) throw new ArgumentNullException(nameof(blocks));
+            if (blockInstances == null) throw new ArgumentNullException(nameof(blockInstances));
+            if (positions.Count == 0 || normals.Count != positions.Count || blocks.Count != positions.Count)
+                throw new ArgumentException("There must be one position, normal and block number for each vertex, and at least one vertex.");
+            var vertices = new ChunkMeshVertex[positions.Count];
+            for (int i = 0; i < vertices.Length; i++)
+                vertices[i] = new ChunkMeshVertex { position = positions[i], normal = normals[i], block = blocks[i] };
+            chunkMeshBuffer?.Release();
+            chunkMeshBuffer = NewBuffer(vertices.Length, 28);
+            chunkMeshBuffer.SetData(vertices);
+            chunkBlocksBuffer = blockInstances;
+            chunkVertexCount = vertices.Length;
+            chunkVerticesBuffer?.Release();
+            chunkVerticesBuffer = null;
+        }
+
+        /// <summary>
         /// Finds the cut faces of one surface chunk: the triangles that lie on a face of the chunk's cell and point out of it. The draw shader can leave them out
         /// while the voxel across the face is joined; give their vertices <see cref="ChunkBlock"/> with the face.
         /// </summary>
@@ -308,7 +390,8 @@ namespace McKrill.Avbd
         }
 
         /// <summary>
-        /// Computes the corners from the poses that are drawn (<see cref="AvbdBodyBuffers.RenderState"/>). Call it before the bodies are drawn, after the steps of the
+        /// Computes the corners from the poses that are drawn (<see cref="AvbdBodyBuffers.RenderState"/>) and deforms the vertices of the meshes to them: the main and
+        /// the shadow passes draw those. Call it once per frame, before the bodies are drawn, after the steps of the
         /// frame (or from <see cref="AvbdSolver.RenderStateReady"/>). Until it has run once, the voxels of the surface are not visible.
         /// </summary>
         public void Update()
@@ -325,17 +408,68 @@ namespace McKrill.Avbd
             shader.SetBuffer(cornersKernel, CornerPositionsId, positionsBuffer);
             AvbdDispatch.Linear(shader, cornersKernel, cornerMembers.Count);
 
-            if (!SmoothLighting)
-                return;
-            BindTopology(framesKernel);
-            shader.SetBuffer(framesKernel, LabelsId, labelsBuffer);
-            shader.SetBuffer(framesKernel, CornerPositionsId, positionsBuffer);
-            shader.SetBuffer(framesKernel, CornerFramesId, framesBuffer);
-            AvbdDispatch.Linear(shader, framesKernel, cornerMembers.Count);
+            if (SmoothLighting)
+            {
+                BindTopology(framesKernel);
+                shader.SetBuffer(framesKernel, LabelsId, labelsBuffer);
+                shader.SetBuffer(framesKernel, CornerPositionsId, positionsBuffer);
+                shader.SetBuffer(framesKernel, CornerFramesId, framesBuffer);
+                AvbdDispatch.Linear(shader, framesKernel, cornerMembers.Count);
+            }
+            DeformVertices();
+        }
+
+        // The finished vertices, from the corners and frames.
+        void DeformVertices()
+        {
+            EnsureVertexBuffers();
+            shader.SetInt(DrawSmoothLightingId, SmoothLighting ? 1 : 0);
+            shader.SetInt(BoxVertexCountId, boxVertexCount);
+            if (boxVertexCount > 0)
+            {
+                BindDeform(boxVerticesKernel);
+                shader.SetBuffer(boxVerticesKernel, BoxMeshId, boxMeshBuffer);
+                shader.SetBuffer(boxVerticesKernel, BoxVerticesId, boxVerticesBuffer);
+                AvbdDispatch.Linear(shader, boxVerticesKernel, voxels.Count);
+            }
+            if (chunkVertexCount > 0)
+            {
+                BindDeform(chunkVerticesKernel);
+                shader.SetBuffer(chunkVerticesKernel, DrawVoxelOfSlotId, voxelOfSlotBuffer);
+                shader.SetBuffer(chunkVerticesKernel, ChunkMeshId, chunkMeshBuffer);
+                shader.SetBuffer(chunkVerticesKernel, ChunkBlocksId, chunkBlocksBuffer);
+                shader.SetBuffer(chunkVerticesKernel, ChunkVerticesId, chunkVerticesBuffer);
+                AvbdDispatch.Linear(shader, chunkVerticesKernel, chunkVertexCount);
+            }
+        }
+
+        // What AvbdVoxelSurface.hlsl reads, for the two kernels that deform.
+        void BindDeform(int kernel)
+        {
+            shader.SetBuffer(kernel, DrawPositionsId, positionsBuffer);
+            shader.SetBuffer(kernel, DrawFramesId, framesBuffer);
+            shader.SetBuffer(kernel, DrawHiddenFacesId, hiddenBuffer);
+        }
+
+        // Call after EnsureBuilt. A mesh that was not given gets one unused element, so that a material always has a buffer.
+        void EnsureVertexBuffers()
+        {
+            if (boxVerticesBuffer == null)
+            {
+                int count = Math.Max(1, voxels.Count * boxVertexCount);
+                boxVerticesBuffer = NewBuffer(count, 16);
+                boxVerticesBuffer.SetData(new uint4[count]);
+            }
+            if (chunkVerticesBuffer == null)
+            {
+                int count = Math.Max(1, chunkVertexCount);
+                chunkVerticesBuffer = NewBuffer(count, 16);
+                chunkVerticesBuffer.SetData(new uint4[count]);
+            }
         }
 
         /// <summary>
-        /// Makes a material of the package's box or chunk shader draw with the surface: binds the corner buffers and enables <see cref="Keyword"/>. Call it after the
+        /// Makes a material of the package's box or chunk shader draw with the surface: binds the finished vertices and enables <see cref="Keyword"/>. Call it after the
         /// last <see cref="Add"/>. With no voxels it does what <see cref="Unbind"/> does.
         /// </summary>
         public void Bind(Material material)
@@ -348,11 +482,13 @@ namespace McKrill.Avbd
                 return;
             }
             EnsureBuilt();
+            EnsureVertexBuffers();
             material.SetBuffer(DrawVoxelOfSlotId, voxelOfSlotBuffer);
-            material.SetBuffer(DrawPositionsId, positionsBuffer);
-            material.SetBuffer(DrawFramesId, framesBuffer);
             material.SetBuffer(DrawHiddenFacesId, hiddenBuffer);
-            material.SetInteger(DrawSmoothLightingId, SmoothLighting ? 1 : 0);
+            material.SetBuffer(DrawBoxVerticesId, boxVerticesBuffer);
+            material.SetBuffer(DrawChunkVerticesId, chunkVerticesBuffer);
+            material.SetInteger(BoxVertexCountId, boxVertexCount);
+            material.SetInteger(ChunkVertexCountId, chunkVertexCount);
             material.EnableKeyword(Keyword);
         }
 
@@ -370,6 +506,9 @@ namespace McKrill.Avbd
                 return;
             disposed = true;
             ReleaseBuffers();
+            boxMeshBuffer?.Release();
+            chunkMeshBuffer?.Release();
+            boxMeshBuffer = chunkMeshBuffer = chunkBlocksBuffer = null;
         }
 
         void ThrowIfDisposed()
@@ -492,6 +631,9 @@ namespace McKrill.Avbd
             voxelOfSlotBuffer?.Release();
             coveredBuffer?.Release();
             hiddenBuffer?.Release();
+            boxVerticesBuffer?.Release();
+            chunkVerticesBuffer?.Release();
+            boxVerticesBuffer = chunkVerticesBuffer = null;
             cornersBuffer = membersBuffer = linksBuffer = voxelsBuffer = labelsBuffer = positionsBuffer = framesBuffer = voxelOfSlotBuffer = null;
             coveredBuffer = hiddenBuffer = null;
             built = false;

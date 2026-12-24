@@ -457,6 +457,7 @@ namespace McKrill.Avbd.Samples
                 surface.Add(voxelBodies, shape.cells, VoxelSize, surfaceJoints);
                 first += shape.Count;
             }
+            surface.SetBoxMesh(cubeMesh); // deformed once per frame
 
             CreateInstanceBuffer();
 
