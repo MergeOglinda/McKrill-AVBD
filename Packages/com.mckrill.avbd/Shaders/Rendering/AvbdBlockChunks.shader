@@ -12,7 +12,11 @@
 // uses the linear color space.
 //
 // With the keyword AVBD_VOXEL_SURFACE (set by AvbdVoxelSurface.Bind) the chunk of a voxel of a surface is deformed to the corners that the voxel shares with
-// its neighbors (Include/AvbdVoxelSurface.hlsl), so the chunks of joined voxels stay one surface when the voxels move against each other.
+// its neighbors (Include/AvbdVoxelSurface.hlsl), so the chunks of joined voxels stay one surface when the voxels move against each other, and the cut faces
+// against voxels that are joined to it are left out.
+//
+// TEXCOORD0 has the block number in its low 29 bits. A vertex of a cut face (a triangle that lies on a face of the block's cell) also has 1 + the face in the
+// top 3 bits (AvbdVoxelSurface.ChunkBlock); the other vertices have 0 there.
 Shader "McKrill/AVBD Block Chunks"
 {
     // The Universal Render Pipeline: the same drawing, with shadows from the main light (see Include/AvbdUrpShadows.hlsl). The names carry the prefix Avbd so
@@ -52,27 +56,36 @@ Shader "McKrill/AVBD Block Chunks"
         #endif
 
             // The world position and normal and the color of a vertex of the chunk of the block with the number block. smoothNormal: the normal is shaded with
-            // (false in the shadow pass, where it only feeds the bias); it makes a difference for a voxel of a surface only.
-            void AvbdPlaceChunkVertex(uint block, float3 vertex, float3 normal, bool smoothNormal, out float3 positionWS, out float3 normalWS, out float4 color)
+            // (false in the shadow pass, where it only feeds the bias); it makes a difference for a voxel of a surface only. Returns false for a vertex of a cut
+            // face that is left out: the caller puts it at one point.
+            bool AvbdPlaceChunkVertex(uint tagged, float3 vertex, float3 normal, bool smoothNormal, out float3 positionWS, out float3 normalWS, out float4 color)
             {
-                AvbdInstance instance = _Instances[block];
+                uint cutFace = tagged >> 29; // 0, or 1 + the face
+                AvbdInstance instance = _Instances[tagged & 0x1FFFFFFFu];
                 color = instance.color;
 
         #if defined(AVBD_VOXEL_SURFACE)
                 uint voxel = _AvbdVoxelOfSlot[instance.slot];
                 if (voxel != AVBD_SURFACE_NO_VOXEL)
                 {
+                    [branch] if (cutFace != 0u && AvbdSurfaceFaceHidden(voxel, cutFace - 1u))
+                    {
+                        positionWS = float3(0.0, 0.0, 0.0);
+                        normalWS = normal;
+                        return false;
+                    }
                     float3 u;
                     AvbdSurfaceVertex(voxel, vertex, normal, positionWS, normalWS, u);
                     if (smoothNormal)
                         normalWS = AvbdSurfaceSmoothNormal(voxel, u, normal);
-                    return;
+                    return true;
                 }
         #endif
 
                 AvbdPose pose = _Poses[instance.slot];
                 positionWS = AvbdRotate(pose.rotation, vertex) + pose.position.xyz;
                 normalWS = AvbdRotate(pose.rotation, normal); // a rigid motion: the normal needs only the rotation
+                return true;
             }
         ENDHLSL
 
@@ -115,10 +128,10 @@ Shader "McKrill/AVBD Block Chunks"
                 float3 positionWS;
                 float3 normalWS;
                 float4 color;
-                AvbdPlaceChunkVertex(block, vertex, normal, true, positionWS, normalWS, color);
+                bool visible = AvbdPlaceChunkVertex(block, vertex, normal, true, positionWS, normalWS, color);
 
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(positionWS);
+                o.positionCS = visible ? TransformWorldToHClip(positionWS) : float4(0.0, 0.0, 0.0, 0.0);
                 o.normalWS = normalWS;
                 o.positionWS = positionWS;
                 o.shadowCoord = AvbdVertexShadowCoord(positionWS, o.positionCS);
@@ -163,7 +176,8 @@ Shader "McKrill/AVBD Block Chunks"
                 float3 positionWS;
                 float3 normalWS;
                 float4 color;
-                AvbdPlaceChunkVertex(block, vertex, normal, false, positionWS, normalWS, color);
+                if (!AvbdPlaceChunkVertex(block, vertex, normal, false, positionWS, normalWS, color))
+                    return float4(0.0, 0.0, 0.0, 0.0);
                 return AvbdShadowCasterClip(positionWS, normalWS);
             }
 
@@ -236,15 +250,18 @@ Shader "McKrill/AVBD Block Chunks"
 
             Varyings Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0)
             {
-                Instance instance = _Instances[block];
+                uint cutFace = block >> 29; // see the top of the file
+                Instance instance = _Instances[block & 0x1FFFFFFFu];
                 Pose pose = _Poses[instance.slot];
 
                 float3 world = Rotate(pose.rotation, vertex) + pose.position.xyz;
                 float3 worldNormal = Rotate(pose.rotation, normal); // a rigid motion: the normal needs only the rotation
+                bool visible = true;
         #if defined(AVBD_VOXEL_SURFACE)
                 uint voxel = _AvbdVoxelOfSlot[instance.slot];
                 if (voxel != AVBD_SURFACE_NO_VOXEL)
                 {
+                    visible = cutFace == 0u || !AvbdSurfaceFaceHidden(voxel, cutFace - 1u);
                     float3 u;
                     AvbdSurfaceVertex(voxel, vertex, normal, world, worldNormal, u);
                     worldNormal = AvbdSurfaceSmoothNormal(voxel, u, normal);
@@ -252,7 +269,7 @@ Shader "McKrill/AVBD Block Chunks"
         #endif
 
                 Varyings o;
-                o.position = mul(UNITY_MATRIX_VP, float4(world, 1.0));
+                o.position = visible ? mul(UNITY_MATRIX_VP, float4(world, 1.0)) : float4(0.0, 0.0, 0.0, 0.0);
                 o.normal = worldNormal;
                 o.color = instance.color;
                 return o;

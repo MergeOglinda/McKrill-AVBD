@@ -80,6 +80,18 @@ A voxel object is a set of bodies on a lattice. Each body is drawn at its own po
 
 This is for drawing only. The collision shapes, the contacts and the ray caster do not change. Where the deformation is large, a contact can look a little different from the drawn surface.
 
+### Faces that are not drawn
+
+While a material is bound, the shaders do not draw the faces that you cannot see.
+
+- A face of a voxel is hidden if the voxel across it is joined at all 4 corners of the face.
+- This applies to the faces of the boxes and to the cut faces of the surface chunks.
+- A face of a box is hidden only if the drawing of the neighbor fills its face towards the box.
+- When the joint breaks, the faces are drawn again.
+- Each box fills its full cell, also if its size is smaller. Thus there are no gaps between joined voxels, and you cannot see into the object through a gap.
+
+The vertex shader runs for the hidden faces, but it stops early and the GPU does not rasterize them.
+
 ### Use
 
 ```csharp
@@ -109,7 +121,7 @@ public AvbdVoxelSurface(AvbdBodyBuffers bodies, AvbdConstraintBuffers constraint
 ### Add
 
 ```csharp
-public void Add(IReadOnlyList<BodyHandle> voxelBodies, IReadOnlyList<int3> cells, float cellSize, IReadOnlyList<int> joints)
+public void Add(IReadOnlyList<BodyHandle> voxelBodies, IReadOnlyList<int3> cells, float cellSize, IReadOnlyList<int> joints, IReadOnlyList<byte> filledFaces = null)
 ```
 
 Adds one voxel object.
@@ -118,14 +130,33 @@ Adds one voxel object.
 | --- | --- |
 | `voxelBodies` | The body of each voxel. An invalid handle is ignored. |
 | `cells` | The lattice cell of each voxel. Two voxels cannot have the same cell. |
-| `cellSize` | The edge of a cell, in meters. A drawn box can be smaller than the cell. |
+| `cellSize` | The edge of a cell, in meters. A body can be smaller than the cell. |
 | `joints` | The constraint indices of the joints that hold surfaces together. A joint is ignored if it does not join two voxels of this object whose cells touch. So you can give the list of the whole scene. |
+| `filledFaces` | For each voxel, the faces of its cell that its drawing fills. Bits 0 to 5 are the faces -x, +x, -y, +y, -z and +z. `null` means all faces of all voxels, which is correct for boxes. For a voxel that you draw as a surface chunk, give the result of `FindCutFaces`. |
 
 Rules:
 
 - The axes of the lattice are the local axes of the bodies. All voxels of an object must have the same rotation when you make the object. The center of each voxel must be at the center of its cell.
 - Call `AvbdConstraintBuffers.Rebuild` before `Add`.
 - Do not give the joints that let two voxels turn against each other, for example hinges. Voxels that share a corner are drawn as one piece.
+
+### FindCutFaces and ChunkBlock
+
+```csharp
+public static byte FindCutFaces(IReadOnlyList<float3> positions, IReadOnlyList<float3> normals, IReadOnlyList<int> triangles, float cellSize, int[] triangleFaces)
+public static uint ChunkBlock(uint block, int face)
+```
+
+Use these functions when you make a mesh of surface chunks for the block chunk shader. Without them, the surface draws all triangles of the chunks.
+
+`FindCutFaces` examines one chunk. It finds the triangles that are on a face of the cell and point out of the cell. The positions are relative to the center of the cell.
+
+- It writes one entry of `triangleFaces` for each triangle: the face (0 to 5), or -1.
+- It returns the faces of the cell that these triangles fill completely. Give this value to `Add` as the `filledFaces` entry of the voxel.
+
+`ChunkBlock` returns the `TEXCOORD0` value of a vertex: the block number, and the face if `face` is not -1. All 3 vertices of a cut triangle must have the face. If a vertex is also used by a different triangle, make a copy of the vertex. A block number must be less than 2^29.
+
+The mesh must not be on the lattice planes, or `FindCutFaces` can take a part of the surface as a cut face. The voxelizer of this package moves the mesh off these planes.
 
 ### Refresh
 
@@ -158,7 +189,7 @@ A body that is not a voxel of the surface is drawn rigidly, also with `Bind`. Wh
 
 ### Cost
 
-`Refresh` adds one compute dispatch for each frame. `Update` adds two. Their cost grows with `CornerCount`. The vertex shader reads the 8 corners of a voxel for each vertex, and also in each shadow pass. The surface uses approximately 520 bytes of GPU memory for each voxel, and a small amount for each corner and link. Measure the cost on your scene.
+`Refresh` adds three compute dispatches for each frame. `Update` adds two. Their cost grows with `CornerCount` and `VoxelCount`. The vertex shader reads the 8 corners of a voxel for each vertex of a face that it draws, and also in each shadow pass. The surface uses approximately 560 bytes of GPU memory for each voxel, and a small amount for each corner and link. Measure the cost on your scene.
 
 ## RenderState
 

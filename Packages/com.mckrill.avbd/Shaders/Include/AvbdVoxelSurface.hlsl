@@ -6,6 +6,8 @@
 // u = position / cellSize + 0.5, and it is put at the trilinear interpolation of the corners at u. A rigid motion of an object therefore moves every vertex
 // exactly as the pose of its body does.
 //
+// Faces that nothing can see are left out (AvbdSurfaceFaceHidden): a box face, or a cut face of a chunk, against a voxel that is still joined across it.
+//
 // No other include is needed, so the file works in HLSLPROGRAM and CGPROGRAM.
 
 #define AVBD_SURFACE_NO_VOXEL 0xFFFFFFFFu
@@ -13,6 +15,30 @@
 StructuredBuffer<uint> _AvbdVoxelOfSlot;               // body slot -> voxel of the surface, AVBD_SURFACE_NO_VOXEL for a body that is drawn rigidly
 StructuredBuffer<float4> _AvbdSurfaceCornerPositions;  // at voxel * 8 + corner: xyz = world position, w = cell size
 StructuredBuffer<float4> _AvbdSurfaceCornerFrames;     // at 3 * (voxel * 8 + corner): the world edge along x, y, z per meter at rest
+StructuredBuffer<uint> _AvbdSurfaceHiddenFaces;        // per voxel: bit f for a cut face of a chunk, bit 8 + f for a face of a box
+
+// Whether the face of a voxel with that bit is left out. A vertex shader puts all vertices of such a face at one point, so its triangles cover nothing.
+bool AvbdSurfaceFaceHidden(uint voxel, uint bit)
+{
+    return (_AvbdSurfaceHiddenFaces[voxel] & (1u << bit)) != 0u;
+}
+
+// The edge of the cell of a voxel.
+float AvbdSurfaceCellSize(uint voxel)
+{
+    return _AvbdSurfaceCornerPositions[voxel * 8u].w;
+}
+
+// The face (0 to 5: -x, +x, -y, +y, -z, +z) of a unit cube that has the vertex normal `normal`.
+uint AvbdSurfaceBoxFace(float3 normal)
+{
+    float3 a = abs(normal);
+    if (a.x > 0.5)
+        return normal.x > 0.0 ? 1u : 0u;
+    if (a.y > 0.5)
+        return normal.y > 0.0 ? 3u : 2u;
+    return normal.z > 0.0 ? 5u : 4u;
+}
 
 // The world position of a vertex, and the normal that the vertex gets from the shape of its own cell. `u` is returned for AvbdSurfaceSmoothNormal.
 //

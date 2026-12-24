@@ -11,7 +11,8 @@
 // in _Instances are the final colors: convert them to linear first when the project uses the linear color space.
 //
 // With the keyword AVBD_VOXEL_SURFACE (set by AvbdVoxelSurface.Bind) a box that is a voxel of a surface is drawn as the cube deformed to the corners that it
-// shares with its neighbors (Include/AvbdVoxelSurface.hlsl); the other boxes are drawn as without it.
+// shares with its neighbors (Include/AvbdVoxelSurface.hlsl); the other boxes are drawn as without it. Such a box fills its whole cell (the gap between voxels
+// is closed; a box of size 0 stays one), and its faces against voxels that are joined to it are left out.
 Shader "McKrill/AVBD Instanced Boxes"
 {
     // The Universal Render Pipeline: the same drawing, with shadows from the main light (see Include/AvbdUrpShadows.hlsl). The names carry the prefix Avbd so
@@ -51,8 +52,9 @@ Shader "McKrill/AVBD Instanced Boxes"
         #endif
 
             // The world position and normal and the color of a vertex of the box with the instance number instanceId. smoothNormal: the normal is shaded with
-            // (false in the shadow pass, where it only feeds the bias); it makes a difference for a voxel of a surface only.
-            void AvbdPlaceBox(uint instanceId, float3 vertex, float3 normal, bool smoothNormal, out float3 positionWS, out float3 normalWS, out float4 color)
+            // (false in the shadow pass, where it only feeds the bias); it makes a difference for a voxel of a surface only. Returns false for a vertex of a face
+            // that is left out: the caller puts it at one point.
+            bool AvbdPlaceBox(uint instanceId, float3 vertex, float3 normal, bool smoothNormal, out float3 positionWS, out float3 normalWS, out float4 color)
             {
                 AvbdInstance instance = _Instances[instanceId];
                 float3 local = vertex * float3(instance.sizeX, instance.sizeY, instance.sizeZ);
@@ -62,17 +64,26 @@ Shader "McKrill/AVBD Instanced Boxes"
                 uint voxel = _AvbdVoxelOfSlot[instance.slot];
                 if (voxel != AVBD_SURFACE_NO_VOXEL)
                 {
+                    [branch] if (AvbdSurfaceFaceHidden(voxel, 8u + AvbdSurfaceBoxFace(normal)))
+                    {
+                        positionWS = float3(0.0, 0.0, 0.0);
+                        normalWS = normal;
+                        return false;
+                    }
+                    // The whole cell, so that the faces that two joined voxels leave out leave no hole. A block that is drawn as a chunk has size 0.
+                    local = vertex * (instance.sizeX > 0.0 ? AvbdSurfaceCellSize(voxel) : 0.0);
                     float3 u;
                     AvbdSurfaceVertex(voxel, local, normal, positionWS, normalWS, u);
                     if (smoothNormal)
                         normalWS = AvbdSurfaceSmoothNormal(voxel, u, normal);
-                    return;
+                    return true;
                 }
         #endif
 
                 AvbdPose pose = _Poses[instance.slot];
                 positionWS = AvbdRotate(pose.rotation, local) + pose.position.xyz;
                 normalWS = AvbdRotate(pose.rotation, normal); // a rigid motion and a box: the normal needs only the rotation
+                return true;
             }
         ENDHLSL
 
@@ -115,10 +126,10 @@ Shader "McKrill/AVBD Instanced Boxes"
                 float3 positionWS;
                 float3 normalWS;
                 float4 color;
-                AvbdPlaceBox(instanceId, vertex.xyz, normal, true, positionWS, normalWS, color);
+                bool visible = AvbdPlaceBox(instanceId, vertex.xyz, normal, true, positionWS, normalWS, color);
 
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(positionWS);
+                o.positionCS = visible ? TransformWorldToHClip(positionWS) : float4(0.0, 0.0, 0.0, 0.0);
                 o.normalWS = normalWS;
                 o.positionWS = positionWS;
                 o.shadowCoord = AvbdVertexShadowCoord(positionWS, o.positionCS);
@@ -163,7 +174,8 @@ Shader "McKrill/AVBD Instanced Boxes"
                 float3 positionWS;
                 float3 normalWS;
                 float4 color;
-                AvbdPlaceBox(instanceId, vertex.xyz, normal, false, positionWS, normalWS, color);
+                if (!AvbdPlaceBox(instanceId, vertex.xyz, normal, false, positionWS, normalWS, color))
+                    return float4(0.0, 0.0, 0.0, 0.0);
                 return AvbdShadowCasterClip(positionWS, normalWS);
             }
 
@@ -243,10 +255,13 @@ Shader "McKrill/AVBD Instanced Boxes"
                 float3 world = Rotate(pose.rotation, local) + pose.position.xyz;
                 // The faces of a box keep their directions under a non-uniform scale, so the normal needs only the rotation.
                 float3 worldNormal = Rotate(pose.rotation, normal);
+                bool visible = true;
         #if defined(AVBD_VOXEL_SURFACE)
                 uint voxel = _AvbdVoxelOfSlot[instance.slot];
                 if (voxel != AVBD_SURFACE_NO_VOXEL)
                 {
+                    visible = !AvbdSurfaceFaceHidden(voxel, 8u + AvbdSurfaceBoxFace(normal));
+                    local = vertex.xyz * (instance.sizeX > 0.0 ? AvbdSurfaceCellSize(voxel) : 0.0); // the whole cell, as in the URP sub-shader
                     float3 u;
                     AvbdSurfaceVertex(voxel, local, normal, world, worldNormal, u);
                     worldNormal = AvbdSurfaceSmoothNormal(voxel, u, normal);
@@ -254,7 +269,7 @@ Shader "McKrill/AVBD Instanced Boxes"
         #endif
 
                 Varyings o;
-                o.position = mul(UNITY_MATRIX_VP, float4(world, 1.0));
+                o.position = visible ? mul(UNITY_MATRIX_VP, float4(world, 1.0)) : float4(0.0, 0.0, 0.0, 0.0);
                 o.normal = worldNormal;
                 o.color = instance.color;
                 return o;

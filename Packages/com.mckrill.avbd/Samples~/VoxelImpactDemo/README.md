@@ -50,4 +50,4 @@ The panel also shows the number of voxels and joints, the step number and the si
 
 ## Continuous surface
 
-The toggle **Continuous surface** (on by default) draws the objects with `AvbdVoxelSurface`: joined voxels share the corners of their lattice, so a voxel that moves or bends against its neighbors makes a slope in the surface, not a step, and a broken joint opens a crack. It changes the drawing only. Turn it off to compare the look and the frame time.
+The toggle **Continuous surface** (on by default) draws the objects with `AvbdVoxelSurface`: joined voxels share the corners of their lattice, so a voxel that moves or bends against its neighbors makes a slope in the surface, not a step, and a broken joint opens a crack. It changes the drawing only. While it is on, faces between joined voxels are not drawn and each box fills its full cell, so there are no gaps between the voxels. Turn it off to compare the look and the frame time.

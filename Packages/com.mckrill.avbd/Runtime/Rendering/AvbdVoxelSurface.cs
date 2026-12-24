@@ -10,6 +10,9 @@ namespace McKrill.Avbd
     /// voxels around it that are still joined, and each voxel is drawn as the cube (or surface chunk) deformed to its 8 corners. A voxel that moves or bends
     /// against its neighbors then makes a slope in the surface, not a step. When a joint breaks, the voxels it held together get their own corners and a crack opens.
     ///
+    /// Faces that nothing can see are not drawn while the surface is bound: a face of a box, or a cut face of a surface chunk, against a voxel that is joined to it.
+    /// Boxes fill their whole cell then. They show again when the joint breaks.
+    ///
     /// This is for drawing only. Collision shapes, contacts and ray casts stay the boxes (or spheres) of the bodies.
     ///
     /// Use: create it, call <see cref="Add"/> for every object, then in every frame call <see cref="Refresh"/> before the steps, <see cref="Update"/> before the
@@ -26,10 +29,15 @@ namespace McKrill.Avbd
         {
             public uint slot;
             public float cellSize;
-            public uint reserved0, reserved1;
+            public uint filled;
+            public uint reserved;
         }
 
         const uint NoVoxel = 0xFFFFFFFFu; // AVBD_SURFACE_NO_VOXEL
+        const int ChunkFaceShift = 29;    // see AvbdBlockChunks.shader
+
+        /// <summary>The mask of <see cref="Add"/> for a voxel that is drawn as a box: all six faces of its cell are filled.</summary>
+        public const byte AllFaces = 0x3F;
 
         static readonly int CornersId = Shader.PropertyToID("_SurfaceCorners");
         static readonly int MembersId = Shader.PropertyToID("_SurfaceMembers");
@@ -38,6 +46,8 @@ namespace McKrill.Avbd
         static readonly int LabelsId = Shader.PropertyToID("_SurfaceLabels");
         static readonly int CornerPositionsId = Shader.PropertyToID("_SurfaceCornerPositions");
         static readonly int CornerFramesId = Shader.PropertyToID("_SurfaceCornerFrames");
+        static readonly int CornerCoveredId = Shader.PropertyToID("_SurfaceCornerCovered");
+        static readonly int HiddenFacesId = Shader.PropertyToID("_SurfaceHiddenFaces");
         static readonly int BodyStateId = Shader.PropertyToID("_BodyState");
         static readonly int BodyFlagsId = Shader.PropertyToID("_BodyFlags");
         static readonly int ConstraintsId = Shader.PropertyToID("_Constraints");
@@ -45,11 +55,12 @@ namespace McKrill.Avbd
         static readonly int DrawVoxelOfSlotId = Shader.PropertyToID("_AvbdVoxelOfSlot");
         static readonly int DrawPositionsId = Shader.PropertyToID("_AvbdSurfaceCornerPositions");
         static readonly int DrawFramesId = Shader.PropertyToID("_AvbdSurfaceCornerFrames");
+        static readonly int DrawHiddenFacesId = Shader.PropertyToID("_AvbdSurfaceHiddenFaces");
 
         readonly AvbdBodyBuffers bodies;
         readonly AvbdConstraintBuffers constraints;
         readonly Cs shader;
-        readonly int labelsKernel, cornersKernel, framesKernel;
+        readonly int labelsKernel, cornersKernel, framesKernel, coveredKernel, hiddenKernel;
 
         // The topology, as the CPU keeps it.
         readonly List<BodyHandle> handles = new List<BodyHandle>();         // per voxel
@@ -60,6 +71,7 @@ namespace McKrill.Avbd
         readonly List<List<uint2>> cornerLinks = new List<List<uint2>>();   // per corner: joint, member a | member b << 8
 
         GraphicsBuffer cornersBuffer, membersBuffer, linksBuffer, voxelsBuffer, labelsBuffer, positionsBuffer, framesBuffer, voxelOfSlotBuffer;
+        GraphicsBuffer coveredBuffer, hiddenBuffer;
         VoxelRecord[] voxelData;
         uint[] voxelOfSlotData;
         int seenSolvedSetVersion;
@@ -80,6 +92,8 @@ namespace McKrill.Avbd
             labelsKernel = shader.FindKernel("SurfaceLabels");
             cornersKernel = shader.FindKernel("SurfaceCorners");
             framesKernel = shader.FindKernel("SurfaceFrames");
+            coveredKernel = shader.FindKernel("SurfaceCoveredCorners");
+            hiddenKernel = shader.FindKernel("SurfaceHiddenFaces");
         }
 
         /// <summary>The voxels of all objects.</summary>
@@ -95,10 +109,13 @@ namespace McKrill.Avbd
         /// </summary>
         /// <param name="voxelBodies">The body of each voxel. An invalid handle is left out.</param>
         /// <param name="cells">The cell of each voxel, one for each body. No two voxels can have the same cell.</param>
-        /// <param name="cellSize">The edge of a cell, in meters. A drawn box can be smaller than the cell.</param>
+        /// <param name="cellSize">The edge of a cell, in meters. A body can be smaller than the cell.</param>
         /// <param name="joints">Constraint indices of the joints that hold surfaces together. Joints that do not join two voxels of this object whose cells touch are
         /// ignored, so the list of the whole scene can be given. Leave out hinges and other joints that let two voxels turn: voxels that share a corner are drawn as one piece.</param>
-        public void Add(IReadOnlyList<BodyHandle> voxelBodies, IReadOnlyList<int3> cells, float cellSize, IReadOnlyList<int> joints)
+        /// <param name="filledFaces">For each voxel, which faces of its cell are filled by what is drawn for it (bit 0 to 5: -x, +x, -y, +y, -z, +z). A face of a box is
+        /// left out only if the neighbor's face towards it is filled. Null means <see cref="AllFaces"/> for every voxel, which is right for boxes; for a voxel that is
+        /// drawn as a surface chunk give what <see cref="FindCutFaces"/> returns.</param>
+        public void Add(IReadOnlyList<BodyHandle> voxelBodies, IReadOnlyList<int3> cells, float cellSize, IReadOnlyList<int> joints, IReadOnlyList<byte> filledFaces = null)
         {
             ThrowIfDisposed();
             if (voxelBodies == null) throw new ArgumentNullException(nameof(voxelBodies));
@@ -106,6 +123,8 @@ namespace McKrill.Avbd
             if (joints == null) throw new ArgumentNullException(nameof(joints));
             if (cells.Count != voxelBodies.Count)
                 throw new ArgumentException("There must be one cell for each body.", nameof(cells));
+            if (filledFaces != null && filledFaces.Count != voxelBodies.Count)
+                throw new ArgumentException("There must be one face mask for each body.", nameof(filledFaces));
             if (!(cellSize > 0f) || !math.isfinite(cellSize))
                 throw new ArgumentException("cellSize must be above 0 and finite.", nameof(cellSize));
             if (constraints.HasPendingChanges)
@@ -141,7 +160,7 @@ namespace McKrill.Avbd
                     continue;
                 int voxel = voxels.Count;
                 handles.Add(body);
-                voxels.Add(new VoxelRecord { slot = (uint)body.Slot, cellSize = cellSize });
+                voxels.Add(new VoxelRecord { slot = (uint)body.Slot, cellSize = cellSize, filled = filledFaces != null ? filledFaces[i] : AllFaces });
                 cellOfVoxel.Add(cells[i]);
                 voxelOfSlot.Add(body.Slot, voxel);
                 for (int c = 0; c < 8; c++)
@@ -185,6 +204,62 @@ namespace McKrill.Avbd
         }
 
         /// <summary>
+        /// Finds the cut faces of one surface chunk: the triangles that lie on a face of the chunk's cell and point out of it. The draw shader can leave them out
+        /// while the voxel across the face is joined; give their vertices <see cref="ChunkBlock"/> with the face.
+        /// </summary>
+        /// <param name="positions">The vertices of the chunk, relative to the center of its cell.</param>
+        /// <param name="normals">The normal of each vertex.</param>
+        /// <param name="triangles">Three indices into <paramref name="positions"/> for each triangle.</param>
+        /// <param name="cellSize">The edge of the cell, in meters.</param>
+        /// <param name="triangleFaces">One entry for each triangle: the face (0 to 5: -x, +x, -y, +y, -z, +z) of a cut face, else -1.</param>
+        /// <returns>The faces of the cell that the cut faces fill completely: the mask of <see cref="Add"/> for this voxel.</returns>
+        public static byte FindCutFaces(IReadOnlyList<float3> positions, IReadOnlyList<float3> normals, IReadOnlyList<int> triangles, float cellSize, int[] triangleFaces)
+        {
+            if (positions == null) throw new ArgumentNullException(nameof(positions));
+            if (normals == null) throw new ArgumentNullException(nameof(normals));
+            if (triangles == null) throw new ArgumentNullException(nameof(triangles));
+            if (triangleFaces == null) throw new ArgumentNullException(nameof(triangleFaces));
+            if (triangleFaces.Length < triangles.Count / 3)
+                throw new ArgumentException("triangleFaces needs one entry for each triangle.", nameof(triangleFaces));
+
+            float half = 0.5f * cellSize;
+            float tolerance = 1e-4f * cellSize; // below the 3e-4 cells by which the voxelizer moves the mesh off the lattice, above the rounding of a file
+            var area = new float[6];
+            for (int t = 0; t < triangles.Count / 3; t++)
+            {
+                int i = triangles[3 * t], j = triangles[3 * t + 1], k = triangles[3 * t + 2];
+                float3 a = positions[i], b = positions[j], c = positions[k];
+                triangleFaces[t] = -1;
+                // All of it in the cell's own square: a piece that reaches out of the cell can have faces on the same planes, which the neighbor does not cover.
+                if (math.any(math.max(math.abs(a), math.max(math.abs(b), math.abs(c))) > half + tolerance))
+                    continue;
+                for (int face = 0; face < 6; face++)
+                {
+                    int axis = face >> 1;
+                    float side = (face & 1) != 0 ? 1f : -1f;
+                    if (math.abs(a[axis] - side * half) > tolerance || math.abs(b[axis] - side * half) > tolerance || math.abs(c[axis] - side * half) > tolerance)
+                        continue;
+                    if (side * normals[i][axis] < 0.999f || side * normals[j][axis] < 0.999f || side * normals[k][axis] < 0.999f)
+                        continue;
+                    triangleFaces[t] = face;
+                    area[face] += 0.5f * math.length(math.cross(b - a, c - a));
+                    break;
+                }
+            }
+
+            int filled = 0;
+            for (int face = 0; face < 6; face++)
+                if (area[face] > 0.999f * cellSize * cellSize)
+                    filled |= 1 << face;
+            return (byte)filled;
+        }
+
+        /// <summary>The TEXCOORD0 of a vertex of the block chunk shader: the block number, and the face if the vertex belongs to a cut face.</summary>
+        /// <param name="block">The number of the block, below 2^29.</param>
+        /// <param name="face">The face of <see cref="FindCutFaces"/>, or -1.</param>
+        public static uint ChunkBlock(uint block, int face) => face < 0 ? block : block | (uint)(face + 1) << ChunkFaceShift;
+
+        /// <summary>
         /// Finds which voxels are still joined at each corner: call it once per frame, before the steps of the frame. A joint that broke is seen by the next call, so
         /// a crack opens one frame after the joint breaks. It waits (on the GPU) for the async work of the last step, so do not call it between <see cref="AvbdSolver.Step"/>
         /// and the drawing, and not from <see cref="AvbdSolver.RenderStateReady"/>.
@@ -205,6 +280,16 @@ namespace McKrill.Avbd
             shader.SetBuffer(labelsKernel, BodyFlagsId, bodies.Flags);
             shader.SetBuffer(labelsKernel, ConstraintsId, constraints.Records);
             AvbdDispatch.Linear(shader, labelsKernel, cornerMembers.Count);
+
+            // The faces that nothing can see, from the labels.
+            BindTopology(coveredKernel);
+            shader.SetBuffer(coveredKernel, LabelsId, labelsBuffer);
+            shader.SetBuffer(coveredKernel, CornerCoveredId, coveredBuffer);
+            AvbdDispatch.Linear(shader, coveredKernel, cornerMembers.Count);
+
+            shader.SetBuffer(hiddenKernel, CornerCoveredId, coveredBuffer);
+            shader.SetBuffer(hiddenKernel, HiddenFacesId, hiddenBuffer);
+            AvbdDispatch.Linear(shader, hiddenKernel, voxels.Count);
         }
 
         /// <summary>
@@ -249,6 +334,7 @@ namespace McKrill.Avbd
             material.SetBuffer(DrawVoxelOfSlotId, voxelOfSlotBuffer);
             material.SetBuffer(DrawPositionsId, positionsBuffer);
             material.SetBuffer(DrawFramesId, framesBuffer);
+            material.SetBuffer(DrawHiddenFacesId, hiddenBuffer);
             material.EnableKeyword(Keyword);
         }
 
@@ -355,6 +441,12 @@ namespace McKrill.Avbd
             framesBuffer = NewBuffer(voxels.Count * 8 * 3, 16);
             framesBuffer.SetData(new float4[voxels.Count * 8 * 3]);
 
+            // Nothing is hidden until the first Refresh.
+            coveredBuffer = NewBuffer(voxels.Count * 8, 4);
+            coveredBuffer.SetData(new uint[voxels.Count * 8]);
+            hiddenBuffer = NewBuffer(voxels.Count, 4);
+            hiddenBuffer.SetData(new uint[voxels.Count]);
+
             voxelOfSlotData = new uint[bodies.Capacity];
             for (int i = 0; i < voxelOfSlotData.Length; i++)
                 voxelOfSlotData[i] = NoVoxel;
@@ -380,7 +472,10 @@ namespace McKrill.Avbd
             positionsBuffer?.Release();
             framesBuffer?.Release();
             voxelOfSlotBuffer?.Release();
+            coveredBuffer?.Release();
+            hiddenBuffer?.Release();
             cornersBuffer = membersBuffer = linksBuffer = voxelsBuffer = labelsBuffer = positionsBuffer = framesBuffer = voxelOfSlotBuffer = null;
+            coveredBuffer = hiddenBuffer = null;
             built = false;
         }
     }

@@ -1075,8 +1075,12 @@ namespace McKrill.Avbd.Samples
             }
             for (int i = 0; i < spawned.Length; i++)
                 AddStaticInstance(spawned[i], instanceSizes[i], instanceColors[i], i == 0, drawnAsChunk[i]); // element 0 is the ground
+            // Per descriptor, the faces of its cell that its drawing fills: all of a box, and for a block drawn as a chunk what the chunk's cut faces fill.
+            var filledFaces = new byte[spawned.Length];
+            for (int i = 0; i < filledFaces.Length; i++)
+                filledFaces[i] = AvbdVoxelSurface.AllFaces;
             if (chunksWanted)
-                CreateChunkMesh(spawned, drawnAsChunk, instanceColors);
+                CreateChunkMesh(spawned, drawnAsChunk, instanceColors, filledFaces);
 
             // Joints: one for every pair of the file. The records are added in the order of the bodies' slots (the lower slot of the pair first, then the higher), not
             // in the order of the file: the bodies sit in Z-curve order, so the ~14 records of one body, and those of its neighbors, end up in neighboring memory,
@@ -1162,7 +1166,7 @@ namespace McKrill.Avbd.Samples
             }
             bodies.ApplyEdits();
             BuildFlight(spawned, positions, elevatorSide, rootRow, masterVoxel, masterObjectFirst, masterObjectCount);
-            BuildSurface(spawned, surfaceJoints);
+            BuildSurface(spawned, surfaceJoints, filledFaces);
 
             CreateInstanceBuffer();
 
@@ -1171,7 +1175,7 @@ namespace McKrill.Avbd.Samples
         }
 
         // The shared corners of every object, from the cells of its file. The voxels are spawned unrotated, so the axes of the file's lattice are the axes of the boxes.
-        void BuildSurface(BodyHandle[] spawned, List<int> joints)
+        void BuildSurface(BodyHandle[] spawned, List<int> joints, byte[] filledFaces)
         {
             if (constraints.HasPendingChanges)
                 constraints.Rebuild();
@@ -1182,12 +1186,14 @@ namespace McKrill.Avbd.Samples
                 VoxelMeshData data = o.data;
                 var voxelBodies = new BodyHandle[data.voxelCount];
                 var cells = new int3[data.voxelCount];
+                var filled = new byte[data.voxelCount];
+                System.Array.Copy(filledFaces, 1 + first, filled, 0, data.voxelCount);
                 for (int n = 0; n < data.voxelCount; n++)
                 {
                     voxelBodies[n] = spawned[1 + first + n];
                     cells[n] = new int3(data.voxels[3 * n], data.voxels[3 * n + 1], data.voxels[3 * n + 2]);
                 }
-                surface.Add(voxelBodies, cells, data.voxelSize, joints);
+                surface.Add(voxelBodies, cells, data.voxelSize, joints, filled);
                 first += data.voxelCount;
             }
         }
@@ -1354,11 +1360,17 @@ namespace McKrill.Avbd.Samples
         // The mesh of all chunks, and the record of each (the body slot and the color of its block). The chunks of a file are stored one after the other, so the
         // vertices of chunk c of an object are the file's vertices chunkVertexStart[c] up to chunkVertexStart[c + 1] - 1, and the vertex number of a triangle's
         // corner is counted from the first of them. Positions and normals are relative to the block: the vertex shader moves them with the block's pose.
-        void CreateChunkMesh(BodyHandle[] spawned, bool[] drawnAsChunk, List<Color> colors)
+        // The vertices of cut faces also carry the face (the continuous surface leaves them out while the voxel across is joined); a vertex that a cut face shares
+        // with another triangle is there twice. filledFaces gets, for each block that is drawn as a chunk, the faces of its cell that its cut faces fill.
+        void CreateChunkMesh(BodyHandle[] spawned, bool[] drawnAsChunk, List<Color> colors, byte[] filledFaces)
         {
             var blocks = new List<InstanceData>();
             var vertices = new List<ChunkVertex>();
             var indices = new List<int>();
+            var positions = new List<float3>();               // of the chunk at hand
+            var normals = new List<float3>();
+            var triangles = new List<int>();
+            var emitted = new Dictionary<int, int>();         // vertex of the chunk and face tag -> vertex of the mesh
             int first = 0;
             foreach (VoxelObject o in objects)
             {
@@ -1371,16 +1383,34 @@ namespace McKrill.Avbd.Samples
                     uint block = (uint)blocks.Count;
                     blocks.Add(MakeInstance(spawned[descriptorIndex], float3.zero, colors[descriptorIndex]));
 
-                    int vertexBase = vertices.Count;
-                    for (int v = data.chunkVertexStart[c]; v < data.chunkVertexStart[c + 1]; v++)
-                        vertices.Add(new ChunkVertex
-                        {
-                            position = new float3(data.chunkPositions[3 * v], data.chunkPositions[3 * v + 1], data.chunkPositions[3 * v + 2]),
-                            normal = new float3(data.chunkNormals[3 * v], data.chunkNormals[3 * v + 1], data.chunkNormals[3 * v + 2]),
-                            block = block,
-                        });
+                    int from = data.chunkVertexStart[c];
+                    positions.Clear();
+                    normals.Clear();
+                    for (int v = from; v < data.chunkVertexStart[c + 1]; v++)
+                    {
+                        positions.Add(new float3(data.chunkPositions[3 * v], data.chunkPositions[3 * v + 1], data.chunkPositions[3 * v + 2]));
+                        normals.Add(new float3(data.chunkNormals[3 * v], data.chunkNormals[3 * v + 1], data.chunkNormals[3 * v + 2]));
+                    }
+                    triangles.Clear();
                     for (int m = 3 * data.chunkTriangleStart[c]; m < 3 * data.chunkTriangleStart[c + 1]; m++)
-                        indices.Add(vertexBase + data.chunkTriangles[m]);
+                        triangles.Add(data.chunkTriangles[m]);
+                    var triangleFaces = new int[triangles.Count / 3];
+                    filledFaces[descriptorIndex] = AvbdVoxelSurface.FindCutFaces(positions, normals, triangles, data.voxelSize, triangleFaces);
+
+                    emitted.Clear();
+                    for (int m = 0; m < triangles.Count; m++)
+                    {
+                        int v = triangles[m];
+                        int face = triangleFaces[m / 3];
+                        int key = v * 7 + face + 1; // one vertex for each face tag it is used with
+                        if (!emitted.TryGetValue(key, out int index))
+                        {
+                            index = vertices.Count;
+                            vertices.Add(new ChunkVertex { position = positions[v], normal = normals[v], block = AvbdVoxelSurface.ChunkBlock(block, face) });
+                            emitted.Add(key, index);
+                        }
+                        indices.Add(index);
+                    }
                 }
                 first += data.voxelCount;
             }
