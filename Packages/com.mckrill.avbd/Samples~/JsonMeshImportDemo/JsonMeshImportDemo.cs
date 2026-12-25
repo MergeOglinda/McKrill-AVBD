@@ -92,12 +92,12 @@ namespace McKrill.Avbd.Samples
         [Tooltip("Stiffness of the joints' linear part when they are not rigid. The angle lock is always rigid: only a rigid angle lock stores the multiplier that fracture tests.")]
         [SerializeField, Min(1f)] float jointStiffness = 5e3f;
         [Tooltip("A joint breaks when the norm of its angular multiplier is above this.")]
-        [SerializeField, Min(0.01f)] float fractureThreshold = 600f;
+        [SerializeField, Min(0.01f)] float fractureThreshold = 1000f;
 
         [Header("Plastic joints (applied on Reset)")]
         [SerializeField] bool plasticJoints = true;
         [Tooltip("A plastic joint yields when the norm of its angular multiplier is above this. Keep it below the fracture threshold: a joint breaks before it can yield otherwise.")]
-        [SerializeField, Min(0.1f)] float yieldThreshold = 400f;
+        [SerializeField, Min(0.1f)] float yieldThreshold = 500f;
         [Tooltip("A plastic joint that has yielded breaks once it is bent further than the angle below from where it started.")]
         [SerializeField] bool bendBreak = true;
         [Tooltip("The bend, in degrees, above which a plastic joint breaks (with bend break on).")]
@@ -106,10 +106,10 @@ namespace McKrill.Avbd.Samples
         [Header("Linear fracture and plasticity (applied on Reset; need rigid joints)")]
         [Tooltip("A joint breaks when the norm of its linear multiplier (the force it carries) is above the threshold below. Needs rigid joints.")]
         [SerializeField] bool linearFracture = true;
-        [SerializeField, Min(0.01f)] float linearFractureThreshold = 900f;
+        [SerializeField, Min(0.01f)] float linearFractureThreshold = 1000f;
         [Tooltip("Joints yield in the linear row too: above the yield threshold the joint gives way and keeps the stretch. Needs rigid joints.")]
         [SerializeField] bool linearYield = true;
-        [SerializeField, Min(0.1f)] float linearYieldThreshold = 400f;
+        [SerializeField, Min(0.1f)] float linearYieldThreshold = 500f;
         [Tooltip("A joint that has yielded linearly breaks once its anchors have moved apart further than the distance below.")]
         [SerializeField] bool stretchBreak = true;
         [SerializeField, Range(0.01f, 2f)] float stretchBreakMeters = 0.09f;
@@ -184,11 +184,11 @@ namespace McKrill.Avbd.Samples
         [Tooltip("Draws every voxel object with a continuous surface (AvbdVoxelSurface): the voxels share the corners of their lattice while they are joined, so a voxel that moves or bends against its neighbors makes a slope, not a step, and a broken joint opens a crack. Drawing only: the physics and the picking are the same. Off: every voxel is drawn rigidly with its body.")]
         [SerializeField] bool continuousSurface = true;
         [Tooltip("With the continuous surface: blend the normals across joined voxels (AvbdVoxelSurface.SmoothLighting). Off is cheaper to draw.")]
-        [SerializeField] bool smoothLighting = true;
+        [SerializeField] bool smoothLighting = false;
         [Tooltip("With the continuous surface: leave out the faces between joined voxels (AvbdVoxelSurface.HideCoveredFaces). Off skips the passes that find them and draws every face.")]
         [SerializeField] bool hideCoveredFaces = true;
         [Tooltip("With the continuous surface: how much the material narrows where it is stretched (AvbdVoxelSurface.Narrowing). 0 = off.")]
-        [SerializeField, Range(0f, 1f)] float surfaceNarrowing = 0.5f;
+        [SerializeField, Range(0f, 1f)] float surfaceNarrowing = 1f;
         [Tooltip("Runs the whole physics step on the GPU's async compute queue while the graphics queue draws the previous step: the picture is one frame behind the physics (AvbdSolver.OverlapStepWithRendering, drawing from AvbdBodyBuffers.RenderState). Only where the GPU and graphics API have an async compute queue and graphics fences (DX12, Vulkan, Metal; not in every editor setup); elsewhere the step runs as usual. Whether it is faster depends on how much of the frame the rendering takes: compare in a GPU trace.")]
         [SerializeField] bool asyncPhysics = false;
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;

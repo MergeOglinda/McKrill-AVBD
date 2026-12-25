@@ -79,7 +79,7 @@ A voxel object is a set of bodies on a lattice. Each body is drawn at its own po
 - A rigid motion of an object does not change its picture.
 - Where joined voxels are stretched apart, the surface narrows (see [Narrowing](#narrowing)).
 
-This is for drawing only. The collision shapes, the contacts and the ray caster do not change. Where the deformation is large, a contact can look a little different from the drawn surface.
+This is for drawing only. The collision shapes, the contacts and the ray caster do not change.
 
 ### Faces that are not drawn
 
@@ -99,16 +99,15 @@ The vertex shader runs for the hidden faces, but it stops early and the GPU does
 
 ### Narrowing
 
-`Narrowing` (default 0.5) controls how much the material narrows across the direction of a stretch, like a Poisson's ratio. It applies to voxels that are still joined. Voxels that are pressed together widen. At 0, this is off. It changes the drawing only. A change applies at the next `Update`.
+`Narrowing` (default 1) controls how much the material narrows across the direction of a stretch, like a Poisson's ratio. It applies to voxels that are still joined. Voxels that are pressed together widen. At 0, this is off. It changes the drawing only. A change applies at the next `Update`.
 
 - Narrowing moves each side of an object by about `Narrowing` × strain × cell size / 2. A thick object thus narrows less, in proportion, than a thin one.
-- Rigid joints barely stretch. The effect shows mostly after plastic yield.
 - The strain is an estimate. At each shared corner, each voxel has its own point for the corner, and the distance between these points gives the strain. A rigid motion and a shear give no strain.
 - On a sharp bend, the outer side also narrows a little and the inner side widens.
 
 ### Smooth lighting
 
-`SmoothLighting` (default `true`) blends the normals across voxels that are joined, from a frame of half floats (20 bytes) at each voxel corner.
+`SmoothLighting` (default `false`) blends the normals across voxels that are joined, from a frame of half floats (20 bytes) at each voxel corner.
 
 If it is `false`, each voxel is shaded by the shape of its own cell, and `Update` skips one dispatch and reads no frames. The shading can change abruptly between voxels that are deformed against each other. The shape of the surface does not change.
 

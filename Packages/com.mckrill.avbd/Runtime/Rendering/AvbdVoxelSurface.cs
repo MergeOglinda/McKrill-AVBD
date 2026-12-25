@@ -142,7 +142,7 @@ namespace McKrill.Avbd
         /// abruptly between deformed voxels; a vertex then reads half as much (8 buffer reads for its corners, not 16) and <see cref="Update"/> skips one dispatch.
         /// A change applies at the next <see cref="Update"/> and <see cref="Bind"/>.
         /// </summary>
-        public bool SmoothLighting { get; set; } = true;
+        public bool SmoothLighting { get; set; } = false;
 
         /// <summary>
         /// Whether faces that nothing can see are left out (default true). Off: <see cref="Refresh"/> skips its two dispatches that find them (SurfaceCoveredCorners
@@ -156,7 +156,7 @@ namespace McKrill.Avbd
         /// at each corner from how far the joined voxels' own points for the corner are apart, so the outer side of a sharp bend narrows too, and the inner side
         /// widens. A change applies at the next <see cref="Update"/>.
         /// </summary>
-        public float Narrowing { get; set; } = 0.5f;
+        public float Narrowing { get; set; } = 1f;
 
         /// <summary>The voxels of all objects.</summary>
         public int VoxelCount => voxels.Count;
