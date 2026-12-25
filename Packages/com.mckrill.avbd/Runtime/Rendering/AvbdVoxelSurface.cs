@@ -431,7 +431,7 @@ namespace McKrill.Avbd
             shader.SetBuffer(cornersKernel, LabelsId, labelsBuffer);
             shader.SetBuffer(cornersKernel, BodyStateId, bodies.RenderState);
             shader.SetBuffer(cornersKernel, CornerPositionsId, positionsBuffer);
-            shader.SetFloat(NarrowingId, Mathf.Max(0f, Narrowing));
+            shader.SetVector(NarrowingId, new Vector4(Mathf.Max(0f, Narrowing), 0f, 0f, 0f));
             AvbdDispatch.Linear(shader, cornersKernel, cornerMembers.Count);
 
             if (SmoothLighting)

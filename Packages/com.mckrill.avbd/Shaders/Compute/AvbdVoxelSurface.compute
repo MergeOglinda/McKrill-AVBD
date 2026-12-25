@@ -64,7 +64,7 @@ StructuredBuffer<ConstraintRecord> _Constraints;
 
 uint _Base;
 uint _Count;
-float _SurfaceNarrowing; // AvbdVoxelSurface.Narrowing
+float4 _SurfaceNarrowing; // x = AvbdVoxelSurface.Narrowing
 
 uint LabelOf(uint labels, uint member)
 {
@@ -149,7 +149,7 @@ void SurfaceCorners(uint3 id : SV_DispatchThreadID)
 
     // Narrowing: a voxel draws its corner nearer to its center across the stretch. Inside an object the voxels around a corner move against each other and the
     // mean stays; at the surface the mean moves in.
-    float narrowing = _SurfaceNarrowing;
+    float narrowing = _SurfaceNarrowing.x;
     if (narrowing > 0.0)
     {
         float3 stretch[8]; // by x, y, z: how far the voxel and its neighbor across the face are stretched apart along that axis, per meter at rest
