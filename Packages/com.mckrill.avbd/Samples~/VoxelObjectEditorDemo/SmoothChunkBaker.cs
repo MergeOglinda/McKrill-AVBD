@@ -95,7 +95,7 @@ namespace McKrill.Avbd.Samples
     /// voxels that are still there, and a part that was removed whole leaves its mesh glued to the voxels nearest to it.
     ///
     /// The work: (1) the mesh is turned into cell units (a cell c is [c, c + 1]); the winding of every shell is turned outward; smooth normals are computed; (2) every triangle is clipped against the
-    /// cells it overlaps; (3) the triangles of closed cavities are left out, as are the pieces that are inside another shell; (4) the pieces of a cell go to its voxel, or to the nearest voxel;
+    /// cells it overlaps; (3) the pieces that are inside another shell (such as the walls of a closed cavity) are left out; (4) the pieces of a cell go to its voxel, or to the nearest voxel;
     /// (5) the faces of a chunk that border solid that is not in the same chunk get caps (the cross-section of the mesh, found by clipping and a ray test); (6) the vertices are written relative to the center of
     /// the voxel and welded. Nothing here uses Unity, so it can be run in a test project.
     /// </summary>
@@ -389,10 +389,9 @@ namespace McKrill.Avbd.Samples
 
         // ---- the mesh in cell units -------------------------------------------------------------------------
 
-        /// <summary>The shell of every triangle: triangles that share a vertex (at the same place) have the same label; the labels are numbered in the order of the first triangle of each shell.</summary>
-        static int[] ShellLabels(double[] tris, out int count)
+        /// <summary>The corners of the triangles as numbers of vertices (3 per triangle): the corners at the same place (to a ten-millionth of the extent of the mesh) have the same number.</summary>
+        static int[] WeldedCornerIds(double[] tris, out int vertexCount)
         {
-            int triangleCount = tris.Length / 9;
             double[] low = { double.MaxValue, double.MaxValue, double.MaxValue }, high = { double.MinValue, double.MinValue, double.MinValue };
             for (int m = 0; m < tris.Length; m++)
             {
@@ -403,15 +402,46 @@ namespace McKrill.Avbd.Samples
             double extent = Math.Max(Math.Max(high[0] - low[0], Math.Max(high[1] - low[1], high[2] - low[2])), 1e-12);
             double quantum = extent * 1e-7;
             var ids = new Dictionary<(long, long, long), int>();
-            var corner = new int[3 * triangleCount];
-            for (int m = 0; m < 3 * triangleCount; m++)
+            var corner = new int[tris.Length / 3];
+            for (int m = 0; m < corner.Length; m++)
             {
                 var key = ((long)Math.Round(tris[3 * m] / quantum), (long)Math.Round(tris[3 * m + 1] / quantum), (long)Math.Round(tris[3 * m + 2] / quantum));
                 if (!ids.TryGetValue(key, out int id))
                     ids[key] = id = ids.Count;
                 corner[m] = id;
             }
-            var parent = new int[ids.Count];
+            vertexCount = ids.Count;
+            return corner;
+        }
+
+        /// <summary>The shells whose triangles agree about their winding: every edge of the shell is run as often in one direction as in the other (so the shell is also closed).</summary>
+        static HashSet<int> ConsistentShells(double[] tris, int[] labels)
+        {
+            int[] corner = WeldedCornerIds(tris, out _);
+            var balance = new Dictionary<(int, int, int), int>();   // (shell, vertex, vertex)
+            for (int t = 0; t < labels.Length; t++)
+                for (int i = 0; i < 3; i++)
+                {
+                    int a = corner[3 * t + i], b = corner[3 * t + (i + 1) % 3];
+                    if (a == b)
+                        continue;   // a side that is shorter than the weld distance is no edge
+                    var key = (labels[t], Math.Min(a, b), Math.Max(a, b));
+                    balance.TryGetValue(key, out int sum);
+                    balance[key] = sum + (a < b ? 1 : -1);
+                }
+            var consistent = new HashSet<int>(labels);
+            foreach (KeyValuePair<(int, int, int), int> pair in balance)
+                if (pair.Value != 0)
+                    consistent.Remove(pair.Key.Item1);
+            return consistent;
+        }
+
+        /// <summary>The shell of every triangle: triangles that share a vertex (at the same place) have the same label; the labels are numbered in the order of the first triangle of each shell.</summary>
+        static int[] ShellLabels(double[] tris, out int count)
+        {
+            int triangleCount = tris.Length / 9;
+            int[] corner = WeldedCornerIds(tris, out int vertexCount);
+            var parent = new int[vertexCount];
             for (int i = 0; i < parent.Length; i++)
                 parent[i] = i;
             int Find(int x)
@@ -445,12 +475,14 @@ namespace McKrill.Avbd.Samples
         }
 
         /// <summary>
-        /// Turns the winding of the triangles that face into the mesh (a point just in front of the triangle is inside its shell) and drops the triangles that have no area.
-        /// Returns the triangles that are kept, with their labels.
+        /// Makes the winding face outward and drops the triangles that have no area; returns the triangles that are kept, with their labels. A shell with a consistent winding is kept or turned as a
+        /// whole, by the sign of the volume it encloses. Only in a shell without one is every triangle tested by itself (it is turned if a point just in front of it is inside the shell): that test can
+        /// be wrong for a triangle at a sharp edge or a narrow gap, and a wrongly turned triangle is a hole in the drawn surface.
         /// </summary>
         static double[] OrientOutward(double[] tris, int[] labels, ParallelOptions po, out int[] keptLabels)
         {
             int count = tris.Length / 9;
+            HashSet<int> consistent = ConsistentShells(tris, labels);   // of all triangles: one without area still joins its neighbors
             var kept = new List<int>();
             var unit = new List<double[]>();
             for (int t = 0; t < count; t++)
@@ -483,6 +515,24 @@ namespace McKrill.Avbd.Samples
             var flip = new bool[kept.Count];
             foreach (KeyValuePair<int, List<int>> pair in byLabel)
             {
+                if (consistent.Contains(pair.Key))
+                {
+                    double volume = 0.0;
+                    int first = 9 * pair.Value[0];
+                    double px = result[first], py = result[first + 1], pz = result[first + 2];
+                    foreach (int m in pair.Value)
+                    {
+                        int o = 9 * m;
+                        double ax = result[o] - px, ay = result[o + 1] - py, az = result[o + 2] - pz;
+                        double bx = result[o + 3] - px, by = result[o + 4] - py, bz = result[o + 5] - pz;
+                        double cx = result[o + 6] - px, cy = result[o + 7] - py, cz = result[o + 8] - pz;
+                        volume += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+                    }
+                    if (volume < 0.0)
+                        foreach (int m in pair.Value)
+                            flip[m] = true;
+                    continue;
+                }
                 var part = new double[9 * pair.Value.Count];
                 for (int m = 0; m < pair.Value.Count; m++)
                     Array.Copy(result, 9 * pair.Value[m], part, 9 * m, 9);
@@ -1247,7 +1297,9 @@ namespace McKrill.Avbd.Samples
             blockPieces = null;
 
             Stage("cavities");
-            // 2a. the triangles of closed cavities: a triangle is part of the outside if one of its pieces is in a cell that is not a voxel or that has an empty cell next to it
+            // 2a. closed cavities. The wall of one is a connected piece of the mesh of its own (a shell) that is inside another shell and of which no triangle is in a cell that is not a voxel or that has
+            // an empty cell next to it. It is decided for the shell as a whole: a triangle of the outer surface can also have voxels all around it (the side of a narrow groove or recess), and without it
+            // the groove has no sides and the inside test of the caps is wrong for the points above it. The walls are only counted here: 2b leaves them out, and the inside test keeps them (the cavity is solid)
             var outsideCache = new Dictionary<VoxelCell, bool>();
             bool OnTheOutside(VoxelCell cell)
             {
@@ -1265,32 +1317,25 @@ namespace McKrill.Avbd.Samples
                 return outside;
             }
 
-            var inACell = new bool[count];
-            var touchesOutside = new bool[count];
-            foreach (KeyValuePair<VoxelCell, List<Piece>> pair in pieces)
-            {
-                bool outside = OnTheOutside(pair.Key);
-                foreach (Piece piece in pair.Value)
-                {
-                    inACell[piece.triangle] = true;
-                    if (outside)
-                        touchesOutside[piece.triangle] = true;
-                }
-            }
             ShellPointParity shells = shellCount > 1 ? new ShellPointParity(tris, labels, null) : null;
-            var cavityWalls = new bool[count];
-            int cavityCount = 0;
-            for (int t = 0; t < count; t++)
-                if (inACell[t] && !touchesOutside[t])
-                {
-                    cavityWalls[t] = true;
-                    cavityCount++;
-                }
-            // a triangle that is inside another shell stays for the inside test of the caps: it is not the wall of a cavity of its own shell but, for example, the root of a wing buried in the fuselage
             if (shells != null)
+            {
+                var inACell = new bool[count];
+                var outerShells = new HashSet<int>();
+                foreach (KeyValuePair<VoxelCell, List<Piece>> pair in pieces)
+                {
+                    bool outside = OnTheOutside(pair.Key);
+                    foreach (Piece piece in pair.Value)
+                    {
+                        inACell[piece.triangle] = true;
+                        if (outside)
+                            outerShells.Add(labels[piece.triangle]);
+                    }
+                }
+                int cavityCount = 0;
                 Parallel.For(0, count, po, t =>
                 {
-                    if (!cavityWalls[t])
+                    if (!inACell[t] || outerShells.Contains(labels[t]))
                         return;
                     var middle = new[]
                     {
@@ -1299,9 +1344,10 @@ namespace McKrill.Avbd.Samples
                         (tris[9 * t + 2] + tris[9 * t + 5] + tris[9 * t + 8]) / 3.0,
                     };
                     if (shells.Inside(middle, labels[t]))
-                        cavityWalls[t] = false;
+                        Interlocked.Increment(ref cavityCount);
                 });
-            result.cavityTriangles = cavityCount;
+                result.cavityTriangles = cavityCount;
+            }
 
             // 2b. a mesh of several shells is the union of them: the pieces of a shell that are inside another shell are inside the object
             if (shells != null)
@@ -1334,23 +1380,8 @@ namespace McKrill.Avbd.Samples
                 }
             }
 
-            // 3. leave out the triangles of closed cavities
-            Stage("cavity walls");
-            var outer = new bool[count];
-            foreach (KeyValuePair<VoxelCell, List<Piece>> pair in pieces)
-                if (OnTheOutside(pair.Key))
-                    foreach (Piece piece in pair.Value)
-                        outer[piece.triangle] = true;
-            foreach (VoxelCell cell in new List<VoxelCell>(pieces.Keys))
-            {
-                List<Piece> list = pieces[cell];
-                list.RemoveAll(p => !outer[p.triangle]);
-                if (list.Count == 0)
-                    pieces.Remove(cell);
-            }
-
             Stage("owners");
-            // 4. who owns what: a cell that is a voxel is its own chunk's; the pieces of a cell that is not a voxel go to the nearest voxel that is present
+            // 3. who owns what: a cell that is a voxel is its own chunk's; the pieces of a cell that is not a voxel go to the nearest voxel that is present
             var owner = new Dictionary<VoxelCell, VoxelCell>();
             var cellsWithPieces = new List<VoxelCell>(pieces.Keys);
             cellsWithPieces.Sort();   // the same order every time
@@ -1415,24 +1446,8 @@ namespace McKrill.Avbd.Samples
             }
 
             Stage("caps");
-            // 5. the geometry of every chunk: its pieces, and the caps of the cells' faces that border another solid
-            ShellPointParity parity = null;
-            {
-                bool any = false;
-                for (int t = 0; t < count; t++)
-                    if (!cavityWalls[t])
-                    {
-                        any = true;
-                        break;
-                    }
-                if (any)
-                {
-                    var include = new bool[count];
-                    for (int t = 0; t < count; t++)
-                        include[t] = !cavityWalls[t];
-                    parity = new ShellPointParity(tris, labels, include);
-                }
-            }
+            // 4. the geometry of every chunk: its pieces, and the caps of the cells' faces that border another solid
+            var parity = new ShellPointParity(tris, labels, null);   // every triangle: a ray that misses a surface it crosses would turn the inside out
             var chunks = new Dictionary<VoxelCell, ChunkBuild>();
             int capCount = 0;
             // every cell builds its own part of the chunk of its owner (the pieces of the cell and the caps of its faces), the parts are joined in the order of the cells
@@ -1470,8 +1485,6 @@ namespace McKrill.Avbd.Samples
                     int capAxis = axis, capU = u, capV = v;
                     bool IsInside(double pu, double pv)
                     {
-                        if (parity == null)
-                            return false;
                         var point = new double[3];
                         point[capAxis] = sliceAt;
                         point[capU] = pu;
@@ -1505,7 +1518,7 @@ namespace McKrill.Avbd.Samples
             }
             fragments = null;
 
-            // 5b. a voxel that has no pieces of its own but owns the pieces of the cells around it (the surface passes outside of it) is solid all through: its faces toward other chunks are whole squares
+            // 4b. a voxel that has no pieces of its own but owns the pieces of the cells around it (the surface passes outside of it) is solid all through: its faces toward other chunks are whole squares
             var ownersWithoutPieces = new List<VoxelCell>();
             var seenOwners = new HashSet<VoxelCell>();
             foreach (VoxelCell cell in cellsWithPieces)
@@ -1540,7 +1553,7 @@ namespace McKrill.Avbd.Samples
             }
 
             Stage("weld");
-            // 6. out: relative to the center of the voxel, in the units of the object, welded (a chunk at a time, on the threads)
+            // 5. out: relative to the center of the voxel, in the units of the object, welded (a chunk at a time, on the threads)
             var order = new List<VoxelCell>(chunks.Keys);
             order.Sort();
             var built = new VoxelChunk[order.Count];

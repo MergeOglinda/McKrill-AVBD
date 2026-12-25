@@ -33,6 +33,31 @@ def box_mesh(lo, hi, inward=False):
     return triangles[:, ::-1] if inward else triangles
 
 
+def slotted_box(width, depth_y, height, slot, depth):
+    """A closed box from the origin with a slot between x = slot[0] and slot[1], cut from the top down by `depth` and running through along y."""
+    left, right = slot
+    outline = [(0, 0), (width, 0), (width, height), (right, height), (right, height - depth), (left, height - depth), (left, height), (0, height)]
+    ends = [(0, 5, 6), (0, 6, 7), (0, 1, 4), (0, 4, 5), (1, 2, 3), (1, 3, 4)]   # counterclockwise in (x, z), so facing -y
+    def point(i, y):
+        return (outline[i][0], y, outline[i][1])
+    triangles = []
+    for a, b, c in ends:
+        triangles += [(point(a, 0), point(b, 0), point(c, 0)), (point(a, depth_y), point(c, depth_y), point(b, depth_y))]
+    for i in range(len(outline)):
+        j = (i + 1) % len(outline)
+        triangles += [(point(i, 0), point(i, depth_y), point(j, depth_y)), (point(i, 0), point(j, depth_y), point(j, 0))]
+    return np.array(triangles, float)
+
+
+def subdivided(mesh, times):
+    """Every triangle split into four at the middles of its sides, `times` times over."""
+    for _ in range(times):
+        a, b, c = mesh[:, 0], mesh[:, 1], mesh[:, 2]
+        ab, bc, ca = (a + b) / 2, (b + c) / 2, (c + a) / 2
+        mesh = np.concatenate([np.stack(t, axis=1) for t in ((a, ab, ca), (ab, b, bc), (ca, bc, c), (ab, bc, ca))])
+    return mesh
+
+
 def icosphere(radius, subdivisions):
     t = (1 + 5 ** 0.5) / 2
     vertices = [(-1, t, 0), (1, t, 0), (-1, -t, 0), (1, -t, 0), (0, -1, t), (0, 1, t), (0, -1, -t), (0, 1, -t), (t, 0, -1), (t, 0, 1), (-t, 0, -1), (-t, 0, 1)]
@@ -454,6 +479,33 @@ class SmoothChunkTests(unittest.TestCase):
         mesh = np.concatenate([box_mesh((0, 0, 0), (3, 3, 3)), box_mesh((1, 1, 1), (2, 2, 2), inward=True)])
         chunks, _, _ = self.assert_closed_and_adds_up(mesh, 0.5, expected_volume=27.0)   # the object is solid: the volume without the cavity
         self.assertEqual(chunks.stats["cavity_triangles_left_out"], 12)
+
+    def test_the_sides_of_a_narrow_groove_are_not_taken_for_the_wall_of_a_cavity(self):
+        # A block with a slot narrower than a voxel: with --surface touch the cells of the slot are voxels, and so are all the cells around its sides.
+        # (the triangles are split, so that some of them lie wholly in such cells)
+        mesh = subdivided(slotted_box(3.0, 2.0, 2.0, slot=(1.3, 1.7), depth=1.5), 3)
+        chunks, voxels, size = self.assert_closed_and_adds_up(mesh, 0.25, surface="touch")
+        origin = vox.voxelize(mesh, voxel_size=0.25, surface="touch")[1]
+        self.assertEqual(chunks.stats["cavity_triangles_left_out"], 0)
+        for x, inward in ((1.3, 1.0), (1.7, -1.0)):   # the two sides of the slot, facing each other: all of their area is drawn
+            area = 0.0
+            for i in range(chunks.count):
+                p, n, t = chunk_arrays(chunks, i)
+                if len(t) == 0:
+                    continue
+                corners = p[t] + origin + (voxels[chunks.voxel_numbers[i]] + 0.5) * size
+                on_side = np.all(np.abs(corners[:, :, 0] - x) < 1e-3, axis=1) & np.all(n[t][:, :, 0] * inward > 0.9, axis=1)
+                c = corners[on_side]
+                area += 0.5 * np.linalg.norm(np.cross(c[:, 1] - c[:, 0], c[:, 2] - c[:, 0]), axis=1).sum()
+            self.assertAlmostEqual(area, 1.5 * 2.0, delta=0.02)
+
+    def test_a_consistent_winding_is_turned_as_a_whole(self):
+        import smooth_chunks
+        mesh = slotted_box(3.0, 2.0, 2.0, slot=(1.3, 1.3005), depth=1.5)   # narrower than the step of the ray test (in cells of size 1)
+        labels = np.zeros(len(mesh), dtype=np.int64)
+        for given in (mesh, mesh[:, [0, 2, 1]]):
+            turned, _ = smooth_chunks.orient_outward(given, labels)
+            np.testing.assert_array_equal(turned, mesh)
 
     # ---- a mesh of several shells that overlap: the object is their union (the rule of the voxelizer, ShellParity) -------------------------------------
 
