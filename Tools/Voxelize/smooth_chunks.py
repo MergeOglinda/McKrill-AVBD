@@ -6,8 +6,8 @@ neighbors. A voxel that has no mesh surface in its cell (the inside of the objec
 
 How a chunk is made (all in cell units, a cell c is [c, c + 1] along each axis, so the cuts are exact):
 
- 1. The triangles are turned so that they face outward (the ray test of the voxelizer, on a point just in front of each triangle), the triangles of closed
-    cavities are left out (the object is solid, as the voxels are), and smooth vertex normals are computed (angles of up to --crease degrees are smoothed).
+ 1. The triangles are turned so that they face outward (a shell with a consistent winding as a whole, by the sign of its volume; the triangles of any other
+    shell one by one, with a ray test), and smooth vertex normals are computed (angles of up to --crease degrees are smoothed).
  2. Every triangle is clipped against the boxes of the cells it overlaps (Sutherland-Hodgman, normals interpolated). The pieces in a cell that is a voxel
     belong to that voxel. The pieces in a cell that is not a voxel (the mesh passes through a cell whose center is outside) belong to the nearest voxel of the 26
     cells around it, so that no part of the surface is lost; such a chunk reaches out of its own cell by up to one cell.
@@ -19,7 +19,7 @@ How a chunk is made (all in cell units, a cell c is [c, c + 1] along each axis, 
 A mesh that is made of several pieces (shells: triangles connected through shared vertices) is treated like the voxelizer treats it (voxelize_stl.py, ShellParity):
 the object is the union of its shells, also where they overlap. Every inside test is made shell by shell and combined with "or" (the crossings of two
 overlapping shells in the overlap would cancel each other in a count over the whole mesh), the winding of every shell is turned outward on its own, and the pieces
-of the surface of a shell that are inside another shell are left out like the walls of a cavity (they are inside the object). A mesh of one shell is handled as before.
+of the surface of a shell that are inside another shell are left out, as the walls of a closed cavity are (they are inside the object). A mesh of one shell is handled as before.
 A piece that the surface of another shell crosses is split into small triangles (down to a sixteenth of the piece) and each is kept or left out by its center, so
 along the line in which two shells meet the chunks are off by a sliver of that width.
 
@@ -216,10 +216,28 @@ def to_cell_units(triangles, origin, size, dims):
     return center + (u - center) * (1.0 - 2.0 * GUARD / n) + GUARD_OFFSET
 
 
+def consistent_shells(tris, labels):
+    """The shells whose triangles agree about their winding: every edge of the shell is run as often in one direction as in the other (so the shell is also
+    closed). Returns a set of labels."""
+    from voxelize_stl import welded_vertex_ids
+    ids = welded_vertex_ids(tris)
+    a = ids.reshape(-1)
+    b = ids[:, [1, 2, 0]].reshape(-1)
+    shell = np.repeat(labels, 3)
+    edge = a != b                                        # a side that is shorter than the weld distance is no edge
+    a, b, shell = a[edge], b[edge], shell[edge]
+    keys = np.stack([shell, np.minimum(a, b), np.maximum(a, b)], axis=1)
+    edges, number = np.unique(keys, axis=0, return_inverse=True)
+    balance = np.bincount(number.reshape(-1), weights=np.where(a < b, 1.0, -1.0), minlength=len(edges))
+    return set(int(v) for v in np.unique(labels)) - set(int(v) for v in np.unique(edges[balance != 0, 0]))
+
+
 def orient_outward(tris, labels):
-    """Returns the triangles with the winding turned where it faces into the mesh (a point just in front of the triangle is inside), and drops the
-    triangles that have no area, with their shell labels. The winding that faces outward is the one with the counterclockwise order seen from outside (the
-    right hand rule). The test is made in the shell of the triangle alone: a point in front of a triangle that is inside another shell is still outside this one."""
+    """Returns the triangles with the winding that faces outward (counterclockwise order seen from outside, the right hand rule), and drops the triangles that
+    have no area, with their shell labels. Each shell is decided on its own. A shell with a consistent winding (consistent_shells) is kept or turned as a whole,
+    by the sign of the volume it encloses. Only in a shell without one is every triangle tested by itself (it is turned if a point just in front of it is inside
+    the shell): that test can be wrong for a triangle at a sharp edge or a narrow gap, and a wrongly turned triangle is a hole in the drawn surface."""
+    consistent = consistent_shells(tris, labels)         # of all triangles: one without area still joins its neighbors
     normal = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
     length = np.linalg.norm(normal, axis=1)
     keep = length > 1e-12
@@ -229,8 +247,11 @@ def orient_outward(tris, labels):
     flip = np.zeros(len(tris), dtype=bool)
     for label in np.unique(labels):
         mine = np.nonzero(labels == label)[0]
-        parity = PointParity(tris[mine])
-        flip[mine] = parity.inside_many(probes[mine])
+        if int(label) in consistent:
+            corners = tris[mine] - tris[mine[0], 0]
+            flip[mine] = np.einsum("ij,ij->i", corners[:, 0], np.cross(corners[:, 1], corners[:, 2])).sum() < 0
+        else:
+            flip[mine] = PointParity(tris[mine]).inside_many(probes[mine])
     tris = tris.copy()
     tris[flip] = tris[flip][:, [0, 2, 1]]
     return tris, labels
@@ -564,31 +585,30 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
                     if polygon is not None:
                         pieces[cell].append((t, polygon))
 
-    # 1a. the triangles of closed cavities: a triangle is part of the outside if one of its pieces is in a cell that is not a voxel or that has an empty cell
-    #     next to it (also across an edge or a corner). The wall of a cavity only touches cells that are surrounded by voxels. A triangle that is in no cell
-    #     that is worth a look has no piece at all, and is part of the outside as well.
+    # 1a. closed cavities. The wall of one is a connected piece of the mesh of its own (a shell, see shell_labels) that is inside another shell and of which no
+    #     triangle is in a cell that is not a voxel or that has an empty cell next to it (also across an edge or a corner). It is decided for the shell as a
+    #     whole: a triangle of the outer surface can also have voxels all around it (the side of a narrow groove or recess, above all with --surface touch), and
+    #     without it the groove has no sides and the inside test of the caps is wrong for the points above it. The walls are only counted here: 1b leaves them
+    #     out, and the inside test keeps them (inside any shell is inside, so the cavity is solid).
     def on_the_outside(cell):
         if cell not in solid_cells:
             return True
         return any((cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]) not in solid_cells for d in NEIGHBORS_26)
 
-    in_a_cell = set()
-    touches_outside = set()
-    for cell, cell_pieces in pieces.items():
-        numbers = [t for t, _ in cell_pieces]
-        in_a_cell.update(numbers)
-        if on_the_outside(cell):
-            touches_outside.update(numbers)
     shells = ShellPointParity(tris, labels) if shell_count > 1 else None
-    cavity_walls = np.zeros(len(tris), dtype=bool)
-    cavity_walls[sorted(in_a_cell - touches_outside)] = True
-    cavity_triangles = int(cavity_walls.sum())
-    # For the inside test of the caps, a triangle that is inside another shell stays: it is not the wall of a cavity of its own shell but, for example, the
-    # root of a wing that is buried in the fuselage, and a ray through the wing that leaves it there has to count it.
+    cavity_triangles = 0
     if shells is not None:
-        walls = np.nonzero(cavity_walls)[0]
-        if len(walls):
-            cavity_walls[walls[shells.inside_many(tris[walls].mean(axis=1), labels[walls])]] = False
+        in_a_cell = set()
+        touches_outside = set()
+        for cell, cell_pieces in pieces.items():
+            numbers = [t for t, _ in cell_pieces]
+            in_a_cell.update(numbers)
+            if on_the_outside(cell):
+                touches_outside.update(numbers)
+        outer_shells = {int(labels[t]) for t in touches_outside}
+        enclosed = np.array(sorted(t for t in in_a_cell if int(labels[t]) not in outer_shells), dtype=np.int64)
+        if len(enclosed):
+            cavity_triangles = int(shells.inside_many(tris[enclosed].mean(axis=1), labels[enclosed]).sum())
 
     # 1b. a mesh of several shells is the union of them: the pieces of a shell that are inside another shell are inside the object, so they are not
     #     part of its surface (a piece that the surface of another shell crosses is split, see outside_of_other_shells)
@@ -620,15 +640,7 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
             else:
                 del pieces[cell]
 
-    # 2. leave out the triangles of closed cavities (see above)
-    outer = set()
-    for cell, cell_pieces in pieces.items():
-        if on_the_outside(cell):
-            outer.update(t for t, _ in cell_pieces)
-    pieces = {cell: [p for p in cell_pieces if p[0] in outer] for cell, cell_pieces in pieces.items()}
-    pieces = {cell: cell_pieces for cell, cell_pieces in pieces.items() if cell_pieces}
-
-    # 3. who owns what: a cell that is a voxel is its own chunk's; a cell with pieces that is not a voxel goes to the nearest voxel around it
+    # 2. who owns what: a cell that is a voxel is its own chunk's; a cell with pieces that is not a voxel goes to the nearest voxel around it
     owner = {}                   # cell -> the voxel cell that owns its pieces
     dropped = 0
     reassigned = 0
@@ -660,10 +672,10 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
     chunk_of = {cell: cell for cell in solid_cells}   # the voxels that have no pieces are plain boxes, but they are solid: a chunk next to one needs a cap
     chunk_of.update(owner)
 
-    # 4. the geometry of every chunk: its pieces, and the caps of the cells' faces that border another solid
-    # the inside test of the caps looks at every triangle that is not the wall of a cavity, also those that have no piece (the part of the surface that is not
-    # near a voxel, such as a thin wing, or that is inside another shell): a ray that misses a surface it crosses would turn the inside out
-    parity = ShellPointParity(tris[~cavity_walls], labels[~cavity_walls]) if not cavity_walls.all() else None
+    # 3. the geometry of every chunk: its pieces, and the caps of the cells' faces that border another solid
+    # the inside test of the caps looks at every triangle, also those that have no piece (the part of the surface that is not near a voxel, such as a thin wing,
+    # or that is inside another shell): a ray that misses a surface it crosses would turn the inside out
+    parity = ShellPointParity(tris, labels)
     chunks = defaultdict(lambda: {"vertices": [], "triangles": []})   # voxel cell -> lists of (position, normal) and of triples of vertex numbers
     cap_count = 0
 
@@ -712,7 +724,7 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
                 add_triangle(chunk, corners)
                 cap_count += 1
 
-    # 4b. a voxel that has no pieces of its own but owns the pieces of the cells around it (the surface passes outside of it) is solid all through: its faces
+    # 3b. a voxel that has no pieces of its own but owns the pieces of the cells around it (the surface passes outside of it) is solid all through: its faces
     #     toward other chunks are whole squares
     for cell in sorted(set(owner.values()) - set(pieces)):
         chunk = chunks[cell]
@@ -739,7 +751,7 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
                 add_triangle(chunk, corners)
                 cap_count += 1
 
-    # 5. out: relative to the center of the voxel, in the units of the output, welded
+    # 4. out: relative to the center of the voxel, in the units of the output, welded
     result = ChunkSet()
     positions, normals_out, triangles_out = [], [], []
     for voxel_cell in sorted(chunks, key=lambda c: solid_cells[c]):
