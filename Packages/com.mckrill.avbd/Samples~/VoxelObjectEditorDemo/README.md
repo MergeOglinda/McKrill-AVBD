@@ -75,9 +75,9 @@ A hinge lets a piece of the object turn about an axis, for an elevator, a door o
 - **Axis of rotation**: the direction (three numbers, in the frame of the object; the buttons set X, Y or Z).
 - **Hinge joints**: what the joints of this hinge get, set before you make it. Each is **demo** (as the JSON Mesh Import Demo's settings are, the default), **off** or **set** with a number:
   - **Stiffness** (N/m): off is a rigid hinge, a number is a soft hinge of that stiffness.
-  - **Break force**: the linear force above which a joint of the hinge breaks; off never breaks.
-  - **Yield force**: the linear force above which a joint stretches and stays stretched; off never does.
-  - **Stretch limit** (m): the stretch after which a stretched joint breaks; off has no limit. It needs a yield force.
+  - **Lin. break force**: the linear force above which a joint of the hinge breaks; off never breaks.
+  - **Lin. yield force**: the linear force above which a joint stretches and stays stretched; off never does.
+  - **Stretch limit** (m): the stretch after which a stretched joint breaks; off has no limit. It needs a lin. yield force.
 
   Only a rigid hinge can break or stretch. A hinge turns freely, so it has no angle limit, motor or damping. What the hinge sets wins over a joint property set on the same pairs. *Edit* puts these settings back in the tool too, and the list of hinges shows the ones that are not *demo*.
 

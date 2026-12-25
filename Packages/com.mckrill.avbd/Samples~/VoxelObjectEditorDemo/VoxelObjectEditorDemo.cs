@@ -3067,8 +3067,8 @@ namespace McKrill.Avbd.Samples
                     .Append(value.mode == PropertyValue.Off ? off : value.value.ToString("0.###", CultureInfo.InvariantCulture) + unit);
             }
             Add("stiffness", hinge.stiffness, "rigid", " N/m");
-            Add("breaks above", hinge.linearFracture, "never", "");
-            Add("stretches above", hinge.linearYield, "never", "");
+            Add("lin. break above", hinge.linearFracture, "never", "");
+            Add("lin. yield above", hinge.linearYield, "never", "");
             Add("stretch limit", hinge.stretchLimit, "none", " m");
             return text.ToString();
         }
@@ -3078,13 +3078,13 @@ namespace McKrill.Avbd.Samples
         {
             GUILayout.Label("Hinge joints (\"demo\": as the demo's settings are)", boldLabel);
             DrawPropertyField("Stiffness", hingeStiffness, HingeFieldNumber, true, "N/m");
-            DrawPropertyField("Break force", hingeLinearFracture, HingeFieldNumber + 1, true, "");
-            DrawPropertyField("Yield force", hingeLinearYield, HingeFieldNumber + 2, true, "");
+            DrawPropertyField("Lin. break force", hingeLinearFracture, HingeFieldNumber + 1, true, "");
+            DrawPropertyField("Lin. yield force", hingeLinearYield, HingeFieldNumber + 2, true, "");
             DrawPropertyField("Stretch limit", hingeStretch, HingeFieldNumber + 3, true, "m");
-            GUILayout.Label("\"off\": a rigid hinge, one that never breaks or stretches, no stretch limit. Only a rigid hinge can break or stretch, and the stretch limit needs a yield force.", wrapLabel);
+            GUILayout.Label("\"off\": a rigid hinge, one that never breaks or stretches, no stretch limit. Only a rigid hinge can break or stretch, and the stretch limit needs a lin. yield force.", wrapLabel);
             if (hingeStiffness.mode == PropertyValue.Number
                 && (hingeLinearFracture.mode == PropertyValue.Number || hingeLinearYield.mode == PropertyValue.Number || hingeStretch.mode == PropertyValue.Number))
-                GUILayout.Label("This hinge is soft (a stiffness is set): its break force, yield force and stretch limit are not used.", wrapLabel);
+                GUILayout.Label("This hinge is soft (a stiffness is set): its lin. break force, lin. yield force and stretch limit are not used.", wrapLabel);
         }
 
         void DrawLabelPicker(string caption, string chosen, Action<string> choose)
