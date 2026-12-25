@@ -66,6 +66,9 @@ namespace McKrill.Avbd.Samples
         public float[] axis;  // the direction of the axis (editor)
         public float[] axisPoints; // six numbers: two points of the axis, in the frame of the file
         public int[] pairs;        // 2 voxel numbers for each hinge joint
+
+        // Optional: what the hinge joints get instead of the demo's settings and of a joint property set.
+        public VoxelPropertyData stiffness, linearFracture, linearYield, stretchLimit;
     }
 
     /// <summary>
@@ -96,6 +99,10 @@ namespace McKrill.Avbd.Samples
         public int jointCount;
         public int[] voxels;
         public int[] joints;
+
+        // Optional: how far each voxel is from the middle of its cell, three numbers for each, in cells (-0.5 to 0.5; the Voxel Object Editor Demo writes it for voxels that were moved off the
+        // grid). Null or empty when the file has none.
+        public float[] voxelOffsets;
 
         // Optional: named sets of voxels (the Voxel Object Editor Demo writes them). Null when the file has none.
         public VoxelLabelData[] labels;
@@ -155,13 +162,23 @@ namespace McKrill.Avbd.Samples
             return count;
         }
 
+        /// <summary>Where voxel <paramref name="number"/> is, in cells: its cell, plus its offset for a voxel off the grid.</summary>
+        public float3 VoxelPosition(int number)
+        {
+            var at = new float3(voxels[3 * number], voxels[3 * number + 1], voxels[3 * number + 2]);
+            if (voxelOffsets != null && voxelOffsets.Length > 0)
+                at += new float3(voxelOffsets[3 * number], voxelOffsets[3 * number + 1], voxelOffsets[3 * number + 2]);
+            return at;
+        }
+
         /// <summary>Center of voxel <paramref name="number"/> in the file's own frame.</summary>
         public float3 VoxelCenter(int number)
         {
+            float3 at = VoxelPosition(number);
             return new float3(
-                origin[0] + (voxels[3 * number] + 0.5f) * voxelSize,
-                origin[1] + (voxels[3 * number + 1] + 0.5f) * voxelSize,
-                origin[2] + (voxels[3 * number + 2] + 0.5f) * voxelSize);
+                origin[0] + (at.x + 0.5f) * voxelSize,
+                origin[1] + (at.y + 0.5f) * voxelSize,
+                origin[2] + (at.z + 0.5f) * voxelSize);
         }
 
         /// <summary>
@@ -246,6 +263,14 @@ namespace McKrill.Avbd.Samples
                 return "the voxel array does not have 3 * voxelCount (" + 3 * voxelCount + ") integers";
             if (jointCount < 0 || joints == null || joints.Length != 2 * jointCount)
                 return "the joint array does not have 2 * jointCount (" + 2 * jointCount + ") integers";
+            if (voxelOffsets != null && voxelOffsets.Length > 0)
+            {
+                if (voxelOffsets.Length != 3 * voxelCount)
+                    return "the voxel offset array does not have 3 * voxelCount (" + 3 * voxelCount + ") numbers";
+                foreach (float x in voxelOffsets)
+                    if (!(x >= -0.5f && x <= 0.5f))
+                        return "a voxel offset is not a number from -0.5 to 0.5";
+            }
 
             for (int n = 0; n < voxelCount; n++)
                 for (int axis = 0; axis < 3; axis++)
@@ -323,6 +348,10 @@ namespace McKrill.Avbd.Samples
                 float dx = hinge.axisPoints[3] - hinge.axisPoints[0], dy = hinge.axisPoints[4] - hinge.axisPoints[1], dz = hinge.axisPoints[5] - hinge.axisPoints[2];
                 if (!(dx * dx + dy * dy + dz * dz > 1e-8f))
                     return name + " has the same point twice: it is no axis";
+                string bad = CheckProperty(hinge.stiffness, "stiffness", true, 0f, 1e12f, false) ?? CheckProperty(hinge.linearFracture, "linearFracture", true, 0f, 1e9f, false)
+                    ?? CheckProperty(hinge.linearYield, "linearYield", true, 0f, 1e9f, false) ?? CheckProperty(hinge.stretchLimit, "stretchLimit", true, 0f, 1e3f, false);
+                if (bad != null)
+                    return name + ": " + bad;
                 if (hinge.pairs == null || hinge.pairs.Length % 2 != 0)
                     return name + " does not have an even number of voxel numbers in its pairs";
                 for (int m = 0; m < hinge.pairs.Length; m += 2)
