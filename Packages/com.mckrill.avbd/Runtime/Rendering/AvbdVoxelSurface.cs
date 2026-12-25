@@ -152,8 +152,9 @@ namespace McKrill.Avbd
 
         /// <summary>
         /// How much the material narrows across the direction in which joined voxels are stretched apart, like a Poisson's ratio (default 0.5; 0 = off; voxels that
-        /// are pressed together widen). Each voxel draws its corners nearer to its own center, so each side of an object moves in by about Narrowing * strain *
-        /// cellSize / 2, however thick the object is. A change applies at the next <see cref="Update"/>.
+        /// are pressed together widen). Each side of an object moves in by about Narrowing * strain * cellSize / 2, however thick the object is. The strain is estimated
+        /// at each corner from how far the joined voxels' own points for the corner are apart, so the outer side of a sharp bend narrows too, and the inner side
+        /// widens. A change applies at the next <see cref="Update"/>.
         /// </summary>
         public float Narrowing { get; set; } = 0.5f;
 

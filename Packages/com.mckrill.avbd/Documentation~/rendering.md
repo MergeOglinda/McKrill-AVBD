@@ -99,10 +99,12 @@ The vertex shader runs for the hidden faces, but it stops early and the GPU does
 
 ### Narrowing
 
-`Narrowing` (default 0.5) controls how much the material narrows across the direction of a stretch, like a Poisson's ratio. It applies to two voxels that share a face and are still joined. Voxels that are pressed together widen. At 0, this is off. It changes the drawing only. A change applies at the next `Update`.
+`Narrowing` (default 0.5) controls how much the material narrows across the direction of a stretch, like a Poisson's ratio. It applies to voxels that are still joined. Voxels that are pressed together widen. At 0, this is off. It changes the drawing only. A change applies at the next `Update`.
 
 - Narrowing moves each side of an object by about `Narrowing` × strain × cell size / 2. A thick object thus narrows less, in proportion, than a thin one.
 - Rigid joints barely stretch. The effect shows mostly after plastic yield.
+- The strain is an estimate. At each shared corner, each voxel has its own point for the corner, and the distance between these points gives the strain. A rigid motion and a shear give no strain.
+- On a sharp bend, the outer side also narrows a little and the inner side widens.
 
 ### Smooth lighting
 

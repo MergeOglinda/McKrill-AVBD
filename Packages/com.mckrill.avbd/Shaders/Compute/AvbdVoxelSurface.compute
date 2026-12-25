@@ -5,7 +5,7 @@
 //   SurfaceLabels   which of the voxels around a corner are still joined there: they are the parts of the graph of the unbroken joints among them. One label (3 bits)
 //                   per voxel. Reads the constraint records, so it is dispatched when no step writes them (AvbdVoxelSurface.Refresh).
 //   SurfaceCorners  the point of the corner, for every voxel: the mean of where the voxels with its label put it with the poses they have now. Where voxels
-//                   that share a face there are stretched apart, the material narrows across the stretch.
+//                   joined there are stretched apart, the material narrows across the stretch.
 //   SurfaceFrames   the deformation at the corner, for every voxel: the mean over the voxels with its label of the three edges of the voxel that start or end at
 //                   the corner, per meter at rest. The vertex shader makes the normals from these, so the shading is continuous where the surface is.
 //   SurfaceCoveredCorners, SurfaceHiddenFaces
@@ -122,79 +122,61 @@ void SurfaceCorners(uint3 id : SV_DispatchThreadID)
     uint labels = _SurfaceLabels[corner];
 
     uint member[8];
-    bool alive[8];
-    float3 center[8];
-    float4 rotation[8];
-    float3 offset[8]; // from the center to the corner, in the frame of the body
+    float3 reach[8]; // from the voxel's center to this corner of it, in world axes
+    float3 world[8]; // where the voxel puts the corner, from `origin`
     float cell[8];
+    float3 origin = float3(0.0, 0.0, 0.0); // the first voxel's center: the sums below then work with small numbers, far from the world's origin too
     uint count = min(range.y, 8u);
     for (uint m = 0u; m < count; m++)
     {
         member[m] = _SurfaceMembers[range.x + m];
         SurfaceVoxel voxel = _SurfaceVoxels[member[m] >> 3];
         cell[m] = voxel.cellSize;
-        alive[m] = voxel.slot != AVBD_INVALID;
-        center[m] = float3(0.0, 0.0, 0.0);
-        rotation[m] = float4(0.0, 0.0, 0.0, 1.0);
-        offset[m] = float3(0.0, 0.0, 0.0);
-        if (alive[m])
+        reach[m] = float3(0.0, 0.0, 0.0);
+        float3 center = float3(0.0, 0.0, 0.0);
+        if (voxel.slot != AVBD_INVALID)
         {
             uint c = member[m] & 7u;
-            offset[m] = (float3(c & 1u, (c >> 1) & 1u, (c >> 2) & 1u) - 0.5) * voxel.cellSize;
+            float3 offset = (float3(c & 1u, (c >> 1) & 1u, (c >> 2) & 1u) - 0.5) * voxel.cellSize;
             BodyStateRecord body = _BodyState[voxel.slot];
-            center[m] = body.position.xyz;
-            rotation[m] = body.rotation;
+            center = body.position.xyz;
+            reach[m] = AvbdQuatRotate(body.rotation, offset);
         }
+        if (m == 0u)
+            origin = center;
+        world[m] = center - origin + reach[m];
     }
 
-    // Narrowing: a voxel draws its corner nearer to its center across the stretch. Inside an object the voxels around a corner move against each other and the
-    // mean stays; at the surface the mean moves in.
+    // Narrowing: where joined voxels are stretched apart, their points for the corner disagree. The part of each disagreement that points from the corner back to
+    // the voxel's center (a negative dot with `reach`) measures that: on average it is -(half a cell)^2 times the sum of the stretches along the axes that have
+    // voxels on both sides of the corner. A rigid motion and a shear average to 0. The corner then moves towards the voxels' centers, by the mean of their reaches:
+    // that mean has nothing along the axes with voxels on both sides, so a surface only moves across the stretch, and a corner inside an object stays.
     float narrowing = _SurfaceNarrowing.x;
-    if (narrowing > 0.0)
-    {
-        float3 stretch[8]; // by x, y, z: how far the voxel and its neighbor across the face are stretched apart along that axis, per meter at rest
-        for (uint m = 0u; m < count; m++)
-            stretch[m] = float3(0.0, 0.0, 0.0);
-
-        // The pairs that share a face here and are joined. a is on the low side of the face: the corner is on its high side, so the two differ in that one bit.
-        for (uint a = 0u; a < count; a++)
-        {
-            for (uint b = 0u; b < count; b++)
-            {
-                uint differ = (member[a] ^ member[b]) & 7u;
-                if (differ == 0u || (differ & (differ - 1u)) != 0u || (member[a] & differ) == 0u || LabelOf(labels, a) != LabelOf(labels, b) || !alive[a] || !alive[b])
-                    continue;
-                float3 axis = float3(differ & 1u, (differ >> 1) & 1u, (differ >> 2) & 1u);
-                float3 n = AvbdQuatRotate(rotation[a], axis) + AvbdQuatRotate(rotation[b], axis);
-                n *= rsqrt(max(dot(n, n), 1e-12));
-                float3 along = (dot(center[b] - center[a], n) / cell[a] - 1.0) * axis;
-                stretch[a] += along;
-                stretch[b] += along;
-            }
-        }
-
-        for (uint v = 0u; v < count; v++)
-            offset[v] *= clamp(1.0 - narrowing * (stretch[v].yzx + stretch[v].zxy), 0.5, 1.5);
-    }
-
-    float3 world[8]; // where the voxel puts the corner
-    for (uint w = 0u; w < count; w++)
-        world[w] = center[w] + AvbdQuatRotate(rotation[w], offset[w]);
-
     for (uint j = 0u; j < count; j++)
     {
         uint label = LabelOf(labels, j);
         float3 sum = float3(0.0, 0.0, 0.0);
+        float3 reachSum = float3(0.0, 0.0, 0.0);
+        float dots = 0.0;
         float n = 0.0;
         for (uint k = 0u; k < count; k++)
         {
             if (LabelOf(labels, k) == label)
             {
                 sum += world[k];
+                reachSum += reach[k];
+                dots += dot(world[k], reach[k]);
                 n += 1.0;
             }
         }
-        _SurfaceCornerPositions[member[j]] = float4(sum / n, cell[j]);
+        float3 position = sum / n;
+        if (narrowing > 0.0)
+        {
+            float halfCell = 0.5 * cell[j];
+            float strain = (dot(position, reachSum) - dots) / (n * halfCell * halfCell); // -mean(dot(world - position, reach)) / halfCell^2
+            position -= clamp(narrowing * strain, -0.5, 0.5) * (reachSum / n);
+        }
+        _SurfaceCornerPositions[member[j]] = float4(origin + position, cell[j]);
     }
 }
 
