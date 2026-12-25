@@ -36,6 +36,18 @@ The same comparison, but each side is a **folder** with the result files (`*.xml
 
 Tests of both: `python3 -I Tools/PerfCompare/test_multi_compare_perf.py` (synthetic result files).
 
+## Tests with rendering: category `PerformanceRendering`
+
+The `*RenderedPerformanceTests` classes are copies of the five performance tests that draw the scene after every step, each with shadows on and off (22 test cases). Every time group of a phase comes three times: `Step, phase`, `Render, phase` (draw calls, camera, shadow pass and the wait for the picture) and `Frame, phase` (both, one after the other; they do not overlap as they can in a game). The picture is 1920 x 1080 with a camera of the test and the project's URP asset, except the shadow distance, which each scene sets. Each test case saves one picture to the temporary cache folder of the project and logs its path: look at it once to see what is timed.
+
+They are not in the category `Performance`, so the default run does not include them. To compare two refs with them:
+
+```
+.\Tools\PerfCompare\run_perf_ab.ps1 -Baseline ref-a -Candidate ref-b -TestCategory PerformanceRendering -ExpectedTests 22
+```
+
+Both refs must contain the rendered tests. In the Test Runner window, select the category `PerformanceRendering` in the Play Mode tab. The GPU is idle for a moment between two samples, so lock the GPU clocks for small differences.
+
 ## Automated A/B runs: `run_perf_ab.ps1`
 
 ```

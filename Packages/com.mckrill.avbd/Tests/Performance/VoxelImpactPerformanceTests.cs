@@ -24,8 +24,8 @@ namespace McKrill.Avbd.Tests.Performance
     [Category("Performance")]
     public sealed class VoxelImpactPerformanceTests
     {
-        const int ApproachSteps = 12;   // after the first step
-        const int ImpactSteps = 300;    // after the approach
+        internal const int ApproachSteps = 12;   // after the first step
+        internal const int ImpactSteps = 300;    // after the approach
 
         [Test]
         public void Scene_HasAbout35kVoxelsAnd240kJoints()

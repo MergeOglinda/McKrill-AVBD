@@ -18,9 +18,9 @@ namespace McKrill.Avbd.Tests.Performance
     [Category("Performance")]
     public sealed class BrickRingPerformanceTests
     {
-        const int Iterations = 4;
-        const int LeadSteps = 60;   // including the first
-        const int WindowSteps = 500;
+        internal const int Iterations = 4;
+        internal const int LeadSteps = 60;   // including the first
+        internal const int WindowSteps = 500;
 
         [Test, Performance, Timeout(3_600_000)]
         public void Scenario5_BrickRing110k()

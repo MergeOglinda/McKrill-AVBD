@@ -18,8 +18,8 @@ namespace McKrill.Avbd.Tests.Performance
     [Category("Performance")]
     public sealed class VoxelImpactSpherePerformanceTests
     {
-        const int ApproachSteps = 12;   // after the first step
-        const int ImpactSteps = 300;    // after the approach
+        internal const int ApproachSteps = 12;   // after the first step
+        internal const int ImpactSteps = 300;    // after the approach
 
         [Test, Performance, Timeout(3_600_000)]
         public void Scenario6_VoxelImpact35k()

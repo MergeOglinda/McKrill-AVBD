@@ -4,6 +4,8 @@
   "references": [
     "McKrill.Avbd.Runtime",
     "Unity.Mathematics",
+    "Unity.RenderPipelines.Core.Runtime",
+    "Unity.RenderPipelines.Universal.Runtime",
     "UnityEngine.TestRunner",
     "Unity.PerformanceTesting"
   ],
