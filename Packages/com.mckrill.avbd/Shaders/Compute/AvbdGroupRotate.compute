@@ -130,7 +130,7 @@ RWStructuredBuffer<PlasticColdRecord> _PlasticCold;   // by plastic slot
 float4 _RotateQuat;        // the rotation R, a unit quaternion (x, y, z, w), in world space; with AVBD_ROTATE_AXIS_LOCAL: xyz = the unit axis in the frame of the pivot body, w = the angle in radians
 float4 _RotateLocal;       // xyz: the center of rotation in the frame of the pivot body; for the translation kernels the offset (in the frame of the frame body with AVBD_ROTATE_AXIS_LOCAL, else in world space)
 uint4  _RotateControl;     // x: the scratch bit (a mask with one bit), y: options (AVBD_ROTATE_*), z: slot of the pivot body, w: capacity of the body arrays
-uint4  _RotateJointControl; // x: number of joints in _RotateJoints, y: 1 if the plastic arrays are bound
+uint4  _RotateJointControl; // x: number of joints in _RotateJoints, y: 1 if the plastic arrays are bound, z: number of constraint records
 uint4  _RotateFloodControl; // x: number of joints in _RotateLinks, z: slot of the master body (the capacity if there is none), w: capacity of the body arrays
 
 uint _Base;
@@ -246,6 +246,8 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
         return;
 
     uint j = _RotateJoints[item];
+    if (j >= _RotateJointControl.z)
+        return; // the rotator does not check the list unless ValidateInput is on
 
     ConstraintRecord c = _Constraints[j];
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
@@ -429,6 +431,8 @@ void PatchJointsTranslate(uint3 id : SV_DispatchThreadID)
         return;
 
     uint j = _RotateJoints[item];
+    if (j >= _RotateJointControl.z)
+        return; // the rotator does not check the list unless ValidateInput is on
 
     ConstraintRecord c = _Constraints[j];
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
