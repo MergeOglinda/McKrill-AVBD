@@ -190,11 +190,6 @@ uint HashCell(int3 cell, uint level)
     return (RowHash(cell.y, cell.z, level) + (uint)cell.x) & _TableMask;
 }
 
-bool IsFinite3(float3 v)
-{
-    return all(isfinite(v));
-}
-
 // True if a joint or a spring joins `solvedBody` and `other`. The list of a solved body holds every constraint on it, including the ones
 // to static bodies, and stage G writes beside it the body on the other side of every entry (_ConstraintOther, in the same order), so this reads
 // a run of consecutive words and no constraint record. Contacts (kind CONTACT, written by the narrowphase) are in the lists too and do not count: a pair with a contact is
@@ -509,8 +504,6 @@ void BpCount(uint3 id : SV_DispatchThreadID)
 
     float3 position = _BodyPose[slot].position.xyz;
     float radius = Radius(slot);
-    if (!IsFinite3(position))
-        return; // a body at a non-finite position makes no pairs
 
     // The sphere the pair tests read for every candidate: one 16 B record instead of the position (state record) and the size (shape record).
     _BodySphere[slot] = float4(position, radius);
@@ -613,7 +606,7 @@ BpProbe MakeProbe(uint slot, bool solved)
     return probe;
 }
 
-// `other` is a body of the grid or of the large list (live, finite position). Emits the pair if the tests pass. The tests nest, so that the box
+// `other` is a body of the grid or of the large list (live). Emits the pair if the tests pass. The tests nest, so that the box
 // tests are only evaluated for a pair whose spheres overlap, whether or not && short-circuits, and the lists only for a pair whose boxes touch (a pair of two
 // spheres has no box test, see below).
 // The grid word (_BodyCell.w) and the bounding sphere (_BodySphere) of `other` are arguments: the grid loops have the word already, and the loops over the large bodies
@@ -763,7 +756,7 @@ void BpPairs(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
 
     uint4 selfCell = _BodyCell[self];
     if (selfCell.w == AVBD_INVALID || (selfCell.w & AVBD_BP_STATIC_FLAG))
-        return; // not in the grid or the list (free, not finite), or a static body: only solved bodies look for pairs
+        return; // not in the grid or the list (free), or a static body: only solved bodies look for pairs
 
     BpGrid grid = LoadGrid();
     BpProbe probe = MakeProbe(self, true);
