@@ -84,7 +84,7 @@ namespace McKrill.Avbd.Samples
             public float[] axis;
             public float[] axisPoints;
             public int[] pairs;
-            public PropertyData stiffness, linearFracture, linearYield, stretchLimit; // optional: what the hinge joints get
+            public PropertyData stiffness, linearFracture, linearYield, stretchLimit, friction; // optional: what the hinge joints get
         }
 
         /// <summary>A property: <c>mode</c> 0 as the program has it, 1 off (infinite), 2 the number in <c>value</c> (see <see cref="PropertyValue"/>). Left out of the file when it is mode 0.</summary>
@@ -313,6 +313,7 @@ namespace McKrill.Avbd.Samples
                             hinge.linearFracture = ReadProperty(h.linearFracture);
                             hinge.linearYield = ReadProperty(h.linearYield);
                             hinge.stretchLimit = ReadProperty(h.stretchLimit);
+                            hinge.friction = ReadProperty(h.friction);
                             why = VoxelObjectModel.CheckHingeFields(hinge);
                         }
                         if (why == null && !result.HasLabel(hinge.piece))
@@ -702,6 +703,7 @@ namespace McKrill.Avbd.Samples
                 AppendProperty(text, "linearFracture", hinge.linearFracture);
                 AppendProperty(text, "linearYield", hinge.linearYield);
                 AppendProperty(text, "stretchLimit", hinge.stretchLimit);
+                AppendProperty(text, "friction", hinge.friction);
                 text.Append('}');
             }
             text.Append("\n  ]");

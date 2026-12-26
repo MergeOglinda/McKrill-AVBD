@@ -11,6 +11,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- `AvbdConstraintBuffers.AddHinge` takes a `friction` (an angular yield on one of its joints), and the Hinge tool of the *Voxel Object Editor Demo* sets it (**Friction (ang. yield)**); the JSON Mesh Import Demo applies it.
 - *Voxel Object Editor Demo*: a **Snap to grid** toggle for Select > Move (on by default: by whole cells, as before). Off, the selection moves smoothly and voxels can sit between the cells; they are saved in the new optional `voxelOffsets` array of the voxel file, which the JSON Mesh Import Demo reads.
 - *Voxel Object Editor Demo*: the **Hinge tool** sets the stiffness, linear break force, linear yield force and stretch limit of the hinge joints before making them; they are saved with the hinge and the JSON Mesh Import Demo applies them.
 - User documentation in `Documentation~` (12 pages): getting started, concepts, the API of the solver, the bodies, the constraints, the force fields, the groups, the group rotation and the ray caster, rendering, and troubleshooting. It is written in Simplified Technical English (ASD-STE100) as far as possible. The identifiers were checked against the source, but the code samples were not compiled and not run (no Unity here). Also corrects the XML comment of `BodyDescriptor.Sphere` (the friction is 0.8, not 0.5).

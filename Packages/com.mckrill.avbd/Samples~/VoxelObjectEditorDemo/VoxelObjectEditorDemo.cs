@@ -195,7 +195,7 @@ namespace McKrill.Avbd.Samples
         string hingeCenter;           // the label of the voxel that the axis goes through; null for none
         readonly string[] hingeAxisText = { "0", "0", "1" };
         // What the hinge joints get; "demo" leaves it to the settings of the JSON Mesh Import Demo.
-        readonly PropertyField hingeStiffness = new PropertyField("5000"), hingeLinearFracture = new PropertyField("900"), hingeLinearYield = new PropertyField("400"), hingeStretch = new PropertyField("0.09");
+        readonly PropertyField hingeStiffness = new PropertyField("5000"), hingeLinearFracture = new PropertyField("900"), hingeLinearYield = new PropertyField("400"), hingeStretch = new PropertyField("0.09"), hingeFriction = new PropertyField("100");
         string hingePreviewKey;
         string hingePreviewText = "";
         bool hingeReady;
@@ -2841,11 +2841,11 @@ namespace McKrill.Avbd.Samples
         }
 
         // One property: its caption, the three choices (as the demo has it, off, a number) and the number.
-        void DrawPropertyField(string caption, PropertyField field, int control, bool allowOff, string unit)
+        void DrawPropertyField(string caption, PropertyField field, int control, bool allowOff, string unit, string asDemo = "demo")
         {
             GUILayout.BeginHorizontal();
             GUILayout.Label(caption, GUILayout.Width(120f));
-            if (GUILayout.Toggle(field.mode == PropertyValue.AsDemo, "demo", GUI.skin.button, GUILayout.Width(44f)) && field.mode != PropertyValue.AsDemo)
+            if (GUILayout.Toggle(field.mode == PropertyValue.AsDemo, asDemo, GUI.skin.button, GUILayout.Width(44f)) && field.mode != PropertyValue.AsDemo)
                 Request(() => field.mode = PropertyValue.AsDemo);
             if (allowOff && GUILayout.Toggle(field.mode == PropertyValue.Off, "off", GUI.skin.button, GUILayout.Width(34f)) && field.mode != PropertyValue.Off)
                 Request(() => field.mode = PropertyValue.Off);
@@ -3015,7 +3015,8 @@ namespace McKrill.Avbd.Samples
             hinge.axisY = axis[1];
             hinge.axisZ = axis[2];
             if (!ReadPropertyField(hingeStiffness, "stiffness", out hinge.stiffness, out error) || !ReadPropertyField(hingeLinearFracture, "linear fracture limit", out hinge.linearFracture, out error)
-                || !ReadPropertyField(hingeLinearYield, "linear yield limit", out hinge.linearYield, out error) || !ReadPropertyField(hingeStretch, "stretch limit", out hinge.stretchLimit, out error))
+                || !ReadPropertyField(hingeLinearYield, "linear yield limit", out hinge.linearYield, out error) || !ReadPropertyField(hingeStretch, "stretch limit", out hinge.stretchLimit, out error)
+                || !ReadPropertyField(hingeFriction, "friction", out hinge.friction, out error))
                 return null;
             error = VoxelObjectModel.CheckHingeFields(hinge);
             return error == null ? hinge : null;
@@ -3025,7 +3026,7 @@ namespace McKrill.Avbd.Samples
         void RefreshHingePreview()
         {
             string key = model.Version + "|" + model.connectivity + "|" + hingeName + "|" + hingePiece + "|" + hingeCenter + "|" + hingeAxisText[0] + "|" + hingeAxisText[1] + "|" + hingeAxisText[2]
-                + "|" + FieldKey(hingeStiffness) + "|" + FieldKey(hingeLinearFracture) + "|" + FieldKey(hingeLinearYield) + "|" + FieldKey(hingeStretch);
+                + "|" + FieldKey(hingeStiffness) + "|" + FieldKey(hingeLinearFracture) + "|" + FieldKey(hingeLinearYield) + "|" + FieldKey(hingeStretch) + "|" + FieldKey(hingeFriction);
             if (key == hingePreviewKey)
                 return;
             hingePreviewKey = key;
@@ -3070,10 +3071,11 @@ namespace McKrill.Avbd.Samples
             Add("lin. break above", hinge.linearFracture, "never", "");
             Add("lin. yield above", hinge.linearYield, "never", "");
             Add("stretch limit", hinge.stretchLimit, "none", " m");
+            Add("friction", hinge.friction, "none", "");
             return text.ToString();
         }
 
-        // The properties of the hinge joints that the next press of the button makes. A hinge turns freely, so only its linear rows have settings.
+        // The properties of the hinge joints that the next press of the button makes.
         void DrawHingeProperties()
         {
             GUILayout.Label("Hinge joints (\"demo\": as the demo's settings are)", boldLabel);
@@ -3081,7 +3083,8 @@ namespace McKrill.Avbd.Samples
             DrawPropertyField("Lin. break force", hingeLinearFracture, HingeFieldNumber + 1, true, "");
             DrawPropertyField("Lin. yield force", hingeLinearYield, HingeFieldNumber + 2, true, "");
             DrawPropertyField("Stretch limit", hingeStretch, HingeFieldNumber + 3, true, "m");
-            GUILayout.Label("\"off\": a rigid hinge, one that never breaks or stretches, no stretch limit. Only a rigid hinge can break or stretch, and the stretch limit needs a lin. yield force.", wrapLabel);
+            DrawPropertyField("Friction (ang. yield)", hingeFriction, HingeFieldNumber + 4, false, "", "off");
+            GUILayout.Label("\"off\": a rigid hinge, one that never breaks or stretches, no stretch limit. Only a rigid hinge can break or stretch, and the stretch limit needs a lin. yield force. Friction resists turning, on soft hinges too: off turns freely.", wrapLabel);
             if (hingeStiffness.mode == PropertyValue.Number
                 && (hingeLinearFracture.mode == PropertyValue.Number || hingeLinearYield.mode == PropertyValue.Number || hingeStretch.mode == PropertyValue.Number))
                 GUILayout.Label("This hinge is soft (a stiffness is set): its lin. break force, lin. yield force and stretch limit are not used.", wrapLabel);
@@ -3190,6 +3193,7 @@ namespace McKrill.Avbd.Samples
             SetPropertyField(hingeLinearFracture, hinge.linearFracture);
             SetPropertyField(hingeLinearYield, hinge.linearYield);
             SetPropertyField(hingeStretch, hinge.stretchLimit);
+            SetPropertyField(hingeFriction, hinge.friction);
         }
 
         // Makes (or replaces) the hinge of the fields and joins the frontier of its piece where there is no joint yet: one undo step.

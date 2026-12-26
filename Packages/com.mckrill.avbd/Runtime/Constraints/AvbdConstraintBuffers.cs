@@ -56,6 +56,7 @@ namespace McKrill.Avbd
             public float fractureLinear; // joint: linear multiplier norm above which it breaks, +infinity = never
             public float yieldLinear;    // joint: linear multiplier norm above which it yields, +infinity = not plastic in the linear row
             public float stretchLimit;   // joint: meters of stretch above which a linearly plastic joint breaks, +infinity = none
+            public float4 rest;          // joint with an angular yield: the rest rotation it starts with, zero = the identity
         }
 
         readonly AvbdBodyBuffers bodies;
@@ -667,8 +668,8 @@ namespace McKrill.Avbd
 
         /// <summary>
         /// Adds a <b>hinge</b>: two ball-socket joints (no angle lock) whose anchors are two points of a line, the hinge axis. Two points that two bodies have in common cannot move apart, so the
-        /// bodies can only turn about the line through them, relative to each other, and nothing else of their relative motion is free. There is no angle limit, no motor and no damping: the
-        /// hinge turns freely, under inertia, gravity, drag and contacts. (A limit is a new kind of row; the constraint set has none.)
+        /// bodies can only turn about the line through them, relative to each other, and nothing else of their relative motion is free. There is no angle limit, no motor and no damping: unless
+        /// it has <paramref name="friction"/>, the hinge turns freely, under inertia, gravity, drag and contacts. (A limit is a new kind of row; the constraint set has none.)
         ///
         /// The axis is given in world space together with the pose each body has <b>now</b> (the buffers do not read the bodies back): the anchors are the two points in the frame of each body, so
         /// the joints start satisfied. A body A that is not valid is the world (the axis points are then its anchors as they are). The anchors may be anywhere, also far from the bodies; the two
@@ -676,15 +677,20 @@ namespace McKrill.Avbd
         /// they share the load (a plate that hangs on a whole row of voxels, say). Needs room for two joints; returns an invalid <see cref="HingeJoints"/> (and adds nothing) if there is not.
         /// </summary>
         /// <param name="stiffness">Stiffness of the two linear rows, or +infinity for hard.</param>
-        /// <param name="fractureLinear">Norm of the linear multiplier above which a joint of the hinge breaks (+infinity: never); needs hard rows. Each of the two joints is tested on its own; a broken joint leaves the other one, which is a ball joint. A hinge has no angular row, so there is no angular fracture, yield or bend limit.</param>
+        /// <param name="fractureLinear">Norm of the linear multiplier above which a joint of the hinge breaks (+infinity: never); needs hard rows. Each of the two joints is tested on its own; a broken joint leaves the other one, which is a ball joint. A hinge has no angular fracture and no bend limit.</param>
         /// <param name="yieldLinear">As in <see cref="AddJoint"/>: norm of the linear multiplier above which each joint stretches (plastic); needs hard rows and buffers made with a plastic capacity.</param>
         /// <param name="stretchLimit">As in <see cref="AddJoint"/>: distance a plastically stretched joint may be pulled apart before it breaks; needs a finite <paramref name="yieldLinear"/>.</param>
+        /// <param name="friction">Friction of the hinge, 0 = none. Above 0, the first of the two joints also gets a hard angular row with this angular yield value and no bend limit: the hinge holds its
+        /// angle until the angular multiplier reaches the value, then turns against that resistance. It is on the scale of the <c>yield</c> of <see cref="AddJoint"/>. The row is not limited to the
+        /// axis (the two anchors hold the other directions), so a load across the axis uses part of the value. Needs buffers made with a plastic capacity (one plastic joint per hinge); works with soft and hard hinges.</param>
         public HingeJoints AddHinge(
             BodyHandle bodyA, float3 positionA, quaternion rotationA, BodyHandle bodyB, float3 positionB, quaternion rotationB,
             float3 axisPoint1, float3 axisPoint2, float stiffness = float.PositiveInfinity, float fractureLinear = float.PositiveInfinity,
-            float yieldLinear = float.PositiveInfinity, float stretchLimit = float.PositiveInfinity)
+            float yieldLinear = float.PositiveInfinity, float stretchLimit = float.PositiveInfinity, float friction = 0f)
         {
             ThrowIfDisposed();
+            if (!(friction >= 0f) || !math.isfinite(friction))
+                throw new ArgumentException("friction must be zero or more, and finite.", nameof(friction));
             RequireFinite(positionA, nameof(positionA));
             RequireFinite(positionB, nameof(positionB));
             RequireFinite(axisPoint1, nameof(axisPoint1));
@@ -695,16 +701,33 @@ namespace McKrill.Avbd
                 throw new ArgumentException("The two points of the hinge axis are the same point: they do not define an axis.", nameof(axisPoint2));
             if (Capacity - Count < 2)
                 return HingeJoints.None;
+            // Plastic slots for both joints (a linear yield) or for the first (friction), so no half hinge is left behind.
+            int plasticNeeded = !float.IsPositiveInfinity(yieldLinear) ? 2 : friction > 0f ? 1 : 0;
+            if (plasticSlots > 0 && plasticSlots - plasticReserved < plasticNeeded)
+            {
+                OverflowCount++;
+                return HingeJoints.None;
+            }
 
             float3 InFrame(BodyHandle body, float3 position, quaternion rotation, float3 point)
             {
                 return body.IsValid ? math.mul(math.inverse(math.normalize(rotation)), point - position) : point;
             }
 
-            int first = AddJoint(bodyA, bodyB, InFrame(bodyA, positionA, rotationA, axisPoint1), InFrame(bodyB, positionB, rotationB, axisPoint1), stiffness, 0f,
+            bool hasFriction = friction > 0f;
+            int first = AddJoint(bodyA, bodyB, InFrame(bodyA, positionA, rotationA, axisPoint1), InFrame(bodyB, positionB, rotationB, axisPoint1), stiffness,
+                hasFriction ? float.PositiveInfinity : 0f, yield: hasFriction ? friction : float.PositiveInfinity,
                 fractureLinear: fractureLinear, yieldLinear: yieldLinear, stretchLimit: stretchLimit);
             if (first < 0)
                 return HingeJoints.None;
+            if (hasFriction)
+            {
+                // The angular row starts at rest in the pose the bodies have now, whatever their rotations are.
+                Spec spec = pending[pending.Count - 1];
+                quaternion a = bodyA.IsValid ? math.normalize(rotationA) : quaternion.identity;
+                spec.rest = math.normalize(math.mul(math.inverse(a), math.normalize(rotationB))).value;
+                pending[pending.Count - 1] = spec;
+            }
             int second = AddJoint(bodyA, bodyB, InFrame(bodyA, positionA, rotationA, axisPoint2), InFrame(bodyB, positionB, rotationB, axisPoint2), stiffness, 0f,
                 fractureLinear: fractureLinear, yieldLinear: yieldLinear, stretchLimit: stretchLimit);
             return second < 0 ? HingeJoints.None : new HingeJoints(first, second); // (not reached: the room was checked above)
@@ -842,8 +865,11 @@ namespace McKrill.Avbd
                             s.fractureOrRest >= 0f ? s.fractureOrRest : CurrentDistance(state, s));
                     if (s.kind == ConstraintKind.Joint && (!float.IsPositiveInfinity(s.yield) || !float.IsPositiveInfinity(s.yieldLinear)))
                     {
-                        RegisterPlastic(recordCount, ConstraintRecordFactory.MakePlastic(
-                            ref records[recordCount], (uint)plasticCount, s.yield, s.bendLimit, s.yieldLinear, s.stretchLimit));
+                        PlasticRecord plastic = ConstraintRecordFactory.MakePlastic(
+                            ref records[recordCount], (uint)plasticCount, s.yield, s.bendLimit, s.yieldLinear, s.stretchLimit);
+                        if (math.lengthsq(s.rest) > 0f)
+                            plastic.rest = plastic.restStart = s.rest;
+                        RegisterPlastic(recordCount, plastic);
                     }
                     recordCount++;
                 }

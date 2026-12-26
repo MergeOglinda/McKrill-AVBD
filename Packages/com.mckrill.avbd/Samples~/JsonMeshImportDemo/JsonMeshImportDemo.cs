@@ -418,13 +418,13 @@ namespace McKrill.Avbd.Samples
         }
 
         // A hinge between two voxels about an axis (AvbdConstraintBuffers.AddHinge): the voxels are unrotated at the start, and the axis is given in the world. True if the two joints were made.
-        bool AddHingeJoints(BodyHandle bodyA, float3 positionA, BodyHandle bodyB, float3 positionB, (float3 p1, float3 p2) axis, JointParameters parameters)
+        bool AddHingeJoints(BodyHandle bodyA, float3 positionA, BodyHandle bodyB, float3 positionB, (float3 p1, float3 p2) axis, JointParameters parameters, float friction = 0f)
         {
             if (!bodyA.IsValid || !bodyB.IsValid)
                 return false;
-            // The linear options of the joint (a hinge has no angular row: the angular fracture, yield and bend limit do not apply, and a soft hinge has no multiplier to test).
+            // The linear options of the joint (the angular fracture, yield and bend limit of the demo do not apply to a hinge, and a soft hinge has no multiplier to test), and the friction.
             HingeJoints hinge = constraints.AddHinge(bodyA, positionA, quaternion.identity, bodyB, positionB, quaternion.identity, axis.p1, axis.p2,
-                parameters.stiffness, parameters.fractureLinear, parameters.yieldLinear, parameters.stretchLimit);
+                parameters.stiffness, parameters.fractureLinear, parameters.yieldLinear, parameters.stretchLimit, friction);
             return hinge.IsValid;
         }
 
@@ -942,7 +942,7 @@ namespace McKrill.Avbd.Samples
                 hingeExtra += o.data.CountHingeJoints(); // a hinge pair of a file is two joints where the file has one
                 if (o.data.hinges != null)
                     foreach (VoxelHingeData hinge in o.data.hinges)
-                        if (hinge.linearYield != null && hinge.linearYield.mode == 2)
+                        if ((hinge.linearYield != null && hinge.linearYield.mode == 2) || (hinge.friction != null && hinge.friction.mode == 2))
                             setsPlastic = true;
                 if (o.data.jointSets != null)
                     foreach (JointSetData set in o.data.jointSets)
@@ -1129,7 +1129,7 @@ namespace McKrill.Avbd.Samples
                 // A pair that a hinge of the file lists: the hinge takes the place of the joint (two ball joints on the axis, between the same two voxels).
                 if (fileHingePairs.Count > 0 && fileHingePairs.TryGetValue(HingePairKey(a, b), out (int axis, VoxelHingeData hinge) fileHinge))
                 {
-                    if (AddHingeJoints(spawned[1 + a], positions[a], spawned[1 + b], positions[b], hingeAxes[fileHinge.axis], ResolveFileHinge(fileHinge.hinge, parameters)))
+                    if (AddHingeJoints(spawned[1 + a], positions[a], spawned[1 + b], positions[b], hingeAxes[fileHinge.axis], ResolveFileHinge(fileHinge.hinge, parameters), Overridden(fileHinge.hinge.friction, 0f)))
                         jointCount += 2;
                     continue;
                 }

@@ -233,16 +233,18 @@ namespace McKrill.Avbd.Samples
         public string center = "";
         public float axisX, axisY, axisZ = 1f;
 
-        // What the hinge joints get instead of the program's settings (and instead of a joint property set). Each is as in JointProps; a hinge turns freely, so it has no angular limits.
+        // What the hinge joints get instead of the program's settings (and instead of a joint property set). Each is as in JointProps; a hinge has no angular limits.
         public PropertyValue stiffness;       // 1 = rigid, a number = a soft hinge of that stiffness (N/m)
         public PropertyValue linearFracture;  // the linear multiplier above which a joint of the hinge breaks (rigid hinges only)
         public PropertyValue linearYield;     // the linear multiplier above which it stretches and stays stretched (rigid hinges only)
         public PropertyValue stretchLimit;    // meters of stretch after which a stretched joint breaks (needs a linear yield limit)
+        public PropertyValue friction;        // AsDemo = turns freely, a number = the angular yield that resists turning
 
         /// <summary>Null when the properties are usable, else what is wrong.</summary>
         public string CheckProperties() =>
             stiffness.Check("the stiffness", true, 0f, 1e12f, false) ?? linearFracture.Check("the linear fracture limit", true, 0f, 1e9f, false)
-            ?? linearYield.Check("the linear yield limit", true, 0f, 1e9f, false) ?? stretchLimit.Check("the stretch limit", true, 0f, 1e3f, false);
+            ?? linearYield.Check("the linear yield limit", true, 0f, 1e9f, false) ?? stretchLimit.Check("the stretch limit", true, 0f, 1e3f, false)
+            ?? friction.Check("the friction", false, 0f, 1e9f, false);
 
         public VoxelHinge Clone() => (VoxelHinge)MemberwiseClone();
 
@@ -260,7 +262,8 @@ namespace McKrill.Avbd.Samples
 
         public bool SameAs(VoxelHinge other) =>
             other != null && name == other.name && piece == other.piece && center == other.center && axisX == other.axisX && axisY == other.axisY && axisZ == other.axisZ
-            && stiffness.Equals(other.stiffness) && linearFracture.Equals(other.linearFracture) && linearYield.Equals(other.linearYield) && stretchLimit.Equals(other.stretchLimit);
+            && stiffness.Equals(other.stiffness) && linearFracture.Equals(other.linearFracture) && linearYield.Equals(other.linearYield) && stretchLimit.Equals(other.stretchLimit)
+            && friction.Equals(other.friction);
     }
 
     /// <summary>How <see cref="VoxelObjectModel.ApplySelection"/> combines cells with the selection.</summary>

@@ -69,6 +69,9 @@ namespace McKrill.Avbd.Samples
 
         // Optional: what the hinge joints get instead of the demo's settings and of a joint property set.
         public VoxelPropertyData stiffness, linearFracture, linearYield, stretchLimit;
+
+        // Optional: mode 2 = the friction of the hinge (AddHinge), mode 0 = none.
+        public VoxelPropertyData friction;
     }
 
     /// <summary>
@@ -349,7 +352,8 @@ namespace McKrill.Avbd.Samples
                 if (!(dx * dx + dy * dy + dz * dz > 1e-8f))
                     return name + " has the same point twice: it is no axis";
                 string bad = CheckProperty(hinge.stiffness, "stiffness", true, 0f, 1e12f, false) ?? CheckProperty(hinge.linearFracture, "linearFracture", true, 0f, 1e9f, false)
-                    ?? CheckProperty(hinge.linearYield, "linearYield", true, 0f, 1e9f, false) ?? CheckProperty(hinge.stretchLimit, "stretchLimit", true, 0f, 1e3f, false);
+                    ?? CheckProperty(hinge.linearYield, "linearYield", true, 0f, 1e9f, false) ?? CheckProperty(hinge.stretchLimit, "stretchLimit", true, 0f, 1e3f, false)
+                    ?? CheckProperty(hinge.friction, "friction", false, 0f, 1e9f, false);
                 if (bad != null)
                     return name + ": " + bad;
                 if (hinge.pairs == null || hinge.pairs.Length % 2 != 0)
