@@ -147,12 +147,12 @@ You give the axis in world space. You also give the pose that each body has now.
 | --- | --- |
 | `bodyA`, `positionA`, `rotationA` | The first body and its pose now. If `bodyA` is not valid, it is the world. The axis points are then the anchors as they are. |
 | `bodyB`, `positionB`, `rotationB` | The second body and its pose now. |
-| `axisPoint1`, `axisPoint2` | Two points of the axis, in world space. They must be more than 0.0001 m apart. Put them far apart. The hinge is then stiffer about the other axes. The points can be anywhere. They do not need to be near the bodies. |
+| `axisPoint1`, `axisPoint2` | Two points of the axis, in world space. They must be more than 0.0001 m apart. The hinge is then stiffer about the other axes. Put them far apart, they do not need to be near the bodies. |
 | `stiffness` | The stiffness of the two linear rows. Use `float.PositiveInfinity` for a hard hinge. |
 | `fractureLinear` | Each of the two joints breaks when the norm of its linear multiplier is above this value. It needs a hard hinge. If one joint breaks, the other joint stays. It is then a ball joint. |
 | `yieldLinear` | As in `AddJoint`. It needs a hard hinge and a plastic capacity above 0. |
 | `stretchLimit` | As in `AddJoint`. It needs a finite `yieldLinear`. |
-| `friction` | 0 is no friction. Above 0, the first joint also gets a hard angular row with this value as its angular yield (see `yield` of `AddJoint`) and no bend limit. The hinge holds its angle until the angular multiplier reaches the value. Then it turns against that resistance. A load across the axis uses part of the value. It needs a plastic capacity above 0 (one plastic joint for each hinge). It works with soft and hard hinges. |
+| `friction` | Friction for the hinge to turn against. Above 0, the first joint gets a hard angular row with this value as its angular yield. A load across the axis uses part of the value. It needs a plastic capacity above 0 (one plastic joint for each hinge). It works with soft and hard hinges. |
 
 A hinge has no angular fracture and no bend limit.
 
