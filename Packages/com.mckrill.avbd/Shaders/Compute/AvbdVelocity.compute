@@ -5,6 +5,7 @@
 // With sphereContactAngularDamping above 0 in the solver settings, the angular velocity of every sphere the solver moved is multiplied by exp(-rate dt): touching
 // something or not, joined or not. It is the rolling resistance that lets a ball come to rest.
 
+#pragma use_dxc d3d12
 #pragma kernel Velocity
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"

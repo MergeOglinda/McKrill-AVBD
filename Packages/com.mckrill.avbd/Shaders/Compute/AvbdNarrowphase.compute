@@ -26,6 +26,7 @@
 // A thread of the last kernel reads and writes only its own slot, so there is no ordering. Mirrored by Reference/Stages/CpuContacts.cs,
 // which tests every pair of bodies instead and must give the same manifolds.
 
+#pragma use_dxc d3d12
 #pragma kernel NpClearTable
 #pragma kernel NpPlan
 #pragma kernel NpRetire

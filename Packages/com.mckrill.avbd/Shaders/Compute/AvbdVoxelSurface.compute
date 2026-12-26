@@ -21,6 +21,7 @@
 // Corner c of a voxel has the offset ((c & 1) ? +1 : -1, (c & 2) ? +1 : -1, (c & 4) ? +1 : -1) * cellSize / 2 from the center, in the frame of the body. Everything
 // that is per voxel corner is at voxel * 8 + c.
 
+#pragma use_dxc d3d12
 #pragma kernel SurfaceLabels
 #pragma kernel SurfaceCorners
 #pragma kernel SurfaceFrames

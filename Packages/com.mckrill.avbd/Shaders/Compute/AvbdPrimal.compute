@@ -9,6 +9,7 @@
 // unit of work (about as much as several joints). Mirrored by Reference/Stages/CpuPrimal.cs, which the tests compare against. The sum of the lanes adds the terms in another order than the
 // reference does, so the two agree to rounding, not bit for bit.
 
+#pragma use_dxc d3d12
 #pragma kernel Primal
 
 // Compiled in only when the constraint buffers have a plastic array (AvbdSolver switches the keyword): the angular row of a plastic joint then holds

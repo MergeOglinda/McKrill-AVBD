@@ -12,6 +12,7 @@
 // The code and the buffers of the explosions and of the force fields only exist in the kernels that use them, so a step without either runs exactly
 // the code it ran before them.
 
+#pragma use_dxc d3d12
 #pragma kernel Predict
 #pragma kernel PredictExplosions AVBD_EXPLOSIONS
 #pragma kernel PredictForces AVBD_FORCES

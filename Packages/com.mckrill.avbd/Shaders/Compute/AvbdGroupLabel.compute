@@ -2,6 +2,7 @@
 // A body is near the point if the distance from the point to its box (0 inside the box) is at most the radius. The new mask is
 // (mask | set) & ~clear. Free slots are left alone.
 
+#pragma use_dxc d3d12
 #pragma kernel Label
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
