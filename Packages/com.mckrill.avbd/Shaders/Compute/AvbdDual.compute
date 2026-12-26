@@ -51,7 +51,6 @@ StructuredBuffer<uint>                 _NpControl;     // the manifold pool's co
 
 uint _Base;        // first constraint to process
 uint _Count;       // end of the range: constraints [_Base, _Count)
-uint _SlotCapacity; // DualContact: manifold slots
 uint _ClearMarks;  // Dual: nonzero after a step whose sweeps ran the dual update themselves (AVBD_FUSED_DUAL in AvbdPrimal.compute): the update also clears the marks they left
 uint _LastSweep;   // Dual, with _ClearMarks: the id of the last sweep that ran a dual update (0 if none did)
 uint _FinalUpdates; // Dual, with _ClearMarks: the number of iterations of the step: the updates that a joint no sweep touched has missed
@@ -211,7 +210,7 @@ void DualContact(uint3 id : SV_DispatchThreadID)
 {
     // Item k of the dispatch is slot k. The last group can overshoot the slots in use.
     uint slot = AvbdIndirectItem(id);
-    if (slot >= min(_NpControl[AVBD_NP_HIGH_WATER], _SlotCapacity))
+    if (slot >= _NpControl[AVBD_NP_HIGH_WATER])
         return;
 
     ContactPairRecord pair = _ContactPairs[slot];

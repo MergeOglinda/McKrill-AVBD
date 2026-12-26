@@ -212,9 +212,6 @@ void ApplyEdits(uint3 id : SV_DispatchThreadID)
 
     EditCommand c = _Commands[id.x];
     uint slot = c.header.y;
-    if (slot >= _Capacity)
-        return;
-
     uint kind = c.header.x;
     if (kind == AVBD_EDIT_SPAWN)
         ApplySpawn(slot, c);

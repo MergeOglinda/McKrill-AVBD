@@ -183,7 +183,7 @@ namespace McKrill.Avbd.Reference
             {
                 BodyClass kind = Classify(bodies, s);
                 float radius = Radius(bodies, s);
-                if (kind == BodyClass.Free || !float.IsFinite(radius))
+                if (kind == BodyClass.Free)
                     continue;
                 int bin = RadiusBin(radius);
                 all[bin]++;

@@ -560,7 +560,7 @@ namespace McKrill.Avbd
             shader.SetVector(LocalId, new Vector4(offset.x, offset.y, offset.z, absolute ? Finite(limit) : 0f));
             shader.SetInts(ControlId, (int)bit, (int)options, frameBody.IsValid ? frameBody.Slot : bodies.Capacity, bodies.Capacity);
             bool plastic = constraints != null && constraints.PlasticHotBuffer != null;
-            shader.SetInts(JointControlId, jointCount, plastic ? 1 : 0, constraints != null ? constraints.RecordCount : 0, 0);
+            shader.SetInts(JointControlId, jointCount, plastic ? 1 : 0, 0, 0);
 
             GraphicsBuffer marks = connectivity != null ? connectivity.Marks : noMarks;
             bodies.BindTo(shader, selectKernel);
@@ -729,7 +729,7 @@ namespace McKrill.Avbd
             shader.SetVector(LocalId, new Vector4(pivotLocal.x, pivotLocal.y, pivotLocal.z, absolute ? Finite(limit) : 0f)); // an absolute target: q is the target orientation, w of the local vector the largest angle
             shader.SetInts(ControlId, (int)bit, (int)options, pivotBody.Slot, bodies.Capacity);
             bool plastic = constraints != null && constraints.PlasticHotBuffer != null;
-            shader.SetInts(JointControlId, jointCount, plastic ? 1 : 0, constraints != null ? constraints.RecordCount : 0, 0);
+            shader.SetInts(JointControlId, jointCount, plastic ? 1 : 0, 0, 0);
             int resolve = absolute ? resolveToKernel : resolveKernel;
 
             // The marks are read by Select and ResolvePivot in marked mode only, but a kernel needs the buffer bound either way.

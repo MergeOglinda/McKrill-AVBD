@@ -69,8 +69,6 @@ namespace McKrill.Avbd.Reference
                 float accelWeight = gravityLength > 0f
                     ? math.clamp(math.dot(accel, gravity) / (gravityLength * gravityLength), 0f, 1f)
                     : 0f;
-                if (!math.isfinite(accelWeight))
-                    accelWeight = 0f;
 
                 s.startPosition = s.position;
                 s.startRotation = s.rotation;

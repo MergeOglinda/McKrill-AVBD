@@ -12,14 +12,10 @@ namespace McKrill.Avbd
         /// <summary>Joints and springs left out because they are fractured.</summary>
         public readonly int Broken;
 
-        /// <summary>Records or manifolds left out because they name a body slot that is not in use, or report too many contacts. 0 in a healthy scene.</summary>
-        public readonly int Invalid;
-
-        public ConstraintListControl(int total, int broken, int invalid)
+        public ConstraintListControl(int total, int broken)
         {
             Total = total;
             Broken = broken;
-            Invalid = invalid;
         }
     }
 
@@ -36,7 +32,6 @@ namespace McKrill.Avbd
         // Mirror AVBD_LIST_*.
         public const int ControlTotal = 0;
         public const int ControlBroken = 1;
-        public const int ControlInvalid = 2;
         public const int ControlWords = 4;
         public const int ScanGroup = 1024;
 
@@ -65,7 +60,6 @@ namespace McKrill.Avbd
         static readonly int KeysId = Shader.PropertyToID("_ListKey");
         static readonly int ItemsId = Shader.PropertyToID("_ListItem");
         static readonly int NpControlId = Shader.PropertyToID("_NpControl");
-        static readonly int SlotCapacityId = Shader.PropertyToID("_SlotCapacity");
         static readonly int OtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int WorkId = Shader.PropertyToID("_ListWork");
         static readonly int ControlId = Shader.PropertyToID("_ListControl");
@@ -151,7 +145,6 @@ namespace McKrill.Avbd
             }
             shader.SetInt(BodyCountId, bodyCount);
             shader.SetInt(WorkStrideId, bodyCapacity);
-            shader.SetInt(SlotCapacityId, contacts ? slotCount : 0);
 
             uint retireArgs = (uint)(ContactLayout.PoolArgsRetire * AvbdIndirect.ArgsStride);
 
@@ -177,7 +170,7 @@ namespace McKrill.Avbd
             if (disposed) throw new ObjectDisposedException(nameof(AvbdConstraintLists));
             var words = new uint[ControlWords];
             control.GetData(words);
-            return new ConstraintListControl((int)words[ControlTotal], (int)words[ControlBroken], (int)words[ControlInvalid]);
+            return new ConstraintListControl((int)words[ControlTotal], (int)words[ControlBroken]);
         }
 
         public void Dispose()

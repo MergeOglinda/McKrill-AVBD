@@ -38,7 +38,6 @@ namespace McKrill.Avbd
         static readonly int LinksId = Shader.PropertyToID("_RotateLinks");
         static readonly int FloodId = Shader.PropertyToID("_RotateFlood");
         static readonly int FloodControlId = Shader.PropertyToID("_RotateFloodControl");
-        static readonly int JointControlId = Shader.PropertyToID("_RotateJointControl");
         static readonly int ConstraintsId = Shader.PropertyToID("_Constraints");
 
         /// <param name="bodies">The bodies of the object (and the scene).</param>
@@ -153,7 +152,6 @@ namespace McKrill.Avbd
             int masterSlot = master.IsValid && bodies.IsAlive(master) ? master.Slot : capacity; // the capacity: no master, nothing is marked
 
             shader.SetInts(FloodControlId, linkCount, 0, masterSlot, capacity);
-            shader.SetInts(JointControlId, 0, 0, constraints.RecordCount, 0);
             int wordCount = marks.count;
             int[] kernels = { beginKernel, countKernel, decideKernel, initKernel, hookKernel, hookUpdateKernel, compressKernel, checkKernel, finishKernel };
             foreach (int kernel in kernels)

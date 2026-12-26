@@ -398,15 +398,11 @@ void BpHistogram(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
         uint kind = Classify(slot);
         if (kind != CLASS_FREE)
         {
-            float radius = Radius(slot);
-            if (isfinite(radius))
-            {
-                uint bin = RadiusBin(radius);
-                uint previous;
-                InterlockedAdd(g_histAll[bin], 1u, previous);
-                if (kind == CLASS_SOLVED)
-                    InterlockedAdd(g_histSolved[bin], 1u, previous);
-            }
+            uint bin = RadiusBin(Radius(slot));
+            uint previous;
+            InterlockedAdd(g_histAll[bin], 1u, previous);
+            if (kind == CLASS_SOLVED)
+                InterlockedAdd(g_histSolved[bin], 1u, previous);
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -493,8 +489,6 @@ void BpClassify(uint t : SV_GroupIndex)
 void BpClearGrid(uint3 id : SV_DispatchThreadID)
 {
     uint item = _Base + id.x;
-    if (item >= _Count)
-        return;
     if (item < AVBD_BP_CONTROL_WORDS)
         _BpControl[item] = 0u;
     if (item <= _TableMask + 1u)
@@ -515,7 +509,7 @@ void BpCount(uint3 id : SV_DispatchThreadID)
 
     float3 position = _BodyPose[slot].position.xyz;
     float radius = Radius(slot);
-    if (!IsFinite3(position) || !isfinite(radius))
+    if (!IsFinite3(position))
         return; // a body at a non-finite position makes no pairs
 
     // The sphere the pair tests read for every candidate: one 16 B record instead of the position (state record) and the size (shape record).
@@ -570,9 +564,7 @@ void BpScanTop(uint t : SV_GroupIndex)
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void BpScanApply(uint3 id : SV_DispatchThreadID)
 {
-    uint cell = _Base + id.x;
-    if (cell >= _Count)
-        return;
+    uint cell = _Base + id.x; // the table is a power of two of at least AVBD_BP_SCAN_GROUP cells: the dispatch has no thread past it
     _GridStart[cell] += _GridBlocks[cell / AVBD_BP_SCAN_GROUP];
 }
 
@@ -666,7 +658,7 @@ void TestPairWith(BpProbe probe, uint other, uint otherWord, float4 otherRecord)
 
 // The large bodies (at most AVBD_BP_MAX_LARGE) are the same list for every body that looks for pairs, and a body reads each of them, its grid word and its sphere: the group
 // loads them once into groupshared memory (slot, grid word, sphere: 24 B each) and its threads read them from there. Every thread of the group calls this before it can return
-// (it has a barrier). A list longer than the staging, which the classification does not make, is read from global memory past the staged ones.
+// (it has a barrier). The classification makes at most AVBD_BP_MAX_LARGE large bodies, so the staging holds the whole list.
 groupshared uint   g_largeSlot[AVBD_BP_MAX_LARGE];
 groupshared uint   g_largeWord[AVBD_BP_MAX_LARGE];
 groupshared float4 g_largeSphere[AVBD_BP_MAX_LARGE];
@@ -800,16 +792,6 @@ void BpPairs(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
             continue;
         TestPairWith(probe, large, largeWord, g_largeSphere[k]);
     }
-    for (uint k2 = staged; k2 < largeCount; k2++) // not reached with the classification's at most AVBD_BP_MAX_LARGE
-    {
-        uint large = _LargeList[k2];
-        if (large == self)
-            continue;
-        uint largeWord = _BodyCell[large].w;
-        if (selfLarge && large < self && (largeWord & AVBD_BP_STATIC_FLAG) == 0u)
-            continue;
-        TestPairWith(probe, large, largeWord, _BodySphere[large]);
-    }
 }
 
 // A small static body does not look for pairs in BpPairs. It finds the pairs that the solved bodies cannot: with the large solved bodies, which look
@@ -844,12 +826,5 @@ void BpPairsFixed(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
     {
         if ((g_largeWord[k] & AVBD_BP_STATIC_FLAG) == 0u)
             TestPairWith(probe, g_largeSlot[k], g_largeWord[k], g_largeSphere[k]);
-    }
-    for (uint k2 = staged; k2 < largeCount; k2++) // not reached with the classification's at most AVBD_BP_MAX_LARGE
-    {
-        uint large = _LargeList[k2];
-        uint largeWord = _BodyCell[large].w;
-        if ((largeWord & AVBD_BP_STATIC_FLAG) == 0u)
-            TestPairWith(probe, large, largeWord, _BodySphere[large]);
     }
 }

@@ -330,7 +330,7 @@ namespace McKrill.Avbd
             return links.Count;
         }
 
-        /// <summary>What the last list build counted: entries, fractured joints left out, and records it could not list. Waits for the GPU.</summary>
+        /// <summary>What the last list build counted: entries, and fractured joints left out. Waits for the GPU.</summary>
         internal ConstraintListControl ReadListControl()
         {
             ThrowIfDisposed();

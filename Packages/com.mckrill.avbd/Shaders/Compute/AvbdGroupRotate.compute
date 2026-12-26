@@ -130,7 +130,7 @@ RWStructuredBuffer<PlasticColdRecord> _PlasticCold;   // by plastic slot
 float4 _RotateQuat;        // the rotation R, a unit quaternion (x, y, z, w), in world space; with AVBD_ROTATE_AXIS_LOCAL: xyz = the unit axis in the frame of the pivot body, w = the angle in radians
 float4 _RotateLocal;       // xyz: the center of rotation in the frame of the pivot body; for the translation kernels the offset (in the frame of the frame body with AVBD_ROTATE_AXIS_LOCAL, else in world space)
 uint4  _RotateControl;     // x: the scratch bit (a mask with one bit), y: options (AVBD_ROTATE_*), z: slot of the pivot body, w: capacity of the body arrays
-uint4  _RotateJointControl; // x: number of joints in _RotateJoints, y: 1 if the plastic arrays are bound, z: number of constraint records
+uint4  _RotateJointControl; // x: number of joints in _RotateJoints, y: 1 if the plastic arrays are bound
 uint4  _RotateFloodControl; // x: number of joints in _RotateLinks, z: slot of the master body (the capacity if there is none), w: capacity of the body arrays
 
 uint _Base;
@@ -246,20 +246,17 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
         return;
 
     uint j = _RotateJoints[item];
-    if (j >= _RotateJointControl.z)
-        return;
 
     ConstraintRecord c = _Constraints[j];
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
     uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-    if (kind > AVBD_CONSTRAINT_KIND_SPRING || (flags & AVBD_CONSTRAINT_FLAG_BROKEN))
+    if (flags & AVBD_CONSTRAINT_FLAG_BROKEN)
         return;
 
-    uint capacity = _RotateControl.w;
     uint a = c.ident.x;
     uint b = c.ident.y;
-    bool inA = a != AVBD_INVALID && a < capacity && IsMember(a);
-    bool inB = b < capacity && IsMember(b);
+    bool inA = a != AVBD_INVALID && IsMember(a);
+    bool inB = IsMember(b);
     if (inA == inB)
         return; // the joint moves as a whole, or does not move
 
@@ -432,20 +429,17 @@ void PatchJointsTranslate(uint3 id : SV_DispatchThreadID)
         return;
 
     uint j = _RotateJoints[item];
-    if (j >= _RotateJointControl.z)
-        return;
 
     ConstraintRecord c = _Constraints[j];
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
     uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-    if (kind > AVBD_CONSTRAINT_KIND_SPRING || (flags & AVBD_CONSTRAINT_FLAG_BROKEN))
+    if (flags & AVBD_CONSTRAINT_FLAG_BROKEN)
         return;
 
-    uint capacity = _RotateControl.w;
     uint a = c.ident.x;
     uint b = c.ident.y;
-    bool inA = a != AVBD_INVALID && a < capacity && IsMember(a);
-    bool inB = b < capacity && IsMember(b);
+    bool inA = a != AVBD_INVALID && IsMember(a);
+    bool inB = IsMember(b);
     if (inA == inB)
         return; // the joint moves as a whole, or does not move
 
@@ -549,8 +543,6 @@ bool LiveLink(uint item, out uint a, out uint b)
     a = 0u;
     b = 0u;
     uint j = _RotateLinks[item];
-    if (j >= _RotateJointControl.z)
-        return false;
 
     uint4 ident = _Constraints[j].ident;
     if ((ident.z >> AVBD_CONSTRAINT_KIND_SHIFT) != AVBD_CONSTRAINT_KIND_JOINT || ((ident.z & AVBD_CONSTRAINT_FLAGS_MASK) & AVBD_CONSTRAINT_FLAG_BROKEN))

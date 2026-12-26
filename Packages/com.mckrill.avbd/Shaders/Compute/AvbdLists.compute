@@ -68,7 +68,6 @@ uint _Base;
 uint _Count;       // end of the range: items [_Base, _Count)
 uint _BodyCount;   // body slots in use
 uint _WorkStride;  // start of the cursors in _ListWork
-uint _SlotCapacity; // manifold slots
 
 bool IsSolved(uint slot)
 {
@@ -86,35 +85,19 @@ bool KeyLess(uint2 a, uint2 b)
     return a.x != b.x ? a.x < b.x : a.y < b.y;
 }
 
-// Reads the bodies of a manifold slot. False for a free slot, an empty one, or one that does not name two used bodies (counted once, by the
-// counting kernel: report).
-bool ReadSlot(uint slot, bool report, out uint a, out uint b, out uint count)
+// Reads the bodies of a manifold slot. False for a free slot or an empty one.
+bool ReadSlot(uint slot, out uint a, out uint b)
 {
-    a = AVBD_INVALID;
-    b = AVBD_INVALID;
-    uint4 bodies = _ContactPairs[slot].ident;
-    count = bodies.z;
-    if (count == 0u || bodies.x == AVBD_INVALID)
-        return false;
-
-    a = bodies.x;
-    b = bodies.y;
-    if (a >= _BodyCount || b >= _BodyCount || count > AVBD_LIST_CONTACTS_PER_SLOT)
-    {
-        if (report)
-        {
-            uint ignored;
-            InterlockedAdd(_ListControl[AVBD_LIST_CONTROL_INVALID], 1u, ignored);
-        }
-        return false;
-    }
-    return true;
+    uint4 ident = _ContactPairs[slot].ident;
+    a = ident.x;
+    b = ident.y;
+    return ident.z != 0u && ident.x != AVBD_INVALID;
 }
 
 // Manifold slots to visit: below the high-water mark every used slot is.
 uint SlotsInUse()
 {
-    return min(_NpControl[AVBD_NP_HIGH_WATER], _SlotCapacity);
+    return _NpControl[AVBD_NP_HIGH_WATER];
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -150,12 +133,6 @@ void ListCountRecords(uint3 id : SV_DispatchThreadID)
     uint a = r.ident.x;
     uint b = r.ident.y;
     bool hasA = a != AVBD_INVALID;
-    if ((hasA && a >= _BodyCount) || b >= _BodyCount)
-    {
-        uint ignored;
-        InterlockedAdd(_ListControl[AVBD_LIST_CONTROL_INVALID], 1u, ignored);
-        return;
-    }
 
     uint old;
     if (hasA && IsSolved(a)) InterlockedAdd(_ListWork[a], 1u, old);
@@ -169,8 +146,8 @@ void ListCountContacts(uint3 id : SV_DispatchThreadID)
     if (slot >= SlotsInUse())
         return;
 
-    uint a, b, n;
-    if (!ReadSlot(slot, true, a, b, n))
+    uint a, b;
+    if (!ReadSlot(slot, a, b))
         return;
 
     uint old;
@@ -268,8 +245,6 @@ void ListFillRecords(uint3 id : SV_DispatchThreadID)
     uint a = r.ident.x;
     uint b = r.ident.y;
     bool hasA = a != AVBD_INVALID;
-    if ((hasA && a >= _BodyCount) || b >= _BodyCount)
-        return;
 
     uint at;
     uint2 key = uint2(0xFFFFFFFFu, 0xFFFFFFFFu - i);
@@ -284,8 +259,8 @@ void ListFillContacts(uint3 id : SV_DispatchThreadID)
     if (slot >= SlotsInUse())
         return;
 
-    uint a, b, n;
-    if (!ReadSlot(slot, false, a, b, n))
+    uint a, b;
+    if (!ReadSlot(slot, a, b))
         return;
 
     uint entry = AVBD_LIST_CONTACT_FLAG | slot;
