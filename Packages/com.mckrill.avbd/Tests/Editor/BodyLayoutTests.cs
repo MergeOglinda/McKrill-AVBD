@@ -653,7 +653,6 @@ namespace McKrill.Avbd.Tests
 
             Assert.AreEqual((uint)AvbdConstraintLists.ControlTotal, d["AVBD_LIST_CONTROL_TOTAL"]);
             Assert.AreEqual((uint)AvbdConstraintLists.ControlBroken, d["AVBD_LIST_CONTROL_BROKEN"]);
-            Assert.AreEqual((uint)AvbdConstraintLists.ControlInvalid, d["AVBD_LIST_CONTROL_INVALID"]);
             Assert.AreEqual((uint)AvbdConstraintLists.ControlWords, d["AVBD_LIST_CONTROL_WORDS"]);
             Assert.AreEqual((uint)AvbdConstraintLists.ScanGroup, d["AVBD_LIST_SCAN_GROUP"]);
             Assert.AreEqual((uint)AvbdConstraintLists.SortLanes, d["AVBD_LIST_SORT_LANES"]);

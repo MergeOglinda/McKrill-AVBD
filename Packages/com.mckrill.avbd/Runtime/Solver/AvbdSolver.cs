@@ -995,7 +995,6 @@ namespace McKrill.Avbd
             shader.SetBuffer(dualContactKernel, ContactPairsId, constraints.ContactPairsBuffer);
             shader.SetBuffer(dualContactKernel, ContactPointsId, constraints.ContactPointsBuffer);
             shader.SetBuffer(dualContactKernel, NpControlId, constraints.PoolControlBuffer);
-            shader.SetInt(SlotCapacityId, constraints.ContactCapacity);
             shader.DispatchIndirect(dualContactKernel, constraints.NpArgsBuffer, NpArgsOffset(ContactLayout.PoolArgsDual));
         }
 

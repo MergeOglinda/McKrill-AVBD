@@ -279,8 +279,6 @@ void PredictSlot(uint slot)
     float accelWeight = gravityLength > 0.0
         ? clamp(dot(accel, gravity) / (gravityLength * gravityLength), 0.0, 1.0)
         : 0.0;
-    if (!isfinite(accelWeight))
-        accelWeight = 0.0;
 
     // Save the pose at the start of the step (x-) and write the warm-started pose.
     s.startPosition = s.position;
@@ -323,8 +321,6 @@ void PredictForcesExplosions(uint3 id : SV_DispatchThreadID)
 [numthreads(AVBD_MAX_FORCE_FIELDS, 1, 1)]
 void ForceFieldClear(uint3 id : SV_DispatchThreadID)
 {
-    if (id.x >= (uint)AVBD_MAX_FORCE_FIELDS)
-        return;
     _ForceFieldAccum[id.x * 4u] = 0u;
     _ForceFieldAccum[id.x * 4u + 1u] = 0u;
     _ForceFieldAccum[id.x * 4u + 2u] = 0u;

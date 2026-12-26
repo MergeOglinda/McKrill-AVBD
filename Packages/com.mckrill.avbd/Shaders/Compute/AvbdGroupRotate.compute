@@ -247,19 +247,18 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
 
     uint j = _RotateJoints[item];
     if (j >= _RotateJointControl.z)
-        return;
+        return; // the rotator does not check the list unless ValidateInput is on
 
     ConstraintRecord c = _Constraints[j];
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
     uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-    if (kind > AVBD_CONSTRAINT_KIND_SPRING || (flags & AVBD_CONSTRAINT_FLAG_BROKEN))
+    if (flags & AVBD_CONSTRAINT_FLAG_BROKEN)
         return;
 
-    uint capacity = _RotateControl.w;
     uint a = c.ident.x;
     uint b = c.ident.y;
-    bool inA = a != AVBD_INVALID && a < capacity && IsMember(a);
-    bool inB = b < capacity && IsMember(b);
+    bool inA = a != AVBD_INVALID && IsMember(a);
+    bool inB = IsMember(b);
     if (inA == inB)
         return; // the joint moves as a whole, or does not move
 
@@ -433,19 +432,18 @@ void PatchJointsTranslate(uint3 id : SV_DispatchThreadID)
 
     uint j = _RotateJoints[item];
     if (j >= _RotateJointControl.z)
-        return;
+        return; // the rotator does not check the list unless ValidateInput is on
 
     ConstraintRecord c = _Constraints[j];
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
     uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-    if (kind > AVBD_CONSTRAINT_KIND_SPRING || (flags & AVBD_CONSTRAINT_FLAG_BROKEN))
+    if (flags & AVBD_CONSTRAINT_FLAG_BROKEN)
         return;
 
-    uint capacity = _RotateControl.w;
     uint a = c.ident.x;
     uint b = c.ident.y;
-    bool inA = a != AVBD_INVALID && a < capacity && IsMember(a);
-    bool inB = b < capacity && IsMember(b);
+    bool inA = a != AVBD_INVALID && IsMember(a);
+    bool inB = IsMember(b);
     if (inA == inB)
         return; // the joint moves as a whole, or does not move
 
@@ -549,8 +547,6 @@ bool LiveLink(uint item, out uint a, out uint b)
     a = 0u;
     b = 0u;
     uint j = _RotateLinks[item];
-    if (j >= _RotateJointControl.z)
-        return false;
 
     uint4 ident = _Constraints[j].ident;
     if ((ident.z >> AVBD_CONSTRAINT_KIND_SHIFT) != AVBD_CONSTRAINT_KIND_JOINT || ((ident.z & AVBD_CONSTRAINT_FLAGS_MASK) & AVBD_CONSTRAINT_FLAG_BROKEN))

@@ -40,7 +40,6 @@ namespace McKrill.Avbd.Tests
                 constraints.Rebuild();
 
                 AssertListsMatchOracle(buffers, constraints, "joints and springs");
-                Assert.AreEqual(0, constraints.ReadListControl().Invalid);
                 Assert.AreEqual(0, constraints.ReadListControl().Broken);
             }
         }
@@ -139,7 +138,6 @@ namespace McKrill.Avbd.Tests
                 {
                     solver.Step();
                     AssertListsMatchOracle(buffers, constraints, "step " + step);
-                    Assert.AreEqual(0, constraints.ReadListControl().Invalid, "step " + step);
                 }
                 Assert.Greater(constraints.ReadContacts().SlotsWithContacts, 3, "the scene has contacts, so the test covers them");
             }

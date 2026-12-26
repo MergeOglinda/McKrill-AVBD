@@ -183,7 +183,7 @@ namespace McKrill.Avbd.Reference
             {
                 BodyClass kind = Classify(bodies, s);
                 float radius = Radius(bodies, s);
-                if (kind == BodyClass.Free || !float.IsFinite(radius))
+                if (kind == BodyClass.Free)
                     continue;
                 int bin = RadiusBin(radius);
                 all[bin]++;
@@ -250,8 +250,6 @@ namespace McKrill.Avbd.Reference
                 if (classA == BodyClass.Free)
                     continue;
                 float3 positionA = bodies.State[a].position.xyz;
-                if (!math.all(math.isfinite(positionA)))
-                    continue;
 
                 for (int b = a - 1; b >= 0; b--)
                 {
@@ -259,8 +257,6 @@ namespace McKrill.Avbd.Reference
                     if (classB == BodyClass.Free || (classA != BodyClass.Solved && classB != BodyClass.Solved))
                         continue;
                     float3 positionB = bodies.State[b].position.xyz;
-                    if (!math.all(math.isfinite(positionB)))
-                        continue;
 
                     float3 dp = positionA - positionB;
                     float r = Radius(bodies, a) + Radius(bodies, b);
