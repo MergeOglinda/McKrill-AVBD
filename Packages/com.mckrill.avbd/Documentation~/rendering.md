@@ -1,6 +1,6 @@
 # Rendering
 
-This page describes how to draw the bodies: `AvbdShaderSet`, the box shader, `AvbdBodyBuffers.RenderState` and `AvbdRenderGraphFeature`. It also describes the asynchronous compute modes of the solver.
+This page describes how to draw the bodies: `AvbdShaderSet`, the box shader, `AvbdVoxelSurface`, `AvbdBodyBuffers.RenderState` and `AvbdRenderGraphFeature`. It also describes the asynchronous compute modes of the solver.
 
 The solver does not draw. The poses of the bodies are in a GPU buffer. Draw them with a shader that reads this buffer. No read-back to the CPU is necessary.
 
@@ -35,7 +35,7 @@ The path of the asset, relative to any `Resources` folder.
 
 ### Compute shaders
 
-The other fields are the compute shaders of the solver stages and tools: `Smoke`, `BodyEdits`, `Predict`, `Primal`, `Dual`, `Velocity`, `Narrowphase`, `Coloring`, `Broadphase`, `Lists`, `Raycast`, `GroupLabel`, `GroupMove` and `GroupRotate`. The classes of the package use them. You do not need them in your own code.
+The other fields are the compute shaders of the solver stages and tools: `Smoke`, `BodyEdits`, `Predict`, `Primal`, `Dual`, `Velocity`, `Narrowphase`, `Coloring`, `Broadphase`, `Lists`, `Raycast`, `GroupLabel`, `GroupMove`, `GroupRotate` and `VoxelSurface`. The classes of the package use them. You do not need them in your own code.
 
 ## The box shader
 
@@ -67,6 +67,157 @@ Notes:
 - If you remove a body, remove its entry from `_Instances`. The slot can hold a new body later.
 
 See [Getting started](getting-started.md) for a complete example.
+
+## Continuous voxel surfaces
+
+A voxel object is a set of bodies on a lattice. Each body is drawn at its own pose. Thus a voxel that moves or bends against its neighbors makes a visible step in the surface. `AvbdVoxelSurface` removes the step.
+
+- A corner of the lattice belongs to a maximum of 8 voxels. `AvbdVoxelSurface` computes each corner from the voxels that are still joined there. It takes the mean of the points that they give to the corner.
+- Each voxel is drawn as a cube that is deformed to its 8 corners. The same applies to the smooth surface pieces of the block chunk shader.
+- Voxels that are joined share the corners of their common face. Thus their surfaces meet, and a step becomes a slope.
+- When a joint breaks, the voxels get separate corners, and a crack opens.
+- A rigid motion of an object does not change its picture.
+- Where joined voxels are stretched apart, the surface narrows (see [Narrowing](#narrowing)).
+
+This is for drawing only. The collision shapes, the contacts and the ray caster do not change.
+
+### Faces that are not drawn
+
+While a material is bound, the shaders do not draw the faces that you cannot see.
+
+- A face of a voxel is hidden if the voxel across it is joined at all 4 corners of the face.
+- This applies to the faces of the boxes and to the cut faces of the surface chunks.
+- A face of a box is hidden only if the drawing of the neighbor fills its face towards the box.
+- When the joint breaks, the faces are drawn again.
+- Each box fills its full cell, also if its size is smaller. Thus there are no gaps between joined voxels, and you cannot see into the object through a gap.
+
+The vertex shader runs for the hidden faces, but it stops early and the GPU does not rasterize them.
+
+### HideCoveredFaces
+
+`HideCoveredFaces` (default `true`) controls the faces that are not drawn. If it is `false`, `Refresh` skips the two compute passes that find these faces (`SurfaceCoveredCorners` and `SurfaceHiddenFaces`), and all faces are drawn. A change applies at the next `Refresh`.
+
+### Narrowing
+
+`Narrowing` (default 1) controls how much the material narrows across the direction of a stretch, like a Poisson's ratio. It applies to voxels that are still joined. Voxels that are pressed together widen. At 0, this is off. It changes the drawing only. A change applies at the next `Update`.
+
+- Narrowing moves each side of an object by about `Narrowing` × strain × cell size / 2. A thick object thus narrows less, in proportion, than a thin one.
+- The strain is an estimate. At each shared corner, each voxel has its own point for the corner, and the distance between these points gives the strain. A rigid motion and a shear give no strain.
+- On a sharp bend, the outer side also narrows a little and the inner side widens.
+
+### Smooth lighting
+
+`SmoothLighting` (default `false`) blends the normals across voxels that are joined, from a frame of half floats (20 bytes) at each voxel corner.
+
+If it is `false`, each voxel is shaded by the shape of its own cell, and `Update` skips one dispatch and reads no frames. The shading can change abruptly between voxels that are deformed against each other. The shape of the surface does not change.
+
+### Deformed vertices
+
+`Update` deforms the vertices one time for each frame, on the GPU, and writes the finished positions and normals to a buffer (16 bytes for each vertex). The main pass and all shadow passes read this buffer. The buffer has one entry for each vertex of the box mesh for each voxel (24 for Unity's cube, that is 384 bytes for each voxel), and one entry for each vertex of the chunk mesh.
+
+- Without `SetBoxMesh`, the box shader draws every box rigidly.
+- Without `SetChunkVertices`, the chunk shader draws every chunk rigidly.
+
+### Use
+
+```csharp
+// After the joints are added.
+constraints.Rebuild();
+var surface = new AvbdVoxelSurface(bodies, constraints);
+surface.Add(voxelBodies, cells, cellSize, joints); // one time for each object
+surface.SetBoxMesh(cubeMesh);                      // the mesh that draws the voxels
+surface.SetChunkVertices(positions, normals, blocks, chunkInstanceBuffer); // only if you draw chunks
+
+// In each frame.
+surface.Refresh();   // before the steps
+solver.Step();
+surface.Update();    // one time, before the draw
+surface.Bind(boxMaterial);
+surface.Bind(chunkMaterial);
+// Then draw the boxes and chunks as usual.
+
+// At the end.
+surface.Dispose();
+```
+
+### AvbdVoxelSurface
+
+```csharp
+public AvbdVoxelSurface(AvbdBodyBuffers bodies, AvbdConstraintBuffers constraints, AvbdShaderSet shaderSet = null)
+```
+
+### Add
+
+```csharp
+public void Add(IReadOnlyList<BodyHandle> voxelBodies, IReadOnlyList<int3> cells, float cellSize, IReadOnlyList<int> joints, IReadOnlyList<byte> filledFaces = null)
+```
+
+Adds one voxel object.
+
+| Parameter | Description |
+| --- | --- |
+| `voxelBodies` | The body of each voxel. An invalid handle is ignored. |
+| `cells` | The lattice cell of each voxel. Two voxels cannot have the same cell. |
+| `cellSize` | The edge of a cell, in meters. A body can be smaller than the cell. |
+| `joints` | The constraint indices of the joints that hold surfaces together. A joint is ignored if it does not join two voxels of this object whose cells touch. So you can give the list of the whole scene. |
+| `filledFaces` | For each voxel, the faces of its cell that its drawing fills. Bits 0 to 5 are the faces -x, +x, -y, +y, -z and +z. `null` means all faces of all voxels, which is correct for boxes. For a voxel that you draw as a surface chunk, give the result of `FindCutFaces`. |
+
+Rules:
+
+- The axes of the lattice are the local axes of the bodies. All voxels of an object must have the same rotation when you make the object. The center of each voxel must be at the center of its cell.
+- Call `AvbdConstraintBuffers.Rebuild` before `Add`.
+- Do not give the joints that let two voxels turn against each other, for example hinges. Voxels that share a corner are drawn as one piece.
+
+### FindCutFaces and ChunkBlock
+
+```csharp
+public static byte FindCutFaces(IReadOnlyList<float3> positions, IReadOnlyList<float3> normals, IReadOnlyList<int> triangles, float cellSize, int[] triangleFaces)
+public static uint ChunkBlock(uint block, int face)
+```
+
+Use these functions when you make a mesh of surface chunks for the block chunk shader. Without them, the surface draws all triangles of the chunks.
+
+`FindCutFaces` examines one chunk. It finds the triangles that are on a face of the cell and point out of the cell. The positions are relative to the center of the cell.
+
+- It writes one entry of `triangleFaces` for each triangle: the face (0 to 5), or -1.
+- It returns the faces of the cell that these triangles fill completely. Give this value to `Add` as the `filledFaces` entry of the voxel.
+
+`ChunkBlock` returns the `TEXCOORD0` value of a vertex: the block number, and the face if `face` is not -1. All 3 vertices of a cut triangle must have the face. If a vertex is also used by a different triangle, make a copy of the vertex. A block number must be less than 2^29.
+
+The mesh must not be on the lattice planes, or `FindCutFaces` can take a part of the surface as a cut face. The voxelizer of this package moves the mesh off these planes.
+
+### Refresh
+
+```csharp
+public void Refresh()
+```
+
+Finds which voxels are still joined at each corner. Call it one time in each frame, before the steps. A crack opens one frame after a joint breaks. `Refresh` makes the GPU wait for the asynchronous work of the last step. Do not call it between `AvbdSolver.Step` and the draw, or from `RenderStateReady`.
+
+### Update
+
+```csharp
+public void Update()
+```
+
+Computes the corners from the poses in `AvbdBodyBuffers.RenderState`. Call it before the draw. You can call it from `RenderStateReady`. The voxels of the surface are not visible until `Update` has run one time.
+
+If you use `AvbdRenderGraphFeature` without `RenderStateReady`, the corners are one more frame behind than the other bodies.
+
+### Bind and Unbind
+
+```csharp
+public void Bind(Material material)
+public static void Unbind(Material material)
+```
+
+`Bind` gives the material the corner buffers and enables the shader keyword `AVBD_VOXEL_SURFACE`. Use it on the materials of the box shader and of the block chunk shader. Call it after the last `Add`. `Unbind` disables the keyword. Then all bodies are drawn rigidly again.
+
+A body that is not a voxel of the surface is drawn rigidly, also with `Bind`. When you remove the body of a voxel, the surface removes the voxel.
+
+### Cost
+
+`Refresh` adds three compute dispatches for each frame. `Update` adds two. Their cost grows with `CornerCount` and `VoxelCount`. The vertex shader reads the 8 corners of a voxel for each vertex of a face that it draws, and also in each shadow pass. The surface uses approximately 560 bytes of GPU memory for each voxel, and a small amount for each corner and link. Measure the cost on your scene.
 
 ## RenderState
 

@@ -10,6 +10,13 @@
 // Render Pipeline SubShader casts and receives the shadows of the main light (the other SubShader, for the built-in pipeline, does neither; see
 // AvbdInstancedBoxes for what the draw has to ask for). The colors in _Instances are the final colors: convert them to linear first when the project
 // uses the linear color space.
+//
+// With the keyword AVBD_VOXEL_SURFACE (set by AvbdVoxelSurface.Bind) the chunk of a voxel of a surface is deformed to the corners that the voxel shares with
+// its neighbors (Include/AvbdVoxelSurface.hlsl), so the chunks of joined voxels stay one surface when the voxels move against each other, and the cut faces
+// against voxels that are joined to it are left out.
+//
+// TEXCOORD0 has the block number in its low 29 bits. A vertex of a cut face (a triangle that lies on a face of the block's cell) also has 1 + the face in the
+// top 3 bits (AvbdVoxelSurface.ChunkBlock); the other vertices have 0 there.
 Shader "McKrill/AVBD Block Chunks"
 {
     // The Universal Render Pipeline: the same drawing, with shadows from the main light (see Include/AvbdUrpShadows.hlsl). The names carry the prefix Avbd so
@@ -44,14 +51,38 @@ Shader "McKrill/AVBD Block Chunks"
                 return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
             }
 
-            // The world position and normal and the color of a vertex of the chunk of the block with the number block.
-            void AvbdPlaceChunkVertex(uint block, float3 vertex, float3 normal, out float3 positionWS, out float3 normalWS, out float4 color)
+        #if defined(AVBD_VOXEL_SURFACE)
+            #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdVoxelSurface.hlsl"
+        #endif
+
+            // The world position and normal and the color of vertex vertexId, of the chunk of the block with the number block. For a voxel of a surface the position
+            // and the normal were computed once for the frame (AvbdVoxelSurface). Returns false for a vertex of a cut
+            // face that is left out: the caller puts it at one point.
+            bool AvbdPlaceChunkVertex(uint tagged, uint vertexId, float3 vertex, float3 normal, out float3 positionWS, out float3 normalWS, out float4 color)
             {
-                AvbdInstance instance = _Instances[block];
+                uint cutFace = tagged >> 29; // 0, or 1 + the face
+                AvbdInstance instance = _Instances[tagged & 0x1FFFFFFFu];
+                color = instance.color;
+
+        #if defined(AVBD_VOXEL_SURFACE)
+                uint voxel = _AvbdVoxelOfSlot[instance.slot];
+                if (voxel != AVBD_SURFACE_NO_VOXEL && _AvbdSurfaceChunkVertexCount != 0)
+                {
+                    [branch] if (cutFace != 0u && AvbdSurfaceFaceHidden(voxel, cutFace - 1u))
+                    {
+                        positionWS = float3(0.0, 0.0, 0.0);
+                        normalWS = normal;
+                        return false;
+                    }
+                    AvbdSurfaceReadVertex(_AvbdSurfaceChunkVertices[vertexId], positionWS, normalWS);
+                    return true;
+                }
+        #endif
+
                 AvbdPose pose = _Poses[instance.slot];
                 positionWS = AvbdRotate(pose.rotation, vertex) + pose.position.xyz;
                 normalWS = AvbdRotate(pose.rotation, normal); // a rigid motion: the normal needs only the rotation
-                color = instance.color;
+                return true;
             }
         ENDHLSL
 
@@ -68,6 +99,7 @@ Shader "McKrill/AVBD Block Chunks"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_vertex _ AVBD_VOXEL_SURFACE
             #pragma multi_compile _ _MAIN_LIGHT_SHADOWS _MAIN_LIGHT_SHADOWS_CASCADE _MAIN_LIGHT_SHADOWS_SCREEN
             #pragma multi_compile_fragment _ _SHADOWS_SOFT _SHADOWS_SOFT_LOW _SHADOWS_SOFT_MEDIUM _SHADOWS_SOFT_HIGH
 
@@ -88,15 +120,15 @@ Shader "McKrill/AVBD Block Chunks"
                 float4 color : COLOR0;
             };
 
-            Varyings Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0)
+            Varyings Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0, uint vertexId : SV_VertexID)
             {
                 float3 positionWS;
                 float3 normalWS;
                 float4 color;
-                AvbdPlaceChunkVertex(block, vertex, normal, positionWS, normalWS, color);
+                bool visible = AvbdPlaceChunkVertex(block, vertexId, vertex, normal, positionWS, normalWS, color);
 
                 Varyings o;
-                o.positionCS = TransformWorldToHClip(positionWS);
+                o.positionCS = visible ? TransformWorldToHClip(positionWS) : float4(0.0, 0.0, 0.0, 0.0);
                 o.normalWS = normalWS;
                 o.positionWS = positionWS;
                 o.shadowCoord = AvbdVertexShadowCoord(positionWS, o.positionCS);
@@ -128,6 +160,7 @@ Shader "McKrill/AVBD Block Chunks"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_vertex _ AVBD_VOXEL_SURFACE
             #pragma multi_compile_vertex _ _CASTING_PUNCTUAL_LIGHT_SHADOW
 
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
@@ -135,12 +168,13 @@ Shader "McKrill/AVBD Block Chunks"
             #define AVBD_SHADOW_CASTER_PASS
             #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdUrpShadows.hlsl"
 
-            float4 Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0) : SV_POSITION
+            float4 Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0, uint vertexId : SV_VertexID) : SV_POSITION
             {
                 float3 positionWS;
                 float3 normalWS;
                 float4 color;
-                AvbdPlaceChunkVertex(block, vertex, normal, positionWS, normalWS, color);
+                if (!AvbdPlaceChunkVertex(block, vertexId, vertex, normal, positionWS, normalWS, color))
+                    return float4(0.0, 0.0, 0.0, 0.0);
                 return AvbdShadowCasterClip(positionWS, normalWS);
             }
 
@@ -166,8 +200,12 @@ Shader "McKrill/AVBD Block Chunks"
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
+            #pragma multi_compile_vertex _ AVBD_VOXEL_SURFACE
 
             #include "UnityCG.cginc"
+        #if defined(AVBD_VOXEL_SURFACE)
+            #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdVoxelSurface.hlsl"
+        #endif
 
             // The first two float4 of the 64 B body state record (the other two are not read here).
             struct Pose
@@ -207,16 +245,28 @@ Shader "McKrill/AVBD Block Chunks"
                 return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
             }
 
-            Varyings Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0)
+            Varyings Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0, uint vertexId : SV_VertexID)
             {
-                Instance instance = _Instances[block];
+                uint cutFace = block >> 29; // see the top of the file
+                Instance instance = _Instances[block & 0x1FFFFFFFu];
                 Pose pose = _Poses[instance.slot];
 
                 float3 world = Rotate(pose.rotation, vertex) + pose.position.xyz;
+                float3 worldNormal = Rotate(pose.rotation, normal); // a rigid motion: the normal needs only the rotation
+                bool visible = true;
+        #if defined(AVBD_VOXEL_SURFACE)
+                uint voxel = _AvbdVoxelOfSlot[instance.slot];
+                if (voxel != AVBD_SURFACE_NO_VOXEL && _AvbdSurfaceChunkVertexCount != 0)
+                {
+                    visible = cutFace == 0u || !AvbdSurfaceFaceHidden(voxel, cutFace - 1u);
+                    if (visible)
+                        AvbdSurfaceReadVertex(_AvbdSurfaceChunkVertices[vertexId], world, worldNormal);
+                }
+        #endif
 
                 Varyings o;
-                o.position = mul(UNITY_MATRIX_VP, float4(world, 1.0));
-                o.normal = Rotate(pose.rotation, normal); // a rigid motion: the normal needs only the rotation
+                o.position = visible ? mul(UNITY_MATRIX_VP, float4(world, 1.0)) : float4(0.0, 0.0, 0.0, 0.0);
+                o.normal = worldNormal;
                 o.color = instance.color;
                 return o;
             }

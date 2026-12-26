@@ -89,3 +89,9 @@ The click mode buttons (Shot, Explosion, Throw and Grab) and their shot, explosi
 ## Throw
 
 In throw mode the first left click casts a ray from the center of the camera on the GPU and selects the voxel it hits and every voxel joined to it by joints that have not fractured: a whole object while it is intact, one piece of it after it has broken. The selection is drawn in green. The next click throws it: the voxels are put in front of the camera, keeping their arrangement and rotation, and get the velocity of the *Speed* slider (5 to 200 m/s) along the line of sight. It works as in the fracture wall demo (see its README); the objects here are not joined to the ground, so any object can be thrown. Grab (below the other modes) is the fracture wall demo's, with its Direct style.
+
+## Continuous surface
+
+The toggle **Continuous surface** (on by default) draws the objects with `AvbdVoxelSurface`: joined voxels share the corners of their lattice, so a voxel that moves or bends against its neighbors makes a slope in the surface, not a step, and a broken joint opens a crack. It changes the drawing only. While it is on, faces between joined voxels are not drawn and each box fills its full cell, so there are no gaps between resting voxels. Turn it off to compare the look and the frame time. The elevators of an F-18 stay separate pieces. The toggle **Hide faces between joined voxels** (on by default) controls whether those faces are left out; off, the two passes that find them are skipped.
+
+The slider **Narrowing when stretched** (0.5 by default) draws the material narrower where the voxels are stretched apart. It shows mostly after the joints yield (**Plastic yield**), because rigid joints barely stretch.
