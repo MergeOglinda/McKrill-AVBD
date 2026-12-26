@@ -34,6 +34,7 @@
 //   ListSort           AVBD_LIST_SORT_LANES threads per body rank the entries of its list and write the sorted list
 // Mirrored by Reference/Stages (the CPU oracle is Runtime/Constraints/ConstraintTopology.cs), which the tests compare against.
 
+#pragma use_dxc d3d12
 #pragma kernel ListClear
 #pragma kernel ListCountRecords
 #pragma kernel ListCountContacts

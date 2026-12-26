@@ -1,6 +1,7 @@
 // Stage E: clears the per-body arrays and applies edit commands (spawn, remove, property change).
 // Semantics are mirrored exactly by Reference/Edits/CpuBodyArrays.cs, which the tests compare against bit for bit.
 
+#pragma use_dxc d3d12
 #pragma kernel ClearBodies
 #pragma kernel ApplyEdits
 #pragma kernel CopyState

@@ -1,6 +1,7 @@
 // Smoke kernel: writes a known pattern into a structured buffer.
 // Proves that the compute shader is found, the shared include resolves and a dispatch works.
 
+#pragma use_dxc d3d12
 #pragma kernel CSMain
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdCommon.hlsl"

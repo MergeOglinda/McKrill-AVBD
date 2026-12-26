@@ -2,6 +2,7 @@
 // from 0 up the bits sort like the values, so InterlockedMin finds the nearest hit without a sort. Then the body that was hit is found, and the hit
 // point and the ray direction in its frame. Used by AvbdRaycaster.
 
+#pragma use_dxc d3d12
 #pragma kernel Clear
 #pragma kernel Cast
 #pragma kernel CastBody

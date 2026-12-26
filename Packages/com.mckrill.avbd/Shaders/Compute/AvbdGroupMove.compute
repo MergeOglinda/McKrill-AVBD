@@ -11,6 +11,7 @@
 // the held point (one float4 per slot, w = 1 if the body was in the group), and HoldApply puts each body at the held point plus its own offset, as many times as
 // it is called, whatever the steps did to the body in between.
 
+#pragma use_dxc d3d12
 #pragma kernel Move
 #pragma kernel HoldCapture
 #pragma kernel HoldApply

@@ -73,6 +73,7 @@
 // A when A is the body that moved. The multipliers and penalties are warm start values and stay as they are.
 // A joint that is not plastic has no rest rotation to change: its angular row, if it has one, keeps the identity as rest and pulls the bodies back to the relative rotation they had.
 
+#pragma use_dxc d3d12
 #pragma kernel Select
 #pragma kernel ResolvePivot
 #pragma kernel ResolvePivotTo

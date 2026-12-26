@@ -96,6 +96,7 @@ Shader "McKrill/AVBD Block Chunks"
             ZTest LEqual
 
             HLSLPROGRAM
+            #pragma use_dxc d3d12
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
@@ -157,6 +158,7 @@ Shader "McKrill/AVBD Block Chunks"
             ColorMask 0
 
             HLSLPROGRAM
+            #pragma use_dxc d3d12
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
@@ -197,6 +199,7 @@ Shader "McKrill/AVBD Block Chunks"
             ZTest LEqual
 
             CGPROGRAM
+            #pragma use_dxc d3d12
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
