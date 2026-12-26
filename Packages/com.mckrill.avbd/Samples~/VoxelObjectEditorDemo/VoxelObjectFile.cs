@@ -16,6 +16,9 @@ namespace McKrill.Avbd.Samples
     /// voxel that was added has none and is drawn as a box by the JSON Mesh Import Demo. The chunks of the voxels next to a removed one stay as they were baked, with their flat
     /// face where the removed voxel touched them. If the chunk arrays of a file are inconsistent, they are left out and loading says so. A joint can join any two voxels of the file, also two that are far apart.
     ///
+    /// Voxels that were moved off the grid are saved in the optional <c>voxelOffsets</c> array: three numbers for each voxel, how far it is from the middle of its cell, in cells (each within -0.5 to 0.5).
+    /// The array is there only when some voxel is off the grid. A reader that does not know it puts every voxel in the middle of its cell.
+    ///
     /// The file can have an optional <c>labels</c> array (an addition to version 1 that readers that do not know it ignore): <c>[{"name": "arm", "voxels": [3, 4, 5]}, ...]</c>, a name and
     /// the numbers of the voxels that have it. A voxel can be in any number of labels, and the order of the labels is kept.
     ///
@@ -48,6 +51,7 @@ namespace McKrill.Avbd.Samples
             public int voxelCount;
             public int jointCount;
             public int[] voxels;
+            public float[] voxelOffsets; // optional
             public int[] joints;
             public LabelData[] labels; // optional
             public HingeData[] hinges; // optional
@@ -80,6 +84,7 @@ namespace McKrill.Avbd.Samples
             public float[] axis;
             public float[] axisPoints;
             public int[] pairs;
+            public PropertyData stiffness, linearFracture, linearYield, stretchLimit, friction; // optional: what the hinge joints get
         }
 
         /// <summary>A property: <c>mode</c> 0 as the program has it, 1 off (infinite), 2 the number in <c>value</c> (see <see cref="PropertyValue"/>). Left out of the file when it is mode 0.</summary>
@@ -217,6 +222,21 @@ namespace McKrill.Avbd.Samples
                 }
             }
 
+            var offsetWarning = (string)null;
+            if (data.voxelOffsets != null && data.voxelOffsets.Length > 0)
+            {
+                bool usable = data.voxelOffsets.Length == 3 * data.voxelCount;
+                foreach (float value in data.voxelOffsets)
+                    usable &= IsFinite(value) && value >= -0.5f && value <= 0.5f;
+                if (usable)
+                {
+                    for (int n = 0; n < data.voxelCount; n++)
+                        result.SetOffsetUnrecorded(cells[n], new CellOffset(data.voxelOffsets[3 * n], data.voxelOffsets[3 * n + 1], data.voxelOffsets[3 * n + 2]));
+                }
+                else
+                    offsetWarning = "the voxel offsets were left out (they are not three numbers within -0.5 to 0.5 for each voxel)";
+            }
+
             int repeated = 0;
             for (int m = 0; m < data.jointCount; m++)
             {
@@ -266,6 +286,8 @@ namespace McKrill.Avbd.Samples
             }
 
             var warnings = new List<string>();
+            if (offsetWarning != null)
+                warnings.Add(offsetWarning);
             if (data.hinges != null)
             {
                 int left = 0;
@@ -287,6 +309,11 @@ namespace McKrill.Avbd.Samples
                             hinge.axisX = h.axis[0];
                             hinge.axisY = h.axis[1];
                             hinge.axisZ = h.axis[2];
+                            hinge.stiffness = ReadProperty(h.stiffness);
+                            hinge.linearFracture = ReadProperty(h.linearFracture);
+                            hinge.linearYield = ReadProperty(h.linearYield);
+                            hinge.stretchLimit = ReadProperty(h.stretchLimit);
+                            hinge.friction = ReadProperty(h.friction);
                             why = VoxelObjectModel.CheckHingeFields(hinge);
                         }
                         if (why == null && !result.HasLabel(hinge.piece))
@@ -464,6 +491,18 @@ namespace McKrill.Avbd.Samples
                 text.Append(cells[n].i - min.i).Append(',').Append(cells[n].j - min.j).Append(',').Append(cells[n].k - min.k);
             }
             text.Append("],\n");
+
+            if (model.HasOffsets)
+            {
+                text.Append("  \"voxelOffsets\": [");
+                for (int n = 0; n < cells.Count; n++)
+                {
+                    CellOffset offset = model.OffsetOf(cells[n]);
+                    if (n > 0) text.Append(',');
+                    text.Append(Number(offset.i)).Append(',').Append(Number(offset.j)).Append(',').Append(Number(offset.k));
+                }
+                text.Append("],\n");
+            }
 
             text.Append("  \"joints\": [");
             for (int m = 0; m < pairs.Count; m++)
@@ -659,7 +698,13 @@ namespace McKrill.Avbd.Samples
                     if (m > 0) text.Append(',');
                     text.Append((int)(pairs[m] >> 32)).Append(',').Append((int)(pairs[m] & 0xFFFFFFFFL));
                 }
-                text.Append("]}");
+                text.Append(']');
+                AppendProperty(text, "stiffness", hinge.stiffness);
+                AppendProperty(text, "linearFracture", hinge.linearFracture);
+                AppendProperty(text, "linearYield", hinge.linearYield);
+                AppendProperty(text, "stretchLimit", hinge.stretchLimit);
+                AppendProperty(text, "friction", hinge.friction);
+                text.Append('}');
             }
             text.Append("\n  ]");
         }

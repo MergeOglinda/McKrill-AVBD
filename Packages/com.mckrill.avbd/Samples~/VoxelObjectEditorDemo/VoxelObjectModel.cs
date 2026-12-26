@@ -48,6 +48,32 @@ namespace McKrill.Avbd.Samples
     }
 
     /// <summary>
+    /// How far a voxel is from the middle of its cell, in cells: zero for a voxel on the grid, else each part is within -0.5 to 0.5 (a voxel that was moved with the editor's <i>Snap to grid</i> off).
+    /// The parts are multiples of <see cref="Step"/>, a binary fraction, so that positions add and compare exactly.
+    /// </summary>
+    public readonly struct CellOffset : IEquatable<CellOffset>
+    {
+        public const double Step = 1.0 / 256.0;
+        public readonly float i, j, k;
+
+        public CellOffset(float i, float j, float k)
+        {
+            this.i = i;
+            this.j = j;
+            this.k = k;
+        }
+
+        /// <summary>The nearest multiple of <see cref="Step"/>.</summary>
+        public static double Quantize(double value) => Math.Round(value / Step) * Step;
+
+        public bool IsZero => i == 0f && j == 0f && k == 0f;
+        public bool Equals(CellOffset other) => i == other.i && j == other.j && k == other.k;
+        public override bool Equals(object obj) => obj is CellOffset other && Equals(other);
+        public override int GetHashCode() => (i.GetHashCode() * 397 ^ j.GetHashCode()) * 397 ^ k.GetHashCode();
+        public override string ToString() => "(" + i.ToString("0.##") + ", " + j.ToString("0.##") + ", " + k.ToString("0.##") + ")";
+    }
+
+    /// <summary>
     /// The smooth surface of one voxel, a chunk of the optional arrays of a file made with <c>--smooth</c>: <see cref="positions"/> and <see cref="normals"/> are three floats
     /// for each vertex, relative to the center of the voxel in the units of the file, and <see cref="triangles"/> three vertex numbers (counted from the chunk's first vertex) for
     /// each triangle. The editor does not draw or change it, it only carries it from the file it loaded to the file it saves.
@@ -207,6 +233,19 @@ namespace McKrill.Avbd.Samples
         public string center = "";
         public float axisX, axisY, axisZ = 1f;
 
+        // What the hinge joints get instead of the program's settings (and instead of a joint property set). Each is as in JointProps; a hinge has no angular limits.
+        public PropertyValue stiffness;       // 1 = rigid, a number = a soft hinge of that stiffness (N/m)
+        public PropertyValue linearFracture;  // the linear multiplier above which a joint of the hinge breaks (rigid hinges only)
+        public PropertyValue linearYield;     // the linear multiplier above which it stretches and stays stretched (rigid hinges only)
+        public PropertyValue stretchLimit;    // meters of stretch after which a stretched joint breaks (needs a linear yield limit)
+        public PropertyValue friction;        // AsDemo = turns freely, a number = the angular yield that resists turning
+
+        /// <summary>Null when the properties are usable, else what is wrong.</summary>
+        public string CheckProperties() =>
+            stiffness.Check("the stiffness", true, 0f, 1e12f, false) ?? linearFracture.Check("the linear fracture limit", true, 0f, 1e9f, false)
+            ?? linearYield.Check("the linear yield limit", true, 0f, 1e9f, false) ?? stretchLimit.Check("the stretch limit", true, 0f, 1e3f, false)
+            ?? friction.Check("the friction", false, 0f, 1e9f, false);
+
         public VoxelHinge Clone() => (VoxelHinge)MemberwiseClone();
 
         /// <summary>Scales the axis to length 1 (does nothing for a vector that is not a direction).</summary>
@@ -222,7 +261,9 @@ namespace McKrill.Avbd.Samples
         }
 
         public bool SameAs(VoxelHinge other) =>
-            other != null && name == other.name && piece == other.piece && center == other.center && axisX == other.axisX && axisY == other.axisY && axisZ == other.axisZ;
+            other != null && name == other.name && piece == other.piece && center == other.center && axisX == other.axisX && axisY == other.axisY && axisZ == other.axisZ
+            && stiffness.Equals(other.stiffness) && linearFracture.Equals(other.linearFracture) && linearYield.Equals(other.linearYield) && stretchLimit.Equals(other.stretchLimit)
+            && friction.Equals(other.friction);
     }
 
     /// <summary>How <see cref="VoxelObjectModel.ApplySelection"/> combines cells with the selection.</summary>
@@ -272,7 +313,8 @@ namespace McKrill.Avbd.Samples
     ///
     /// The object is a set of cells and a set of joints between cells. A joint is stored as the pair of its two cells, not as voxel numbers, so removing a voxel
     /// removes its joints and nothing renumbers: numbers exist only in the file (see <see cref="VoxelObjectFile"/>). A joint joins any two different voxels:
-    /// usually two that share a face, an edge or a corner, but also two that are far apart (a rod or a rope between parts of the object). The world position of the center of a voxel is <c>origin + (i + 0.5, j + 0.5, k + 0.5) * voxelSize</c>, as in the file.
+    /// usually two that share a face, an edge or a corner, but also two that are far apart (a rod or a rope between parts of the object). The world position of the center of a voxel is <c>origin + (i + 0.5, j + 0.5, k + 0.5) * voxelSize</c>, as in the file,
+    /// plus its <see cref="CellOffset"/> (times the voxel size) if it was moved off the grid. No two voxels overlap through the edits, so a voxel's cell (the one nearest to it) identifies it.
     /// </summary>
     public sealed class VoxelObjectModel
     {
@@ -351,6 +393,104 @@ namespace McKrill.Avbd.Samples
         public bool Contains(VoxelCell cell) => voxels.Contains(cell);
         public bool HasLink(VoxelCell a, VoxelCell b) => links.Contains(new VoxelLink(a, b));
 
+        // ---- voxels off the grid -------------------------------------------------------------------------
+
+        readonly Dictionary<VoxelCell, CellOffset> offsets = new Dictionary<VoxelCell, CellOffset>(); // only the voxels that are not in the middle of their cell
+
+        public bool HasOffsets => offsets.Count > 0;
+
+        /// <summary>How far the voxel is from the middle of its cell (zero for a voxel on the grid, and for a cell without a voxel).</summary>
+        public CellOffset OffsetOf(VoxelCell cell) => offsets.TryGetValue(cell, out CellOffset offset) ? offset : default;
+
+        // Where the voxel is, in cells: cell + offset (its center is half a cell further along each axis).
+        void PositionOf(VoxelCell cell, out double i, out double j, out double k)
+        {
+            CellOffset offset = OffsetOf(cell);
+            i = cell.i + (double)offset.i;
+            j = cell.j + (double)offset.j;
+            k = cell.k + (double)offset.k;
+        }
+
+        // The cell and the offset of a position given as cell + offset.
+        static void Split(double i, double j, double k, out VoxelCell cell, out CellOffset offset)
+        {
+            cell = new VoxelCell((int)Math.Floor(i + 0.5), (int)Math.Floor(j + 0.5), (int)Math.Floor(k + 0.5));
+            offset = new CellOffset((float)(i - cell.i), (float)(j - cell.j), (float)(k - cell.k));
+        }
+
+        /// <summary>True when a voxel at the cell with the offset would overlap a voxel of the object (touching is not overlapping). The voxels in <paramref name="ignore"/> do not count.</summary>
+        public bool Overlaps(VoxelCell cell, CellOffset offset, ICollection<VoxelCell> ignore = null)
+        {
+            if (offsets.Count == 0 && offset.IsZero)
+                return voxels.Contains(cell) && (ignore == null || !ignore.Contains(cell));
+            double i = cell.i + (double)offset.i, j = cell.j + (double)offset.j, k = cell.k + (double)offset.k;
+            // Only a voxel of a cell next to this one can be less than a cell away along every axis.
+            for (int di = -1; di <= 1; di++)
+                for (int dj = -1; dj <= 1; dj++)
+                    for (int dk = -1; dk <= 1; dk++)
+                    {
+                        var other = new VoxelCell(cell.i + di, cell.j + dj, cell.k + dk);
+                        if (!voxels.Contains(other) || (ignore != null && ignore.Contains(other)))
+                            continue;
+                        PositionOf(other, out double oi, out double oj, out double ok);
+                        if (Math.Abs(oi - i) < 1.0 && Math.Abs(oj - j) < 1.0 && Math.Abs(ok - k) < 1.0)
+                            return true;
+                    }
+            return false;
+        }
+
+        // The voxels next to a voxel for a connectivity. On the grid they are the voxels of the cells around it; with voxels off the grid, those whose distance, rounded to whole cells, is such a step.
+        void NeighborsOf(VoxelCell cell, int kind, List<VoxelCell> into)
+        {
+            into.Clear();
+            if (offsets.Count == 0)
+            {
+                foreach (VoxelCell step in AllOffsets(kind))
+                    if (voxels.Contains(cell + step))
+                        into.Add(cell + step);
+                return;
+            }
+            int mostAxes = kind == 6 ? 1 : kind == 18 ? 2 : 3;
+            PositionOf(cell, out double i, out double j, out double k);
+            for (int di = -2; di <= 2; di++) // a neighbor can be two cells away by its number: up to 1.5 cells apart, and each offset half a cell
+                for (int dj = -2; dj <= 2; dj++)
+                    for (int dk = -2; dk <= 2; dk++)
+                    {
+                        var other = new VoxelCell(cell.i + di, cell.j + dj, cell.k + dk);
+                        if (other.Equals(cell) || !voxels.Contains(other))
+                            continue;
+                        PositionOf(other, out double oi, out double oj, out double ok);
+                        double si = Math.Abs(Math.Round(oi - i)), sj = Math.Abs(Math.Round(oj - j)), sk = Math.Abs(Math.Round(ok - k));
+                        if (si <= 1.0 && sj <= 1.0 && sk <= 1.0 && si + sj + sk >= 1.0 && si + sj + sk <= mostAxes)
+                            into.Add(other);
+                    }
+        }
+
+        /// <summary>True when the two voxels are next to each other (a face, an edge or a corner), by their cells or, off the grid, by where they are.</summary>
+        public bool AreNeighbors(VoxelCell a, VoxelCell b)
+        {
+            if (a.IsNeighborOf(b))
+                return true;
+            if (offsets.Count == 0 || a.Equals(b))
+                return false;
+            PositionOf(a, out double ai, out double aj, out double ak);
+            PositionOf(b, out double bi, out double bj, out double bk);
+            return Math.Abs(Math.Round(bi - ai)) <= 1.0 && Math.Abs(Math.Round(bj - aj)) <= 1.0 && Math.Abs(Math.Round(bk - ak)) <= 1.0;
+        }
+
+        /// <summary>Puts the voxel at the cell off the middle of it, without recording it in the history. For loading a file.</summary>
+        public bool SetOffsetUnrecorded(VoxelCell cell, CellOffset offset)
+        {
+            if (!voxels.Contains(cell))
+                return false;
+            offset = new CellOffset((float)CellOffset.Quantize(offset.i), (float)CellOffset.Quantize(offset.j), (float)CellOffset.Quantize(offset.k));
+            if (offset.IsZero)
+                offsets.Remove(cell);
+            else
+                offsets[cell] = offset;
+            return true;
+        }
+
         /// <summary>The number of joints that end at the voxel (0 for a cell without a voxel).</summary>
         public int LinkCountOf(VoxelCell cell) => partners.TryGetValue(cell, out HashSet<VoxelCell> set) ? set.Count : 0;
 
@@ -359,7 +499,7 @@ namespace McKrill.Avbd.Samples
         {
             int count = 0;
             foreach (VoxelLink link in links)
-                if (!link.a.IsNeighborOf(link.b))
+                if (!AreNeighbors(link.a, link.b))
                     count++;
             return count;
         }
@@ -409,10 +549,12 @@ namespace McKrill.Avbd.Samples
 
         // ---- changes without history (loading, and what undo and redo replay) ---------------------------
 
-        bool AddVoxelRaw(VoxelCell cell)
+        bool AddVoxelRaw(VoxelCell cell, CellOffset offset = default)
         {
             if (!voxels.Add(cell))
                 return false;
+            if (!offset.IsZero)
+                offsets[cell] = offset;
             boundsDirty = true;
             Version++;
             return true;
@@ -422,6 +564,7 @@ namespace McKrill.Avbd.Samples
         {
             if (!voxels.Remove(cell))
                 return false;
+            offsets.Remove(cell);
             if (selection.Remove(cell))
                 SelectionVersion++;
             boundsDirty = true;
@@ -504,6 +647,9 @@ namespace McKrill.Avbd.Samples
                 baked.TryGetValue(cell, out VoxelChunk fresh);
                 if (fresh == null && keepOthers)
                     continue;
+                // The re-bake works on the cells: for a voxel off the grid the piece is moved back, so that the surface stays where the mesh is.
+                if (fresh != null && offsets.TryGetValue(cell, out CellOffset offset))
+                    fresh = Shifted(fresh, -offset.i * voxelSize, -offset.j * voxelSize, -offset.k * voxelSize);
                 if (ReferenceEquals(old, fresh))
                     continue;
                 cells.Add(cell);
@@ -517,6 +663,18 @@ namespace McKrill.Avbd.Samples
             Record(op);
             EndGroup();
             return cells.Count;
+        }
+
+        static VoxelChunk Shifted(VoxelChunk chunk, float x, float y, float z)
+        {
+            var positions = (float[])chunk.positions.Clone();
+            for (int n = 0; n + 2 < positions.Length; n += 3)
+            {
+                positions[n] += x;
+                positions[n + 1] += y;
+                positions[n + 2] += z;
+            }
+            return new VoxelChunk(positions, chunk.normals, chunk.triangles);
         }
 
         /// <summary>Forgets undo and redo and takes the present state as the saved one. Called after loading.</summary>
@@ -542,7 +700,7 @@ namespace McKrill.Avbd.Samples
             LabelDelete, // with the cells it had and its place in the list, so that undo brings it back as it was
             LabelRename,
             LabelCells,  // cells added to a label (flag true) or taken from it (flag false); only the cells that changed
-            Move,        // the voxels of cells moved by the offset a, with their joints, labels, chunks and selection
+            Move,        // the voxels of cells moved to targets (with offsetsBefore/After), with their joints, labels, chunks and selection
             SetChunks,   // the chunks of a merge: chunkValues for cells; undo gives back what was there (move.stash) or removes the chunk
             PropsSet,    // the properties of a label (voxelPropsBefore/After and jointPropsBefore/After, null for none), label = its name
             HingeSet,    // a hinge made, changed or deleted: label = its name, hingeBefore and hingeAfter (null for none), index = its place in the list (-1: at the end)
@@ -552,6 +710,9 @@ namespace McKrill.Avbd.Samples
         {
             public OpKind kind;
             public VoxelCell a, b;
+            public CellOffset offset; // AddVoxel and RemoveVoxel: that of the voxel
+            public VoxelCell[] targets;                      // Move: where the voxel of cells[n] goes
+            public CellOffset[] offsetsBefore, offsetsAfter; // Move
             public VoxelLink[] added, removed;
             public int connectivityBefore, connectivityAfter;
             public string label, label2;
@@ -619,10 +780,10 @@ namespace McKrill.Avbd.Samples
             switch (op.kind)
             {
                 case OpKind.AddVoxel:
-                    if (forward) AddVoxelRaw(op.a); else RemoveVoxelRaw(op.a);
+                    if (forward) AddVoxelRaw(op.a, op.offset); else RemoveVoxelRaw(op.a);
                     break;
                 case OpKind.RemoveVoxel:
-                    if (forward) RemoveVoxelRaw(op.a); else AddVoxelRaw(op.a);
+                    if (forward) RemoveVoxelRaw(op.a); else AddVoxelRaw(op.a, op.offset);
                     break;
                 case OpKind.AddLink:
                 {
@@ -702,25 +863,20 @@ namespace McKrill.Avbd.Samples
                     break;
                 case OpKind.Move:
                     if (forward)
-                    {
-                        MoveCellsRaw(op.cells, op.a, op.move, true);
-                    }
+                        MoveCellsRaw(op.cells, op.targets, op.offsetsAfter, op.move, true);
                     else
-                    {
-                        var moved = new VoxelCell[op.cells.Length];
-                        for (int n = 0; n < moved.Length; n++)
-                            moved[n] = op.cells[n] + op.a;
-                        MoveCellsRaw(moved, new VoxelCell(-op.a.i, -op.a.j, -op.a.k), op.move, false);
-                    }
+                        MoveCellsRaw(op.targets, op.cells, op.offsetsBefore, op.move, false);
                     break;
             }
         }
 
-        // Moves the voxels by the offset: their cells, the joints that end at them (an end that moves goes with it), their labels, their chunks and their place in the selection.
+        // Moves the voxel of cells[n] to targets[n] with the offset targetOffsets[n]: with it go the joints that end at it (an end that moves goes with it), its labels, its chunk and its place in the selection.
         // The cells must be voxels and every target must be free or one of the cells. On the way forward the record notes which voxels had a chunk and the chunks of removed voxels that the moved chunks cover; on the way back it puts them back as they were.
-        void MoveCellsRaw(VoxelCell[] cells, VoxelCell offset, MoveRecord record, bool forward)
+        void MoveCellsRaw(VoxelCell[] cells, VoxelCell[] targets, CellOffset[] targetOffsets, MoveRecord record, bool forward)
         {
-            var moving = new HashSet<VoxelCell>(cells);
+            var landing = new Dictionary<VoxelCell, VoxelCell>(cells.Length);
+            for (int n = 0; n < cells.Length; n++)
+                landing[cells[n]] = targets[n];
 
             var affected = new List<VoxelLink>();
             var seen = new HashSet<VoxelLink>();
@@ -736,9 +892,16 @@ namespace McKrill.Avbd.Samples
                 RemoveLinkRaw(link);
 
             foreach (VoxelCell cell in cells)
+            {
                 voxels.Remove(cell);
-            foreach (VoxelCell cell in cells)
-                voxels.Add(cell + offset);
+                offsets.Remove(cell);
+            }
+            for (int n = 0; n < targets.Length; n++)
+            {
+                voxels.Add(targets[n]);
+                if (!targetOffsets[n].IsZero)
+                    offsets[targets[n]] = targetOffsets[n];
+            }
 
             foreach (string label in labelNames)
             {
@@ -748,14 +911,14 @@ namespace McKrill.Avbd.Samples
                     if (set.Remove(cell))
                         had.Add(cell);
                 foreach (VoxelCell cell in had)
-                    set.Add(cell + offset);
+                    set.Add(landing[cell]);
             }
 
             var carried = new List<KeyValuePair<VoxelCell, VoxelChunk>>();
             foreach (VoxelCell cell in cells)
                 if ((forward || record.carried.Contains(cell)) && chunks.TryGetValue(cell, out VoxelChunk chunk))
                 {
-                    carried.Add(new KeyValuePair<VoxelCell, VoxelChunk>(cell + offset, chunk));
+                    carried.Add(new KeyValuePair<VoxelCell, VoxelChunk>(landing[cell], chunk));
                     chunks.Remove(cell);
                 }
             if (forward)
@@ -788,14 +951,14 @@ namespace McKrill.Avbd.Samples
             if (selected != null)
             {
                 foreach (VoxelCell cell in selected)
-                    selection.Add(cell + offset);
+                    selection.Add(landing[cell]);
                 SelectionVersion++;
             }
 
             foreach (VoxelLink link in affected)
             {
-                VoxelCell a = moving.Contains(link.a) ? link.a + offset : link.a;
-                VoxelCell b = moving.Contains(link.b) ? link.b + offset : link.b;
+                VoxelCell a = landing.TryGetValue(link.a, out VoxelCell movedA) ? movedA : link.a;
+                VoxelCell b = landing.TryGetValue(link.b, out VoxelCell movedB) ? movedB : link.b;
                 AddLinkRaw(new VoxelLink(a, b));
             }
             boundsDirty = true;
@@ -832,22 +995,24 @@ namespace McKrill.Avbd.Samples
 
         /// <summary>
         /// Adds a voxel. With <paramref name="joinNeighbors"/> it is also joined to the voxels next to it that the <see cref="connectivity"/> says (face neighbors for 6,
-        /// plus edge neighbors for 18, plus corner neighbors for 26). False when there already is a voxel at the cell.
+        /// plus edge neighbors for 18, plus corner neighbors for 26). <paramref name="offset"/> puts it off the middle of the cell (flush with a voxel that is off the grid).
+        /// False when there already is a voxel at the cell, or it would overlap one.
         /// </summary>
-        public bool AddVoxel(VoxelCell cell, bool joinNeighbors)
+        public bool AddVoxel(VoxelCell cell, bool joinNeighbors, CellOffset offset = default)
         {
+            if (Overlaps(cell, offset))
+                return false;
             BeginGroup();
-            bool added = AddVoxelRaw(cell);
+            bool added = AddVoxelRaw(cell, offset);
             if (added)
             {
-                Record(new Op { kind = OpKind.AddVoxel, a = cell });
+                Record(new Op { kind = OpKind.AddVoxel, a = cell, offset = offset });
                 if (joinNeighbors)
                 {
-                    foreach (VoxelCell offset in AllOffsets(connectivity))
+                    var near = new List<VoxelCell>();
+                    NeighborsOf(cell, connectivity, near);
+                    foreach (VoxelCell neighbor in near)
                     {
-                        VoxelCell neighbor = cell + offset;
-                        if (!voxels.Contains(neighbor))
-                            continue;
                         var link = new VoxelLink(cell, neighbor);
                         if (AddLinkRaw(link))
                             Record(new Op { kind = OpKind.AddLink, a = link.a, b = link.b });
@@ -887,8 +1052,9 @@ namespace McKrill.Avbd.Samples
                 LabelCellsRaw(label, one, false);
                 Record(new Op { kind = OpKind.LabelCells, label = label, cells = one, flag = false });
             }
+            CellOffset offset = OffsetOf(cell);
             RemoveVoxelRaw(cell);
-            Record(new Op { kind = OpKind.RemoveVoxel, a = cell });
+            Record(new Op { kind = OpKind.RemoveVoxel, a = cell, offset = offset });
             EndGroup();
             return removedLinks;
         }
@@ -935,13 +1101,13 @@ namespace McKrill.Avbd.Samples
                 return;
 
             var wanted = new HashSet<VoxelLink>();
+            var near = new List<VoxelCell>();
             foreach (VoxelCell cell in voxels)
-                foreach (VoxelCell offset in HalfOffsets(newConnectivity))
-                {
-                    VoxelCell neighbor = cell + offset;
-                    if (voxels.Contains(neighbor))
-                        wanted.Add(new VoxelLink(cell, neighbor));
-                }
+            {
+                NeighborsOf(cell, newConnectivity, near);
+                foreach (VoxelCell neighbor in near)
+                    wanted.Add(new VoxelLink(cell, neighbor));
+            }
 
             var toAdd = new List<VoxelLink>();
             foreach (VoxelLink link in wanted)
@@ -949,7 +1115,7 @@ namespace McKrill.Avbd.Samples
                     toAdd.Add(link);
             var toRemove = new List<VoxelLink>();
             foreach (VoxelLink link in links)
-                if (!wanted.Contains(link) && !(keepLongLinks && !link.a.IsNeighborOf(link.b)))
+                if (!wanted.Contains(link) && !(keepLongLinks && !AreNeighbors(link.a, link.b)))
                     toRemove.Add(link);
 
             ApplyBulk(toAdd.ToArray(), toRemove.ToArray(), newConnectivity);
@@ -1124,6 +1290,20 @@ namespace McKrill.Avbd.Samples
             into.Clear();
             if (hi < 0.0 || hj < 0.0 || hk < 0.0)
                 return;
+            if (offsets.Count > 0)
+            {
+                // Voxels off the grid: test where each one is.
+                foreach (VoxelCell cell in voxels)
+                {
+                    PositionOf(cell, out double i, out double j, out double k);
+                    double di = i + 0.5 - ci, dj = j + 0.5 - cj, dk = k + 0.5 - ck;
+                    bool inside = sphere ? di * di + dj * dj + dk * dk <= hi * hi + VolumeEpsilon
+                        : Math.Abs(di) <= hi + VolumeEpsilon && Math.Abs(dj) <= hj + VolumeEpsilon && Math.Abs(dk) <= hk + VolumeEpsilon;
+                    if (inside)
+                        into.Add(cell);
+                }
+                return;
+            }
             int i0 = ClampCell(Math.Ceiling(ci - hi - 0.5 - VolumeEpsilon)), i1 = ClampCell(Math.Floor(ci + hi - 0.5 + VolumeEpsilon));
             int j0 = ClampCell(Math.Ceiling(cj - hj - 0.5 - VolumeEpsilon)), j1 = ClampCell(Math.Floor(cj + hj - 0.5 + VolumeEpsilon));
             int k0 = ClampCell(Math.Ceiling(ck - hk - 0.5 - VolumeEpsilon)), k1 = ClampCell(Math.Floor(ck + hk - 0.5 + VolumeEpsilon));
@@ -1160,19 +1340,43 @@ namespace McKrill.Avbd.Samples
 
         // ---- moving --------------------------------------------------------------------------------------
 
-        /// <summary>True when the voxels among <paramref name="cells"/> can move by the offset: there is at least one, and every cell they would go to is free or is one of them.</summary>
-        public bool CanMove(IEnumerable<VoxelCell> cells, VoxelCell offset)
+        /// <summary>True when the voxels among <paramref name="cells"/> can move by the offset: there is at least one, and none of them would overlap a voxel that stays.</summary>
+        public bool CanMove(IEnumerable<VoxelCell> cells, VoxelCell offset) => CanMove(cells, offset.i, offset.j, offset.k);
+
+        /// <summary>As the other <c>CanMove</c>, for a move that need not be by whole cells: <paramref name="di"/>, <paramref name="dj"/>, <paramref name="dk"/> are in cells, rounded to <see cref="CellOffset.Step"/>.</summary>
+        public bool CanMove(IEnumerable<VoxelCell> cells, double di, double dj, double dk)
         {
-            var moving = new HashSet<VoxelCell>();
-            foreach (VoxelCell cell in cells)
-                if (voxels.Contains(cell))
-                    moving.Add(cell);
+            HashSet<VoxelCell> moving = VoxelsAmong(cells);
             if (moving.Count == 0)
                 return false;
-            foreach (VoxelCell cell in moving)
+            var from = new VoxelCell[moving.Count];
+            moving.CopyTo(from);
+            return PlanMove(from, moving, di, dj, dk, out _, out _);
+        }
+
+        HashSet<VoxelCell> VoxelsAmong(IEnumerable<VoxelCell> cells)
+        {
+            var among = new HashSet<VoxelCell>();
+            foreach (VoxelCell cell in cells)
+                if (voxels.Contains(cell))
+                    among.Add(cell);
+            return among;
+        }
+
+        // Where the voxels of `from` (the set `moving`) land after a move. False when one of them would overlap a voxel that stays, or two would take the same cell.
+        bool PlanMove(VoxelCell[] from, HashSet<VoxelCell> moving, double di, double dj, double dk, out VoxelCell[] to, out CellOffset[] toOffsets)
+        {
+            di = CellOffset.Quantize(di);
+            dj = CellOffset.Quantize(dj);
+            dk = CellOffset.Quantize(dk);
+            to = new VoxelCell[from.Length];
+            toOffsets = new CellOffset[from.Length];
+            var taken = new HashSet<VoxelCell>();
+            for (int n = 0; n < from.Length; n++)
             {
-                VoxelCell target = cell + offset;
-                if (voxels.Contains(target) && !moving.Contains(target))
+                PositionOf(from[n], out double i, out double j, out double k);
+                Split(i + di, j + dj, k + dk, out to[n], out toOffsets[n]);
+                if (!taken.Add(to[n]) || Overlaps(to[n], toOffsets[n], moving))
                     return false;
             }
             return true;
@@ -1182,22 +1386,25 @@ namespace McKrill.Avbd.Samples
         /// Moves voxels by a whole number of cells, as one edit. Each voxel takes its joints (when both ends move, the joint keeps its length), its labels and its smooth surface chunk with it, and
         /// stays selected if it was. The joints between a moving voxel and one that stays are cut, or with <paramref name="keepOuterJoints"/> kept and stretched or shortened.
         /// With <paramref name="joinAtTarget"/> each moved voxel is then joined to the voxels that stayed and touch it at its new place, for the <see cref="connectivity"/>.
-        /// Returns the number of voxels moved, 0 when there was nothing to move, and -1 when a target cell has a voxel that does not move.
+        /// Returns the number of voxels moved, 0 when there was nothing to move, and -1 when a voxel would overlap one that does not move.
         /// </summary>
-        public int MoveVoxels(IEnumerable<VoxelCell> cells, VoxelCell offset, bool keepOuterJoints, bool joinAtTarget)
+        public int MoveVoxels(IEnumerable<VoxelCell> cells, VoxelCell offset, bool keepOuterJoints, bool joinAtTarget) => MoveVoxels(cells, offset.i, offset.j, offset.k, keepOuterJoints, joinAtTarget);
+
+        /// <summary>As the other <c>MoveVoxels</c>, for a move that need not be by whole cells (in cells, rounded to <see cref="CellOffset.Step"/>).</summary>
+        public int MoveVoxels(IEnumerable<VoxelCell> cells, double di, double dj, double dk, bool keepOuterJoints, bool joinAtTarget)
         {
-            var moving = new HashSet<VoxelCell>();
-            foreach (VoxelCell cell in cells)
-                if (voxels.Contains(cell))
-                    moving.Add(cell);
-            if (moving.Count == 0 || (offset.i == 0 && offset.j == 0 && offset.k == 0))
+            HashSet<VoxelCell> moving = VoxelsAmong(cells);
+            if (moving.Count == 0 || (CellOffset.Quantize(di) == 0.0 && CellOffset.Quantize(dj) == 0.0 && CellOffset.Quantize(dk) == 0.0))
                 return 0;
-            if (!CanMove(moving, offset))
-                return -1;
 
             var array = new VoxelCell[moving.Count];
             moving.CopyTo(array);
             Array.Sort(array);
+            if (!PlanMove(array, moving, di, dj, dk, out VoxelCell[] targets, out CellOffset[] targetOffsets))
+                return -1;
+            var offsetsBefore = new CellOffset[array.Length];
+            for (int n = 0; n < array.Length; n++)
+                offsetsBefore[n] = OffsetOf(array[n]);
 
             BeginGroup();
             if (!keepOuterJoints)
@@ -1220,25 +1427,26 @@ namespace McKrill.Avbd.Samples
                 }
             }
 
-            var moveOp = new Op { kind = OpKind.Move, a = offset, cells = array, move = new MoveRecord() };
+            var moveOp = new Op { kind = OpKind.Move, cells = array, targets = targets, offsetsBefore = offsetsBefore, offsetsAfter = targetOffsets, move = new MoveRecord() };
             Apply(moveOp, true);
             Record(moveOp);
 
             if (joinAtTarget)
             {
-                var arrived = new HashSet<VoxelCell>();
-                foreach (VoxelCell cell in array)
-                    arrived.Add(cell + offset);
-                foreach (VoxelCell target in arrived)
-                    foreach (VoxelCell step in AllOffsets(connectivity))
+                var arrived = new HashSet<VoxelCell>(targets);
+                var near = new List<VoxelCell>();
+                foreach (VoxelCell target in targets)
+                {
+                    NeighborsOf(target, connectivity, near);
+                    foreach (VoxelCell neighbor in near)
                     {
-                        VoxelCell neighbor = target + step;
-                        if (!voxels.Contains(neighbor) || arrived.Contains(neighbor))
+                        if (arrived.Contains(neighbor))
                             continue;
                         var link = new VoxelLink(target, neighbor);
                         if (AddLinkRaw(link))
                             Record(new Op { kind = OpKind.AddLink, a = link.a, b = link.b });
                     }
+                }
             }
             EndGroup();
             return array.Length;
@@ -1246,6 +1454,9 @@ namespace McKrill.Avbd.Samples
 
         /// <summary>Moves the selected voxels, see <see cref="MoveVoxels"/>. They stay selected.</summary>
         public int MoveSelection(VoxelCell offset, bool keepOuterJoints, bool joinAtTarget) => MoveVoxels(new List<VoxelCell>(selection), offset, keepOuterJoints, joinAtTarget);
+
+        /// <summary>Moves the selected voxels by any distance, in cells. They stay selected.</summary>
+        public int MoveSelection(double di, double dj, double dk, bool keepOuterJoints, bool joinAtTarget) => MoveVoxels(new List<VoxelCell>(selection), di, dj, dk, keepOuterJoints, joinAtTarget);
 
         // ---- mirroring -----------------------------------------------------------------------------------
 
@@ -1258,6 +1469,16 @@ namespace McKrill.Avbd.Samples
             return axis == 0 ? new VoxelCell(planeTwice - 1 - cell.i, cell.j, cell.k)
                  : axis == 1 ? new VoxelCell(cell.i, planeTwice - 1 - cell.j, cell.k)
                  : new VoxelCell(cell.i, cell.j, planeTwice - 1 - cell.k);
+        }
+
+        /// <summary>Where the copy of a voxel goes in a mirror (see <see cref="MirrorCell"/>), also for a voxel off the grid.</summary>
+        public void MirrorPlace(VoxelCell cell, int axis, int planeTwice, out VoxelCell target, out CellOffset offset)
+        {
+            PositionOf(cell, out double i, out double j, out double k);
+            if (axis == 0) i = planeTwice - 1 - i;
+            else if (axis == 1) j = planeTwice - 1 - j;
+            else k = planeTwice - 1 - k;
+            Split(i, j, k, out target, out offset);
         }
 
         // The smooth surface of a mirrored voxel: the positions and normals are relative to the center of the voxel, so the axis component changes its sign, and the triangles turn
@@ -1284,7 +1505,7 @@ namespace McKrill.Avbd.Samples
         /// Makes mirrored copies of voxels, as one edit: each voxel among <paramref name="cells"/> gets a copy at the cell it would have in a mirror (see <see cref="MirrorCell"/>). The copy
         /// has the labels of the voxel and its smooth surface mirrored. A joint between two voxels that were copied is copied between their copies (so is a joint between voxels that are not
         /// neighbors); joints to voxels that were not copied are not. With <paramref name="joinTouching"/> each copy is also joined to the voxels of the object next to it that are not copies,
-        /// for the <see cref="connectivity"/> (the copies that touch the mirror meet the originals that way). A cell that already has a voxel keeps it: no copy is made there.
+        /// for the <see cref="connectivity"/> (the copies that touch the mirror meet the originals that way). A cell that already has a voxel keeps it: no copy is made there, nor where the copy would overlap a voxel.
         /// <paramref name="added"/> gets the cells of the copies. Returns the number of copies made (0 when there was nothing to copy or every target cell was taken); <paramref name="skipped"/> is
         /// the number of voxels that got no copy because their target cell already had a voxel.
         /// </summary>
@@ -1303,13 +1524,18 @@ namespace McKrill.Avbd.Samples
             order.Sort();
 
             var landed = new Dictionary<VoxelCell, VoxelCell>(order.Count); // a voxel that was copied -> its copy
+            var landedOffsets = new Dictionary<VoxelCell, CellOffset>(order.Count);
+            var takenCells = new HashSet<VoxelCell>();
             foreach (VoxelCell cell in order)
             {
-                VoxelCell target = MirrorCell(cell, axis, planeTwice);
-                if (voxels.Contains(target))
+                MirrorPlace(cell, axis, planeTwice, out VoxelCell target, out CellOffset offset);
+                if (voxels.Contains(target) || Overlaps(target, offset) || !takenCells.Add(target))
                     skipped++;
                 else
+                {
                     landed[cell] = target;
+                    landedOffsets[cell] = offset;
+                }
             }
             if (landed.Count == 0)
                 return 0;
@@ -1318,8 +1544,8 @@ namespace McKrill.Avbd.Samples
             foreach (VoxelCell cell in order)
                 if (landed.TryGetValue(cell, out VoxelCell target))
                 {
-                    AddVoxelRaw(target);
-                    Record(new Op { kind = OpKind.AddVoxel, a = target });
+                    AddVoxelRaw(target, landedOffsets[cell]);
+                    Record(new Op { kind = OpKind.AddVoxel, a = target, offset = landedOffsets[cell] });
                     added.Add(target);
                 }
 
@@ -1341,16 +1567,19 @@ namespace McKrill.Avbd.Samples
             if (joinTouching)
             {
                 var copies = new HashSet<VoxelCell>(added);
+                var near = new List<VoxelCell>();
                 foreach (VoxelCell target in added)
-                    foreach (VoxelCell step in AllOffsets(connectivity))
+                {
+                    NeighborsOf(target, connectivity, near);
+                    foreach (VoxelCell neighbor in near)
                     {
-                        VoxelCell neighbor = target + step;
-                        if (!voxels.Contains(neighbor) || copies.Contains(neighbor))
+                        if (copies.Contains(neighbor))
                             continue;
                         var link = new VoxelLink(target, neighbor);
                         if (AddLinkRaw(link))
                             Record(new Op { kind = OpKind.AddLink, a = link.a, b = link.b });
                     }
+                }
             }
 
             foreach (string label in labelNames)
@@ -1401,7 +1630,7 @@ namespace McKrill.Avbd.Samples
         /// <summary>
         /// Adds the voxels, joints, labels and smooth-surface chunks of another object to this one, as one edit. The voxel sizes must be the same (false otherwise, with the reason in
         /// <paramref name="message"/>). The other object's cells are placed by its origin, so that the voxels keep their place in the world, then moved by the <paramref name="placement"/>.
-        /// A cell that already has a voxel keeps it (the other object's voxel is skipped, with its joints and labels). Labels of the same name are merged, with their properties: a kind (voxel or joint properties) that this object's label has stays as it is, one that it lacks is taken from the other
+        /// A cell that already has a voxel keeps it (the other object's voxel is skipped, with its joints and labels; so is one that would overlap a voxel). Labels of the same name are merged, with their properties: a kind (voxel or joint properties) that this object's label has stays as it is, one that it lacks is taken from the other
         /// object's label (the message says so, as the voxels that were already here take it too). Its hinges are added too, unless this object has a hinge of the name or the labels of the hinge did not
         /// come (the message says which). With <paramref name="joinTouching"/> each new
         /// voxel is also joined to the voxels of this object around it, for the <see cref="connectivity"/>. <paramref name="added"/> gets the cells of the new voxels. Returns the number of voxels added, or -1.
@@ -1443,13 +1672,14 @@ namespace McKrill.Avbd.Samples
             foreach (VoxelCell cell in order)
             {
                 VoxelCell target = cell + shift;
-                if (voxels.Contains(target))
+                CellOffset offset = other.OffsetOf(cell);
+                if (voxels.Contains(target) || Overlaps(target, offset))
                 {
                     skipped++;
                     continue;
                 }
-                AddVoxelRaw(target);
-                Record(new Op { kind = OpKind.AddVoxel, a = target });
+                AddVoxelRaw(target, offset);
+                Record(new Op { kind = OpKind.AddVoxel, a = target, offset = offset });
                 landed[cell] = target;
                 added.Add(target);
             }
@@ -1472,16 +1702,19 @@ namespace McKrill.Avbd.Samples
             if (joinTouching)
             {
                 var addedSet = new HashSet<VoxelCell>(added);
+                var near = new List<VoxelCell>();
                 foreach (VoxelCell target in added)
-                    foreach (VoxelCell step in AllOffsets(connectivity))
+                {
+                    NeighborsOf(target, connectivity, near);
+                    foreach (VoxelCell neighbor in near)
                     {
-                        VoxelCell neighbor = target + step;
-                        if (!voxels.Contains(neighbor) || addedSet.Contains(neighbor))
+                        if (addedSet.Contains(neighbor))
                             continue;
                         var link = new VoxelLink(target, neighbor);
                         if (AddLinkRaw(link))
                             Record(new Op { kind = OpKind.AddLink, a = link.a, b = link.b });
                     }
+                }
             }
 
             var propsTaken = new List<string>();    // labels that this object already had, which now take properties from the other object
@@ -2030,7 +2263,7 @@ namespace McKrill.Avbd.Samples
             float length = (float)Math.Sqrt((double)hinge.axisX * hinge.axisX + (double)hinge.axisY * hinge.axisY + (double)hinge.axisZ * hinge.axisZ);
             if (float.IsNaN(length) || float.IsInfinity(length) || length < 1e-6f)
                 return "the axis is not a direction (three finite numbers that are not all zero)";
-            return null;
+            return hinge.CheckProperties();
         }
 
         /// <summary>
@@ -2134,19 +2367,21 @@ namespace McKrill.Avbd.Samples
             double length = Math.Sqrt((double)hinge.axisX * hinge.axisX + (double)hinge.axisY * hinge.axisY + (double)hinge.axisZ * hinge.axisZ);
             double dx = hinge.axisX / length, dy = hinge.axisY / length, dz = hinge.axisZ / length;
             double size = voxelSize;
+            PositionOf(centerCell, out double ci, out double cj, out double ck);
             var g = new HingeGeometry
             {
                 centerCell = centerCell,
-                centerX = originX + (centerCell.i + 0.5) * size,
-                centerY = originY + (centerCell.j + 0.5) * size,
-                centerZ = originZ + (centerCell.k + 0.5) * size,
+                centerX = originX + (ci + 0.5) * size,
+                centerY = originY + (cj + 0.5) * size,
+                centerZ = originZ + (ck + 0.5) * size,
                 pieceVoxels = piece.Count,
             };
 
             double low = double.MaxValue, high = double.MinValue;
             foreach (VoxelCell cell in piece)
             {
-                double t = ((cell.i - centerCell.i) * dx + (cell.j - centerCell.j) * dy + (cell.k - centerCell.k) * dz) * size;
+                PositionOf(cell, out double i, out double j, out double k);
+                double t = ((i - ci) * dx + (j - cj) * dy + (k - ck) * dz) * size;
                 low = Math.Min(low, t);
                 high = Math.Max(high, t);
             }
@@ -2221,16 +2456,18 @@ namespace McKrill.Avbd.Samples
         int FindMissingFrontierLinks(HashSet<VoxelCell> piece, List<VoxelLink> into)
         {
             int count = 0;
-            VoxelCell[] offsets = AllOffsets(connectivity);
+            var near = new List<VoxelCell>();
             foreach (VoxelCell cell in piece)
-                foreach (VoxelCell offset in offsets)
+            {
+                NeighborsOf(cell, connectivity, near);
+                foreach (VoxelCell other in near)
                 {
-                    VoxelCell other = cell + offset;
-                    if (!voxels.Contains(other) || piece.Contains(other) || links.Contains(new VoxelLink(cell, other)))
+                    if (piece.Contains(other) || links.Contains(new VoxelLink(cell, other)))
                         continue;
                     count++;
                     into?.Add(new VoxelLink(cell, other));
                 }
+            }
             return count;
         }
 
@@ -2331,9 +2568,11 @@ namespace McKrill.Avbd.Samples
 
         static double Square(int value) => (double)value * value;
 
-        static double CellDistance(VoxelCell a, VoxelCell b)
+        double CellDistance(VoxelCell a, VoxelCell b)
         {
-            double di = a.i - b.i, dj = a.j - b.j, dk = a.k - b.k;
+            PositionOf(a, out double ai, out double aj, out double ak);
+            PositionOf(b, out double bi, out double bj, out double bk);
+            double di = ai - bi, dj = aj - bj, dk = ak - bk;
             return Math.Sqrt(di * di + dj * dj + dk * dk);
         }
 
@@ -2492,6 +2731,9 @@ namespace McKrill.Avbd.Samples
 
             double tLimit = maxDistance * inverse;
             double inner = Math.Max(0.01, Math.Min(1.0, (double)fill)); // the edge of a voxel's box in cells
+            // With voxels off the grid a box can reach out of its cell, so the walk through the cells below would miss it: try every voxel.
+            if (offsets.Count > 0)
+                return RaycastEveryVoxel(p, d, inner, tLimit, ignore, out hit, out before);
             double tEnter = 0.0, tExit = tLimit;
             for (int axis = 0; axis < 3; axis++)
             {
@@ -2567,6 +2809,63 @@ namespace McKrill.Avbd.Samples
             return false;
         }
 
+        // As Raycast, over all voxels where they are. `before` is the cell beyond the face of the hit voxel that the ray entered by (the hit itself when the ray starts inside).
+        bool RaycastEveryVoxel(double[] p, double[] d, double edge, double tLimit, HashSet<VoxelCell> ignore, out VoxelCell hit, out VoxelCell before)
+        {
+            hit = default;
+            before = default;
+            double best = double.PositiveInfinity;
+            int bestAxis = -1;
+            bool found = false;
+            var middle = new double[3];
+            foreach (VoxelCell cell in voxels)
+            {
+                if (ignore != null && ignore.Contains(cell))
+                    continue;
+                PositionOf(cell, out middle[0], out middle[1], out middle[2]);
+                double tEnter = 0.0, tExit = tLimit;
+                int entered = -1;
+                for (int axis = 0; axis < 3 && tEnter <= tExit; axis++)
+                {
+                    double low = middle[axis] + 0.5 - 0.5 * edge, high = middle[axis] + 0.5 + 0.5 * edge;
+                    if (Math.Abs(d[axis]) < 1e-12)
+                    {
+                        if (p[axis] < low || p[axis] > high)
+                            tExit = -1.0;
+                        continue;
+                    }
+                    double t1 = (low - p[axis]) / d[axis], t2 = (high - p[axis]) / d[axis];
+                    if (t1 > t2)
+                    {
+                        double swap = t1;
+                        t1 = t2;
+                        t2 = swap;
+                    }
+                    if (t1 > tEnter)
+                    {
+                        tEnter = t1;
+                        entered = axis;
+                    }
+                    if (t2 < tExit) tExit = t2;
+                }
+                if (tEnter > tExit || tEnter >= best)
+                    continue;
+                best = tEnter;
+                bestAxis = entered;
+                hit = cell;
+                found = true;
+            }
+            if (!found)
+                return false;
+            before = hit;
+            if (bestAxis >= 0)
+            {
+                int back = d[bestAxis] > 0 ? -1 : 1;
+                before = hit + new VoxelCell(bestAxis == 0 ? back : 0, bestAxis == 1 ? back : 0, bestAxis == 2 ? back : 0);
+            }
+            return true;
+        }
+
         // True when the ray (in units of cells, d a unit vector) meets the box of the given edge in the middle of the cell, within tLimit.
         static bool RayHitsBox(double[] p, double[] d, int[] cell, double edge, double tLimit)
         {
@@ -2614,8 +2913,10 @@ namespace McKrill.Avbd.Samples
             foreach (VoxelLink link in links)
             {
                 // The segment A + s * W for s in [0, 1], and the ray O + t * U for t >= 0, in world units.
-                double ax = originX + (link.a.i + 0.5) * voxelSize, ay = originY + (link.a.j + 0.5) * voxelSize, az = originZ + (link.a.k + 0.5) * voxelSize;
-                double wx = (link.b.i - link.a.i) * (double)voxelSize, wy = (link.b.j - link.a.j) * (double)voxelSize, wz = (link.b.k - link.a.k) * (double)voxelSize;
+                PositionOf(link.a, out double ai, out double aj, out double ak);
+                PositionOf(link.b, out double bi, out double bj, out double bk);
+                double ax = originX + (ai + 0.5) * voxelSize, ay = originY + (aj + 0.5) * voxelSize, az = originZ + (ak + 0.5) * voxelSize;
+                double wx = (bi - ai) * voxelSize, wy = (bj - aj) * voxelSize, wz = (bk - ak) * voxelSize;
                 double rx = ox - ax, ry = oy - ay, rz = oz - az;
                 double b = ux * wx + uy * wy + uz * wz;
                 double c = wx * wx + wy * wy + wz * wz;

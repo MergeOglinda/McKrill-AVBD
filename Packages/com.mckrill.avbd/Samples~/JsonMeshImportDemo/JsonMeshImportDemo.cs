@@ -417,8 +417,8 @@ namespace McKrill.Avbd.Samples
         static long HingePairKey(int a, int b) => a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a;
 
         // The hinges of a file: the points of each axis (in the frame of the file, moved by the object's offset) go to `axes`, and each pair of voxels of the hinge (scene numbers: `first` + the
-        // file's number) to `pairs`, with the index of its axis. A pair that two hinges list belongs to the first (the file's check refuses that).
-        static void AddFileHinges(VoxelMeshData data, float3 offset, int first, List<(float3 p1, float3 p2)> axes, Dictionary<long, int> pairs)
+        // file's number) to `pairs`, with the index of its axis and the hinge. A pair that two hinges list belongs to the first (the file's check refuses that).
+        static void AddFileHinges(VoxelMeshData data, float3 offset, int first, List<(float3 p1, float3 p2)> axes, Dictionary<long, (int axis, VoxelHingeData hinge)> pairs)
         {
             foreach (VoxelHingeData hinge in data.hinges)
             {
@@ -426,18 +426,18 @@ namespace McKrill.Avbd.Samples
                 var p2 = new float3(hinge.axisPoints[3], hinge.axisPoints[4], hinge.axisPoints[5]) + offset;
                 axes.Add((p1, p2));
                 for (int m = 0; m < hinge.pairs.Length; m += 2)
-                    pairs[HingePairKey(first + hinge.pairs[m], first + hinge.pairs[m + 1])] = axes.Count - 1;
+                    pairs[HingePairKey(first + hinge.pairs[m], first + hinge.pairs[m + 1])] = (axes.Count - 1, hinge);
             }
         }
 
         // A hinge between two voxels about an axis (AvbdConstraintBuffers.AddHinge): the voxels are unrotated at the start, and the axis is given in the world. True if the two joints were made.
-        bool AddHingeJoints(BodyHandle bodyA, float3 positionA, BodyHandle bodyB, float3 positionB, (float3 p1, float3 p2) axis, JointParameters parameters)
+        bool AddHingeJoints(BodyHandle bodyA, float3 positionA, BodyHandle bodyB, float3 positionB, (float3 p1, float3 p2) axis, JointParameters parameters, float friction = 0f)
         {
             if (!bodyA.IsValid || !bodyB.IsValid)
                 return false;
-            // The linear options of the joint (a hinge has no angular row: the angular fracture, yield and bend limit do not apply, and a soft hinge has no multiplier to test).
+            // The linear options of the joint (the angular fracture, yield and bend limit of the demo do not apply to a hinge, and a soft hinge has no multiplier to test), and the friction.
             HingeJoints hinge = constraints.AddHinge(bodyA, positionA, quaternion.identity, bodyB, positionB, quaternion.identity, axis.p1, axis.p2,
-                parameters.stiffness, parameters.fractureLinear, parameters.yieldLinear, parameters.stretchLimit);
+                parameters.stiffness, parameters.fractureLinear, parameters.yieldLinear, parameters.stretchLimit, friction);
             return hinge.IsValid;
         }
 
@@ -878,16 +878,16 @@ namespace McKrill.Avbd.Samples
                 }
 
                 // The bounding box of the voxels that are there (the grid of the file can be larger), in the file's frame.
-                int3 min = new int3(int.MaxValue), max = new int3(int.MinValue);
+                float3 min = new float3(float.MaxValue), max = new float3(float.MinValue); // in cells, with the offsets of voxels off the grid
                 for (int n = 0; n < data.voxelCount; n++)
                 {
-                    var index = new int3(data.voxels[3 * n], data.voxels[3 * n + 1], data.voxels[3 * n + 2]);
-                    min = math.min(min, index);
-                    max = math.max(max, index);
+                    float3 at = data.VoxelPosition(n);
+                    min = math.min(min, at);
+                    max = math.max(max, at);
                 }
                 float3 origin = new float3(data.origin[0], data.origin[1], data.origin[2]);
-                float3 boxMin = origin + (float3)min * data.voxelSize;
-                float3 boxMax = origin + (float3)(max + 1) * data.voxelSize;
+                float3 boxMin = origin + min * data.voxelSize;
+                float3 boxMax = origin + (max + 1f) * data.voxelSize;
 
                 // Object i of n stands at x = (i - (n - 1) / 2) * spacing, centered on x = 0, with the middle of its bounding box on that spot in x and z and its
                 // lowest face on the ground. The count n is not known yet, so the offsets get their x in the pass below.
@@ -956,10 +956,14 @@ namespace McKrill.Avbd.Samples
             // A plate that is hinged (every F-18 after the first) has two joints where the file has one between the plate and the fuselage: room for one more for each such pair.
             // (Counted for every file with elevators, the flying one too: a few more records than needed.)
             int hingeExtra = 0;
-            bool setsPlastic = false; // a joint property set of a file lets its joints yield
+            bool setsPlastic = false; // a joint property set or a hinge of a file lets its joints yield
             foreach (VoxelObject o in objects)
             {
                 hingeExtra += o.data.CountHingeJoints(); // a hinge pair of a file is two joints where the file has one
+                if (o.data.hinges != null)
+                    foreach (VoxelHingeData hinge in o.data.hinges)
+                        if ((hinge.linearYield != null && hinge.linearYield.mode == 2) || (hinge.friction != null && hinge.friction.mode == 2))
+                            setsPlastic = true;
                 if (o.data.jointSets != null)
                     foreach (JointSetData set in o.data.jointSets)
                     {
@@ -1001,7 +1005,7 @@ namespace McKrill.Avbd.Samples
             var hingeAxes = new List<(float3 p1, float3 p2)>();
             // The hinges of the files (the hinges key, written by the Voxel Object Editor Demo): the pair of two voxels (scene numbers, smaller first) -> the index of its axis in hingeAxes. A hinge
             // joint is a joint of the file that is made as a hinge. The flying airplane's own hinges are not used (its plates are driven by the group rotation, which patches ordinary joints).
-            var fileHingePairs = new Dictionary<long, int>();
+            var fileHingePairs = new Dictionary<long, (int axis, VoxelHingeData hinge)>();
             // The joint property sets of the files: the pair of two voxels (scene numbers, smaller first) -> the index of its parameters in jointSetParameters (resolved against the demo's settings).
             var jointSetOfPair = new Dictionary<long, int>();
             var jointSetParameters = new List<JointParameters>();
@@ -1148,9 +1152,9 @@ namespace McKrill.Avbd.Samples
                 if (jointSetOfPair.Count > 0 && jointSetOfPair.TryGetValue(HingePairKey(a, b), out int parameterSet))
                     parameters = jointSetParameters[parameterSet];
                 // A pair that a hinge of the file lists: the hinge takes the place of the joint (two ball joints on the axis, between the same two voxels).
-                if (fileHingePairs.Count > 0 && fileHingePairs.TryGetValue(HingePairKey(a, b), out int fileAxis))
+                if (fileHingePairs.Count > 0 && fileHingePairs.TryGetValue(HingePairKey(a, b), out (int axis, VoxelHingeData hinge) fileHinge))
                 {
-                    if (AddHingeJoints(spawned[1 + a], positions[a], spawned[1 + b], positions[b], hingeAxes[fileAxis], parameters))
+                    if (AddHingeJoints(spawned[1 + a], positions[a], spawned[1 + b], positions[b], hingeAxes[fileHinge.axis], ResolveFileHinge(fileHinge.hinge, parameters), Overridden(fileHinge.hinge.friction, 0f)))
                         jointCount += 2;
                     continue;
                 }
@@ -1523,10 +1527,26 @@ namespace McKrill.Avbd.Samples
             p.fractureLinear = Overridden(set.linearFracture, p.fractureLinear);
             p.yieldLinear = Overridden(set.linearYield, p.yieldLinear);
             p.stretchLimit = Overridden(set.stretchLimit, p.stretchLimit);
-            if (!float.IsPositiveInfinity(p.stiffness))
-                p.fractureLinear = p.yieldLinear = p.stretchLimit = float.PositiveInfinity;
             if (float.IsPositiveInfinity(p.yield))
                 p.bendLimit = float.PositiveInfinity;
+            return KeepLinearRules(p);
+        }
+
+        // The parameters of a hinge of a file: what the hinge sets itself on top of `p`, what the joint would get.
+        static JointParameters ResolveFileHinge(VoxelHingeData hinge, JointParameters p)
+        {
+            p.stiffness = Overridden(hinge.stiffness, p.stiffness);
+            p.fractureLinear = Overridden(hinge.linearFracture, p.fractureLinear);
+            p.yieldLinear = Overridden(hinge.linearYield, p.yieldLinear);
+            p.stretchLimit = Overridden(hinge.stretchLimit, p.stretchLimit);
+            return KeepLinearRules(p);
+        }
+
+        // A soft joint has no linear fracture, yield or stretch limit, and a stretch limit needs a linear yield limit (AddJoint throws otherwise).
+        static JointParameters KeepLinearRules(JointParameters p)
+        {
+            if (!float.IsPositiveInfinity(p.stiffness))
+                p.fractureLinear = p.yieldLinear = p.stretchLimit = float.PositiveInfinity;
             if (float.IsPositiveInfinity(p.yieldLinear))
                 p.stretchLimit = float.PositiveInfinity;
             return p;

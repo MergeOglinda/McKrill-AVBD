@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Text;
 using Unity.Collections.LowLevel.Unsafe;
 using UnityEngine;
 
@@ -107,6 +108,7 @@ namespace McKrill.Avbd.Samples
         const string HingeAxisControl = "VoxelObjectEditorHingeAxis"; // + 0, 1, 2
         const string PropNameControl = "VoxelObjectEditorPropName";
         const string PropFieldControl = "VoxelObjectEditorPropField"; // + the number of the property
+        const int HingeFieldNumber = 20;                              // the numbers of the Hinge tool's property fields, after those of the Properties tool
         const string SaveFolderName = "VoxelObjectEditorDemo";
 
         // The room in the buffers for what is drawn besides the model (the grid, the highlights), and the most joints that are drawn (a joint is a box).
@@ -192,6 +194,8 @@ namespace McKrill.Avbd.Samples
         string hingePiece;            // the label of the rotating piece; null for none
         string hingeCenter;           // the label of the voxel that the axis goes through; null for none
         readonly string[] hingeAxisText = { "0", "0", "1" };
+        // What the hinge joints get; "demo" leaves it to the settings of the JSON Mesh Import Demo.
+        readonly PropertyField hingeStiffness = new PropertyField("5000"), hingeLinearFracture = new PropertyField("900"), hingeLinearYield = new PropertyField("400"), hingeStretch = new PropertyField("0.09"), hingeFriction = new PropertyField("100");
         string hingePreviewKey;
         string hingePreviewText = "";
         bool hingeReady;
@@ -220,7 +224,8 @@ namespace McKrill.Avbd.Samples
         Vector3 dragMin, dragMax, dragCenter;
         float dragRadius;
         int dragHandle;
-        VoxelCell moveOffset;         // where the selected voxels would go, in cells
+        bool moveSnap = true;         // Snap to grid: the selected voxels move by whole cells; off, by any distance
+        Vector3 moveDelta;            // where the selected voxels would go, in cells
         bool moveBlocked;             // some target cell has a voxel that does not move
         readonly List<VoxelCell> ghostCells = new List<VoxelCell>();
         bool moveKeepJoints;          // the joints between a moved voxel and one left behind stay (stretched) instead of being cut
@@ -848,11 +853,14 @@ namespace McKrill.Avbd.Samples
 
         int CountLinksOf(VoxelCell cell) => model.LinkCountOf(cell);
 
-        bool TryGetAddTarget(out VoxelCell target)
+        // The cell that a click adds a voxel at, and how far off the middle of it: flush with the voxel that was clicked, which may be off the grid.
+        bool TryGetAddTarget(out VoxelCell target, out CellOffset offset)
         {
+            offset = default;
             if (hoverVoxel)
             {
                 target = hoverBefore;
+                offset = model.OffsetOf(hoverHit);
                 return !hoverBefore.Equals(hoverHit); // a ray that starts inside a voxel has no face to add on
             }
             target = hoverPlaneCell;
@@ -872,7 +880,7 @@ namespace McKrill.Avbd.Samples
             {
                 case Tool.AddVoxel:
                 {
-                    if (!TryGetAddTarget(out VoxelCell target))
+                    if (!TryGetAddTarget(out VoxelCell target, out CellOffset offset))
                         return;
                     BrushRange(brush, out int low, out int high);
                     for (int i = low; i <= high; i++)
@@ -880,7 +888,7 @@ namespace McKrill.Avbd.Samples
                             for (int k = low; k <= high; k++)
                             {
                                 var cell = new VoxelCell(target.i + i, target.j + j, target.k + k);
-                                if (model.AddVoxel(cell, joinNewVoxels))
+                                if (model.AddVoxel(cell, joinNewVoxels, offset))
                                 {
                                     strokeCells.Add(cell);
                                     strokeAdded++;
@@ -1003,7 +1011,7 @@ namespace McKrill.Avbd.Samples
             switch (model.AddLink(anchor, clicked))
             {
                 case LinkResult.Added:
-                    status = "joint added between " + anchor + " and " + clicked + (anchor.IsNeighborOf(clicked) ? "" : " (not neighbors: drawn in cyan)");
+                    status = "joint added between " + anchor + " and " + clicked + (model.AreNeighbors(anchor, clicked) ? "" : " (not neighbors: drawn in cyan)");
                     anchor = clicked;
                     break;
                 default:
@@ -1167,7 +1175,8 @@ namespace McKrill.Avbd.Samples
                 status = volumeSet ? "volume: drag a handle, or click a voxel to put the volume there" : "volume: click a voxel to make a " + (volumeShape == VolumeShape.Box ? "box" : "sphere") + " around it";
                 return;
             }
-            var voxelCenter = new Vector3(hoverHit.i + 0.5f, hoverHit.j + 0.5f, hoverHit.k + 0.5f);
+            CellOffset off = model.OffsetOf(hoverHit);
+            var voxelCenter = new Vector3(hoverHit.i + 0.5f + off.i, hoverHit.j + 0.5f + off.j, hoverHit.k + 0.5f + off.k);
             if (!volumeSet)
                 CreateVolumeAt(voxelCenter);
             else
@@ -1224,7 +1233,7 @@ namespace McKrill.Avbd.Samples
                 return;
             }
             drag = Drag.MoveSelection;
-            moveOffset = default;
+            moveDelta = Vector3.zero;
             moveBlocked = false;
 
             // The ghosts: the selected voxels that have an unselected neighbor (the skin of the selection), as many as can be drawn.
@@ -1254,7 +1263,7 @@ namespace McKrill.Avbd.Samples
         void CancelDrag()
         {
             drag = Drag.None;
-            moveOffset = default;
+            moveDelta = Vector3.zero;
             moveBlocked = false;
             ghostCells.Clear();
         }
@@ -1307,11 +1316,13 @@ namespace McKrill.Avbd.Samples
                     Vector3 delta = (point - dragGrab) / size;
                     if (drag == Drag.MoveSelection)
                     {
-                        var offset = new VoxelCell(Mathf.RoundToInt(delta.x), Mathf.RoundToInt(delta.y), Mathf.RoundToInt(delta.z));
-                        if (!offset.Equals(moveOffset))
+                        // With Snap to grid by whole cells, else by the small steps that the model keeps positions in.
+                        Vector3 move = moveSnap ? new Vector3(Mathf.Round(delta.x), Mathf.Round(delta.y), Mathf.Round(delta.z))
+                            : new Vector3((float)CellOffset.Quantize(delta.x), (float)CellOffset.Quantize(delta.y), (float)CellOffset.Quantize(delta.z));
+                        if (move != moveDelta)
                         {
-                            moveOffset = offset;
-                            moveBlocked = !model.CanMove(model.Selection, offset);
+                            moveDelta = move;
+                            moveBlocked = !model.CanMove(model.Selection, move.x, move.y, move.z);
                         }
                     }
                     else
@@ -1365,26 +1376,30 @@ namespace McKrill.Avbd.Samples
             drag = Drag.None;
             if (was != Drag.MoveSelection)
                 return;
-            VoxelCell offset = moveOffset;
+            Vector3 move = moveDelta;
             bool blocked = moveBlocked;
             ghostCells.Clear();
-            moveOffset = default;
+            moveDelta = Vector3.zero;
             moveBlocked = false;
-            if (offset.i == 0 && offset.j == 0 && offset.k == 0)
+            if (move == Vector3.zero)
                 return;
             if (blocked)
             {
-                status = "move cancelled: a voxel that stays is in the way at " + offset;
+                status = "move cancelled: a voxel that stays is in the way at " + MoveText(move);
                 return;
             }
-            int moved = model.MoveSelection(offset, moveKeepJoints, moveJoinAtTarget);
+            int moved = model.MoveSelection(move.x, move.y, move.z, moveKeepJoints, moveJoinAtTarget);
             if (moved > 0)
             {
                 if (volumeFollows && volumeSet)
-                    ShiftVolume(new Vector3(offset.i, offset.j, offset.k));
-                status = "moved " + moved + " voxels by " + offset + " cells (" + model.LinkCount + " joints; Ctrl+Z undoes it)";
+                    ShiftVolume(move);
+                status = "moved " + moved + " voxels by " + MoveText(move) + " cells (" + model.LinkCount + " joints; Ctrl+Z undoes it)";
             }
         }
+
+        // A move in cells as "(1, 0, -0.5)"; adding 0 turns a -0 into 0.
+        static string MoveText(Vector3 move) =>
+            "(" + (move.x + 0f).ToString("0.###", CultureInfo.InvariantCulture) + ", " + (move.y + 0f).ToString("0.###", CultureInfo.InvariantCulture) + ", " + (move.z + 0f).ToString("0.###", CultureInfo.InvariantCulture) + ")";
 
         // ---- path: a chain of joints between two voxels ------------------------------------------------------
 
@@ -1615,10 +1630,13 @@ namespace McKrill.Avbd.Samples
 
         Vector3 CellCorner(int i, int j, int k) => new Vector3(model.originX + i * model.voxelSize, model.originY + j * model.voxelSize, model.originZ + k * model.voxelSize);
 
-        Vector3 CellCenter(VoxelCell cell) => new Vector3(
-            model.originX + (cell.i + 0.5f) * model.voxelSize,
-            model.originY + (cell.j + 0.5f) * model.voxelSize,
-            model.originZ + (cell.k + 0.5f) * model.voxelSize);
+        // Where the voxel of a cell is (the middle of the cell, or off it for a voxel that was moved off the grid).
+        Vector3 CellCenter(VoxelCell cell) => PlaceCenter(cell, model.OffsetOf(cell));
+
+        Vector3 PlaceCenter(VoxelCell cell, CellOffset offset) => new Vector3(
+            model.originX + (cell.i + 0.5f + offset.i) * model.voxelSize,
+            model.originY + (cell.j + 0.5f + offset.j) * model.voxelSize,
+            model.originZ + (cell.k + 0.5f + offset.k) * model.voxelSize);
 
         void MoveCamera()
         {
@@ -1742,7 +1760,7 @@ namespace McKrill.Avbd.Samples
                     Vector3 delta = b - a;
                     Put(n++, (a + b) * 0.5f, Quaternion.FromToRotation(Vector3.right, delta), new Vector3(delta.magnitude, thickness, thickness),
                         hingeLinks != null && hingeLinks.Contains(link) ? HingeJointColor : propertyLinks != null && propertyLinks.Contains(link) ? PropertyJointColor
-                        : link.a.IsNeighborOf(link.b) ? JointColor : LongJointColor);
+                        : model.AreNeighbors(link.a, link.b) ? JointColor : LongJointColor);
                 }
             }
 
@@ -1852,7 +1870,7 @@ namespace McKrill.Avbd.Samples
                         AddOverlay(new Vector3((x0 + x1) * 0.5f, y, model.originZ + k * size), Quaternion.identity, new Vector3(x1 - x0, thick, thick), GridColor);
                 }
 
-                if (TryGetAddTarget(out VoxelCell target))
+                if (TryGetAddTarget(out VoxelCell target, out CellOffset offset))
                 {
                     BrushRange(brush, out int low, out int high);
                     for (int i = low; i <= high; i++)
@@ -1860,8 +1878,8 @@ namespace McKrill.Avbd.Samples
                             for (int k = low; k <= high; k++)
                             {
                                 var cell = new VoxelCell(target.i + i, target.j + j, target.k + k);
-                                if (!model.Contains(cell))
-                                    AddOverlay(CellCenter(cell), Quaternion.identity, enlarged, GhostColor);
+                                if (!model.Overlaps(cell, offset))
+                                    AddOverlay(PlaceCenter(cell, offset), Quaternion.identity, enlarged, GhostColor);
                             }
                 }
             }
@@ -1926,7 +1944,7 @@ namespace McKrill.Avbd.Samples
                     {
                         Color ghost = moveBlocked ? RemoveColor : GhostColor;
                         foreach (VoxelCell cell in ghostCells)
-                            AddOverlay(CellCenter(cell + moveOffset), Quaternion.identity, enlarged, ghost);
+                            AddOverlay(CellCenter(cell) + moveDelta * size, Quaternion.identity, enlarged, ghost);
                     }
                     else if (hoverVoxel && model.IsSelected(hoverHit))
                     {
@@ -2444,7 +2462,8 @@ namespace McKrill.Avbd.Samples
 
         void DrawMoveOptions()
         {
-            GUILayout.Label(model.SelectedCount + " voxels selected. Press on a selected voxel and drag: the voxels move along the ground by whole cells, and a green ghost shows where they would land (red when a voxel that stays is in the way). Hold Shift at the press to move up and down. Release to move them (one undo step), Esc to cancel.", wrapLabel);
+            GUILayout.Label(model.SelectedCount + " voxels selected. Press on a selected voxel and drag: the voxels move along the ground, and a green ghost shows where they would land (red when a voxel that stays is in the way). Hold Shift at the press to move up and down. Release to move them (one undo step), Esc to cancel.", wrapLabel);
+            moveSnap = GUILayout.Toggle(moveSnap, "Snap to grid (off: move smoothly)");
             moveKeepJoints = GUILayout.Toggle(moveKeepJoints, "Keep the joints to the voxels left behind (they stretch)");
             moveJoinAtTarget = GUILayout.Toggle(moveJoinAtTarget, "Join the moved voxels to the voxels they land next to (connectivity " + model.connectivity + ")");
             volumeFollows = GUILayout.Toggle(volumeFollows, "The volume moves with the voxels");
@@ -2546,8 +2565,8 @@ namespace McKrill.Avbd.Samples
             {
                 if (shown++ >= PreviewMax)
                     break;
-                VoxelCell target = VoxelObjectModel.MirrorCell(cell, mirrorAxis, mirrorPlane);
-                AddOverlay(CellCenter(target), Quaternion.identity, enlarged, model.Contains(target) ? RemoveColor : GhostColor);
+                model.MirrorPlace(cell, mirrorAxis, mirrorPlane, out VoxelCell target, out CellOffset offset);
+                AddOverlay(PlaceCenter(target, offset), Quaternion.identity, enlarged, model.Contains(target) || model.Overlaps(target, offset) ? RemoveColor : GhostColor);
             }
         }
 
@@ -2822,11 +2841,11 @@ namespace McKrill.Avbd.Samples
         }
 
         // One property: its caption, the three choices (as the demo has it, off, a number) and the number.
-        void DrawPropertyField(string caption, PropertyField field, int control, bool allowOff, string unit)
+        void DrawPropertyField(string caption, PropertyField field, int control, bool allowOff, string unit, string asDemo = "demo")
         {
             GUILayout.BeginHorizontal();
             GUILayout.Label(caption, GUILayout.Width(120f));
-            if (GUILayout.Toggle(field.mode == PropertyValue.AsDemo, "demo", GUI.skin.button, GUILayout.Width(44f)) && field.mode != PropertyValue.AsDemo)
+            if (GUILayout.Toggle(field.mode == PropertyValue.AsDemo, asDemo, GUI.skin.button, GUILayout.Width(44f)) && field.mode != PropertyValue.AsDemo)
                 Request(() => field.mode = PropertyValue.AsDemo);
             if (allowOff && GUILayout.Toggle(field.mode == PropertyValue.Off, "off", GUI.skin.button, GUILayout.Width(34f)) && field.mode != PropertyValue.Off)
                 Request(() => field.mode = PropertyValue.Off);
@@ -2920,7 +2939,7 @@ namespace McKrill.Avbd.Samples
 
             model.CountPropertySets(out int voxelSets, out int jointSets);
             GUILayout.Label("The object has " + voxelSets + " voxel property sets and " + jointSets + " joint property sets. Joints that a set changes are violet (hinge joints stay green).", wrapLabel);
-            GUILayout.Label("Apply to the selection gives the selected voxels the label and sets its properties, as one undo step; Apply to the set changes the properties only. The fields are the whole definition: a kind that is not ticked is removed from the set. The sets follow the label (a voxel that is added, moved, mirrored or removed keeps its set with its label); a voxel or a joint that two sets claim takes the first set in the order of the labels. The file keeps each set with the voxels and the pairs of voxels it applies to, and the JSON Mesh Import Demo applies them when it builds the object (a soft joint has no linear limits; a joint that has a hinge pair keeps the stiffness and the linear limits).", wrapLabel);
+            GUILayout.Label("Apply to the selection gives the selected voxels the label and sets its properties, as one undo step; Apply to the set changes the properties only. The fields are the whole definition: a kind that is not ticked is removed from the set. The sets follow the label (a voxel that is added, moved, mirrored or removed keeps its set with its label); a voxel or a joint that two sets claim takes the first set in the order of the labels. The file keeps each set with the voxels and the pairs of voxels it applies to, and the JSON Mesh Import Demo applies them when it builds the object (a soft joint has no linear limits; a joint that has a hinge pair keeps the stiffness and the linear limits, and what the hinge sets itself in the Hinge tool wins).", wrapLabel);
         }
 
         // What the name means now (found again when the object, the name or the scope changes: counting joints walks over all of them).
@@ -2995,6 +3014,10 @@ namespace McKrill.Avbd.Samples
             hinge.axisX = axis[0];
             hinge.axisY = axis[1];
             hinge.axisZ = axis[2];
+            if (!ReadPropertyField(hingeStiffness, "stiffness", out hinge.stiffness, out error) || !ReadPropertyField(hingeLinearFracture, "linear fracture limit", out hinge.linearFracture, out error)
+                || !ReadPropertyField(hingeLinearYield, "linear yield limit", out hinge.linearYield, out error) || !ReadPropertyField(hingeStretch, "stretch limit", out hinge.stretchLimit, out error)
+                || !ReadPropertyField(hingeFriction, "friction", out hinge.friction, out error))
+                return null;
             error = VoxelObjectModel.CheckHingeFields(hinge);
             return error == null ? hinge : null;
         }
@@ -3002,7 +3025,8 @@ namespace McKrill.Avbd.Samples
         // What the fields mean in the object as it is: found again when the object or a field changes, not every frame (it walks over the piece).
         void RefreshHingePreview()
         {
-            string key = model.Version + "|" + model.connectivity + "|" + hingeName + "|" + hingePiece + "|" + hingeCenter + "|" + hingeAxisText[0] + "|" + hingeAxisText[1] + "|" + hingeAxisText[2];
+            string key = model.Version + "|" + model.connectivity + "|" + hingeName + "|" + hingePiece + "|" + hingeCenter + "|" + hingeAxisText[0] + "|" + hingeAxisText[1] + "|" + hingeAxisText[2]
+                + "|" + FieldKey(hingeStiffness) + "|" + FieldKey(hingeLinearFracture) + "|" + FieldKey(hingeLinearYield) + "|" + FieldKey(hingeStretch) + "|" + FieldKey(hingeFriction);
             if (key == hingePreviewKey)
                 return;
             hingePreviewKey = key;
@@ -3028,6 +3052,42 @@ namespace McKrill.Avbd.Samples
             hingePreviewText = "Piece: " + g.pieceVoxels + " voxels. Center voxel " + g.centerCell + ". The axis runs from (" + g.point1X.ToString("0.###") + ", " + g.point1Y.ToString("0.###") + ", " + g.point1Z.ToString("0.###")
                 + ") to (" + g.point2X.ToString("0.###") + ", " + g.point2Y.ToString("0.###") + ", " + g.point2Z.ToString("0.###") + ") m. The frontier of the piece has " + g.links.Count + " joints"
                 + (missing > 0 ? " and " + missing + " neighbor pairs without one (the button adds them)" : "") + ".";
+        }
+
+        static string FieldKey(PropertyField field) => field.mode + ":" + field.text;
+
+        // What a hinge sets itself, for the list of the hinges ("" when it leaves everything to the demo).
+        static string HingeSettings(VoxelHinge hinge)
+        {
+            var text = new StringBuilder();
+            void Add(string what, PropertyValue value, string off, string unit)
+            {
+                if (value.mode == PropertyValue.AsDemo)
+                    return;
+                text.Append(text.Length == 0 ? "; " : ", ").Append(what).Append(' ')
+                    .Append(value.mode == PropertyValue.Off ? off : value.value.ToString("0.###", CultureInfo.InvariantCulture) + unit);
+            }
+            Add("stiffness", hinge.stiffness, "rigid", " N/m");
+            Add("lin. break above", hinge.linearFracture, "never", "");
+            Add("lin. yield above", hinge.linearYield, "never", "");
+            Add("stretch limit", hinge.stretchLimit, "none", " m");
+            Add("friction", hinge.friction, "none", "");
+            return text.ToString();
+        }
+
+        // The properties of the hinge joints that the next press of the button makes.
+        void DrawHingeProperties()
+        {
+            GUILayout.Label("Hinge joints (\"demo\": as the demo's settings are)", boldLabel);
+            DrawPropertyField("Stiffness", hingeStiffness, HingeFieldNumber, true, "N/m");
+            DrawPropertyField("Lin. break force", hingeLinearFracture, HingeFieldNumber + 1, true, "");
+            DrawPropertyField("Lin. yield force", hingeLinearYield, HingeFieldNumber + 2, true, "");
+            DrawPropertyField("Stretch limit", hingeStretch, HingeFieldNumber + 3, true, "m");
+            DrawPropertyField("Friction (ang. yield)", hingeFriction, HingeFieldNumber + 4, false, "", "off");
+            GUILayout.Label("\"off\": a rigid hinge, one that never breaks or stretches, no stretch limit. Only a rigid hinge can break or stretch, and the stretch limit needs a lin. yield force. Friction resists turning, on soft hinges too: off turns freely.", wrapLabel);
+            if (hingeStiffness.mode == PropertyValue.Number
+                && (hingeLinearFracture.mode == PropertyValue.Number || hingeLinearYield.mode == PropertyValue.Number || hingeStretch.mode == PropertyValue.Number))
+                GUILayout.Label("This hinge is soft (a stiffness is set): its lin. break force, lin. yield force and stretch limit are not used.", wrapLabel);
         }
 
         void DrawLabelPicker(string caption, string chosen, Action<string> choose)
@@ -3076,6 +3136,8 @@ namespace McKrill.Avbd.Samples
             if (GUILayout.Button("Z axis")) Request(() => SetHingeAxis(0f, 0f, 1f));
             GUILayout.EndHorizontal();
 
+            DrawHingeProperties();
+
             RefreshHingePreview();
             GUILayout.Label(hingePreviewText, wrapLabel);
 
@@ -3091,7 +3153,7 @@ namespace McKrill.Avbd.Samples
             for (int h = 0; h < model.HingeCount; h++)
             {
                 VoxelHinge hinge = model.Hinges[h];
-                GUILayout.Label(hinge.name + ": \"" + hinge.piece + "\" about (" + hinge.axisX.ToString("0.##") + ", " + hinge.axisY.ToString("0.##") + ", " + hinge.axisZ.ToString("0.##") + ") through \"" + hinge.center + "\"", wrapLabel);
+                GUILayout.Label(hinge.name + ": \"" + hinge.piece + "\" about (" + hinge.axisX.ToString("0.##") + ", " + hinge.axisY.ToString("0.##") + ", " + hinge.axisZ.ToString("0.##") + ") through \"" + hinge.center + "\"" + HingeSettings(hinge), wrapLabel);
                 GUILayout.BeginHorizontal();
                 string name = hinge.name;
                 if (GUILayout.Button("Edit")) Request(() => EditHinge(name));
@@ -3127,6 +3189,11 @@ namespace McKrill.Avbd.Samples
             hingeAxisText[0] = hinge.axisX.ToString("R", CultureInfo.InvariantCulture);
             hingeAxisText[1] = hinge.axisY.ToString("R", CultureInfo.InvariantCulture);
             hingeAxisText[2] = hinge.axisZ.ToString("R", CultureInfo.InvariantCulture);
+            SetPropertyField(hingeStiffness, hinge.stiffness);
+            SetPropertyField(hingeLinearFracture, hinge.linearFracture);
+            SetPropertyField(hingeLinearYield, hinge.linearYield);
+            SetPropertyField(hingeStretch, hinge.stretchLimit);
+            SetPropertyField(hingeFriction, hinge.friction);
         }
 
         // Makes (or replaces) the hinge of the fields and joins the frontier of its piece where there is no joint yet: one undo step.

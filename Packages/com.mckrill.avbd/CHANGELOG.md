@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- `AvbdConstraintBuffers.AddHinge` takes a `friction` (an angular yield on one of its joints), and the Hinge tool of the *Voxel Object Editor Demo* sets it (**Friction (ang. yield)**); the JSON Mesh Import Demo applies it.
+- *Voxel Object Editor Demo*: a **Snap to grid** toggle for Select > Move (on by default: by whole cells, as before). Off, the selection moves smoothly and voxels can sit between the cells; they are saved in the new optional `voxelOffsets` array of the voxel file, which the JSON Mesh Import Demo reads.
+- *Voxel Object Editor Demo*: the **Hinge tool** sets the stiffness, linear break force, linear yield force and stretch limit of the hinge joints before making them; they are saved with the hinge and the JSON Mesh Import Demo applies them.
 - `AvbdVoxelSurface.Narrowing` (default 0.5): between voxels that are still joined, the material narrows where it is stretched (drawing only; 0 turns it off), with a slider in the JSON Mesh Import Demo. Not compiled or run.
 - `AvbdVoxelSurface.HideCoveredFaces` (default on; off skips the passes that find the covered faces and draws all of them), with a toggle *Hide faces between joined voxels* in the JSON Mesh Import Demo. Not compiled or run.
 - `AvbdVoxelSurface.SmoothLighting` (default on; off shades each voxel by its own cell and reads half as much per vertex). The corner frames are stored as half floats, 20 bytes per voxel corner instead of 48.

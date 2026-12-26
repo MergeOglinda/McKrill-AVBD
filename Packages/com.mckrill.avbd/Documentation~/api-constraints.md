@@ -131,12 +131,13 @@ public HingeJoints AddHinge(
     BodyHandle bodyB, float3 positionB, quaternion rotationB,
     float3 axisPoint1, float3 axisPoint2,
     float stiffness = float.PositiveInfinity, float fractureLinear = float.PositiveInfinity,
-    float yieldLinear = float.PositiveInfinity, float stretchLimit = float.PositiveInfinity)
+    float yieldLinear = float.PositiveInfinity, float stretchLimit = float.PositiveInfinity,
+    float friction = 0f)
 ```
 
 Adds a hinge. A hinge is two ball-socket joints without an angle lock. The anchors of the two joints are two points of a line. This line is the hinge axis. The two bodies cannot move apart at these two points. Thus they can only turn about the axis, relative to each other.
 
-The hinge turns freely. It has no angle limit, no motor and no damping. Inertia, gravity, drag and contacts act on it.
+Without `friction`, the hinge turns freely. It has no angle limit, no motor and no damping. Inertia, gravity, drag and contacts act on it.
 
 You give the axis in world space. You also give the pose that each body has now. The buffers do not read the poses back. The package uses the poses to calculate the anchors in the two body frames, so that the joints start satisfied.
 
@@ -146,13 +147,14 @@ You give the axis in world space. You also give the pose that each body has now.
 | --- | --- |
 | `bodyA`, `positionA`, `rotationA` | The first body and its pose now. If `bodyA` is not valid, it is the world. The axis points are then the anchors as they are. |
 | `bodyB`, `positionB`, `rotationB` | The second body and its pose now. |
-| `axisPoint1`, `axisPoint2` | Two points of the axis, in world space. They must be more than 0.0001 m apart. Put them far apart. The hinge is then stiffer about the other axes. The points can be anywhere. They do not need to be near the bodies. |
+| `axisPoint1`, `axisPoint2` | Two points of the axis, in world space. They must be more than 0.0001 m apart. The hinge is then stiffer about the other axes. Put them far apart, they do not need to be near the bodies. |
 | `stiffness` | The stiffness of the two linear rows. Use `float.PositiveInfinity` for a hard hinge. |
 | `fractureLinear` | Each of the two joints breaks when the norm of its linear multiplier is above this value. It needs a hard hinge. If one joint breaks, the other joint stays. It is then a ball joint. |
 | `yieldLinear` | As in `AddJoint`. It needs a hard hinge and a plastic capacity above 0. |
 | `stretchLimit` | As in `AddJoint`. It needs a finite `yieldLinear`. |
+| `friction` | Friction for the hinge to turn against. Above 0, the first joint gets a hard angular row with this value as its angular yield. A load across the axis uses part of the value. It needs a plastic capacity above 0 (one plastic joint for each hinge). It works with soft and hard hinges. |
 
-A hinge has no angular row. It has no angular fracture, no angular yield and no bend limit.
+A hinge has no angular fracture and no bend limit.
 
 Several hinges with the same two axis points between different pairs of bodies are consistent. They share the load. Use this to hang a plate on a row of voxels.
 
