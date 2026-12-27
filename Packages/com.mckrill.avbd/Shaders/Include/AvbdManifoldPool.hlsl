@@ -8,17 +8,19 @@
 
 // The pool of manifold slots of stage N, for the kernels that take slots from it and fill them: AvbdNarrowphase.compute (boxes and spheres, over the pairs of the broadphase) and
 // AvbdHeightfieldNarrowphase.compute (the terrain, over the bodies). Both declare the same buffers, so the host binds them the same way (AvbdSolver.DispatchNarrowphase).
-// The layout of a slot, the pair table and the free stack are described in AvbdNarrowphase.compute.
+// The layout of a slot, the pair table and the free stacks are described in AvbdNarrowphase.compute. The first _SlotCapacity slots are those of the pairs of
+// bodies, which only AvbdNarrowphase.compute fills; the _GroundSlotCapacity slots after them are the ground's, which only the heightfield stage fills.
 
 RWStructuredBuffer<ContactPairRecord>  _ContactPairs;  // per manifold slot: the bodies (AVBD_INVALID: free slot), the contact count, the stick bits, the normal and the friction
 RWStructuredBuffer<ContactPointRecord> _ContactPoints; // AVBD_MAX_CONTACTS points per slot
-RWStructuredBuffer<uint>               _PairTable;     // pair hash table: a slot index, or AVBD_INVALID
-RWStructuredBuffer<uint>               _FreeList;      // stack of free slots
+RWStructuredBuffer<uint>               _PairTable;     // pair hash table of the pairs of bodies: a slot index, or AVBD_INVALID
+RWStructuredBuffer<uint>               _FreeList;      // two stacks of free slots: of the pairs of bodies from word 0, of the ground from word _SlotCapacity
 RWStructuredBuffer<uint>               _NpControl;     // AVBD_NP_*
-RWStructuredBuffer<uint>               _TerrainSlots;  // the slots of the heightfield body, AVBD_NP_TERRAIN_COUNT of them: written by Narrowphase, read by HfNarrowphase
+RWStructuredBuffer<uint>               _GroundSlot;    // per body: the slot of its manifold with the ground, or AVBD_INVALID. A body has at most one, so no table is needed
 
-uint _SlotCapacity; // manifold slots
-uint _TableMask;    // size of _PairTable (a power of two) minus one
+uint _SlotCapacity;       // manifold slots of the pairs of bodies: [0, _SlotCapacity)
+uint _GroundSlotCapacity; // manifold slots of the ground: [_SlotCapacity, _SlotCapacity + _GroundSlotCapacity)
+uint _TableMask;          // size of _PairTable (a power of two) minus one
 
 // A body the primal stage solves: not free, not kinematic, mass above zero.
 bool IsSolved(uint meta, float mass)
@@ -35,19 +37,42 @@ uint HashPair(uint a, uint b)
     return h & _TableMask;
 }
 
-// Slots a dispatch has to cover: below the high-water mark every used slot is.
+// Slots of the pairs of bodies a dispatch has to cover: below the high-water mark every used one is.
 uint SlotsInUse()
 {
     return _NpControl[AVBD_NP_HIGH_WATER];
 }
 
-// Gives a slot back: no pair, no contacts, and it goes on the free stack. Only the kernels of stage N push, and never in a dispatch that pops.
-void FreeSlot(uint slot)
+// The same for the ground, counted from the start of its region.
+uint GroundSlotsInUse()
+{
+    return _NpControl[AVBD_NP_GROUND_HIGH_WATER];
+}
+
+// Clears a slot (no pair, no contacts) and puts it on the stack whose top is in the control word `topWord` and whose words start at `stackStart`.
+// Only the kernels of stage N push, and never in a dispatch that pops the same stack.
+void PushSlot(uint topWord, uint stackStart, uint slot)
 {
     _ContactPairs[slot] = FreeContactPair();
     uint top;
-    InterlockedAdd(_NpControl[AVBD_NP_FREE_TOP], 1u, top);
-    _FreeList[top] = slot;
+    InterlockedAdd(_NpControl[topWord], 1u, top);
+    _FreeList[stackStart + top] = slot;
+}
+
+// Gives back a slot of a pair of bodies.
+void FreeSlot(uint slot)
+{
+    PushSlot(AVBD_NP_FREE_TOP, 0u, slot);
+}
+
+// Gives back a used slot of the ground, and forgets it for its body. The pair is the body and the terrain, in either order, and the terrain has no ground
+// slot of its own, so both entries can be cleared without knowing which is which.
+void FreeGroundSlot(uint slot)
+{
+    uint4 ident = _ContactPairs[slot].ident;
+    _GroundSlot[ident.x] = AVBD_INVALID;
+    _GroundSlot[ident.y] = AVBD_INVALID;
+    PushSlot(AVBD_NP_GROUND_FREE_TOP, _SlotCapacity, slot);
 }
 
 // True if the pair (a = the higher slot, b) has a slot (in the table NpRetire filled; a slot that a kernel took this step is not in it, and a pair is allocated only once).
@@ -67,25 +92,42 @@ bool PairHasSlot(uint a, uint b)
     return false;
 }
 
-// Takes a free slot for the pair (a, b), with no contacts yet. An empty stack wraps the counter below zero: the thread that sees that puts it back, and so does every thread
-// that popped after it, so the counter is zero again when they are all done. With no free slot the pair is dropped (counted in _NpControl[OVERFLOW]) and tried again next step.
-void TakeSlot(uint a, uint b)
+// Takes a free slot of a region for the pair (a, b), with no contacts yet, and returns it. An empty stack wraps the counter below zero: the thread that sees that
+// puts it back, and so does every thread that popped after it, so the counter is zero again when they are all done. With no free slot the pair is dropped
+// (counted in _NpControl[OVERFLOW]) and tried again next step, and the result is AVBD_INVALID. The stack starts at word `regionStart` of _FreeList, the
+// region at slot `regionStart`, and its high-water mark counts from there.
+uint PopSlot(uint topWord, uint highWaterWord, uint regionStart, uint capacity, uint a, uint b)
 {
     uint top;
-    InterlockedAdd(_NpControl[AVBD_NP_FREE_TOP], 0xFFFFFFFFu, top);
-    if (top == 0u || top > _SlotCapacity)
+    InterlockedAdd(_NpControl[topWord], 0xFFFFFFFFu, top);
+    if (top == 0u || top > capacity)
     {
         uint ignored;
-        InterlockedAdd(_NpControl[AVBD_NP_FREE_TOP], 1u, ignored);
+        InterlockedAdd(_NpControl[topWord], 1u, ignored);
         InterlockedAdd(_NpControl[AVBD_NP_OVERFLOW], 1u, ignored);
-        return;
+        return AVBD_INVALID;
     }
 
-    uint newSlot = _FreeList[top - 1u];
+    uint newSlot = _FreeList[regionStart + top - 1u];
     ContactPairRecord fresh = FreeContactPair();
     fresh.ident = uint4(a, b, 0u, 0u);
     _ContactPairs[newSlot] = fresh;
-    InterlockedMax(_NpControl[AVBD_NP_HIGH_WATER], newSlot + 1u);
+    InterlockedMax(_NpControl[highWaterWord], newSlot - regionStart + 1u);
+    return newSlot;
+}
+
+// Takes a slot for a pair of bodies.
+void TakeSlot(uint a, uint b)
+{
+    PopSlot(AVBD_NP_FREE_TOP, AVBD_NP_HIGH_WATER, 0u, _SlotCapacity, a, b);
+}
+
+// Takes a slot of the ground for the pair (a, b) of the terrain and the body `body`, which has none.
+void TakeGroundSlot(uint a, uint b, uint body)
+{
+    uint slot = PopSlot(AVBD_NP_GROUND_FREE_TOP, AVBD_NP_GROUND_HIGH_WATER, _SlotCapacity, _GroundSlotCapacity, a, b);
+    if (slot != AVBD_INVALID)
+        _GroundSlot[body] = slot;
 }
 
 // The end of the narrow phase of a slot, after the collision left `count` (above zero) contacts in the statics of AvbdBoxCollision.hlsl: merges them with the manifold of the last step

@@ -47,7 +47,8 @@
 //   large bodies            every solved body is tested against the large list; a large solved body against the other large bodies and
 //                           nothing else (it looks at no grid); a fixed body against the large solved bodies (BpPairsFixed).
 //   static-static pairs     are not generated.
-//   the heightfield body    is not in the broadphase (Classify treats it like a free slot): the heightfield stage (AvbdHeightfieldNarrowphase.compute) finds its pairs.
+//   the heightfield body    is not in the broadphase (AVBD_BODY_FLAG_NO_BROADPHASE: Classify treats it like a free slot): the heightfield stage
+//                           (AvbdHeightfieldNarrowphase.compute) finds its pairs.
 //
 // Pairs go into two bins of one buffer (pair kinds). Body A of a pair is the one with the higher slot, like the reference solver's pair
 // loop. Pairs joined by a joint or spring are left out, like AvbdBody.ConstrainedTo.
@@ -111,9 +112,9 @@ uint _StaticPairCapacity;
 uint Classify(uint slot)
 {
     uint flags = _BodyFlags[slot];
-    // The heightfield body (a static terrain) is not in the broadphase at all, like a free slot: its candidates are found by its own stage (AvbdHeightfieldNarrowphase.compute),
+    // A body with AVBD_BODY_FLAG_NO_BROADPHASE is not in the broadphase at all, like a free slot. That is the heightfield body (a static terrain): its candidates are found by its own stage (AvbdHeightfieldNarrowphase.compute),
     // from the terrain and not from a bounding sphere, which for a terrain would be huge and say nothing.
-    if ((flags & AVBD_BODY_FLAG_FREE) || AvbdBodyKind(flags) == AVBD_KIND_HEIGHTFIELD)
+    if (flags & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_NO_BROADPHASE))
         return CLASS_FREE;
     if (!(flags & AVBD_BODY_FLAG_KINEMATIC) && _BodyMass[slot].momentMass.w > 0.0)
         return CLASS_SOLVED;

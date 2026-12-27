@@ -30,6 +30,12 @@ namespace McKrill.Avbd
 
         /// <summary>Resting, skipped by the solver. Owner: stage Z (never written by stage E).</summary>
         Asleep = 1u << 2,
+
+        /// <summary>
+        /// The broadphase passes over the body as over a free slot, so it has no pairs: the heightfield, whose contacts come from a stage of their own. Set
+        /// by the spawn and never changed. Owner: stage E. (Bits 3 and 4 are kept for sleeping.)
+        /// </summary>
+        NoBroadphase = 1u << 5,
     }
 
     /// <summary>Shape type, stored in the high 8 bits of the flags word (rule P7).</summary>

@@ -18,7 +18,8 @@ This page describes `AvbdConstraintBuffers`. This class holds the joints, the hi
 ```csharp
 public AvbdConstraintBuffers(AvbdBodyBuffers bodies, int capacity,
                              AvbdShaderSet shaderSet = null,
-                             int contactCapacity = 0, int plasticCapacity = 0)
+                             int contactCapacity = 0, int plasticCapacity = 0,
+                             int? groundContactCapacity = null)
 ```
 
 | Parameter | Description |
@@ -28,6 +29,7 @@ public AvbdConstraintBuffers(AvbdBodyBuffers bodies, int capacity,
 | `shaderSet` | The compute shaders. Use `null` to load the shader set of the package. |
 | `contactCapacity` | The number of manifold slots (see below). Use 0 for a world without contacts. The largest value is `MaxContactManifolds`. |
 | `plasticCapacity` | The number of joints that can give way (plastic joints). Use 0 if no joint gives way. It must not be more than `capacity`. |
+| `groundContactCapacity` | The number of manifold slots for contacts with the heightfield body (the ground). Use `null` for the smaller of `contactCapacity` and the body capacity. Use 0 if there is no heightfield. The largest value is `MaxContactManifolds`. It must be 0 if `contactCapacity` is 0. |
 
 The constructor throws an `ArgumentOutOfRangeException` if a number is out of range. It throws an `InvalidOperationException` if the device does not support compute shaders or if the shader set is missing.
 
@@ -44,12 +46,15 @@ If `contactCapacity` is above 0, the world has contacts. The solver then runs th
 
 A manifold slot holds the contacts of one pair of touching bodies. A pair has up to 8 contact points. Use a capacity of a few slots for each touching pair of bodies. A body in a stack or in a pyramid touches about three other bodies. A pair that finds no free slot gets no contacts until a slot is free.
 
+Contacts with the heightfield body use their own slots, after the `contactCapacity` slots. Each body that touches the ground uses one of these slots. A body that finds no free ground slot gets no ground contacts until a slot is free. These slots use memory also if there is no heightfield. Set `groundContactCapacity` to 0 to save this memory.
+
 The contacts use the `friction` of the two bodies. A sphere touches a box or a sphere in one contact point.
 
 | Member | Description |
 | --- | --- |
 | `HasContacts` | `true` if the object has a contact capacity above 0. |
-| `ContactCapacity` | The number of manifold slots. |
+| `ContactCapacity` | The number of manifold slots for pairs of bodies. |
+| `GroundContactCapacity` | The number of manifold slots for contacts with the heightfield body. |
 
 ## AddJoint
 
