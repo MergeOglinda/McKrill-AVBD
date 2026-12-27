@@ -546,8 +546,9 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)ContactLayout.PoolFreeTopWord, d["AVBD_NP_FREE_TOP"]);
             Assert.AreEqual((uint)ContactLayout.PoolOverflowWord, d["AVBD_NP_OVERFLOW"]);
             Assert.AreEqual((uint)ContactLayout.PoolHighWaterWord, d["AVBD_NP_HIGH_WATER"]);
+            Assert.AreEqual((uint)ContactLayout.PoolTerrainCountWord, d["AVBD_NP_TERRAIN_COUNT"]);
             Assert.AreEqual((uint)ContactLayout.PoolControlWords, d["AVBD_NP_CONTROL_WORDS"]);
-            Assert.Less(Math.Max(ContactLayout.PoolFreeTopWord, Math.Max(ContactLayout.PoolOverflowWord, ContactLayout.PoolHighWaterWord)),
+            Assert.Less(Math.Max(Math.Max(ContactLayout.PoolFreeTopWord, ContactLayout.PoolOverflowWord), Math.Max(ContactLayout.PoolHighWaterWord, ContactLayout.PoolTerrainCountWord)),
                 ContactLayout.PoolControlWords, "every control word is inside the buffer");
 
             Assert.AreEqual((uint)ContactLayout.PoolArgsRetire, d["AVBD_NP_ARGS_RETIRE"]);
@@ -555,8 +556,9 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)ContactLayout.PoolArgsAllocateStatic, d["AVBD_NP_ARGS_ALLOCATE_STATIC"]);
             Assert.AreEqual((uint)ContactLayout.PoolArgsNarrowphase, d["AVBD_NP_ARGS_NARROWPHASE"]);
             Assert.AreEqual((uint)ContactLayout.PoolArgsDual, d["AVBD_NP_ARGS_DUAL"]);
+            Assert.AreEqual((uint)ContactLayout.PoolArgsTerrain, d["AVBD_NP_ARGS_TERRAIN"]);
             Assert.AreEqual((uint)ContactLayout.PoolArgsCount, d["AVBD_NP_ARGS_COUNT"]);
-            Assert.AreEqual(ContactLayout.PoolArgsCount - 1, ContactLayout.PoolArgsDual, "the entries are numbered without a gap");
+            Assert.AreEqual(ContactLayout.PoolArgsCount - 1, ContactLayout.PoolArgsTerrain, "the entries are numbered without a gap");
         }
 
         [Test]

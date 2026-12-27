@@ -7,12 +7,14 @@
 //   HfAllocate      after NpAllocate (and so after NpRetire, which fills the pair table): one thread per body slot (AvbdDispatch.Linear). A solved body that has no manifold with the terrain yet, is not joined to
 //                   it by a joint or spring and whose collision with it finds contacts takes a slot from the pool. Candidates are found here, from the terrain: a body is skipped if its
 //                   lowest point is above the highest surface under its footprint (HeightfieldSeparated), before the collision is computed at all
-//   HfNarrowphase   after Narrowphase, over the same slots: one thread per slot. A slot whose pair is the terrain and a body is collided at the start-of-step poses, merged with the manifold of
+//   HfPlan          after Narrowphase, which lists the slots of the terrain (_TerrainSlots): one thread, the size of the dispatch of HfNarrowphase
+//   HfNarrowphase   one thread per listed slot, so that no thread of a group idles on the slot of another pair. The pair, the terrain and a body, is collided at the start-of-step poses, merged with the manifold of
 //                   the last step and written, or freed with no contacts (WriteManifold, as in Narrowphase). A manifold that exists is tested every step, like any other
 // Both collide through one call of AvbdCollideHeightfield each (the terrain is body A when its slot is higher, which the call takes as an argument), so the grid sampling is in the
 // kernel once (CollideTerrain). The pair is (A = the higher slot, B), like every pair. Mirrored by Reference/Stages/CpuContacts.cs and CpuHeightfieldCollision.cs, which test every pair of bodies instead.
 
 #pragma kernel HfAllocate
+#pragma kernel HfPlan
 #pragma kernel HfNarrowphase
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdManifoldPool.hlsl"
@@ -26,6 +28,7 @@ StructuredBuffer<BodyShapeRecord>  _BodyShape;
 StructuredBuffer<BodyRangeRecord>  _BodyRange;
 StructuredBuffer<uint>             _BodyFlags;
 StructuredBuffer<uint>             _ConstraintOther; // per entry of the constraint lists: the body on the other side (the layout of stage G, as in AvbdBroadphase.compute)
+RWByteAddressBuffer                _NpArgs;          // HfPlan: the indirect dispatch arguments of the pool, AVBD_NP_ARGS_*
 
 uint _Base;            // HfAllocate: first body slot to process (AvbdDispatch.Linear)
 uint _Count;           // HfAllocate: end of the range, the body slots [_Base, _Count): all the slots in use (the high-water mark)
@@ -129,21 +132,23 @@ void HfAllocate(uint3 id : SV_DispatchThreadID)
     TakeSlot(a, b);
 }
 
+[numthreads(1, 1, 1)]
+void HfPlan(uint3 id : SV_DispatchThreadID)
+{
+    _NpArgs.Store3(AVBD_NP_ARGS_TERRAIN * AVBD_INDIRECT_ARGS_STRIDE, AvbdIndirectGroups(_NpControl[AVBD_NP_TERRAIN_COUNT]));
+}
+
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void HfNarrowphase(uint3 id : SV_DispatchThreadID)
 {
-    uint slot = AvbdIndirectItem(id);
-    if (slot >= SlotsInUse())
+    uint item = AvbdIndirectItem(id);
+    if (item >= _NpControl[AVBD_NP_TERRAIN_COUNT])
         return;
 
+    uint slot = _TerrainSlots[item];
     uint4 pair = _ContactPairs[slot].ident;
-    if (pair.x == AVBD_INVALID)
-        return;
     uint a = pair.x;
     uint b = pair.y;
-    uint terrain = a == _HeightfieldBody ? a : b;
-    if (a != _HeightfieldBody && b != _HeightfieldBody)
-        return; // a manifold of Narrowphase
     uint other = a == _HeightfieldBody ? b : a;
 
     uint oldCount = pair.z;
@@ -158,7 +163,7 @@ void HfNarrowphase(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    uint count = (uint)CollideTerrain(terrain, other, AvbdBodyKind(metaOther));
+    uint count = (uint)CollideTerrain(_HeightfieldBody, other, AvbdBodyKind(metaOther));
     if (count == 0u)
     {
         FreeSlot(slot); // the manifold is removed, and with it the multipliers and penalties
