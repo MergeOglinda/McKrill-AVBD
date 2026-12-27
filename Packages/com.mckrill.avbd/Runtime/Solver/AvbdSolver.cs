@@ -1008,7 +1008,7 @@ namespace McKrill.Avbd
         // terrain after NpAllocate, HfNarrowphase collides the slots of the terrain after Narrowphase (over the sizes of its second NpPlan). Neither is dispatched without a heightfield body.
         Cs HeightfieldShader()
         {
-            Cs shader = shaders.HeightfieldNarrowphase;
+            ComputeShader shader = shaders.HeightfieldNarrowphase; // checked before it becomes a Cs, a struct, which cannot be null
             if (shader == null)
                 throw new System.InvalidOperationException("The AvbdShaderSet has no heightfield narrowphase shader, and there is a heightfield body.");
             return shader;
