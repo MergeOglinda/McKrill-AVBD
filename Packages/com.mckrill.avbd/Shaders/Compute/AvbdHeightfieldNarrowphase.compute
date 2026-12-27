@@ -45,8 +45,8 @@ bool Constrained(uint solvedBody, uint other)
 }
 
 // A body (its center, rotation and full size; a sphere by its radius) against the terrain, everything in the frame of the heightfield: the lowest point of the body against the highest
-// surface under its footprint. A sphere is as far above the surface as its radius times the reach scale (a slope lets its center be higher than the radius and still touch the triangle
-// under it); a box has its lowest point at its center's height minus the half extent of its bounding box in the terrain's y direction, which is exact. The footprint is the bounding box in
+// surface under its footprint. A sphere is as far above the surface as its radius times the reach scale (a slope lets its center be higher than the radius and still touch the tangent
+// plane under it); a box has its lowest point at its center's height minus the half extent of its bounding box in the terrain's y direction, which is exact. The footprint is the bounding box in
 // the terrain's x and z. The collision finds contacts only for a sphere whose center is over the grid and for corners of a box that are below the surface, and all of those are inside
 // these bounds. Mirrored by CpuBroadphase.HeightfieldSeparated.
 bool HeightfieldSeparated(float3 position, float4 rotation, float3 size, bool sphere, float3 terrainPosition, float4 terrainRotation)

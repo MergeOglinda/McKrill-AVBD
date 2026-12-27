@@ -82,7 +82,7 @@ namespace McKrill.Avbd.Tests
         // ---- the terrain data -----------------------------------------------------------------------------------------
 
         [Test]
-        public void Data_SamplesTheTrianglesAndTheirNormals()
+        public void Data_SamplesAPlaneAndItsNormal()
         {
             HeightfieldData ramp = Ramp(0.5f);
 
@@ -97,6 +97,22 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(2.5f, ramp.MaxHeight);
             Assert.AreEqual(-2.5f, ramp.MinHeight);
             Assert.AreEqual(math.sqrt(1.25f), ramp.ReachScale, 1e-5f, "1 / normal.y of the slope");
+        }
+
+        [Test]
+        public void Data_SamplesACellBilinearly()
+        {
+            // One cell with one raised corner, at (1, 1).
+            HeightfieldData cell = HeightfieldData.Create(2, 2, 1f, float2.zero, new[] { 0f, 0f, 0f, 1f });
+
+            Assert.IsTrue(cell.TrySample(0.5f, 0.5f, out float height, out float3 normal));
+            Assert.AreEqual(0.25f, height, 1e-6f, "the mean of the four heights at the middle");
+            ContactTests.AssertNear(math.normalize(new float3(-0.5f, 1f, -0.5f)), normal, 1e-6f, "normal at the middle");
+            Assert.AreEqual(math.sqrt(3f), cell.ReachScale, 1e-6f, "the steepest place is the raised corner: a slope of 1 along both axes");
+
+            // The filtered height moves in steps of 1/256 of the cell.
+            Assert.IsTrue(cell.TrySampleFiltered(0.3f, 1f, out height, out _));
+            Assert.AreEqual(math.floor(0.3f * 256f + 0.5f) / 256f, height, 1e-6f);
         }
 
         [Test]
@@ -208,9 +224,9 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
-        public void Oracle_ASphereOnASlope_ContactsAlongTheNormalOfTheTriangleUnderIt()
+        public void Oracle_ASphereOnASlope_ContactsAlongTheNormalUnderIt()
         {
-            // The terrain rises by 0.5 per meter along x. The sphere (slot 1, A, radius 0.5) is above x = 0, its center 0.5 up: 0.447 from the plane of the triangle.
+            // The terrain rises by 0.5 per meter along x. The sphere (slot 1, A, radius 0.5) is above x = 0, its center 0.5 up: 0.447 from the plane of the slope.
             CpuContacts contacts = Narrowphase(new[] { BodyDescriptor.Heightfield(Ramp(0.5f), float3.zero), BodyDescriptor.Sphere(0.5f, 1f, new float3(0f, 0.5f, 0.3f)) }, out ConstraintRecord[] records);
 
             Assert.AreEqual(1u, contacts.PairCounts[(int)ContactLayout.PairIndex(1, 0)]);
@@ -328,7 +344,8 @@ namespace McKrill.Avbd.Tests
                             for (int k = 0; k < (int)contacts.PairCounts[pair]; k++)
                             {
                                 ConstraintRecord expected = oracleRecords[contacts.ContactBase + pair * ContactLayout.MaxContactsPerPair + k];
-                                ContactTests.AssertRecordNear(expected, records[slot * ContactLayout.MaxContactsPerPair + k], Tolerance, what + " contact " + k);
+                                // A terrain contact comes from a filtered sample, whose last bits are up to the GPU.
+                                ContactTests.AssertRecordNear(expected, records[slot * ContactLayout.MaxContactsPerPair + k], b == 0 ? 1e-3f : Tolerance, what + " contact " + k);
                                 if (b == 0)
                                     terrainContacts++;
                             }
