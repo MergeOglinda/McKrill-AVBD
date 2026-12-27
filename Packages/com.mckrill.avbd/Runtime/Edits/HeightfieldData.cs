@@ -20,6 +20,9 @@ namespace McKrill.Avbd
         /// <summary>The most vertices along one axis: the GPU holds the heights in a texture, and this is the largest side of one (a device can allow less).</summary>
         public const int MaxVerticesPerSide = 16384;
 
+        /// <summary>The most vertices of a grid (4097 x 4097, the largest heightmap of a Unity terrain): the heights and slopes take 12 bytes each on the CPU and again on the GPU.</summary>
+        public const int MaxVertices = 4097 * 4097;
+
         readonly float[] heights;
         readonly float2[] slopes; // per vertex: dh/dx and dh/dz, by central differences (one-sided at the edges of the grid)
 
@@ -120,8 +123,8 @@ namespace McKrill.Avbd
                 throw new ArgumentException("A heightfield needs at least 2 x 2 vertices.");
             if (countX > MaxVerticesPerSide || countZ > MaxVerticesPerSide)
                 throw new ArgumentException("A heightfield has at most " + MaxVerticesPerSide + " vertices along an axis.");
-            if ((long)countX * countZ > (1 << 24))
-                throw new ArgumentException("A heightfield has at most 2^24 vertices.");
+            if ((long)countX * countZ > MaxVertices)
+                throw new ArgumentException("A heightfield has at most " + MaxVertices + " vertices (4097 x 4097).");
             if (!(cellSize > 0f) || !math.isfinite(cellSize))
                 throw new ArgumentException("cellSize must be positive and finite.", nameof(cellSize));
             if (!math.all(math.isfinite(origin)))
