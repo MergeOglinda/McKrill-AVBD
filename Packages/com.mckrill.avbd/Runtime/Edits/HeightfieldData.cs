@@ -1,5 +1,6 @@
 using System;
 using Unity.Mathematics;
+using UnityEngine;
 
 namespace McKrill.Avbd
 {
@@ -14,11 +15,8 @@ namespace McKrill.Avbd
     /// </summary>
     public sealed class HeightfieldData
     {
-        /// <summary>Floats before the heights in the GPU buffer. Mirrors AVBD_HF_HEADER_WORDS in AvbdHeightfield.hlsl.</summary>
-        public const int HeaderWords = 8;
-
-        // The header words, in order: vertices in x, vertices in z, cell size, origin x, origin z, lowest height, highest height, reach scale (see ReachScale).
-        // Counts are stored as floats (exact below 2^24), so that the whole buffer is one array of floats.
+        /// <summary>The most vertices along one axis: the GPU holds the heights in a texture, and this is the largest side of one (a device can allow less).</summary>
+        public const int MaxVerticesPerSide = 16384;
 
         readonly float[] heights;
 
@@ -114,6 +112,8 @@ namespace McKrill.Avbd
         {
             if (countX < 2 || countZ < 2)
                 throw new ArgumentException("A heightfield needs at least 2 x 2 vertices.");
+            if (countX > MaxVerticesPerSide || countZ > MaxVerticesPerSide)
+                throw new ArgumentException("A heightfield has at most " + MaxVerticesPerSide + " vertices along an axis.");
             if ((long)countX * countZ > (1 << 24))
                 throw new ArgumentException("A heightfield has at most 2^24 vertices.");
             if (!(cellSize > 0f) || !math.isfinite(cellSize))
@@ -223,20 +223,15 @@ namespace McKrill.Avbd
             return top;
         }
 
-        /// <summary>The GPU buffer: <see cref="HeaderWords"/> header floats, then the heights.</summary>
-        internal float[] ToGpuWords()
-        {
-            var words = new float[HeaderWords + heights.Length];
-            words[0] = CountX;
-            words[1] = CountZ;
-            words[2] = CellSize;
-            words[3] = Origin.x;
-            words[4] = Origin.y;
-            words[5] = MinHeight;
-            words[6] = MaxHeight;
-            words[7] = ReachScale;
-            Array.Copy(heights, 0, words, HeaderWords, heights.Length);
-            return words;
-        }
+        // The GPU side (AvbdHeightfield.hlsl): the heights are the texels of a texture, and two uniforms describe the grid.
+
+        /// <summary>_HeightfieldGrid: vertices in x, vertices in z, cell size, origin x.</summary>
+        internal Vector4 GridParams => new Vector4(CountX, CountZ, CellSize, Origin.x);
+
+        /// <summary>_HeightfieldRange: origin z, lowest height, highest height, reach scale (see <see cref="ReachScale"/>).</summary>
+        internal Vector4 RangeParams => new Vector4(Origin.y, MinHeight, MaxHeight, ReachScale);
+
+        /// <summary>The texels, row by row (the row is z). Not a copy: the caller only reads it.</summary>
+        internal float[] ToTexels() => heights;
     }
 }

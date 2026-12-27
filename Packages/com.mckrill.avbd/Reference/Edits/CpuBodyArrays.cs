@@ -24,7 +24,7 @@ namespace McKrill.Avbd.Reference
         /// <summary>The graph color of every body (_BodyColor).</summary>
         public readonly uint[] Color;
 
-        /// <summary>The terrain of the heightfield body, if the arrays hold one (the GPU keeps it in a buffer of its own, <see cref="AvbdBodyBuffers.Heightfield"/>). Tests set it.</summary>
+        /// <summary>The terrain of the heightfield body, if the arrays hold one (the GPU keeps it in a texture of its own, <see cref="AvbdBodyBuffers.Heightfield"/>). Tests set it.</summary>
         public HeightfieldData Heightfield;
 
         public CpuBodyArrays(int capacity)

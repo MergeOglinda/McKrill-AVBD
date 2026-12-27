@@ -665,18 +665,17 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
-        public void Hlsl_HeightfieldHeaderMatchesTheCSharpMirror()
+        public void HeightfieldGpuLayout_MatchesTheShader()
         {
-            Dictionary<string, uint> d = ReadDefines("AvbdHeightfield.hlsl");
-            Assert.AreEqual((uint)HeightfieldData.HeaderWords, d["AVBD_HF_HEADER_WORDS"]);
-
-            // The header that the GPU buffer starts with, word by word.
+            // The two uniforms, component by component as AvbdHfLoad reads them, and the texels row by row.
             HeightfieldData terrain = HeightfieldData.Create(3, 4, 0.5f, new Unity.Mathematics.float2(-1f, 2f), new float[12] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 });
-            float[] words = terrain.ToGpuWords();
-            Assert.AreEqual(HeightfieldData.HeaderWords + 12, words.Length);
-            Assert.AreEqual(new float[] { 3f, 4f, 0.5f, -1f, 2f, 0f, 11f }, new[] { words[0], words[1], words[2], words[3], words[4], words[5], words[6] });
-            Assert.GreaterOrEqual(words[7], 1f, "the reach scale");
-            Assert.AreEqual(5f, words[HeightfieldData.HeaderWords + 5], "heights follow the header, row by row");
+            UnityEngine.Vector4 grid = terrain.GridParams;
+            UnityEngine.Vector4 range = terrain.RangeParams;
+            Assert.AreEqual(new float[] { 3f, 4f, 0.5f, -1f }, new[] { grid.x, grid.y, grid.z, grid.w });
+            Assert.AreEqual(new float[] { 2f, 0f, 11f }, new[] { range.x, range.y, range.z });
+            Assert.GreaterOrEqual(range.w, 1f, "the reach scale");
+            Assert.AreEqual(12, terrain.ToTexels().Length);
+            Assert.AreEqual(5f, terrain.ToTexels()[5], "row by row: vertex (2, 1)");
         }
 
         [Test]

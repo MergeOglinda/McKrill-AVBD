@@ -193,6 +193,10 @@ namespace McKrill.Avbd.URP
         public ComputeRecorder(ComputeCommandBuffer cmd) => this.cmd = cmd;
 
         public override void SetBuffer(ComputeShader shader, int kernel, int id, GraphicsBuffer buffer) => cmd.SetComputeBufferParam(shader, kernel, id, buffer);
+
+        // A render graph command buffer takes a texture only as a TextureHandle, which a texture from outside the graph is not. The binding goes on the shader itself instead: the
+        // command buffer does not set it, so the dispatch uses the one the shader holds. The only texture is the terrain's, which does not change while a step is recorded.
+        public override void SetTexture(ComputeShader shader, int kernel, int id, Texture texture) => shader.SetTexture(kernel, id, texture);
         public override void SetInt(ComputeShader shader, int id, int value) => cmd.SetComputeIntParam(shader, id, value);
         public override void SetVector(ComputeShader shader, int id, Vector4 value) => cmd.SetComputeVectorParam(shader, id, value);
         public override void SetInts(ComputeShader shader, int id, int x, int y, int z, int w) => cmd.SetComputeIntParams(shader, id, x, y, z, w);

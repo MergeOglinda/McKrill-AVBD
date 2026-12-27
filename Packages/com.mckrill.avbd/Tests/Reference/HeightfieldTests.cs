@@ -601,7 +601,8 @@ namespace McKrill.Avbd.Tests
                 Assert.IsNull(buffers.HeightfieldTerrain);
                 BodyHandle second = buffers.Spawn(BodyDescriptor.Heightfield(Bumpy(), float3.zero));
                 Assert.IsTrue(second.IsValid);
-                Assert.AreEqual(HeightfieldData.HeaderWords + 41 * 41, buffers.Heightfield.count);
+                Assert.AreEqual(41, buffers.Heightfield.width);
+                Assert.AreEqual(41, buffers.Heightfield.height);
             }
         }
     }
