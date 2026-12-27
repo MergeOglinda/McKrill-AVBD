@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Unity.Mathematics;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 
 namespace McKrill.Avbd
@@ -214,8 +215,8 @@ namespace McKrill.Avbd
         {
             if (terrain.CountX > SystemInfo.maxTextureSize || terrain.CountZ > SystemInfo.maxTextureSize)
                 throw new InvalidOperationException("The heightfield has more vertices along a side than the largest texture of this device (" + SystemInfo.maxTextureSize + ").");
-            if (!SystemInfo.SupportsTextureFormat(TextureFormat.RFloat))
-                throw new InvalidOperationException("This device has no R32_SFloat textures, which a heightfield needs.");
+            if (!SystemInfo.IsFormatSupported(GraphicsFormat.R32_SFloat, GraphicsFormatUsage.Linear))
+                throw new InvalidOperationException("This device cannot filter R32_SFloat textures, which a heightfield needs.");
         }
 
         // The terrain goes to the GPU when its body is spawned (not with ApplyEdits: the texture is not part of the edit commands). The kernels that read it are not running: the
@@ -238,7 +239,7 @@ namespace McKrill.Avbd
             {
                 name = "AVBD heightfield",
                 hideFlags = HideFlags.HideAndDontSave,
-                filterMode = FilterMode.Point,
+                filterMode = FilterMode.Bilinear,
                 wrapMode = TextureWrapMode.Clamp,
             };
             texture.SetPixelData(terrain != null ? terrain.ToTexels() : new float[1], 0); // row by row, the row is z

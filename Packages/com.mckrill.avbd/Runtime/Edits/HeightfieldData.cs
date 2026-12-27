@@ -7,8 +7,9 @@ namespace McKrill.Avbd
     /// <summary>
     /// The terrain of a heightfield body (<see cref="BodyDescriptor.Heightfield"/>): a grid of <see cref="CountX"/> x <see cref="CountZ"/> heights, <see cref="CellSize"/> apart,
     /// in the local frame of the body. Vertex (i, j) is at the local position (Origin.x + i * CellSize, height, Origin.y + j * CellSize), and its height is in the local y direction
-    /// of the body; the body's position and rotation place the whole grid. Every cell is two triangles, split along the diagonal from vertex (i + 1, j) to vertex (i, j + 1): the
-    /// surface is the one that <see cref="TrySample"/>, the collision shaders and a mesh built from <see cref="Height"/> with that split all agree on.
+    /// of the body; the body's position and rotation place the whole grid. Inside a cell the surface is the bilinear interpolation of its four
+    /// heights, which <see cref="TrySample"/>, the collision shaders and the ray cast share. The collision reads it through the GPU's texture filter, which works with 8-bit fractions of a
+    /// cell, so on a slope it can differ from <see cref="TrySample"/> by up to 1/512 of the height difference across the cell along each axis.
     ///
     /// The terrain is solid below its surface without a bottom, and does not exist beyond the grid: a body that is outside the footprint does not touch it.
     /// The object is immutable once built. It is read when a heightfield is spawned (the solver keeps its own copy on the GPU), so changing the heights means spawning again.
@@ -39,7 +40,7 @@ namespace McKrill.Avbd
         public float MaxHeight { get; }
 
         /// <summary>
-        /// The largest 1 / normal.y of any triangle: how much farther than the radius of a sphere the center can be above a triangle's plane (in y) and still touch it.
+        /// The largest 1 / normal.y of the surface: how much farther than the radius of a sphere the center can be above the surface under it (in y) and still touch its tangent plane.
         /// 1 for a flat terrain. The broadphase uses it to be sure that it never drops a sphere that the narrow phase would collide.
         /// </summary>
         public float ReachScale { get; }
@@ -95,8 +96,10 @@ namespace McKrill.Avbd
                     float h10 = heights[j * countX + i + 1];
                     float h01 = heights[(j + 1) * countX + i];
                     float h11 = heights[(j + 1) * countX + i + 1];
-                    reach = math.max(reach, math.sqrt(1f + Square((h10 - h00) / cellSize) + Square((h01 - h00) / cellSize)));
-                    reach = math.max(reach, math.sqrt(1f + Square((h11 - h01) / cellSize) + Square((h11 - h10) / cellSize)));
+                    // The slope in x of the patch goes from one edge's to the other's with z alone, and the slope in z likewise with x: the steepest is at a corner.
+                    float dx = math.max(math.abs(h10 - h00), math.abs(h11 - h01)) / cellSize;
+                    float dz = math.max(math.abs(h01 - h00), math.abs(h11 - h10)) / cellSize;
+                    reach = math.max(reach, math.sqrt(1f + Square(dx) + Square(dz)));
                 }
             }
             ReachScale = reach;
@@ -155,47 +158,47 @@ namespace McKrill.Avbd
         public float3 Vertex(int i, int j) => new float3(Origin.x + i * CellSize, heights[j * CountX + i], Origin.y + j * CellSize);
 
         /// <summary>
-        /// The surface at the local position (x, z): its height and its unit normal (pointing up, the normal of the triangle there). False if the position is outside the grid.
-        /// The same arithmetic as AvbdHfSample in the shader.
+        /// The surface at the local position (x, z): its height (bilinear in the cell) and its unit normal (pointing up). False if the position is outside the grid.
         /// </summary>
-        public bool TrySample(float x, float z, out float height, out float3 normal)
+        public bool TrySample(float x, float z, out float height, out float3 normal) => Sample(x, z, false, out height, out normal);
+
+        /// <summary>
+        /// <see cref="TrySample"/> as the collision shader computes it (AvbdHfHeight and AvbdHfNormal): the height with the fraction of the cell rounded to 1/256, as the texture filter
+        /// of the GPU does, and the normal without that rounding. For the CPU oracle of the tests.
+        /// </summary>
+        internal bool TrySampleFiltered(float x, float z, out float height, out float3 normal) => Sample(x, z, true, out height, out normal);
+
+        bool Sample(float x, float z, bool filtered, out float height, out float3 normal)
         {
             height = 0f;
             normal = new float3(0f, 1f, 0f);
             float u = (x - Origin.x) / CellSize;
             float v = (z - Origin.y) / CellSize;
-            float maxU = CountX - 1;
-            float maxV = CountZ - 1;
-            if (!(u >= 0f && u <= maxU && v >= 0f && v <= maxV))
+            if (!(u >= 0f && u <= CountX - 1 && v >= 0f && v <= CountZ - 1))
                 return false;
 
-            float iu = math.min(math.floor(u), maxU - 1f);
-            float iv = math.min(math.floor(v), maxV - 1f);
-            float fu = u - iu;
-            float fv = v - iv;
-            int i = (int)iu;
-            int j = (int)iv;
-            float h00 = heights[j * CountX + i];
-            float h10 = heights[j * CountX + i + 1];
-            float h01 = heights[(j + 1) * CountX + i];
-            float h11 = heights[(j + 1) * CountX + i + 1];
-
-            float dx;
-            float dz;
-            if (fu + fv <= 1f)
-            {
-                height = h00 + fu * (h10 - h00) + fv * (h01 - h00);
-                dx = (h10 - h00) / CellSize;
-                dz = (h01 - h00) / CellSize;
-            }
-            else
-            {
-                height = h11 + (1f - fu) * (h01 - h11) + (1f - fv) * (h10 - h11);
-                dx = (h11 - h01) / CellSize;
-                dz = (h11 - h10) / CellSize;
-            }
+            Cell(u, v, out float fu, out float fv, out float h00, out float h10, out float h01, out float h11);
+            float dx = math.lerp(h10 - h00, h11 - h01, fv) / CellSize;
+            float dz = math.lerp(h01 - h00, h11 - h10, fu) / CellSize;
             normal = math.normalize(new float3(-dx, 1f, -dz));
+
+            if (filtered)
+                Cell(math.floor(u * 256f + 0.5f) / 256f, math.floor(v * 256f + 0.5f) / 256f, out fu, out fv, out h00, out h10, out h01, out h11);
+            height = math.lerp(math.lerp(h00, h10, fu), math.lerp(h01, h11, fu), fv);
             return true;
+        }
+
+        // The cell of the grid position (u, v), which is inside the grid: the fractions in it and its four heights.
+        void Cell(float u, float v, out float fu, out float fv, out float h00, out float h10, out float h01, out float h11)
+        {
+            int i = math.min((int)math.floor(u), CountX - 2);
+            int j = math.min((int)math.floor(v), CountZ - 2);
+            fu = u - i;
+            fv = v - j;
+            h00 = heights[j * CountX + i];
+            h10 = heights[j * CountX + i + 1];
+            h01 = heights[(j + 1) * CountX + i];
+            h11 = heights[(j + 1) * CountX + i + 1];
         }
 
         /// <summary>The height of the surface at the local position (x, z), or <paramref name="outside"/> beyond the grid.</summary>

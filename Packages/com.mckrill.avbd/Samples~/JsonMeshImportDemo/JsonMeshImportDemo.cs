@@ -101,7 +101,7 @@ namespace McKrill.Avbd.Samples
         [SerializeField] Texture2D heightMap;
         [Tooltip("Width and depth of the ground in meters, centered on the origin.")]
         [SerializeField, Min(10f)] float groundSize = 2000f;
-        [Tooltip("Distance between the vertices of the height grid in meters (with a height map; a flat ground has one cell). The surface is two triangles per cell, so a cell should be larger than a voxel of the objects: a box that has an edge on a sharp ridge and no corner under the surface gets no contact. At most 1025 vertices along a side.")]
+        [Tooltip("Distance between the vertices of the height grid in meters (with a height map; a flat ground has one cell). The surface is bilinear in a cell, and a cell should be larger than a voxel of the objects: a box that has an edge on a sharp ridge and no corner under the surface gets no contact. At most 1025 vertices along a side.")]
         [SerializeField, Min(0.05f)] float groundCellSize = 4f;
         [Tooltip("Height in meters of a black texel (with a height map).")]
         [SerializeField] float groundHeightOffset = 0f;
@@ -968,8 +968,8 @@ namespace McKrill.Avbd.Samples
             return HeightfieldData.CreateFlat(size, size, size);
         }
 
-        // The highest point of the ground over the rectangle [xMin, xMax] x [zMin, zMax]: the vertices inside it and a sampling of the surface at a quarter of a cell. (The surface is made of triangles, so its
-        // highest point over a rectangle is at a vertex, on the border of the rectangle or at a crossing of the border with an edge; the border is sampled finely enough for a voxel's worth of error at most.)
+        // The highest point of the ground over the rectangle [xMin, xMax] x [zMin, zMax]: the vertices inside it and a sampling of the surface at a quarter of a cell. (The surface is bilinear in a cell, so its
+        // highest point over a rectangle is at a vertex, on the border of the rectangle or at a crossing of the border with a cell line; the border is sampled finely enough for a voxel's worth of error at most.)
         float GroundTop(float xMin, float xMax, float zMin, float zMax)
         {
             if (terrain == null)
@@ -993,15 +993,16 @@ namespace McKrill.Avbd.Samples
             return float.IsNegativeInfinity(top) ? 0f : top;
         }
 
-        // The mesh of the ground, from the same heights as the body: a vertex for every grid point (position in the body's frame, the normal of the surface there), two triangles per cell split along
-        // the diagonal that the collision uses (from vertex (i + 1, j) to vertex (i, j + 1)). Drawn by the block chunk shader as one block, the ground's body.
+        // The mesh of the ground, from the same heights as the body: a vertex for every grid point and one in the middle of every cell (position in the body's frame, the normal of the surface
+        // there), four triangles per cell around the middle. The surface is bilinear in a cell: the mesh meets it at the corners, along the edges and in the middle, and is off by at most a
+        // sixteenth of the cell's twist (h00 - h10 - h01 + h11) elsewhere. Drawn by the block chunk shader as one block, the ground's body.
         void CreateGroundMesh(BodyHandle ground, Color color)
         {
             if (groundMaterial == null || terrain == null || !ground.IsValid)
                 return;
             int nx = terrain.CountX;
             int nz = terrain.CountZ;
-            var vertices = new ChunkVertex[nx * nz];
+            var vertices = new ChunkVertex[nx * nz + (nx - 1) * (nz - 1)]; // the grid points, then the middles of the cells
             for (int j = 0; j < nz; j++)
                 for (int i = 0; i < nx; i++)
                 {
@@ -1016,14 +1017,21 @@ namespace McKrill.Avbd.Samples
                         block = 0u,
                     };
                 }
-            var indices = new int[(nx - 1) * (nz - 1) * 6];
+            var indices = new int[(nx - 1) * (nz - 1) * 12];
             int n = 0;
             for (int j = 0; j < nz - 1; j++)
                 for (int i = 0; i < nx - 1; i++)
                 {
                     int v00 = j * nx + i, v10 = v00 + 1, v01 = v00 + nx, v11 = v01 + 1;
-                    indices[n++] = v00; indices[n++] = v01; indices[n++] = v10; // clockwise seen from above, which is the front side in Unity
-                    indices[n++] = v11; indices[n++] = v10; indices[n++] = v01;
+                    int middle = nx * nz + j * (nx - 1) + i;
+                    float x = terrain.Origin.x + (i + 0.5f) * terrain.CellSize;
+                    float z = terrain.Origin.y + (j + 0.5f) * terrain.CellSize;
+                    terrain.TrySample(x, z, out float height, out float3 normal);
+                    vertices[middle] = new ChunkVertex { position = new float3(x, height, z), normal = normal, block = 0u };
+                    indices[n++] = middle; indices[n++] = v00; indices[n++] = v01; // clockwise seen from above, which is the front side in Unity
+                    indices[n++] = middle; indices[n++] = v01; indices[n++] = v11;
+                    indices[n++] = middle; indices[n++] = v11; indices[n++] = v10;
+                    indices[n++] = middle; indices[n++] = v10; indices[n++] = v00;
                 }
 
             groundMesh = new Mesh { name = "AVBD ground", indexFormat = IndexFormat.UInt32, hideFlags = HideFlags.HideAndDontSave };
