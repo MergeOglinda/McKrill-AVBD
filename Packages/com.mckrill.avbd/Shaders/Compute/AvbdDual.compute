@@ -47,7 +47,8 @@ StructuredBuffer<PlasticColdRecord>    _PlasticCold;   // restStart and the stre
 
 RWStructuredBuffer<ContactPairRecord>  _ContactPairs;  // manifold slots (DualContact): the pair of bodies, the contact count, the stick bits, the normal and the friction
 RWStructuredBuffer<ContactPointRecord> _ContactPoints; // their contact points, AVBD_MAX_CONTACTS per slot
-StructuredBuffer<uint>                 _NpControl;     // the manifold pool's control words (DualContact): the high-water mark
+StructuredBuffer<uint>                 _NpControl;     // the manifold pool's control words (DualContact): the high-water marks
+uint _GroundSlotStart; // DualContact: first manifold slot of the ground's region of the pool
 
 uint _Base;        // first constraint to process
 uint _Count;       // end of the range: constraints [_Base, _Count)
@@ -208,10 +209,12 @@ void Dual(uint3 id : SV_DispatchThreadID)
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void DualContact(uint3 id : SV_DispatchThreadID)
 {
-    // Item k of the dispatch is slot k. The last group can overshoot the slots in use.
-    uint slot = AvbdIndirectItem(id);
-    if (slot >= _NpControl[AVBD_NP_HIGH_WATER])
+    // The items of the dispatch are the slots in use of both regions of the pool (AvbdSlotOfItem). The last group can overshoot them.
+    uint item = AvbdIndirectItem(id);
+    uint pairSlots = _NpControl[AVBD_NP_HIGH_WATER];
+    if (item >= pairSlots + _NpControl[AVBD_NP_GROUND_HIGH_WATER])
         return;
+    uint slot = AvbdSlotOfItem(item, pairSlots, _GroundSlotStart);
 
     ContactPairRecord pair = _ContactPairs[slot];
     uint count = min(pair.ident.z, AVBD_MAX_CONTACTS);

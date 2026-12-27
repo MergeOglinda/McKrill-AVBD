@@ -188,6 +188,7 @@ namespace McKrill.Avbd.Tests
             SceneArrays scene = ConstraintTestScenes.FromDescriptors(new[] { BodyDescriptor.Heightfield(terrain, new float3(0f, 1f, 0f)) }, 4);
 
             Assert.AreEqual(ShapeKind.Heightfield, BodyFlagLayout.KindOf(scene.bodies.Flags[0]));
+            Assert.AreEqual(BodyFlags.NoBroadphase, BodyFlagLayout.FlagsOf(scene.bodies.Flags[0]));
             Assert.AreEqual(0f, scene.bodies.Mass[0].momentMass.w, "static");
             ContactTests.AssertNear(terrain.BoundingSize, scene.bodies.Shape[0].sizeFriction.xyz, 1e-6f, "size");
             Assert.AreSame(terrain, scene.bodies.Heightfield);
@@ -613,6 +614,82 @@ namespace McKrill.Avbd.Tests
                 buffers.State.GetData(state);
                 float3 p = state[box.Slot].position.xyz;
                 Assert.Less(math.length(p - normal * 0.5f), 0.15f, "within 15 cm of where it was put (on the slope, half a meter along its normal)");
+            }
+        }
+
+        // ---- the ground's region of the manifold pool -----------------------------------------------------------------
+
+        // One step of stage B, P and N, as the narrow phase test above.
+        static ContactSnapshot Collide(AvbdSolver solver, AvbdConstraintBuffers constraints)
+        {
+            solver.DispatchBroadphase();
+            solver.DispatchPredict();
+            constraints.PrepareContacts();
+            solver.DispatchNarrowphase();
+            return constraints.ReadContacts();
+        }
+
+        [Test]
+        public void Gpu_GroundContacts_TakeSlotsOfTheirOwnRegion_AndGiveThemBack()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(Capacity))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 4, null, 16, 0, 8))
+            {
+                BodyHandle terrain = buffers.Spawn(Flat());
+                BodyHandle lower = buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, new float3(0f, 0.45f, 0f)));
+                BodyHandle upper = buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, new float3(0f, 1.4f, 0f)));
+                var solver = new AvbdSolver(buffers, AvbdSolverSettings.Default, null, constraints);
+                constraints.Rebuild();
+
+                ContactSnapshot two = Collide(solver, constraints);
+                Assert.AreEqual(16, two.SlotOf(lower.Slot, terrain.Slot), "the ground's region starts after the slots of the pairs of bodies");
+                Assert.Less(two.SlotOf(upper.Slot, lower.Slot), 16);
+                Assert.GreaterOrEqual(two.SlotOf(upper.Slot, lower.Slot), 0);
+                Assert.AreEqual(1, two.HighWater);
+                Assert.AreEqual(1, two.GroundHighWater);
+                Assert.AreEqual(15, two.FreeSlots);
+                Assert.AreEqual(7, two.GroundFreeSlots);
+                Assert.AreEqual(4u, two.CountOf(lower.Slot, terrain.Slot));
+
+                ContactSnapshot again = Collide(solver, constraints);
+                Assert.AreEqual(16, again.SlotOf(lower.Slot, terrain.Slot), "the manifold keeps its slot");
+                Assert.AreEqual(7, again.GroundFreeSlots);
+                Assert.AreEqual(0, again.DuplicatePairs);
+
+                buffers.Remove(lower);
+                ContactSnapshot removed = Collide(solver, constraints);
+                Assert.AreEqual(0, removed.UsedSlots);
+                Assert.AreEqual(16, removed.FreeSlots);
+                Assert.AreEqual(8, removed.GroundFreeSlots);
+                Assert.AreEqual(0, removed.Overflow);
+            }
+        }
+
+        [Test]
+        public void Gpu_GroundContacts_WithAFullRegion_AreCountedAndTakeTheSlotWhenItIsFree()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(Capacity))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 4, null, 16, 0, 1))
+            {
+                BodyHandle terrain = buffers.Spawn(Flat());
+                BodyHandle a = buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, new float3(-2f, 0.45f, 0f)));
+                BodyHandle b = buffers.Spawn(BodyDescriptor.Box(new float3(1f), 1f, new float3(2f, 0.45f, 0f)));
+                var solver = new AvbdSolver(buffers, AvbdSolverSettings.Default, null, constraints);
+                constraints.Rebuild();
+
+                ContactSnapshot full = Collide(solver, constraints);
+                Assert.AreEqual(1, full.UsedSlots, "one of the two boxes has the only slot");
+                Assert.AreEqual(1, full.Overflow);
+                Assert.AreEqual(16, full.FreeSlots, "the ground does not take the slots of the pairs of bodies");
+
+                BodyHandle held = full.SlotOf(a.Slot, terrain.Slot) >= 0 ? a : b;
+                BodyHandle other = held.Slot == a.Slot ? b : a;
+                buffers.Remove(held);
+                ContactSnapshot next = Collide(solver, constraints);
+                Assert.AreEqual(16, next.SlotOf(other.Slot, terrain.Slot));
+                Assert.AreEqual(1, next.UsedSlots);
             }
         }
 

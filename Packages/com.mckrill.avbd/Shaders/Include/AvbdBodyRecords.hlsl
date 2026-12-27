@@ -10,6 +10,7 @@
 #define AVBD_BODY_FLAG_FREE      (1u << 0) // slot holds no body. Owner: E
 #define AVBD_BODY_FLAG_KINEMATIC (1u << 1) // moved by the user, not solved. Owner: E
 #define AVBD_BODY_FLAG_ASLEEP    (1u << 2) // resting. Owner: Z
+#define AVBD_BODY_FLAG_NO_BROADPHASE (1u << 5) // the broadphase passes over the body as over a free slot: the heightfield. Set by the spawn. Owner: E. Bits 3 and 4 are kept for sleeping
 
 #define AVBD_BODY_FLAGS_MASK 0x00FFFFFFu
 #define AVBD_BODY_KIND_SHIFT 24

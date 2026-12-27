@@ -291,7 +291,10 @@ namespace McKrill.Avbd
             // A sphere keeps its diameter in all three components of the size.
             float3 size = d.sphere ? new float3(d.size.x) : d.size;
             if (d.heightfield != null)
+            {
                 size = d.heightfield.BoundingSize; // a terrain: the box around the grid; static, so no mass
+                flags |= BodyFlags.NoBroadphase;   // its contacts come from the heightfield stage
+            }
             return new EditCommand
             {
                 header = new uint4((uint)EditKind.Spawn, (uint)slot, (uint)EditFields.All, 0u),
