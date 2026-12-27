@@ -60,11 +60,27 @@ The default gravity is (0, -10, 0). Unity uses y up. If you use data from the up
 
 `AvbdConstraintBuffers.ReadSolveFailures` returns a count above 0. This is the number of primal solves that the solver skipped, because the 6x6 system was not positive definite. In these solves the solver did not update the body. Call `ClearStatus`, run some steps, and read the count again. If the count keeps growing, the scene has a numeric problem. Make a small scene that shows the problem and report it.
 
+### A body stays in the air
+
+Sleeping is on, and the body sleeps. This can occur after you remove the body below it, or after you change the gravity. It can also occur after you move the body with `AvbdGroupMover` or `AvbdGroupRotator`. Call `AvbdBodyBuffers.Wake`. See [What does not wake a body](sleeping.md#what-does-not-wake-a-body).
+
+### A kinematic body goes through other bodies
+
+Sleeping is on, and the other bodies sleep. A kinematic body does not wake them. Call `AvbdBodyBuffers.Wake` for the bodies near the kinematic body.
+
+### Bodies stay asleep after you turn sleeping off
+
+The solver cannot wake bodies when `enableSleeping` is `false`. See [Turn sleeping off](sleeping.md#turn-sleeping-off).
+
+### Bodies do not fall asleep
+
+See [Bodies do not fall asleep](sleeping.md#bodies-do-not-fall-asleep).
+
 ## Problems with the GPU
 
 ### The CPU waits for the GPU
 
-These functions read data back from the GPU, and the CPU waits for it: `AvbdConstraintBuffers.Rebuild`, `BrokenCount`, `ReadIntactJointLinks`, `ReadSolveFailures`, `AvbdConnectivity.ReadMarks`, `AvbdConnectivity.ReadStatus` and `GraphicsBuffer.GetData` on a body buffer. Do not call them in every frame in a large scene.
+These functions read data back from the GPU, and the CPU waits for it: `AvbdConstraintBuffers.Rebuild`, `BrokenCount`, `ReadIntactJointLinks`, `ReadSolveFailures`, `AvbdConnectivity.ReadMarks`, `AvbdConnectivity.ReadStatus`, the `Read` functions of `AvbdIslands` and `GraphicsBuffer.GetData` on a body buffer. Do not call them in every frame in a large scene.
 
 ### The data that I read back is not current
 
@@ -82,5 +98,6 @@ The GPU memory use depends on the capacities that you give.
 | --- | --- |
 | Body arrays | `BodyBufferCapacity.BytesPerBody` (296) bytes for each body slot. |
 | Contacts | A contact capacity of 500,000 uses 272 MB. |
+| Sleeping | Approximately 40 more bytes for each body slot, when sleeping is on. |
 
 Use `BodyBufferCapacity.BodyArrayBytes` to find the memory of the body arrays for a capacity.

@@ -21,6 +21,7 @@ This guide tells you how to use the public API of the package. It does not descr
 | [Solver](api-solver.md) | `AvbdSolver` and `AvbdSolverSettings`. Step the simulation. Add explosions. |
 | [Bodies](api-bodies.md) | `AvbdBodyBuffers`, `BodyDescriptor`, `BodyHandle`, `BodySelection`, `BodyBufferCapacity` and `SpatialOrder`. |
 | [Constraints](api-constraints.md) | `AvbdConstraintBuffers`. Joints, hinges, springs, plastic joints and contacts. |
+| [Sleeping](sleeping.md) | Rules for sleep and wake. The sleep settings, `Wake`, `SetDriven` and `AvbdIslands`. |
 | [Force fields](api-forces.md) | `ForceFieldDescriptor` and the force field functions of the solver. |
 | [Groups](api-groups.md) | `AvbdGroupLabeler`, `AvbdGroupMover` and `GroupBitAllocator`. |
 | [Group rotation](api-group-rotation.md) | `AvbdGroupRotator`, `AvbdConnectivity` and the group drives. |
