@@ -46,7 +46,7 @@ If `contactCapacity` is above 0, the world has contacts. The solver then runs th
 
 A manifold slot holds the contacts of one pair of touching bodies. A pair has up to 8 contact points. Use a capacity of a few slots for each touching pair of bodies. A body in a stack or in a pyramid touches about three other bodies. A pair that finds no free slot gets no contacts until a slot is free.
 
-Contacts with the heightfield body use their own slots, after the `contactCapacity` slots. Each body that touches the ground uses one of these slots. A body that finds no free ground slot gets no ground contacts until a slot is free. These slots use memory also if there is no heightfield. Set `groundContactCapacity` to 0 to save this memory.
+Contacts with the heightfield body use their own slots, after the `contactCapacity` slots. Each body that touches the ground uses one of these slots. A body that finds no free ground slot gets no ground contacts until a slot is free. These slots use memory also if there is no heightfield. Set `groundContactCapacity` to 0 to save this memory. Refer to [Heightfield](api-heightfield.md).
 
 The contacts use the `friction` of the two bodies. A sphere touches a box or a sphere in one contact point.
 
