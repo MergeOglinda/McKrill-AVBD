@@ -45,7 +45,7 @@ namespace McKrill.Avbd
 
         /// <summary>
         /// A terrain: a static body whose surface is a grid of heights (<see cref="HeightfieldData"/>) in its local frame, solid and without a bottom below it. The heights are
-        /// not in the body records: there is one heightfield at a time, in a buffer of its own that the broadphase, narrow phase and ray cast read (<see cref="AvbdBodyBuffers.Heightfield"/>).
+        /// not in the body records: there is one heightfield at a time, in a texture of its own that the narrow phase and ray cast read (<see cref="AvbdBodyBuffers.Heightfield"/>).
         /// The shape record holds a box around the whole terrain (<see cref="HeightfieldData.BoundingSize"/>), which makes the body a large one.
         /// </summary>
         Heightfield = 2,

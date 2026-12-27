@@ -3,22 +3,23 @@
 
 // The terrain of the heightfield body (AVBD_KIND_HEIGHTFIELD): a grid of heights in the body's local frame. Mirrors Runtime/Edits/HeightfieldData.cs, which builds the buffer.
 //
-// There is at most one heightfield body, so its heights are not per-body records: one buffer of floats, _Heightfield, bound next to the body arrays (AvbdBodyBuffers.BindTo).
-// Words 0 to AVBD_HF_HEADER_WORDS - 1 are the header, then the heights, row by row (index j * countX + i):
-//   0 vertices along x   1 vertices along z   2 cell size   3 origin x   4 origin z   5 lowest height   6 highest height   7 reach scale
+// There is at most one heightfield body, so its heights are not per-body records: one R32_FLOAT texture, _Heightfield, with a texel per vertex (texel (i, j) is the height of
+// vertex (i, j)), and two uniforms that describe the grid, all bound next to the body arrays (AvbdBodyBuffers.BindTo):
+//   _HeightfieldGrid:  vertices along x, vertices along z, cell size, origin x
+//   _HeightfieldRange: origin z, lowest height, highest height, reach scale
 // (the counts are floats). Vertex (i, j) is at the local position (originX + i * cell, height, originZ + j * cell). A cell is two triangles, split along the diagonal from
 // vertex (i + 1, j) to vertex (i, j + 1). The terrain is solid below the surface without a bottom, and does not exist outside the grid. With no heightfield body the vertex counts
-// are 0 and nothing reads the buffer.
+// are 0 and the texture is a placeholder that nothing reads.
 // The reach scale is the largest 1 / normal.y of any triangle (1 for flat ground): the center of a sphere can be that much further than its radius above a triangle's plane in y
 // and still touch it, which the broadphase has to allow for.
-// A kernel that includes this file declares _Heightfield, and the host has to bind it to the kernel if the kernel uses it.
-
-#define AVBD_HF_HEADER_WORDS 8
+// A kernel that includes this file declares _Heightfield, and the host has to bind it to the kernel.
 
 // The most vertices that the broadphase visits to find the highest point under a footprint; a larger footprint takes the highest vertex of the whole grid.
 #define AVBD_HF_MAX_VISITS 256.0
 
-StructuredBuffer<float> _Heightfield;
+Texture2D<float> _Heightfield;
+float4 _HeightfieldGrid;
+float4 _HeightfieldRange;
 
 struct HfGrid
 {
@@ -34,20 +35,20 @@ struct HfGrid
 HfGrid AvbdHfLoad()
 {
     HfGrid g;
-    g.countX = _Heightfield[0];
-    g.countZ = _Heightfield[1];
-    g.cell = _Heightfield[2];
-    g.origin = float2(_Heightfield[3], _Heightfield[4]);
-    g.minHeight = _Heightfield[5];
-    g.maxHeight = _Heightfield[6];
-    g.reach = _Heightfield[7];
+    g.countX = _HeightfieldGrid.x;
+    g.countZ = _HeightfieldGrid.y;
+    g.cell = _HeightfieldGrid.z;
+    g.origin = float2(_HeightfieldGrid.w, _HeightfieldRange.x);
+    g.minHeight = _HeightfieldRange.y;
+    g.maxHeight = _HeightfieldRange.z;
+    g.reach = _HeightfieldRange.w;
     return g;
 }
 
 // The height of vertex (i, j), as floats that are whole numbers.
 float AvbdHfVertex(HfGrid g, float i, float j)
 {
-    return _Heightfield[AVBD_HF_HEADER_WORDS + (uint)(j * g.countX + i)];
+    return _Heightfield.Load(int3((int)i, (int)j, 0));
 }
 
 // The surface at the local position (x, z): its height and the unit normal of the triangle there (pointing up). False outside the grid (and for a NaN). The same arithmetic as
