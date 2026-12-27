@@ -15,6 +15,7 @@ RWStructuredBuffer<ContactPointRecord> _ContactPoints; // AVBD_MAX_CONTACTS poin
 RWStructuredBuffer<uint>               _PairTable;     // pair hash table: a slot index, or AVBD_INVALID
 RWStructuredBuffer<uint>               _FreeList;      // stack of free slots
 RWStructuredBuffer<uint>               _NpControl;     // AVBD_NP_*
+RWStructuredBuffer<uint>               _TerrainSlots;  // the slots of the heightfield body, AVBD_NP_TERRAIN_COUNT of them: written by Narrowphase, read by HfNarrowphase
 
 uint _SlotCapacity; // manifold slots
 uint _TableMask;    // size of _PairTable (a power of two) minus one

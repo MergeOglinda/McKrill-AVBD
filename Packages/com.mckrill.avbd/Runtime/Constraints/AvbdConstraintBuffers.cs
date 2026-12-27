@@ -79,6 +79,7 @@ namespace McKrill.Avbd
         GraphicsBuffer pairTableBuffer;    // hash table from a pair to its slot (scratch of stage N)
         GraphicsBuffer freeListBuffer;     // stack of free manifold slots
         GraphicsBuffer poolControlBuffer;  // AVBD_NP_*
+        GraphicsBuffer terrainSlotBuffer;  // the manifold slots of the heightfield body, listed by every narrow phase
         GraphicsBuffer npArgsBuffer;       // indirect dispatch arguments of stage N and of the contacts' dual update, AVBD_NP_ARGS_*
         GraphicsBuffer dirtyBuffer;        // bit per body slot: spawned or removed since the last narrow phase
         GraphicsBuffer plasticHotBuffer;   // PlasticHotRecord (rest, limits) of every joint, at the joint's index; null without a plastic capacity
@@ -163,6 +164,7 @@ namespace McKrill.Avbd
                 pairTableBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, tableSize, sizeof(uint));
                 freeListBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, slotCount, sizeof(uint));
                 poolControlBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, ContactLayout.PoolControlWords, sizeof(uint));
+                terrainSlotBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, slotCount, sizeof(uint));
                 // Written by a compute shader (a raw byte-address buffer) and read by DispatchIndirect.
                 npArgsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
                     ContactLayout.PoolArgsCount * AvbdIndirect.ArgsStride / sizeof(uint), sizeof(uint));
@@ -203,7 +205,7 @@ namespace McKrill.Avbd
             for (int i = 0; i < contactSlots; i++)
                 freeList[i] = (uint)(contactSlots - 1 - i); // the stack pops slot 0 first
             freeListBuffer.SetData(freeList);
-            poolControlBuffer.SetData(new uint[] { (uint)contactSlots, 0u, 0u }); // all slots free, nothing dropped, no slot taken yet
+            poolControlBuffer.SetData(new uint[] { (uint)contactSlots, 0u, 0u, 0u }); // all slots free, nothing dropped, no slot taken yet, none of the terrain
             var emptyArgs = new uint[ContactLayout.PoolArgsCount * 3];
             for (int i = 0; i < ContactLayout.PoolArgsCount; i++)
             {
@@ -527,6 +529,7 @@ namespace McKrill.Avbd
         internal GraphicsBuffer PairTableBuffer => pairTableBuffer;
         internal GraphicsBuffer FreeListBuffer => freeListBuffer;
         internal GraphicsBuffer PoolControlBuffer => poolControlBuffer;
+        internal GraphicsBuffer TerrainSlotsBuffer => terrainSlotBuffer;
 
         /// <summary>Indirect dispatch arguments of stage N and of the dual update of the contacts, <see cref="AvbdIndirect.ArgsStride"/> bytes per entry (<c>ContactLayout.PoolArgs*</c>).</summary>
         internal GraphicsBuffer NpArgsBuffer => npArgsBuffer;
@@ -1164,6 +1167,7 @@ namespace McKrill.Avbd
             Release(ref pairTableBuffer);
             Release(ref freeListBuffer);
             Release(ref poolControlBuffer);
+            Release(ref terrainSlotBuffer);
             Release(ref npArgsBuffer);
             Release(ref dirtyBuffer);
             Release(ref plasticHotBuffer);

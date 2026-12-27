@@ -24,7 +24,7 @@
 // counts again, because the last group of a dispatch can overshoot.
 // Shapes: a box collides with a box by the SAT, anything with a sphere by one contact point (AvbdSphereCollision.hlsl).
 // The heightfield body (a static terrain) is not handled here: it is not in the broadphase either. Its pairs take their slots from this pool in a stage of their own
-// (AvbdHeightfieldNarrowphase.compute: HfAllocate after NpAllocate, HfNarrowphase after Narrowphase), and this file's Narrowphase leaves a slot of the terrain alone. NpRetire
+// (AvbdHeightfieldNarrowphase.compute: HfAllocate after NpAllocate, HfNarrowphase after Narrowphase), and this file's Narrowphase only lists a slot of the terrain for it (_TerrainSlots). NpRetire
 // still frees the slots of recycled bodies and enters every used slot in the table, the terrain's too.
 // A thread of the last kernel reads and writes only its own slot, so there is no ordering. Mirrored by Reference/Stages/CpuContacts.cs,
 // which tests every pair of bodies instead and must give the same manifolds.
@@ -101,6 +101,7 @@ void NpClearTable(uint3 id : SV_DispatchThreadID)
 void NpPlan(uint3 id : SV_DispatchThreadID)
 {
     uint slots = SlotsInUse();
+    _NpControl[AVBD_NP_TERRAIN_COUNT] = 0u; // Narrowphase, which follows the second run, lists the slots of the terrain
     WriteArgs(AVBD_NP_ARGS_RETIRE, slots);
     WriteArgs(AVBD_NP_ARGS_ALLOCATE_DYNAMIC, StoredPairs(0u));
     WriteArgs(AVBD_NP_ARGS_ALLOCATE_STATIC, StoredPairs(1u));
@@ -194,7 +195,13 @@ void Narrowphase(uint3 id : SV_DispatchThreadID)
     uint metaA = _BodyFlags[a];
     uint metaB = _BodyFlags[b];
     if (AvbdBodyKind(metaA) == AVBD_KIND_HEIGHTFIELD || AvbdBodyKind(metaB) == AVBD_KIND_HEIGHTFIELD)
-        return; // the manifolds of the terrain belong to the heightfield stage (AvbdHeightfieldNarrowphase.compute)
+    {
+        // The manifolds of the terrain belong to the heightfield stage (AvbdHeightfieldNarrowphase.compute): list the slot for HfNarrowphase.
+        uint index;
+        InterlockedAdd(_NpControl[AVBD_NP_TERRAIN_COUNT], 1u, index);
+        _TerrainSlots[index] = slot;
+        return;
+    }
     float massA = _BodyMass[a].momentMass.w;
     float massB = _BodyMass[b].momentMass.w;
 

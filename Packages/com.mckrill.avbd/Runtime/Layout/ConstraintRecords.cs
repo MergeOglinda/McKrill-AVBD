@@ -300,8 +300,11 @@ namespace McKrill.Avbd
         /// </summary>
         public const int PoolHighWaterWord = 2;
 
+        /// <summary>Mirrors AVBD_NP_TERRAIN_COUNT: the slots of the heightfield body that Narrowphase listed in the last step.</summary>
+        public const int PoolTerrainCountWord = 3;
+
         /// <summary>Mirrors AVBD_NP_CONTROL_WORDS.</summary>
-        public const int PoolControlWords = 3;
+        public const int PoolControlWords = 4;
 
         // Entries of the indirect dispatch arguments of stage N, AvbdIndirect.ArgsStride bytes each. Mirror AVBD_NP_ARGS_*.
         public const int PoolArgsRetire = 0;
@@ -309,7 +312,8 @@ namespace McKrill.Avbd
         public const int PoolArgsAllocateStatic = 2;
         public const int PoolArgsNarrowphase = 3;
         public const int PoolArgsDual = 4;
-        public const int PoolArgsCount = 5;
+        public const int PoolArgsTerrain = 5;
+        public const int PoolArgsCount = 6;
 
         /// <summary>Number of pairs of <paramref name="bodyCount"/> bodies.</summary>
         public static long PairCount(int bodyCount) => (long)bodyCount * (bodyCount - 1) / 2;
