@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [0.1.0] - Unreleased
 
+### Added
+
+- Voxelizer (`voxelize_stl.py`): `--min-fill F` makes a voxel only where at least the share `F` of the cell's volume is inside the mesh. It takes the place of `--surface`; the file then has `"surface": "fill"` and the optional key `minFill`.
+
 ### Fixed
 
 - Smooth surface chunks (`smooth_chunks.py` and the Voxel Object Editor's `SmoothChunkBaker`): the sides of narrow grooves and recesses are no longer taken for the walls of a closed cavity. A triangle whose cell had voxels all around it was left out, one by one, so faces perpendicular to the surface were missing and the cut faces around them stuck out of the mesh. A cavity is now decided for a whole shell. Re-bake voxel files made before this.

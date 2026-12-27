@@ -418,6 +418,115 @@ class VoxelizerTests(unittest.TestCase):
 
 # ---- the smooth surface: chunks --------------------------------------------------------------------------------------
 
+class MinFillTests(unittest.TestCase):
+    """--min-fill: a voxel is solid when at least a share of its volume is inside the mesh."""
+
+    SIDES = (2.5, 2.25, 2.75)  # with voxels of size 1 the last voxel along x, y and z is full to 0.5, 0.25 and 0.75
+
+    def box_shares(self):
+        x, y, z = (np.minimum(side - np.arange(3), 1.0) for side in self.SIDES)
+        return x[:, None, None] * y[None, :, None] * z[None, None, :]
+
+    def shares(self, mesh, voxel_size):
+        """fill_fractions of all cells of the grid of a mesh, as voxelize() calls it."""
+        origin, size, dims = vox.grid_for(mesh, voxel_size=voxel_size)
+        i, j, k = np.indices(tuple(dims)).reshape(3, -1)
+        return vox.fill_fractions((mesh - origin) / size + vox.ALIGNMENT_SHIFT, dims, i, j, k).reshape(tuple(dims)), size
+
+    def test_the_share_of_each_voxel_of_a_box(self):
+        share, _ = self.shares(box_mesh((0, 0, 0), self.SIDES), 1.0)
+        np.testing.assert_allclose(share, self.box_shares(), atol=vox.FILL_TOLERANCE)
+
+    def test_a_voxel_of_a_box_is_solid_when_its_share_reaches_the_threshold(self):
+        mesh = box_mesh((0, 0, 0), self.SIDES)
+        for threshold in (0.05, 0.25, 0.375, 0.5, 0.75, 1.0):  # several are exactly the share of some voxel: that voxel is solid
+            solid, _, _ = vox.voxelize(mesh, voxel_size=1.0, min_fill=threshold)
+            np.testing.assert_array_equal(solid, self.box_shares() >= threshold, str(threshold))
+
+    def test_a_voxel_with_nothing_inside_is_never_solid(self):
+        # two boxes whose faces are on the grid: the voxels that only graze them have nothing inside, however low the threshold is
+        mesh = np.concatenate([box_mesh((0, 0, 0), (1, 1, 1)), box_mesh((2, 0, 0), (3, 1, 1))])
+        solid, _, _ = vox.voxelize(mesh, voxel_size=0.5, min_fill=1e-6)
+        self.assertEqual(solid[:, 0, 0].tolist(), [True, True, False, False, True, True])
+
+    def test_overlapping_pieces_count_once_and_a_cavity_counts_as_inside(self):
+        overlap = np.concatenate([box_mesh((0, 0, 0), (3, 3, 3)), box_mesh((1.5, 1.5, 1.5), (4.5, 4.5, 4.5))])
+        share, _ = self.shares(overlap, 1.0)
+        self.assertLessEqual(share.max(), 1.0)
+        self.assertAlmostEqual(share.sum(), 27 + 27 - 1.5 ** 3, delta=0.05)
+        cavity = np.concatenate([box_mesh((0, 0, 0), (3, 3, 3)), box_mesh((1, 1, 1), (2, 2, 2), inward=True)])
+        solid, _, _ = vox.voxelize(cavity, voxel_size=0.5, min_fill=1.0)
+        self.assertTrue(solid.all())
+
+    def test_a_higher_threshold_gives_a_subset_and_the_shares_add_up_to_the_volume(self):
+        mesh = icosphere(1.0, 3)
+        volume = vox.mesh_volume(mesh)
+        share, size = self.shares(mesh, 0.1)
+        self.assertAlmostEqual(share.sum() * size ** 3 / volume, 1.0, delta=2e-3)
+        low, half, high = (vox.voxelize(mesh, voxel_size=0.1, min_fill=f)[0] for f in (0.1, 0.5, 0.9))
+        self.assertTrue(np.all(low[half]) and np.all(half[high]))
+        self.assertLess(high.sum(), half.sum())
+        self.assertLess(half.sum(), low.sum())
+        self.assertAlmostEqual(half.sum() * size ** 3 / volume, 1.0, delta=0.03)
+
+    def test_the_slabs_of_the_grid_do_not_change_the_result(self):
+        mesh = icosphere(1.0, 2)
+        whole, _ = self.shares(mesh, 0.2)
+        saved = vox.FILL_COLUMNS
+        vox.FILL_COLUMNS = 1  # one column of voxels along x per slab
+        try:
+            slabs, _ = self.shares(mesh, 0.2)
+        finally:
+            vox.FILL_COLUMNS = saved
+        np.testing.assert_allclose(slabs, whole, atol=1e-9)
+
+    def test_the_chunks_with_a_threshold_are_closed_and_make_up_the_mesh(self):
+        mesh = icosphere(1.0, 2)
+        solid, origin, size = vox.voxelize(mesh, voxel_size=0.25, min_fill=0.5)
+        voxels, _ = vox.build_joints(solid, 6)
+        chunks = chunks_module.bake(mesh, origin, size, solid, voxels, 50.0)
+        self.assertEqual(chunks.stats["pieces_lost"], 0)
+        total = (len(voxels) - chunks.count) * size ** 3
+        for i in range(chunks.count):
+            volume, area_vector = volume_and_area_vector(chunks, i)
+            self.assertLess(np.linalg.norm(area_vector), 1e-3 * size ** 2)
+            total += volume
+        self.assertAlmostEqual(total / vox.mesh_volume(mesh), 1.0, delta=2e-3)
+
+    def test_it_is_refused_out_of_range_and_together_with_surface(self):
+        mesh = box_mesh((0, 0, 0), (1, 1, 1))
+        for bad in (0.0, -0.5, 1.01, float("nan")):
+            with self.assertRaises(ValueError):
+                vox.voxelize(mesh, voxel_size=0.5, min_fill=bad)
+        with self.assertRaises(ValueError):
+            vox.voxelize(mesh, voxel_size=0.5, surface="touch", min_fill=0.5)
+        with tempfile.TemporaryDirectory() as d:
+            stl = os.path.join(d, "b.stl")
+            write_binary(stl, mesh)
+            for surface in ("center", "touch"):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    vox.main([stl, "--voxel-size", "0.5", "--surface", surface, "--min-fill", "0.5"])
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(vox.main([stl, "--voxel-size", "0.5", "--min-fill", "2"]), 1)
+
+    def test_the_command_line_writes_the_threshold_into_the_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            stl, out = os.path.join(d, "b.stl"), os.path.join(d, "o.json")
+            write_binary(stl, box_mesh((0, 0, 0), self.SIDES))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(vox.main([stl, "-o", out, "--voxel-size", "1", "--min-fill", "0.5"]), 0)
+            with open(out) as f:
+                data = json.load(f)
+            self.assertEqual((data["surface"], data["minFill"]), ("fill", 0.5))
+            self.assertEqual(data["voxelCount"], int((self.box_shares() >= 0.5).sum()))
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(vox.main([stl, "-o", out, "--voxel-size", "1"]), 0)
+            with open(out) as f:
+                data = json.load(f)
+            self.assertEqual(data["surface"], "center")
+            self.assertNotIn("minFill", data)
+
+
 SAMPLE_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "Packages", "com.mckrill.avbd", "Samples~", "JsonMeshImportDemo", "Resources", "JsonMeshImportDemo")
 
 

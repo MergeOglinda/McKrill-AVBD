@@ -4,6 +4,7 @@
     python3 Tools/Voxelize/voxelize_stl.py model.stl -o model.voxels.json --voxel-size 0.1
     python3 Tools/Voxelize/voxelize_stl.py model.stl -o model.voxels.json --resolution 64 --zup-to-yup
     python3 Tools/Voxelize/voxelize_stl.py model.obj -o model.voxels.json --voxel-size 0.1
+    python3 Tools/Voxelize/voxelize_stl.py model.stl -o model.voxels.json --voxel-size 0.1 --min-fill 0.3
 
 The input is a binary or ASCII STL, or a Wavefront OBJ; the file extension (.obj, otherwise STL) tells which.
 
@@ -15,6 +16,8 @@ is solid when it is inside the outer surface:
   * --surface center (default): the voxel's center is inside the mesh. The size of the voxel object matches the mesh on average; a part thinner than a voxel
     can vanish.
   * --surface touch: the voxel touches the mesh or is inside it. The object is up to one voxel larger; nothing is lost.
+  * --min-fill F (instead of --surface): at least the share F (above 0, at most 1) of the voxel's volume is inside the mesh. A low F keeps thin parts and
+    makes the object larger, a high F makes it smaller. The share is measured with 16 x 16 rays through each voxel along z: exact along z, sampled across.
 The fill needs a closed mesh: the outside is found by flooding the grid from its corner, so a hole in the surface bigger than a voxel lets the flood into the
 inside and leaves the model hollow (the script warns when the mesh has a hole, an edge that belongs to only one triangle; an edge shared by three or more triangles is
 only a note, it lets nothing through). The center test counts the crossings of a ray with the mesh, so it
@@ -59,6 +62,9 @@ TOUCH_EPS = 1e-6  # in voxels: a triangle that only grazes a voxel counts as tou
 POSITION_DECIMALS = 5  # decimals of the positions of a chunk's vertices, in the units of the output
 NORMAL_DECIMALS = 3
 MAX_ELEMS = 300_000  # cells of a batch (triangles x cells of their boxes) in the vectorized loops
+FILL_SAMPLES = 16  # --min-fill: rays through a voxel along x and along y (along z the length inside is exact)
+FILL_TOLERANCE = 3.0e-3  # --min-fill: by this share of a voxel a voxel may miss the threshold; ALIGNMENT_SHIFT moves the faces by less than this
+FILL_COLUMNS = 1_000_000  # --min-fill: rays of one slab of the grid, which bounds the memory
 
 
 # ---- reading -------------------------------------------------------------------------------------------------------
@@ -406,6 +412,69 @@ class ShellParity:
         return result
 
 
+# ---- the share of a voxel that is inside (--min-fill) -----------------------------------------------------------------
+
+def _inside_segments(tris_u, labels, count, nx, ny):
+    """The parts of the rays along +z through the columns that are inside at least one shell, not overlapping: (column numbers, z from, z to)."""
+    columns, heights, steps = [], [], []
+    for label in range(count):
+        column, z = column_crossings(tris_u[labels == label], nx, ny)
+        if not len(column):
+            continue
+        order = np.lexsort((z, column))
+        column, z = column[order], z[order]
+        # Inside is where the number of crossings above is odd (as in RayParity), so counted from the top of a ray the crossings are in turn the end and
+        # the start of a part that is inside. A ray with an odd number of crossings (a mesh with a hole) starts inside: from the bottom of the grid.
+        first = np.searchsorted(column, column, side="left")
+        end = np.searchsorted(column, column, side="right")
+        step = np.where((end - 1 - np.arange(len(column))) % 2 == 1, 1, -1)
+        open_below = first[(np.arange(len(column)) == first) & (step < 0)]
+        columns += [column, column[open_below]]
+        heights += [z, np.zeros(len(open_below))]
+        steps += [step, np.ones(len(open_below), dtype=step.dtype)]
+    if not columns:
+        return np.zeros(0, dtype=np.int64), np.zeros(0), np.zeros(0)
+    column, z, step = np.concatenate(columns), np.concatenate(heights), np.concatenate(steps)
+    order = np.lexsort((z, column))
+    column, z, step = column[order], z[order], step[order]
+    depth = np.cumsum(step)                    # in how many shells the ray is after this crossing; back to 0 at the end of every column
+    starts = np.nonzero(depth > 0)[0]
+    return column[starts], z[starts], z[starts + 1]
+
+
+def fill_fractions(tris_u, dims, i, j, k, samples=FILL_SAMPLES):
+    """For the voxels (i, j, k) (integer arrays): the share of the volume that is inside the mesh, where inside means inside at least one shell.
+    It is measured with samples x samples rays along z through each voxel: exact along z, sampled along x and y."""
+    result = np.zeros(len(i))
+    if not len(i):
+        return result
+    labels, count = shell_labels(tris_u)
+    ny, nz = int(dims[1]), int(dims[2])
+    width = max(1, FILL_COLUMNS // (ny * samples * samples))  # columns of voxels in a slab along x
+    x_lo, x_hi = tris_u[..., 0].min(axis=1), tris_u[..., 0].max(axis=1)
+    for slab in np.unique(i // width):
+        i0 = int(slab) * width
+        nx = min(width, int(dims[0]) - i0)
+        near = (x_hi >= i0) & (x_lo <= i0 + nx)
+        rays = (tris_u[near] - np.array([i0, 0.0, 0.0])) * np.array([samples, samples, 1.0])  # in this mesh every ray is a column of its own
+        column, z0, z1 = _inside_segments(rays, labels[near], count, nx * samples, ny * samples)
+        voxel_column = (column // (ny * samples) // samples) * ny + column % (ny * samples) // samples
+        # A segment adds (z1 - k clipped to 0..1) - (z0 - k clipped to 0..1) to voxel k of its column. For one end at z in voxel c, that is 1 for every
+        # voxel below c and z - c for voxel c, so each column is summed from the top once, however long the segments are.
+        ends = np.clip(np.concatenate([z1, z0]), 0.0, nz)
+        sign = np.concatenate([np.ones(len(z1)), -np.ones(len(z0))])
+        cell = np.floor(ends).astype(np.int64)
+        index = np.tile(voxel_column, 2) * (nz + 1) + cell
+        shape = (nx * ny, nz + 1)
+        whole = np.bincount(index, weights=sign, minlength=shape[0] * shape[1]).reshape(shape)
+        part = np.bincount(index, weights=sign * (ends - cell), minlength=shape[0] * shape[1]).reshape(shape)
+        above = np.cumsum(whole[:, ::-1], axis=1)[:, ::-1] - whole
+        length = (above + part) / (samples * samples)
+        here = i // width == slab
+        result[here] = length[(i[here] - i0) * ny + j[here], k[here]]
+    return np.clip(result, 0.0, 1.0)
+
+
 # ---- the voxels ----------------------------------------------------------------------------------------------------
 
 def grid_for(triangles, voxel_size=None, resolution=None):
@@ -428,10 +497,16 @@ def grid_for(triangles, voxel_size=None, resolution=None):
     return lo, float(voxel_size), dims
 
 
-def voxelize(triangles, voxel_size=None, resolution=None, surface="center", max_cells=200_000_000):
-    """Returns (solid, origin, voxel_size): a boolean array of the shape dims (True where there is a voxel), the corner of the voxel (0, 0, 0) and the voxel size."""
+def voxelize(triangles, voxel_size=None, resolution=None, surface="center", max_cells=200_000_000, min_fill=None):
+    """Returns (solid, origin, voxel_size): a boolean array of the shape dims (True where there is a voxel), the corner of the voxel (0, 0, 0) and the voxel size.
+    With min_fill (above 0, at most 1) a voxel is solid when at least that share of its volume is inside the mesh, and surface must be left at 'center'."""
     if surface not in ("center", "touch"):
         raise ValueError("surface must be 'center' or 'touch'")
+    if min_fill is not None:
+        if not 0.0 < min_fill <= 1.0:
+            raise ValueError("min_fill must be above 0 and at most 1")
+        if surface == "touch":
+            raise ValueError("give surface='touch' or min_fill, not both")
     if len(triangles) == 0:
         raise ValueError("the mesh has no triangles")
     origin, size, dims = grid_for(triangles, voxel_size, resolution)
@@ -448,13 +523,19 @@ def voxelize(triangles, voxel_size=None, resolution=None, surface="center", max_
     filled = ~outside                       # the surface and everything it encloses, closed cavities included
     inner = tuple(slice(PAD, PAD + int(d)) for d in dims)
 
-    if surface == "center":
+    if surface == "center":          # or min_fill, which takes the place of the center test
         # Only the cells that a triangle touches can have their center outside the mesh (a cell that no triangle touches is wholly in or wholly out).
         # Starting from the cells next to the outside, test the center of each (a ray through the mesh counts the crossings: odd is inside) and take
         # out the ones that are outside; they become outside themselves, so the cells behind them (a part that is thinner than a few voxels) are
         # tested in the next round. The cells next to a cavity are never tested, so cavities stay filled. A cell stays if its center is inside at least one
         # shell of the mesh (ShellParity), so the pieces of a mesh that overlap do not take each other's inside away.
-        parity = None
+        # With min_fill the same peeling takes out the cells that have too little of their volume inside (fill_fractions) instead.
+        parity = enough = None
+        if min_fill is not None:
+            ti, tj, tk = np.nonzero(touched[inner])
+            share = fill_fractions(tris_u, dims, ti, tj, tk)
+            enough = np.zeros(tuple(int(d) for d in dims), dtype=bool)
+            enough[ti, tj, tk] = (share >= min_fill - FILL_TOLERANCE) & (share > FILL_TOLERANCE)
         checked = np.zeros_like(filled)
         while True:
             next_to_outside = np.zeros_like(filled)
@@ -468,9 +549,12 @@ def voxelize(triangles, voxel_size=None, resolution=None, surface="center", max_
             ci, cj, ck = (idx - PAD for idx in np.nonzero(candidates_inner))
             if len(ci) == 0:
                 break
-            if parity is None:
-                parity = ShellParity(tris_u, int(dims[0]), int(dims[1]))
-            removed = ~parity.inside(ci, cj, ck)
+            if enough is not None:
+                removed = ~enough[ci, cj, ck]
+            else:
+                if parity is None:
+                    parity = ShellParity(tris_u, int(dims[0]), int(dims[1]))
+                removed = ~parity.inside(ci, cj, ck)
             if not removed.any():
                 break
             gone = (ci[removed] + PAD, cj[removed] + PAD, ck[removed] + PAD)
@@ -531,7 +615,7 @@ def _flat_floats(array, decimals):
     return "[" + ",".join(text) + "]"
 
 
-def write_json(path, source, origin, voxel_size, dims, voxels, joints, connectivity, surface, chunks=None):
+def write_json(path, source, origin, voxel_size, dims, voxels, joints, connectivity, surface, chunks=None, min_fill=None):
     header = {
         "format": FORMAT_NAME,
         "version": FORMAT_VERSION,
@@ -544,6 +628,8 @@ def write_json(path, source, origin, voxel_size, dims, voxels, joints, connectiv
         "voxelCount": int(len(voxels)),
         "jointCount": int(len(joints)),
     }
+    if min_fill is not None:
+        header["minFill"] = min_fill  # optional, with "surface": "fill"
     with open(path, "w", encoding="utf-8") as f:
         f.write("{\n")
         for key, value in header.items():
@@ -574,7 +660,9 @@ def main(argv=None):
     size = p.add_mutually_exclusive_group(required=True)
     size.add_argument("--voxel-size", type=float, help="edge length of a voxel, in the output units")
     size.add_argument("--resolution", type=int, help="number of voxels along the longest side of the mesh")
-    p.add_argument("--surface", choices=("center", "touch"), default="center", help="solid voxels: center inside the mesh (default), or touching or inside it")
+    solidity = p.add_mutually_exclusive_group()
+    solidity.add_argument("--surface", choices=("center", "touch"), help="solid voxels: center inside the mesh (default), or touching or inside it")
+    solidity.add_argument("--min-fill", type=float, metavar="F", help="solid voxels: at least the share F (above 0, at most 1) of the volume is inside the mesh")
     p.add_argument("--connectivity", type=int, choices=(6, 18, 26), default=6, help="neighbors that are joined: 6 (faces, default), 18 (+ edges), 26 (+ corners)")
     p.add_argument("--scale", type=float, default=1.0, help="factor applied to the mesh first (for example 0.001 for a mesh in millimeters, to get meters)")
     p.add_argument("--zup-to-yup", action="store_true", help="rotate the mesh from a z-up tool's frame into Unity's y-up frame: (x, y, z) -> (x, z, -y)")
@@ -587,6 +675,7 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     output = args.output or os.path.splitext(args.mesh)[0] + ".voxels.json"
+    surface = args.surface or "center"
     try:
         triangles = read_mesh(args.mesh)
         if not np.all(np.isfinite(triangles)):
@@ -601,7 +690,7 @@ def main(argv=None):
                 removals.append("--remove-box %s: cut %d triangles of shell %d, %d of them wholly inside; the cut is closed with %d triangles" % (
                     text, info["triangles_in_box"], info["shell"], info["removed"], info["cap_triangles"]))
         triangles = transform(triangles, args.scale, args.zup_to_yup)
-        solid, origin, voxel_size = voxelize(triangles, args.voxel_size, args.resolution, args.surface, args.max_cells)
+        solid, origin, voxel_size = voxelize(triangles, args.voxel_size, args.resolution, surface, args.max_cells, args.min_fill)
         voxels, joints = build_joints(solid, args.connectivity)
         chunks = None
         if args.smooth and len(voxels):
@@ -614,9 +703,13 @@ def main(argv=None):
     for kind, text in messages:
         print("%s: %s" % (kind, text), file=sys.stderr)
     if len(voxels) == 0:
-        print("warning: no voxel is solid: the voxel size is too large for this mesh (try a smaller one, or --surface touch)", file=sys.stderr)
+        if args.min_fill is not None:
+            print("warning: no voxel is solid: no voxel has the share %g of its volume inside the mesh (try a lower --min-fill or a smaller voxel)" % args.min_fill, file=sys.stderr)
+        else:
+            print("warning: no voxel is solid: the voxel size is too large for this mesh (try a smaller one, or --surface touch)", file=sys.stderr)
 
-    write_json(output, args.mesh, origin, voxel_size, solid.shape, voxels, joints, args.connectivity, args.surface, chunks)
+    write_json(output, args.mesh, origin, voxel_size, solid.shape, voxels, joints, args.connectivity, surface if args.min_fill is None else "fill", chunks,
+               args.min_fill)
 
     mesh_vol = mesh_volume(triangles)
     voxel_vol = len(voxels) * voxel_size ** 3
