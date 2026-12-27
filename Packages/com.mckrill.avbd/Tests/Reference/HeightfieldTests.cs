@@ -116,6 +116,21 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
+        public void Data_NormalsBlendThePrecomputedSlopesOfTheVertices()
+        {
+            // A peak: the middle vertex of 3 x 3 is raised.
+            var heights = new float[9];
+            heights[4] = 1f;
+            HeightfieldData peak = HeightfieldData.Create(3, 3, 1f, float2.zero, heights);
+
+            Assert.IsTrue(peak.TrySample(1f, 1f, out _, out float3 normal));
+            ContactTests.AssertNear(new float3(0f, 1f, 0f), normal, 1e-6f, "the slopes on both sides of the peak cancel");
+            Assert.IsTrue(peak.TrySample(0.9999f, 1f, out _, out float3 before));
+            Assert.IsTrue(peak.TrySample(1.0001f, 1f, out _, out float3 after));
+            ContactTests.AssertNear(before, after, 1e-3f, "continuous from one cell to the next");
+        }
+
+        [Test]
         public void Data_AFlatTerrainHasHeightAndReachOne_AndABoundingBoxAroundTheGrid()
         {
             HeightfieldData flat = HeightfieldData.CreateFlat(30f, 20f, 1f, 0.25f);

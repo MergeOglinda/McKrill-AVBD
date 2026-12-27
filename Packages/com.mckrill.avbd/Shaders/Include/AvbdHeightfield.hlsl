@@ -4,21 +4,24 @@
 // The terrain of the heightfield body (AVBD_KIND_HEIGHTFIELD): a grid of heights in the body's local frame. Mirrors Runtime/Edits/HeightfieldData.cs, which holds the heights.
 //
 // There is at most one heightfield body, so its heights are not per-body records: one R32_FLOAT texture, _Heightfield, with a texel per vertex (texel (i, j) is the height of
-// vertex (i, j)), and two uniforms that describe the grid, all bound next to the body arrays (AvbdBodyBuffers.BindTo):
+// vertex (i, j)), an R32G32_FLOAT texture of the same size, _HeightfieldSlopes, with the precomputed slopes dh/dx and dh/dz at each vertex, and two uniforms that describe the
+// grid, all bound next to the body arrays (AvbdBodyBuffers.BindTo):
 //   _HeightfieldGrid:  vertices along x, vertices along z, cell size, origin x
 //   _HeightfieldRange: origin z, lowest height, highest height, reach scale
 // (the counts are floats). Vertex (i, j) is at the local position (originX + i * cell, height, originZ + j * cell). Inside a cell the surface is the bilinear
 // interpolation of its four heights. The height is read with a linear-clamp SampleLevel, which GPUs filter with 8-bit fractions of a cell, so on a slope it moves in steps of up to
-// 1/256 of the height difference across the cell. The normal and the ray cast read the texels themselves. The terrain is solid below the surface without a bottom, and does not exist outside the grid. With no heightfield body the vertex counts
+// 1/256 of the height difference across the cell. The normal is made from the slopes, blended by the same filter: it is continuous from cell to cell and, on curved ground, not exactly
+// that of the surface. The ray cast reads the height texels themselves. The terrain is solid below the surface without a bottom, and does not exist outside the grid. With no heightfield body the vertex counts
 // are 0 and the texture is a placeholder that nothing reads.
-// The reach scale is the largest 1 / normal.y of the surface (1 for flat ground): the center of a sphere can be that much further than its radius above the surface under it
+// The reach scale is the largest 1 / normal.y of the normals (1 for flat ground): the center of a sphere can be that much further than its radius above the surface under it
 // and still touch it, which the broadphase has to allow for.
-// A kernel that includes this file declares _Heightfield, and the host has to bind it to the kernel.
+// A kernel that includes this file declares both textures, and the host has to bind the ones that the kernel reads.
 
 // The most vertices that the broadphase visits to find the highest point under a footprint; a larger footprint takes the highest vertex of the whole grid.
 #define AVBD_HF_MAX_VISITS 256.0
 
 Texture2D<float> _Heightfield;
+Texture2D<float2> _HeightfieldSlopes;
 float4 _HeightfieldGrid;
 float4 _HeightfieldRange;
 SamplerState sampler_LinearClamp;
@@ -66,20 +69,13 @@ bool AvbdHfHeight(HfGrid g, float x, float z, out float height)
     return true;
 }
 
-// The unit normal (pointing up) of the surface at (x, z), a position inside the grid: the gradient of the bilinear patch of the cell there, from its four texels.
+// The unit normal (pointing up) at (x, z), a position inside the grid: from the precomputed slopes of the four vertices around it, blended by the texture filter.
+// HeightfieldData.TrySampleFiltered is the same arithmetic.
 float3 AvbdHfNormal(HfGrid g, float x, float z)
 {
-    float u = (x - g.origin.x) / g.cell;
-    float v = (z - g.origin.y) / g.cell;
-    float iu = clamp(floor(u), 0.0, g.countX - 2.0);
-    float iv = clamp(floor(v), 0.0, g.countZ - 2.0);
-    float fu = u - iu;
-    float fv = v - iv;
-    // Gathered at the corner that the texels (iu .. iu + 1, iv .. iv + 1) share: x = (iu, iv + 1), y = (iu + 1, iv + 1), z = (iu + 1, iv), w = (iu, iv).
-    float4 q = _Heightfield.GatherRed(sampler_LinearClamp, (float2(iu, iv) + 1.0) / float2(g.countX, g.countZ));
-    float dx = lerp(q.z - q.w, q.y - q.x, fv) / g.cell;
-    float dz = lerp(q.x - q.w, q.y - q.z, fu) / g.cell;
-    return normalize(float3(-dx, 1.0, -dz));
+    float2 uv = (float2(x - g.origin.x, z - g.origin.y) / g.cell + 0.5) / float2(g.countX, g.countZ);
+    float2 slope = _HeightfieldSlopes.SampleLevel(sampler_LinearClamp, uv, 0.0);
+    return normalize(float3(-slope.x, 1.0, -slope.y));
 }
 
 // An upper bound of the surface over the box [xMin, xMax] x [zMin, zMax] (local): the highest vertex of the cells that it touches, or the highest vertex of the grid if that

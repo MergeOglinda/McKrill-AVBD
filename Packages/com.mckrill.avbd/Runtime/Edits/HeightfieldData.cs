@@ -8,7 +8,8 @@ namespace McKrill.Avbd
     /// The terrain of a heightfield body (<see cref="BodyDescriptor.Heightfield"/>): a grid of <see cref="CountX"/> x <see cref="CountZ"/> heights, <see cref="CellSize"/> apart,
     /// in the local frame of the body. Vertex (i, j) is at the local position (Origin.x + i * CellSize, height, Origin.y + j * CellSize), and its height is in the local y direction
     /// of the body; the body's position and rotation place the whole grid. Inside a cell the surface is the bilinear interpolation of its four
-    /// heights, which <see cref="TrySample"/>, the collision shaders and the ray cast share. The collision reads it through the GPU's texture filter, which works with 8-bit fractions of a
+    /// heights, which <see cref="TrySample"/>, the collision shaders and the ray cast share. The normals are precomputed per vertex (the slopes by central differences) and blended across the
+    /// cell, so they are continuous from cell to cell and, on curved ground, not exactly those of the surface. The collision reads both through the GPU's texture filter, which works with 8-bit fractions of a
     /// cell, so on a slope it can differ from <see cref="TrySample"/> by up to 1/512 of the height difference across the cell along each axis.
     ///
     /// The terrain is solid below its surface without a bottom, and does not exist beyond the grid: a body that is outside the footprint does not touch it.
@@ -20,6 +21,7 @@ namespace McKrill.Avbd
         public const int MaxVerticesPerSide = 16384;
 
         readonly float[] heights;
+        readonly float2[] slopes; // per vertex: dh/dx and dh/dz, by central differences (one-sided at the edges of the grid)
 
         /// <summary>Vertices along the local x axis (at least 2).</summary>
         public int CountX { get; }
@@ -40,7 +42,7 @@ namespace McKrill.Avbd
         public float MaxHeight { get; }
 
         /// <summary>
-        /// The largest 1 / normal.y of the surface: how much farther than the radius of a sphere the center can be above the surface under it (in y) and still touch its tangent plane.
+        /// The largest 1 / normal.y of the normals: how much farther than the radius of a sphere the center can be above the surface under it (in y) and still touch its tangent plane.
         /// 1 for a flat terrain. The broadphase uses it to be sure that it never drops a sphere that the narrow phase would collide.
         /// </summary>
         public float ReachScale { get; }
@@ -87,25 +89,26 @@ namespace McKrill.Avbd
             MinHeight = min;
             MaxHeight = max;
 
+            // A blend of the slopes is never steeper than the steepest vertex, so the vertices bound the reach.
+            slopes = new float2[countX * countZ];
             float reach = 1f;
-            for (int j = 0; j + 1 < countZ; j++)
+            for (int j = 0; j < countZ; j++)
             {
-                for (int i = 0; i + 1 < countX; i++)
+                int j0 = math.max(j - 1, 0);
+                int j1 = math.min(j + 1, countZ - 1);
+                for (int i = 0; i < countX; i++)
                 {
-                    float h00 = heights[j * countX + i];
-                    float h10 = heights[j * countX + i + 1];
-                    float h01 = heights[(j + 1) * countX + i];
-                    float h11 = heights[(j + 1) * countX + i + 1];
-                    // The slope in x of the patch goes from one edge's to the other's with z alone, and the slope in z likewise with x: the steepest is at a corner.
-                    float dx = math.max(math.abs(h10 - h00), math.abs(h11 - h01)) / cellSize;
-                    float dz = math.max(math.abs(h01 - h00), math.abs(h11 - h10)) / cellSize;
-                    reach = math.max(reach, math.sqrt(1f + Square(dx) + Square(dz)));
+                    int i0 = math.max(i - 1, 0);
+                    int i1 = math.min(i + 1, countX - 1);
+                    var slope = new float2(
+                        (heights[j * countX + i1] - heights[j * countX + i0]) / ((i1 - i0) * cellSize),
+                        (heights[j1 * countX + i] - heights[j0 * countX + i]) / ((j1 - j0) * cellSize));
+                    slopes[j * countX + i] = slope;
+                    reach = math.max(reach, math.sqrt(1f + math.lengthsq(slope)));
                 }
             }
             ReachScale = reach;
         }
-
-        static float Square(float x) => x * x;
 
         /// <summary>
         /// Builds a heightfield. <paramref name="heights"/> has <c>countX * countZ</c> values, row by row (index <c>j * countX + i</c>); it is copied.
@@ -163,8 +166,8 @@ namespace McKrill.Avbd
         public bool TrySample(float x, float z, out float height, out float3 normal) => Sample(x, z, false, out height, out normal);
 
         /// <summary>
-        /// <see cref="TrySample"/> as the collision shader computes it (AvbdHfHeight and AvbdHfNormal): the height with the fraction of the cell rounded to 1/256, as the texture filter
-        /// of the GPU does, and the normal without that rounding. For the CPU oracle of the tests.
+        /// <see cref="TrySample"/> as the collision shader computes it (AvbdHfHeight and AvbdHfNormal): the height and the normal with the fraction of the cell rounded to 1/256, as the
+        /// texture filter of the GPU does. For the CPU oracle of the tests.
         /// </summary>
         internal bool TrySampleFiltered(float x, float z, out float height, out float3 normal) => Sample(x, z, true, out height, out normal);
 
@@ -177,28 +180,20 @@ namespace McKrill.Avbd
             if (!(u >= 0f && u <= CountX - 1 && v >= 0f && v <= CountZ - 1))
                 return false;
 
-            Cell(u, v, out float fu, out float fv, out float h00, out float h10, out float h01, out float h11);
-            float dx = math.lerp(h10 - h00, h11 - h01, fv) / CellSize;
-            float dz = math.lerp(h01 - h00, h11 - h10, fu) / CellSize;
-            normal = math.normalize(new float3(-dx, 1f, -dz));
-
             if (filtered)
-                Cell(math.floor(u * 256f + 0.5f) / 256f, math.floor(v * 256f + 0.5f) / 256f, out fu, out fv, out h00, out h10, out h01, out h11);
-            height = math.lerp(math.lerp(h00, h10, fu), math.lerp(h01, h11, fu), fv);
-            return true;
-        }
-
-        // The cell of the grid position (u, v), which is inside the grid: the fractions in it and its four heights.
-        void Cell(float u, float v, out float fu, out float fv, out float h00, out float h10, out float h01, out float h11)
-        {
+            {
+                u = math.floor(u * 256f + 0.5f) / 256f;
+                v = math.floor(v * 256f + 0.5f) / 256f;
+            }
             int i = math.min((int)math.floor(u), CountX - 2);
             int j = math.min((int)math.floor(v), CountZ - 2);
-            fu = u - i;
-            fv = v - j;
-            h00 = heights[j * CountX + i];
-            h10 = heights[j * CountX + i + 1];
-            h01 = heights[(j + 1) * CountX + i];
-            h11 = heights[(j + 1) * CountX + i + 1];
+            float fu = u - i;
+            float fv = v - j;
+            int k = j * CountX + i;
+            height = math.lerp(math.lerp(heights[k], heights[k + 1], fu), math.lerp(heights[k + CountX], heights[k + CountX + 1], fu), fv);
+            float2 slope = math.lerp(math.lerp(slopes[k], slopes[k + 1], fu), math.lerp(slopes[k + CountX], slopes[k + CountX + 1], fu), fv);
+            normal = math.normalize(new float3(-slope.x, 1f, -slope.y));
+            return true;
         }
 
         /// <summary>The height of the surface at the local position (x, z), or <paramref name="outside"/> beyond the grid.</summary>
@@ -226,7 +221,7 @@ namespace McKrill.Avbd
             return top;
         }
 
-        // The GPU side (AvbdHeightfield.hlsl): the heights are the texels of a texture, and two uniforms describe the grid.
+        // The GPU side (AvbdHeightfield.hlsl): the heights are the texels of one texture, the slopes of another, and two uniforms describe the grid.
 
         /// <summary>_HeightfieldGrid: vertices in x, vertices in z, cell size, origin x.</summary>
         internal Vector4 GridParams => new Vector4(CountX, CountZ, CellSize, Origin.x);
@@ -236,5 +231,8 @@ namespace McKrill.Avbd
 
         /// <summary>The texels, row by row (the row is z). Not a copy: the caller only reads it.</summary>
         internal float[] ToTexels() => heights;
+
+        /// <summary>The texels of the slope texture (dh/dx, dh/dz per vertex), in the same order. Not a copy either.</summary>
+        internal float2[] ToSlopeTexels() => slopes;
     }
 }

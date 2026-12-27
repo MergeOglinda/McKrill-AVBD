@@ -678,6 +678,8 @@ namespace McKrill.Avbd.Tests
             Assert.GreaterOrEqual(range.w, 1f, "the reach scale");
             Assert.AreEqual(12, terrain.ToTexels().Length);
             Assert.AreEqual(5f, terrain.ToTexels()[5], "row by row: vertex (2, 1)");
+            Assert.AreEqual(12, terrain.ToSlopeTexels().Length);
+            Assert.AreEqual(new Unity.Mathematics.float2(2f, 6f), terrain.ToSlopeTexels()[5], "1 per cell along x and 3 along z, in cells of 0.5");
         }
 
         [Test]
