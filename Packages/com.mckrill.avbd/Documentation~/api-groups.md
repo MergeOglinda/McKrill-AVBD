@@ -124,6 +124,18 @@ mover.BeginHold(grabbed, pointerWorld);
 mover.Hold(grabbed, pointerWorld, pointerVelocity);
 ```
 
+### SetDriven
+
+```csharp
+public void SetDriven(uint groupMask, bool driven)
+```
+
+Marks the bodies of the group as driven, or removes the mark. The mark has an effect only with sleeping on. The sleep test of a driven body uses the unbalanced force on the body, not the distance that it moves. See [Sleeping](sleeping.md#driven-bodies).
+
+The function applies the pending body edits first. A group mask of 0 does nothing. The mark stays until you remove it.
+
+`Move`, `Hold` and `SetDriven` do not wake a sleeping body. Call `AvbdBodyBuffers.Wake` to wake it.
+
 ## GroupBitAllocator
 
 `GroupBitAllocator` gives out single bits of the group mask for temporary groups, and takes them back. The group rotator uses it. A group that lives for the length of one call needs its bit only until the GPU has finished its work. The bit is then free for the next call. Thus you can rotate many groups in one frame with a few bits.

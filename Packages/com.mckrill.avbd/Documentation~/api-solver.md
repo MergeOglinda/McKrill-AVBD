@@ -25,6 +25,13 @@ settings.iterations = 20;
 | `penaltyMin` | 1 | The lowest penalty that a constraint row can have. It must be finite and above 0. |
 | `penaltyMax` | 1e10 | The highest penalty that a constraint row can have. It must be finite and not less than `penaltyMin`. |
 | `sphereContactAngularDamping` | 0 | The rolling resistance of spheres. See below. |
+| `enableSleeping` | `false` | Lets bodies that are at rest sleep. See [Sleeping](sleeping.md). |
+| `sleepMinSteps` | 30 | The number of quiet steps before a body can sleep. |
+| `sleepDistance` | 0.01 | The largest distance, in meters, that a quiet body moves from its reference position. |
+| `sleepForce` | 0.05 | The largest unbalanced force for a quiet driven body, as a speed in m/s. |
+| `sleepCheckInterval` | 2 | The number of steps between two sleep checks. |
+| `sleepWakeRounds` | 2 | The number of wake rounds through joints and springs in each step. |
+| `islandIterations` | 3 | The number of iterations of the island pass. See [Islands](sleeping.md#islands). |
 
 The defaults of `alpha`, `betaLin`, `betaAng`, `gamma`, `penaltyMin` and `penaltyMax` are the values of the upstream avbd-demo3d solver. Change them only if you know the AVBD method.
 
@@ -89,11 +96,15 @@ The step does these tasks in this order:
 
 1. It applies the pending body edits.
 2. It rebuilds the constraints, if you added constraints since the last rebuild.
-3. It runs the broadphase and the prediction.
-4. It runs the narrow phase, if the world has contacts.
-5. It runs the solver iterations (a primal pass and a dual pass in each iteration).
-6. It raises the `BeforeVelocityUpdate` event.
-7. It updates the velocities.
+3. It runs the broadphase, if the world has contacts.
+4. If sleeping is on, it wakes bodies.
+5. It runs the prediction.
+6. It runs the narrow phase, if the world has contacts.
+7. It runs the solver iterations (a primal pass and a dual pass in each iteration).
+8. It finds the islands, if sleeping is on or an `AvbdConnectivity` exists.
+9. It raises the `BeforeVelocityUpdate` event.
+10. It updates the velocities.
+11. If sleeping is on, it puts bodies that are at rest to sleep. It does this every `sleepCheckInterval` steps. It also does this in the last step before the quiet counts start again.
 
 Call `Step` from the main thread only. Do not call it from a `BeforeVelocityUpdate` handler.
 
@@ -113,7 +124,7 @@ An explosion gives a radial impulse to the bodies near a point. You queue an exp
 
 A body in range receives a velocity change of `impulse * (1 - distance / radius)^2 / mass` along the line from the center. Thus a light body flies faster than a heavy body. At the edge of the radius the change is zero. The impulse acts a little away from the center of mass, so the body also gets a small spin.
 
-An explosion does not act on static bodies or on kinematic bodies. The constraints and contacts solve the step as usual. Thus a structure of joined bodies is loaded through its joints.
+An explosion does not act on static bodies or on kinematic bodies. It wakes the sleeping bodies in its radius (see [Sleeping](sleeping.md)). The constraints and contacts solve the step as usual. Thus a structure of joined bodies is loaded through its joints.
 
 ### Explode (world position)
 

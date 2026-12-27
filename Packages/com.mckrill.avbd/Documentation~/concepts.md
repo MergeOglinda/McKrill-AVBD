@@ -25,6 +25,10 @@ The density of a body sets the type of the body.
 
 The shape of a body cannot change after you spawn it. A body is a box or a sphere.
 
+## Sleeping bodies
+
+The solver can stop the work on bodies that are at rest. This is off by default. A sleeping body does not move until the solver or your code wakes it. Some changes to a scene do not wake a body. See [Sleeping](sleeping.md).
+
 ## Edits are delayed
 
 `Spawn`, `Remove` and the `Set` functions of `AvbdBodyBuffers` only record an edit on the CPU. They return at once. The edits go to the GPU when you call `AvbdBodyBuffers.ApplyEdits`. `AvbdSolver.Step` calls it for you. Other functions that write the body buffers also call it. These are the functions of the group mover, the group labeler, the group rotator, the connectivity (`AvbdConnectivity.Refresh`) and the ray caster.

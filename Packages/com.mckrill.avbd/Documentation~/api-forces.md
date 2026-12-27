@@ -14,6 +14,10 @@ Static bodies and kinematic bodies are never moved by a field. A body that is in
 
 To set the group mask of a body, use `BodyDescriptor.groupMask` or `AvbdBodyBuffers.SetGroupMask`. To label the bodies near a point on the GPU, use `AvbdGroupLabeler` (see [Groups](api-groups.md)).
 
+## Sleeping bodies
+
+With sleeping on, a force field that acts on a sleeping body wakes it. See [When a body wakes](sleeping.md#when-a-body-wakes).
+
 ## Functions of AvbdSolver
 
 ### AddForceField
