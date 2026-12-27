@@ -11,6 +11,7 @@ python3 Tools/Voxelize/voxelize_stl.py model.stl -o model.voxels.json --voxel-si
 python3 Tools/Voxelize/voxelize_stl.py model.stl -o model.voxels.json --resolution 64 --zup-to-yup
 python3 Tools/Voxelize/voxelize_stl.py model.obj -o model.voxels.json --voxel-size 0.1
 python3 Tools/Voxelize/voxelize_stl.py model.stl -o model.voxels.json --voxel-size 0.1 --smooth
+python3 Tools/Voxelize/voxelize_stl.py model.stl -o model.voxels.json --voxel-size 0.1 --min-fill 0.3
 ```
 
 ## Options
@@ -23,6 +24,7 @@ python3 Tools/Voxelize/voxelize_stl.py model.stl -o model.voxels.json --voxel-si
 | `--resolution N` | Grid size as the number of voxels along the longest side of the mesh. Exactly one of `--voxel-size` and `--resolution` is required. |
 | `--surface center` (default) | A voxel is solid if its **center** is inside the mesh, that is inside at least one of its shells (see *How the fill works*). The voxel volume is close to the mesh volume. |
 | `--surface touch` | A voxel is solid if it touches or is inside the mesh. Conservative: the result contains the mesh. |
+| `--min-fill F` | Instead of `--surface` (not together with it): a voxel is solid if at least the share `F` of its **volume** is inside the mesh, `F` above 0 and at most 1. See *Threshold on the volume*. |
 | `--connectivity 6` (default) | Joint every voxel to its 6 face neighbors. `18` adds the 12 edge neighbors, `26` adds the 8 corner neighbors. |
 | `--scale F` | Multiplies the mesh first, for example `0.001` for a mesh in millimeters. |
 | `--zup-to-yup` | Rotates the mesh from a z-up frame (most CAD tools) to Unity's y-up frame: `(x, y, z) -> (x, z, -y)`. |
@@ -52,6 +54,18 @@ Only the vertices (`v`) and the faces (`f`) of an OBJ are used. A face corner ca
    other therefore make up the *union* of the pieces: counted together, the crossings in the overlap would cancel each
    other and the voxels there, next to the outside, would be missing.
 
+With `--min-fill`, step 4 removes the voxels on the boundary that have less than the share `F` of their volume inside.
+
+## Threshold on the volume (`--min-fill`)
+
+`--min-fill F` makes a voxel only where enough of the cell is filled. A low `F` (0.1) keeps thin parts and makes the object larger than the mesh; a high `F` (0.9) makes it smaller and drops thin parts. `0.5` gives about the volume of the mesh, like `--surface center`, but not the same voxels.
+
+- The share is the volume of the union of the shells inside the cell, divided by the volume of the cell. It is measured with 16 x 16 rays along z through each cell: exact along z, sampled along x and y. A flat face that is perpendicular to x or y is therefore seen in steps of 1/16 of a cell (an error of at most 1/32).
+- A voxel that misses `F` by less than 0.003 is kept, so a voxel that is exactly at the threshold (half filled at `--min-fill 0.5`, full at `--min-fill 1`) is solid. A voxel with 0.3% of its volume inside or less is never solid.
+- As with `--surface center`, a closed cavity is solid whatever `F` is.
+- The grid starts at the minimum corner of the mesh, so the last cell along an axis can be only partly filled while the first one is full. With a high `F`, a symmetric mesh can then lose a layer on one side only.
+- With `--smooth`, the mesh in a removed cell goes to a neighboring voxel (see *Smooth surface*). With a high `F`, a thin part can have no voxel around it; the script warns that those pieces are not drawn.
+
 ## Output format
 
 JSON, `"format": "mckrill-avbd-voxels"`, `"version": 1`. The arrays are flat arrays of integers so that Unity's
@@ -76,6 +90,8 @@ JSON, `"format": "mckrill-avbd-voxels"`, `"version": 1`. The arrays are flat arr
 
 | Field | Meaning |
 |---|---|
+| `surface` | `"center"`, `"touch"` or, with `--min-fill`, `"fill"`. |
+| `minFill` | Optional, only with `--min-fill`: the threshold. Readers that do not know the key ignore it (the Voxel Object Editor Demo keeps `surface` but not `minFill` when it saves). |
 | `voxelSize` | Edge length of a voxel (and of its box body). |
 | `origin` | Minimum corner of voxel `(0,0,0)`, in the output frame. |
 | `gridDimensions` | Number of cells along x, y, z. |
@@ -158,7 +174,7 @@ How a chunk is made (`smooth_chunks.py`):
 
 1. The triangles are clipped (exactly, Sutherland-Hodgman) against the cell boxes they cross. The corner normals are smoothed over the neighbors of a corner (angle weighted, up to `--crease` degrees) before the clipping, so the normals are continuous across the cells.
 2. A mesh of several shells (pieces that share no vertices) is the union of them, as in the voxel fill. The winding of every shell is turned outward on its own: a shell whose triangles agree about their winding (every edge is run as often in one direction as in the other) is kept or turned as a whole, by the sign of its volume, and only in other shells is each triangle tested by itself. The wall of a closed cavity (the script fills it) is a shell that is inside another one, so it is left out: it cannot be seen. The inside tests of the caps are made shell by shell (inside any of them), and the pieces of a shell that are inside another shell are left out. A piece that the surface of another shell crosses is split into small triangles and each is judged by its center, so along the line in which two shells meet a chunk can be open by a sliver (a few percent of a cell face at most).
-3. Mesh in a cell that has no voxel (the surface bulges past the voxels' edge, with `--surface center`) goes to the nearest voxel around it, so it is not lost. That piece can lie up to one cell away from its block.
+3. Mesh in a cell that has no voxel (the surface bulges past the voxels' edge, with `--surface center` or `--min-fill`) goes to the nearest voxel around it, so it is not lost. That piece can lie up to one cell away from its block.
 4. On every face of a cell that borders a cell of **another chunk** that is solid there, the chunk gets a flat cap: the cross-section of the mesh with that face, triangulated. Both neighbors get a cap, so each chunk is closed and, alone, a solid piece.
 
 All chunks of a file are stored in a few flat arrays:
@@ -200,7 +216,7 @@ The tests check that the voxels, joints and chunks of the shipped files are what
 - Pieces that share vertices with each other (two boxes that touch in a corner or along an edge, with the vertices at the same place) are one shell, so
   the overlap rule does not apply between them, in the voxel fill and in `--smooth` alike.
 - With `--smooth`, a mesh whose shells overlap gets chunks that make up the union, except along the line in which the surfaces meet, where a chunk can be open by a sliver (see *Smooth surface*). A face of the mesh that lies on the plane between two cells (within about a ten-thousandth of a cell) next to a cell that the other shell makes solid can get a doubled face there; the offset of the mesh that the baking applies (`GUARD`) keeps most meshes clear of it.
-- Features thinner than about one voxel can vanish with `--surface center`; use `--surface touch` or a smaller voxel.
+- Features thinner than about one voxel can vanish with `--surface center`; use `--surface touch`, a low `--min-fill` or a smaller voxel.
 - The grid has to fit in memory: `--max-cells` stops runs that would not.
 - Large voxel counts mean many bodies and joints. At `--connectivity 6` there are about 3 joints per voxel.
 
