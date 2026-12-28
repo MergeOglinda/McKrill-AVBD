@@ -55,6 +55,23 @@ namespace McKrill.Avbd.Reference
             }
         }
 
+        /// <summary>
+        /// For every body slot below <paramref name="bodyCount"/>: does it have a manifold with at least one contact point? What the velocity kernel finds in the
+        /// constraint lists and the pairs (<c>VelocityContact</c>), for the rolling resistance of spheres. Joints and springs do not count and do not exempt a body.
+        /// </summary>
+        public bool[] Touching(int bodyCount)
+        {
+            var touching = new bool[bodyCount];
+            for (int a = 0; a < bodyCount && a < ContactBodies; a++)
+                for (int b = 0; b < a; b++)
+                    if (PairCounts[ContactLayout.PairIndex(a, b)] > 0u)
+                    {
+                        touching[a] = true;
+                        touching[b] = true;
+                    }
+            return touching;
+        }
+
         /// <summary>A spawned or removed slot does not keep the manifolds of its previous body.</summary>
         public void ForgetSlot(int slot)
         {

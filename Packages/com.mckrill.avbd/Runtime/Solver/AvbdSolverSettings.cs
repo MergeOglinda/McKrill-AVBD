@@ -37,10 +37,11 @@ namespace McKrill.Avbd
         public float penaltyMax;
 
         /// <summary>
-        /// Rolling resistance of spheres: the rate in 1/s at which the angular velocity of a sphere body decays. It acts in every step on every sphere that the solver moves,
-        /// whether or not it touches another body and whether or not it has joints or springs. At the end of each step the angular velocity is multiplied by exp(-rate dt).
-        /// A rolling sphere then slips a little against the ground, friction takes the slip out of its linear velocity, and it comes to rest instead of rolling on. A sphere in
-        /// the air loses spin as well, and so do the spheres of a jointed object, which brakes the rotation of that object. 0 is off (the default). Boxes are not damped.
+        /// Rolling resistance of spheres: the rate in 1/s at which the angular velocity of a sphere body decays while the sphere touches another body (a manifold
+        /// with at least one contact point in its constraint list). Joints and springs do not exempt a sphere, so the spheres of a jointed object that touch each other
+        /// or the ground are damped too. At the end of each step the angular velocity is multiplied by exp(-rate dt). A rolling sphere then slips a little against the
+        /// ground, friction takes the slip out of its linear velocity, and it comes to rest instead of rolling on. 0 is off (the default: the velocity update is then
+        /// exactly the plain stage U). Boxes, and spheres without a contact, are not damped.
         /// </summary>
         public float sphereContactAngularDamping;
 
