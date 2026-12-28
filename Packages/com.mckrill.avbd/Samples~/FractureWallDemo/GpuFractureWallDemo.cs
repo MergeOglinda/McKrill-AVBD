@@ -523,26 +523,40 @@ namespace McKrill.Avbd.Samples
 
             // Joints. The bottom row is not joined to itself, only to the row above it. A block is joined to the block on its left, and to the two blocks under it: with a shift of half a block, those are
             // (c, c + 1) in an odd row and (c - 1, c) in an even one.
-            jointCount = 0;
+            // The records are added in the order of the bodies' slots (the lower slot of the pair first, then the higher), not row by row: the bodies sit in
+            // Z-curve order, so the records of one body and of its neighbors end up in neighboring memory, and the solver reads them with fewer cache misses.
+            var pairs = new List<(ulong key, int a, int b)>(); // a and b are indices into positions; spawned[1 + i] is the body of positions[i]
+            void Pair(int a, int b)
+            {
+                BodyHandle handleA = spawned[1 + a], handleB = spawned[1 + b];
+                if (!handleA.IsValid || !handleB.IsValid)
+                    return;
+                uint low = (uint)Mathf.Min(handleA.Slot, handleB.Slot);
+                uint high = (uint)Mathf.Max(handleA.Slot, handleB.Slot);
+                pairs.Add((((ulong)low << 32) | high, a, b));
+            }
             for (int w = 0; w < walls; w++)
             {
                 int first = w * perWall;
                 for (int r = 1; r < rows; r++)   // the bottom row is static: its blocks need no joints to each other
                     for (int c = 0; c < columns; c++)
                     {
-                        BodyHandle self = spawned[1 + first + r * columns + c];
-                        float3 selfPosition = positions[first + r * columns + c];
+                        int self = first + r * columns + c;
                         if (c > 0)
-                            Join(self, selfPosition, spawned[1 + first + r * columns + c - 1], positions[first + r * columns + c - 1]);
+                            Pair(self, self - 1);
                         int firstBelow = (r & 1) == 1 ? c : c - 1;
                         for (int k = 0; k < 2; k++)
                         {
                             int below = firstBelow + k;
                             if (below >= 0 && below < columns)
-                                Join(self, selfPosition, spawned[1 + first + (r - 1) * columns + below], positions[first + (r - 1) * columns + below]);
+                                Pair(self, first + (r - 1) * columns + below);
                         }
                     }
             }
+            pairs.Sort((x, y) => x.key.CompareTo(y.key));
+            jointCount = 0;
+            foreach ((ulong _, int a, int b) in pairs)
+                Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b]);
             bodies.ApplyEdits();
 
             CreateInstanceBuffer();
