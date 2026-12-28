@@ -389,6 +389,8 @@ namespace McKrill.Avbd
             // Stage B, on the poses of the end of the previous step, like the reference solver's broadphase.
             DispatchBroadphase();
 
+            // Stage D, before predict: the pose array still holds the start-of-step pose, which is what the joints are evaluated at.
+            DispatchConstraintInit();
             DispatchPredict();
             if (constraints.HasContacts)
             {
@@ -397,7 +399,6 @@ namespace McKrill.Avbd
                 DispatchNarrowphase();
                 constraints.RefreshContactTopology();
             }
-            DispatchConstraintInit();
             DispatchSolveHeader();
             bool fused = FuseDualUpdate && (constraints.RecordCount > 0 || constraints.HasContacts);
             lastDualSweep = 0u;

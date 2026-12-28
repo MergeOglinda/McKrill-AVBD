@@ -704,6 +704,42 @@ namespace McKrill.Avbd.Tests
             }
         }
 
+        // ConstraintInit runs before predict. It takes the start pose of a body that predict moves from the pose array, and that of a kinematic body from the
+        // state record, where it can differ from the pose (a move with GroupRotateOptions.KeepStart).
+        [Test]
+        public void Gpu_ConstraintInit_ReadsTheStartPoseOfAKinematicBody_AndThePoseOfTheOthers()
+        {
+            RequireCompute();
+            using (var buffers = new AvbdBodyBuffers(Capacity))
+            using (var constraints = new AvbdConstraintBuffers(buffers, 8))
+            {
+                BodyDescriptor kinematic = BodyDescriptor.Box(new float3(1f, 1f, 1f), 1f, float3.zero);
+                kinematic.kinematic = true;
+                BodyHandle a = buffers.Spawn(kinematic);
+                BodyHandle b = buffers.Spawn(BodyDescriptor.Box(new float3(1f, 1f, 1f), 1f, new float3(2f, 0f, 0f)));
+                var rA = new float3(1f, 0f, 0f);
+                var rB = new float3(-1f, 0f, 0f);
+                Assert.AreEqual(0, constraints.AddJoint(a, b, rA, rB));
+                var solver = new AvbdSolver(buffers, Settings(1), null, constraints);
+                solver.Step();
+
+                // Start poses that differ from the poses, for both bodies. Only the kinematic body's is to be read.
+                var state = new BodyStateRecord[Capacity];
+                buffers.State.GetData(state);
+                state[a.Slot].startPosition.x += 0.25f;
+                state[b.Slot].startPosition.y += 0.5f;
+                buffers.State.SetData(state);
+                solver.DispatchConstraintInit();
+
+                var records = new ConstraintRecord[1];
+                constraints.ReadRecords(records);
+                BodyStateRecord sa = state[a.Slot], sb = state[b.Slot];
+                float3 anchorA = AvbdQuat.Transform(sa.startPosition.xyz, new quaternion(sa.startRotation), rA);
+                float3 anchorB = AvbdQuat.Transform(sb.position.xyz, new quaternion(sb.rotation), rB);
+                AssertNear(new float4(anchorA - anchorB, records[0].c0Lin.w), records[0].c0Lin, 1e-4f, "c0Lin");
+            }
+        }
+
         [TestCase(1)]
         [TestCase(3)]
         public void Gpu_Step_MatchesTheOracle_OnThePlasticScene(int iterations)
