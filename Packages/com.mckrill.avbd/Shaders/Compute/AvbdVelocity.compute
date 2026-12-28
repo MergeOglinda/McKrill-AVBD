@@ -2,14 +2,23 @@
 // linear velocity for the next step's adaptive warm start.
 // Mirrored by Reference/Stages/CpuVelocity.cs, which the tests compare against.
 //
-// With sphereContactAngularDamping above 0 in the solver settings, the angular velocity of every sphere the solver moved is multiplied by exp(-rate dt): touching
-// something or not, joined or not. It is the rolling resistance that lets a ball come to rest.
+// Two kernels, the same arithmetic:
+//   Velocity         the plain update. Needs only the body arrays.
+//   VelocityContact  the same, and then the angular velocity of a sphere that touches another body (a manifold of its list with at least one contact point)
+//                    is multiplied by exp(-rate dt), the rate being sphereContactAngularDamping of the solver settings: the rolling resistance that lets a
+//                    ball come to rest. Joints and springs do not exempt a sphere. The host picks this kernel only with a rate above 0 and a manifold pool,
+//                    because it also reads the constraint lists and the pairs.
 
 #pragma kernel Velocity
+#pragma kernel VelocityContact AVBD_VELOCITY_CONTACT
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdSolverParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdMath.hlsl"
+#ifdef AVBD_VELOCITY_CONTACT
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContactRecords.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdListParams.hlsl"
+#endif
 
 StructuredBuffer<BodyStateRecord>   _BodyState;
 RWStructuredBuffer<BodyMotionRecord> _BodyMotion;
@@ -22,6 +31,11 @@ RWStructuredBuffer<BodyMetaRecord>  _BodyMeta;
 StructuredBuffer<float2>            _BodyResidual;
 // One float4 per body (AvbdSleep.Anchor): xyz = the position that the sleep test compares the body with, w = 1 once it has been written (0: never seen). Written when the body is not quiet.
 RWStructuredBuffer<float4>          _SleepAnchor;
+#ifdef AVBD_VELOCITY_CONTACT
+StructuredBuffer<BodyRangeRecord>   _BodyRange;      // z = the contacts among the entries of the body's list (the first z)
+StructuredBuffer<uint>               _ConstraintList; // the list entries, grouped per body
+StructuredBuffer<ContactPairRecord> _ContactPairs;   // ident.z = number of points of a manifold
+#endif
 
 uint _Base;
 uint _Count; // slots to process: [0, _Count)
@@ -59,8 +73,21 @@ void UpdateVelocity(uint slot)
         v.linearVel = float4((s.position.xyz - s.startPosition.xyz) / dt, 0.0);
         v.angularVel = float4(AvbdQuatDifference(s.rotation, s.startRotation) / dt, 0.0);
 
-        if (AVBD_SPHERE_CONTACT_ANGULAR_DAMPING > 0.0 && AvbdBodyKind(flags) == AVBD_KIND_SPHERE)
-            v.angularVel.xyz *= exp(-AVBD_SPHERE_CONTACT_ANGULAR_DAMPING * dt);
+#ifdef AVBD_VELOCITY_CONTACT
+        if (AvbdBodyKind(flags) == AVBD_KIND_SPHERE)
+        {
+            // The sphere touches something if one of its manifolds has points. Its contacts are the first range.z entries of its list.
+            uint4 range = _BodyRange[slot].range;
+            bool touching = false;
+            for (uint e = 0u; e < range.z && !touching; e++)
+            {
+                uint entry = _ConstraintList[range.x + e];
+                touching = (entry & AVBD_LIST_CONTACT_FLAG) != 0u && _ContactPairs[entry & ~AVBD_LIST_CONTACT_FLAG].ident.z > 0u;
+            }
+            if (touching)
+                v.angularVel.xyz *= exp(-AVBD_SPHERE_CONTACT_ANGULAR_DAMPING * dt);
+        }
+#endif
     }
 
     _BodyMotion[slot] = v;
@@ -101,6 +128,15 @@ void UpdateVelocity(uint slot)
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void Velocity(uint3 id : SV_DispatchThreadID)
+{
+    uint slot = _Base + id.x;
+    if (slot >= _Count)
+        return;
+    UpdateVelocity(slot);
+}
+
+[numthreads(AVBD_GROUP_SIZE, 1, 1)]
+void VelocityContact(uint3 id : SV_DispatchThreadID)
 {
     uint slot = _Base + id.x;
     if (slot >= _Count)

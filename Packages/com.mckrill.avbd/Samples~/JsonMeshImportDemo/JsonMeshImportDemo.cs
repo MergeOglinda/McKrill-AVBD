@@ -141,7 +141,7 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Range(0f, 1f)] float gamma = 0.999f;
         [SerializeField, Min(1e-3f)] float penaltyMin = 2000f;
         [SerializeField, Min(1e-3f)] float penaltyMax = 1e10f;
-        [Tooltip("Rolling resistance of spheres (AvbdSolverSettings.sphereContactAngularDamping), in 1/s: the spin of every sphere decays at this rate, so a ball comes to rest instead of rolling for a long time; a rolling ball slows down at about a third of it. Every sphere is damped, in the air or not, also the voxels of an object (which brakes its rotation), and only with Spheres instead of boxes. 0 is off.")]
+        [Tooltip("Rolling resistance of spheres (AvbdSolverSettings.sphereContactAngularDamping), in 1/s: the spin of a sphere that touches something decays at this rate, so a ball comes to rest instead of rolling for a long time; a rolling ball slows down at about a third of it. The voxels of an object that touch something are damped too. Only with Spheres instead of boxes. 0 is off.")]
         [SerializeField, Min(0f)] float sphereRollingDamping = 5f;
         [Tooltip("Lets quiet objects fall asleep (AvbdSolverSettings.enableSleeping): bodies that joints or contacts hold together are one island (the solver finds the islands on the GPU every step; the ground joins nothing), so an object, and the objects piled on it, sleep together, when every awake voxel of the island is quiet (only its position counts, not its rotation), and wake together. A sleeping voxel leaves the solve and is a fixed body to the others until something wakes it. The demo builds the settings from these fields every frame, so set the sleeping values here or in the panel, not on the solver.")]
         [SerializeField] bool enableSleeping;
@@ -2994,7 +2994,7 @@ namespace McKrill.Avbd.Samples
             gravity.y = GUILayout.HorizontalSlider(gravity.y, -30f, 30f);
             gravity.z = GUILayout.HorizontalSlider(gravity.z, -30f, 30f);
 
-            GUILayout.Label("Sphere rolling damping: " + sphereRollingDamping.ToString("0.0") + " /s   (spin decay of every sphere; 0 is off)");
+            GUILayout.Label("Sphere rolling damping: " + sphereRollingDamping.ToString("0.0") + " /s   (spin decay of a sphere that touches something; 0 is off)");
             sphereRollingDamping = GUILayout.HorizontalSlider(sphereRollingDamping, 0f, 20f);
 
             // Sleeping: the thresholds are on a log scale (the distance 0.0001 to 10 m, the force 0.001 to 1,000,000).
