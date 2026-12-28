@@ -65,6 +65,9 @@ namespace McKrill.Avbd
         GraphicsBuffer commands;
         bool disposed;
 
+        /// <summary>Set by the solver from <see cref="AvbdSolverSettings.enableSleeping"/>: the constraint buffers then ask a sleeping body to wake when a joint is added to it.</summary>
+        internal bool SleepingEnabled { get; set; }
+
         /// <param name="capacity">Number of body slots. Fixed for the lifetime of the object.</param>
         /// <param name="commandBatchSize">Commands uploaded per dispatch. Larger edit batches are applied in several dispatches.</param>
         /// <param name="editShader">The edit compute shader. Defaults to the one in the package's shader set.</param>
@@ -267,6 +270,16 @@ namespace McKrill.Avbd
         {
             ThrowIfDisposed();
             return queue.SetKinematic(handle, kinematic);
+        }
+
+        /// <summary>
+        /// Asks a sleeping body to wake up before the next step (see <see cref="AvbdSolverSettings.enableSleeping"/>). Does nothing to a body that is awake. Editing a sleeping
+        /// body (anything but its appearance) wakes it too; moving it with the group mover does not.
+        /// </summary>
+        public bool Wake(BodyHandle handle)
+        {
+            ThrowIfDisposed();
+            return queue.Wake(handle);
         }
 
         // ---- stage E ----------------------------------------------------------------------------------

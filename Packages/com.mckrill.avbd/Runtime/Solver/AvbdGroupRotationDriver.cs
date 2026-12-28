@@ -432,7 +432,7 @@ namespace McKrill.Avbd
     /// In every step that has something to move for an <see cref="AvbdConnectivity"/>, its <see cref="AvbdConnectivity.Refresh"/> runs first, after the solve of that step (so the joints that
     /// the step broke are already counted), and the marks it makes are used by that step's rotations and translations only: they are never older than the step. The <b>Refresh runs once per connectivity
     /// per step, however many drives of either kind use it</b>: a group that is turned and moved in the same step, or two plates of one airplane, share it. A step with nothing to move (every drive of an
-    /// object has reached its target) runs no dispatch of the driver. A <c>Refresh</c> is about 4 + 6 x <see cref="AvbdConnectivity.MaxIterations"/> small dispatches and each moved plate adds 5 (a rotation) or
+    /// object has reached its target) runs no dispatch of the driver. A <c>Refresh</c> is one small dispatch (the islands are found once per step by the solver, for all the connectivities and for sleeping, so that nothing is computed twice) and each moved plate adds 5 (a rotation) or
     /// 4 to 5 (a translation: select, offset, joints if the set has any, move, clear), per step. The drives are applied in the order in which they were added, so a group that has both is turned and moved in that order.
     /// </para>
     /// <para>

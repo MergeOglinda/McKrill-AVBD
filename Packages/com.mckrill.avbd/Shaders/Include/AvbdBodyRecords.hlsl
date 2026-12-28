@@ -9,7 +9,9 @@
 // Flag bits (rule P7). Each bit has one owning writer stage.
 #define AVBD_BODY_FLAG_FREE      (1u << 0) // slot holds no body. Owner: E
 #define AVBD_BODY_FLAG_KINEMATIC (1u << 1) // moved by the user, not solved. Owner: E
-#define AVBD_BODY_FLAG_ASLEEP    (1u << 2) // resting. Owner: Z
+#define AVBD_BODY_FLAG_ASLEEP    (1u << 2) // resting, left out of the solve and collided as a fixed body. Owner: Z (stage E may set it on a removed slot, see AvbdBodyEdits.compute)
+#define AVBD_BODY_FLAG_DRIVEN    (1u << 3) // driven for good (AvbdGroupMover.SetDriven): the sleep test of the body is the force test. A body that the group rotator moves in a step is driven for that step without it (Meta.state.w). Owner: the caller
+#define AVBD_BODY_FLAG_WAKE      (1u << 4) // request to wake a sleeping body, ORed by stage B and E and by the wake pass of stage Z, cleared by Z. Only ever set on an ASLEEP body
 
 #define AVBD_BODY_FLAGS_MASK 0x00FFFFFFu
 #define AVBD_BODY_KIND_SHIFT 24
@@ -74,10 +76,11 @@ struct BodyShapeRecord
 // bits above) and _BodyColor (the graph color, AVBD_INVALID for a body that is not solved), one uint per body, because the hot kernels ask every body
 // whether it is live and solved, and the coloring reads the color of random neighbors: 4 B in a sector of their own and not in a 32 B record.
 // Declare them as StructuredBuffer<uint> (RWStructuredBuffer<uint> where the kernel writes them). ident.x and state.x of this record are always 0.
+// state.y is the sleep counter: the number of consecutive steps the body has been quiet (stage Z, written by the velocity update).
 struct BodyMetaRecord
 {
-    uint4 ident; // x = unused (the flags word is _BodyFlags), y = group mask, z = appearance id, w unused
-    uint4 state; // x = unused (the graph color is _BodyColor), y = sleep counter, zw unused
+    uint4 ident; // x = unused (the flags word is _BodyFlags), y = group mask, z = appearance id, w = unused (always 0; the islands for sleeping are found on the GPU, AvbdIslands)
+    uint4 state; // x = unused (the graph color is _BodyColor), y = sleep counter, z = was driven at the last velocity update, w = moved by a driver since then (1)
 };
 
 // 16 B, hot. Range in the constraint list.
@@ -93,6 +96,13 @@ struct BodySolveRecord
     float4 momentMass; // xyz = principal moments of inertia, w = mass (as in BodyMassRecord)
     uint4 info;        // x = flags word (as in _BodyFlags), y = offset and z = count of the body's entries in the constraint list (as in BodyRangeRecord), w unused
 };
+
+// A body that the solver moves: live, not kinematic, not asleep, with mass. The one definition of "solved" for the stages (a sleeping body is solved by no stage
+// and is collided as a fixed one). `mass` is the w of the moment/mass record.
+bool AvbdIsSolved(uint flagsWord, float mass)
+{
+    return (flagsWord & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_KINEMATIC | AVBD_BODY_FLAG_ASLEEP)) == 0u && mass > 0.0;
+}
 
 // Flags word of a free slot of the given kind.
 uint AvbdFreeFlagsWord(uint kindBits)

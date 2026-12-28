@@ -129,6 +129,14 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(1e-3f)] float penaltyMax = 1e10f;
         [Tooltip("Rolling resistance of spheres (AvbdSolverSettings.sphereContactAngularDamping), in 1/s: the spin of every sphere decays at this rate, so a ball comes to rest instead of rolling for a long time; a rolling ball slows down at about a third of it. Every sphere is damped, in the air or not, also the voxels of an object (which brakes its rotation), and only with Spheres instead of boxes. 0 is off.")]
         [SerializeField, Min(0f)] float sphereRollingDamping = 5f;
+        [Tooltip("Lets quiet objects fall asleep (AvbdSolverSettings.enableSleeping): bodies that joints or contacts hold together are one island (the solver finds the islands on the GPU every step; the ground joins nothing), so an object, and the objects piled on it, sleep together, when every awake voxel of the island is quiet (only its position counts, not its rotation), and wake together. A sleeping voxel leaves the solve and is a fixed body to the others until something wakes it. The demo builds the settings from these fields every frame, so set the sleeping values here or in the panel, not on the solver.")]
+        [SerializeField] bool enableSleeping;
+        [Tooltip("Steps in a row that a voxel has to be quiet before it can sleep (AvbdSolverSettings.sleepMinSteps). Every twice this many steps the awake voxels take a new reference position and count again.")]
+        [SerializeField, Min(1)] int sleepMinSteps = 30;
+        [Tooltip("How far in meters a voxel may move within those steps and still be quiet (AvbdSolverSettings.sleepDistance).")]
+        [SerializeField, Min(0f)] float sleepDistance = 0.01f;
+        [Tooltip("Unbalanced force below which a driven voxel (one that a group drive of the airplane moves) is quiet, as the speed in m/s that it would give the voxel in one step (AvbdSolverSettings.sleepForce). The other voxels only have the distance test.")]
+        [SerializeField, Min(0f)] float sleepForce = 0.05f;
         [Tooltip("The most steps run in one frame; a frame that needs more runs slower than real time.")]
         [SerializeField, Range(1, 4)] int maxStepsPerFrame = 1;
         [Tooltip("Run the dual update of the joints and the contacts inside the primal sweeps and once more after the last one (AvbdSolver.FuseDualUpdate), instead of a dispatch after every sweep. The same result; compare the frame time of both.")]
@@ -328,7 +336,6 @@ namespace McKrill.Avbd.Samples
         AvbdConnectivity connectivity;                       // which voxels of the flying airplane are joined to its master voxel
         AvbdVoxelSurface surface;                            // the shared corners of the voxel objects, for drawing
         BodyHandle masterHandle = BodyHandle.Invalid;        // the master voxel of the flying airplane
-        readonly List<int> objectJoints = new List<int>();   // every joint of the flying airplane: what the walk from the master follows
         readonly BodySelection[] plateSelection = new BodySelection[2]; // the voxels of each plate: the candidates of its rotation
         readonly GroupRotateSet[] plateSets = new GroupRotateSet[2];    // the candidates and the joints to patch of each plate, on the GPU: uploaded once, when the model is built
         GroupRotateSet bodySet;                                         // every voxel of the flying airplane (no joint crosses its border), on the GPU
@@ -895,7 +902,7 @@ namespace McKrill.Avbd.Samples
                 {
                     name = name,
                     data = data,
-                    offset = new float3(-(boxMin.x + boxMax.x) * 0.5f, -boxMin.y, -(boxMin.z + boxMax.z) * 0.5f),
+                    offset = new float3(-(boxMin.x + boxMax.x) * 0.5f, -boxMin.y + 24.5f, -(boxMin.z + boxMax.z) * 0.5f),
                     extent = boxMax - boxMin,
                 };
                 objects.Add(item);
@@ -1011,7 +1018,7 @@ namespace McKrill.Avbd.Samples
             var jointSetParameters = new List<JointParameters>();
 
             // Ground: a static slab whose top face is the plane y = 0.
-            var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);
+            var ground = new float3(GroundHalfExtent * 2f, 50f, GroundHalfExtent * 2f);
             descriptors.Add(DemoBox(ground, 0f, new float3(0f, -0.5f, 0f)));
             instanceSizes.Add(ground);
             instanceColors.Add(new Color(0.30f, 0.33f, 0.36f));
@@ -1140,7 +1147,6 @@ namespace McKrill.Avbd.Samples
             jointCount = 0;
             elevatorJoints[0].Clear();
             elevatorJoints[1].Clear();
-            objectJoints.Clear();
             var surfaceJoints = new List<int>(); // the joints across which the drawn surface is one piece
             JointParameters demoParameters = DemoJointParameters();
             for (int m = 0; m < pairCount; m++)
@@ -1174,9 +1180,6 @@ namespace McKrill.Avbd.Samples
                 // Not the joints between an elevator and the rest: the plate turns against the fuselage, so the two are not one surface. (Hinges are not Join's.)
                 if (elevatorSide[a] == elevatorSide[b])
                     surfaceJoints.Add(joint);
-                // Every joint of the airplane is a link of the walk from its master voxel (the file's joints never join two objects).
-                if (a >= masterObjectFirst && a < masterObjectFirst + masterObjectCount)
-                    objectJoints.Add(joint);
                 // The joints between a plate and the fuselage (a voxel that is in no elevator) are the ones the plate's rotation patches: the plate is the group, so they cross its border.
                 if (a >= masterObjectFirst && a < masterObjectFirst + masterObjectCount && (elevatorSide[a] >= 0) != (elevatorSide[b] >= 0))
                     elevatorJoints[elevatorSide[a] >= 0 ? elevatorSide[a] : elevatorSide[b]].Add(joint);
@@ -1302,7 +1305,7 @@ namespace McKrill.Avbd.Samples
                 constraints.Rebuild();
             if (!bodies.IsAlive(masterHandle))
                 return;
-            connectivity.SetObject(masterHandle, objectJoints);
+            connectivity.SetObject(masterHandle); // the voxels of the island of the master (the file's joints never join two objects)
 
             // The drives, in the order in which they are applied in a step (with the start poses as they are set here the order does not matter: see the comment at the fields). No joint crosses the border of the whole airplane (the file's joints never join two objects), so its set has no joints to patch.
             flightDriver = new AvbdGroupRotationDriver(solver, rotator);
@@ -1725,6 +1728,14 @@ namespace McKrill.Avbd.Samples
                 penaltyMin = lowest,
                 penaltyMax = Mathf.Max(penaltyMax, lowest),
                 sphereContactAngularDamping = Mathf.Max(sphereRollingDamping, 0f),
+                // The other sleeping values are the solver's defaults: this struct is built from zeros, so every field has to be given.
+                enableSleeping = enableSleeping,
+                sleepMinSteps = Mathf.Max(sleepMinSteps, 1),
+                sleepDistance = Mathf.Max(sleepDistance, 0f),
+                sleepForce = Mathf.Max(sleepForce, 0f),
+                sleepCheckInterval = AvbdSolverSettings.Default.sleepCheckInterval,
+                sleepWakeRounds = AvbdSolverSettings.Default.sleepWakeRounds,
+                islandIterations = AvbdSolverSettings.Default.islandIterations,
             };
         }
 
@@ -2409,7 +2420,7 @@ namespace McKrill.Avbd.Samples
         // In front of the row of objects, far enough back to see all of it, at about half the height of the tallest. Reset leaves the camera where it is.
         void PlaceCameraInFrontOfObjects()
         {
-            float width = ObjectSpacing, height = 2f, depth = ObjectSpacing;
+            float width = ObjectSpacing, height = 52f, depth = ObjectSpacing;
             foreach (VoxelObject o in objects)
             {
                 width = Mathf.Max(width, o.extent.x);
@@ -2627,6 +2638,10 @@ namespace McKrill.Avbd.Samples
                 penaltyMin = 2000f; // the demo's own lowest penalty
                 penaltyMax = d.penaltyMax;
                 sphereRollingDamping = 5f; // the demo's own default (the solver's is off)
+                enableSleeping = d.enableSleeping;
+                sleepMinSteps = d.sleepMinSteps;
+                sleepDistance = d.sleepDistance;
+                sleepForce = d.sleepForce;
                 maxStepsPerFrame = 2;
                 fuseDualUpdate = true;
             }
@@ -2827,6 +2842,19 @@ namespace McKrill.Avbd.Samples
 
             GUILayout.Label("Sphere rolling damping: " + sphereRollingDamping.ToString("0.0") + " /s   (spin decay of every sphere; 0 is off)");
             sphereRollingDamping = GUILayout.HorizontalSlider(sphereRollingDamping, 0f, 20f);
+
+            // Sleeping: the thresholds are on a log scale (the distance 0.0001 to 10 m, the force 0.001 to 1,000,000).
+            GUILayout.Space(4f);
+            enableSleeping = GUILayout.Toggle(enableSleeping, "Sleeping objects (an object sleeps whole)");
+            bool sleepEnabled = GUI.enabled;
+            GUI.enabled = sleepEnabled && enableSleeping;
+            GUILayout.Label("Quiet for " + sleepMinSteps + " steps");
+            sleepMinSteps = Mathf.Max(1, Mathf.RoundToInt(GUILayout.HorizontalSlider(sleepMinSteps, 1f, 120f)));
+            GUILayout.Label("Moves less than " + sleepDistance.ToString("0.####") + " m");
+            sleepDistance = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(Mathf.Max(sleepDistance, 1e-4f)), -4f, 1f)), 1e-4f, 10f);
+            GUILayout.Label("Driven voxels: unbalanced force below " + sleepForce.ToString("0.###") + " m/s per step");
+            sleepForce = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(Mathf.Max(sleepForce, 1e-3f)), -3f, 6f)), 1e-3f, 1e6f);
+            GUI.enabled = sleepEnabled;
 
             // Air drag: the controls are always drawn (greyed out when it is off).
             GUILayout.Space(4f);

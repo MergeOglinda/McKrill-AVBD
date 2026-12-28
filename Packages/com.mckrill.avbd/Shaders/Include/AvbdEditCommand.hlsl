@@ -17,6 +17,7 @@
 #define AVBD_EDIT_FIELD_GROUPMASK  (1u << 4)
 #define AVBD_EDIT_FIELD_APPEARANCE (1u << 5)
 #define AVBD_EDIT_FIELD_KINEMATIC  (1u << 6)
+#define AVBD_EDIT_FIELD_WAKE       (1u << 7) // not a field: wakes a sleeping body (any field but the appearance does too)
 
 struct EditCommand
 {

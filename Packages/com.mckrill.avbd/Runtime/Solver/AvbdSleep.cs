@@ -1,0 +1,213 @@
+using System;
+using UnityEngine;
+
+namespace McKrill.Avbd
+{
+    /// <summary>
+    /// Stage Z: sleeping, per island (<c>AvbdSleep.compute</c>; the rules are in its header). Owns what the stage needs besides the body arrays: the residual of the last primal
+    /// sweep (the measure of the unbalanced force on a driven body, written by <c>AvbdPrimal.compute</c> and read by the velocity update, which counts the steps a body is quiet), the
+    /// words of the islands (one per body slot, indexed by the label that <see cref="AvbdIslands"/> gives the contact island) and the reference positions (anchors) of the distance test. The islands
+    /// themselves are not made here: <see cref="AvbdIslands"/> finds them every step, and the labels are only read. They only exist with
+    /// <see cref="AvbdSolverSettings.enableSleeping"/>; without it the residual and the anchors are small buffers that the kernels need bound and never touch. Every dispatch is recordable
+    /// (<see cref="Cs"/>) and needs no readback.
+    /// </summary>
+    internal sealed class AvbdSleep : IDisposable
+    {
+        static readonly int BodyResidualId = Shader.PropertyToID("_BodyResidual");
+        static readonly int IslandId = Shader.PropertyToID("_SleepIsland");
+        static readonly int IslandLabelId = Shader.PropertyToID("_IslandLabel");
+        static readonly int RecordsId = Shader.PropertyToID("_Constraints");
+        static readonly int ExplosionsId = Shader.PropertyToID("_Explosions");
+        static readonly int ExplosionCountId = Shader.PropertyToID("_ExplosionCount");
+        static readonly int ForceFieldsId = Shader.PropertyToID("_ForceFields");
+        static readonly int ForceFieldCountId = Shader.PropertyToID("_ForceFieldCount");
+
+        readonly ComputeShader shader; // null if the shader set has none: sleeping cannot be turned on then
+        readonly int islandClearKernel = -1;
+        readonly int islandReadyKernel = -1;
+        readonly int wakeIslandsKernel = -1;
+        readonly int taintJointsKernel = -1;
+        readonly int sleepApplyKernel = -1;
+        readonly int wakeBlastsKernel = -1;
+        readonly int wakeFieldsKernel = -1;
+        readonly int wakeJointsKernel = -1;
+        readonly int wakeApplyKernel = -1;
+
+        GraphicsBuffer residual;      // float2 per body: x = linear (m/s), y = angular (rad/s)
+        GraphicsBuffer islands;       // uint per body slot, indexed by island label (the AVBD_ISLAND_* bits of AvbdSleep.compute)
+        AvbdIslands labelSource;      // where the labels and their state come from, for the dispatch that is being recorded
+        GraphicsBuffer anchor;        // one float4 per body: the position that the sleep test compares the body with, w = 1 once written (zeros until the body is first seen)
+        readonly GraphicsBuffer dummyResidual;
+        readonly GraphicsBuffer dummyAnchor;
+        int capacity;
+        bool disposed;
+
+        public AvbdSleep(ComputeShader sleepShader)
+        {
+            shader = sleepShader;
+            dummyResidual = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 2 * sizeof(float));
+            dummyResidual.SetData(new float[2]);
+            dummyAnchor = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, 4 * sizeof(float));
+            dummyAnchor.SetData(new float[4]);
+            if (shader == null)
+                return;
+            islandClearKernel = shader.FindKernel("IslandClear");
+            islandReadyKernel = shader.FindKernel("IslandReady");
+            wakeIslandsKernel = shader.FindKernel("WakeIslands");
+            taintJointsKernel = shader.FindKernel("TaintJoints");
+            sleepApplyKernel = shader.FindKernel("SleepApply");
+            wakeBlastsKernel = shader.FindKernel("WakeBlasts");
+            wakeFieldsKernel = shader.FindKernel("WakeFields");
+            wakeJointsKernel = shader.FindKernel("WakeJoints");
+            wakeApplyKernel = shader.FindKernel("WakeApply");
+        }
+
+        /// <summary>The buffer the primal sweep writes and the velocity update reads: the real one with sleeping on, a dummy otherwise.</summary>
+        public GraphicsBuffer Residual => residual ?? dummyResidual;
+
+        /// <summary>The buffer of reference positions that the velocity update writes (see <c>AvbdVelocity.compute</c>): the real one with sleeping on, a dummy otherwise.</summary>
+        public GraphicsBuffer Anchor => anchor ?? dummyAnchor;
+
+        /// <summary>
+        /// Makes the buffers for the bodies when sleeping is on (zeroed: a new buffer is never assumed to be). Does nothing once they exist. The words of the islands are one per body slot (a
+        /// label is a slot); their contents are rebuilt by every use.
+        /// </summary>
+        public void Prepare(bool enabled, AvbdBodyBuffers bodies)
+        {
+            if (disposed)
+                throw new ObjectDisposedException(nameof(AvbdSleep));
+            if (!enabled)
+                return;
+            if (shader == null)
+                throw new InvalidOperationException("The AvbdShaderSet has no sleep shader: sleeping cannot be turned on.");
+
+            int bodyCapacity = bodies.Capacity;
+            if (residual == null || capacity != bodyCapacity)
+            {
+                residual?.Release();
+                islands?.Release();
+                anchor?.Release();
+                capacity = bodyCapacity;
+                residual = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, 2 * sizeof(float));
+                residual.SetData(new float[2 * bodyCapacity]);
+                islands = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, sizeof(uint));
+                islands.SetData(new uint[bodyCapacity]);
+                anchor = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodyCapacity, 4 * sizeof(float));
+                anchor.SetData(new float[4 * bodyCapacity]);
+            }
+        }
+
+        // Everything a kernel of this shader reads: the solver constants (with the thresholds of the sleep test) and the body arrays.
+        void Bind(AvbdBodyBuffers bodies, in AvbdSolverSettings settings, int kernel)
+        {
+            bodies.BindTo(shader, kernel);
+            shader.SetBuffer(kernel, IslandId, islands);
+            shader.SetBuffer(kernel, IslandLabelId, labelSource.ContactLabels);
+        }
+
+        /// <summary>
+        /// Before the predict of a step: applies the requests to wake bodies (made by the broadphase and the edits since the last application), adds the bodies that an
+        /// explosion or a force field of this step reaches, and spreads the wake over the joints, <see cref="AvbdSolverSettings.sleepWakeRounds"/> times. The explosion
+        /// centers must be resolved (an anchored explosion has its world center).
+        /// </summary>
+        public void DispatchWake(AvbdBodyBuffers bodies, AvbdConstraintBuffers constraints, in AvbdSolverSettings settings,
+                                 AvbdIslands islandSet, GraphicsBuffer explosions, int explosionCount, GraphicsBuffer forceFields, int forceFieldSlots)
+        {
+            Prepare(true, bodies);
+            int count = bodies.HighWaterMark;
+            if (count <= 0)
+                return;
+
+            Cs cs = shader;
+            labelSource = islandSet;
+            SolverUniforms.Bind(cs, settings);
+
+            if (explosions != null && explosionCount > 0)
+            {
+                Bind(bodies, settings, wakeBlastsKernel);
+                cs.SetBuffer(wakeBlastsKernel, ExplosionsId, explosions);
+                cs.SetInt(ExplosionCountId, explosionCount);
+                AvbdDispatch.Linear(cs, wakeBlastsKernel, count);
+            }
+            if (forceFields != null && forceFieldSlots > 0)
+            {
+                Bind(bodies, settings, wakeFieldsKernel);
+                cs.SetBuffer(wakeFieldsKernel, ForceFieldsId, forceFields);
+                cs.SetInt(ForceFieldCountId, forceFieldSlots);
+                AvbdDispatch.Linear(cs, wakeFieldsKernel, count);
+            }
+
+            DispatchWakeApply(bodies, settings, count);
+
+            if (constraints != null && constraints.RecordCount > 0)
+            {
+                for (int round = 0; round < settings.sleepWakeRounds; round++)
+                {
+                    Bind(bodies, settings, wakeJointsKernel);
+                    cs.SetBuffer(wakeJointsKernel, RecordsId, constraints.Records);
+                    AvbdDispatch.Linear(cs, wakeJointsKernel, constraints.RecordCount);
+
+                    DispatchWakeApply(bodies, settings, count);
+                }
+            }
+        }
+
+        // The requests become wakes: first the islands that have a body with a request (their words zeroed, then marked), then the bodies.
+        void DispatchWakeApply(AvbdBodyBuffers bodies, in AvbdSolverSettings settings, int count)
+        {
+            Cs cs = shader;
+            Bind(bodies, settings, islandClearKernel);
+            AvbdDispatch.Linear(cs, islandClearKernel, count);
+            Bind(bodies, settings, wakeIslandsKernel);
+            AvbdDispatch.Linear(cs, wakeIslandsKernel, count);
+            Bind(bodies, settings, wakeApplyKernel);
+            AvbdDispatch.Linear(cs, wakeApplyKernel, count);
+        }
+
+        /// <summary>
+        /// After the velocity update: the sleep test. Marks the islands that have a body that is not a candidate, taints the islands that have a spring to an awake body of another island that is
+        /// not ready, and puts the others to sleep. Contacts and joints between solved bodies are inside an island, so they need no look of their own. No kernel waits for another one to be read
+        /// back: the dispatches are in order.
+        /// </summary>
+        public void DispatchSleep(AvbdBodyBuffers bodies, AvbdConstraintBuffers constraints, in AvbdSolverSettings settings, AvbdIslands islandSet)
+        {
+            Prepare(true, bodies);
+            int count = bodies.HighWaterMark;
+            if (count <= 0)
+                return;
+
+            Cs cs = shader;
+            labelSource = islandSet;
+            SolverUniforms.Bind(cs, settings);
+
+            Bind(bodies, settings, islandClearKernel);
+            AvbdDispatch.Linear(cs, islandClearKernel, count);
+            Bind(bodies, settings, islandReadyKernel);
+            AvbdDispatch.Linear(cs, islandReadyKernel, count);
+
+            if (constraints != null && constraints.RecordCount > 0)
+            {
+                Bind(bodies, settings, taintJointsKernel);
+                cs.SetBuffer(taintJointsKernel, RecordsId, constraints.Records);
+                AvbdDispatch.Linear(cs, taintJointsKernel, constraints.RecordCount);
+            }
+            Bind(bodies, settings, sleepApplyKernel);
+            AvbdDispatch.Linear(cs, sleepApplyKernel, count);
+        }
+
+        public void Dispose()
+        {
+            if (disposed)
+                return;
+            disposed = true;
+            residual?.Release();
+            residual = null;
+            islands?.Release();
+            islands = null;
+            anchor?.Release();
+            anchor = null;
+            dummyResidual.Release();
+            dummyAnchor.Release();
+        }
+    }
+}
