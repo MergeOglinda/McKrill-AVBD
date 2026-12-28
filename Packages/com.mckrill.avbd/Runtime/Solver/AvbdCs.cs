@@ -22,6 +22,7 @@ namespace McKrill.Avbd
     internal abstract class AvbdRecorder
     {
         public abstract void SetBuffer(ComputeShader shader, int kernel, int id, GraphicsBuffer buffer);
+        public abstract void SetTexture(ComputeShader shader, int kernel, int id, Texture texture);
         public abstract void SetInt(ComputeShader shader, int id, int value);
         public abstract void SetVector(ComputeShader shader, int id, Vector4 value);
         public abstract void SetInts(ComputeShader shader, int id, int x, int y, int z, int w);
@@ -37,6 +38,7 @@ namespace McKrill.Avbd
         public CommandBuffer Cmd;
 
         public override void SetBuffer(ComputeShader shader, int kernel, int id, GraphicsBuffer buffer) => Cmd.SetComputeBufferParam(shader, kernel, id, buffer);
+        public override void SetTexture(ComputeShader shader, int kernel, int id, Texture texture) => Cmd.SetComputeTextureParam(shader, kernel, id, texture);
         public override void SetInt(ComputeShader shader, int id, int value) => Cmd.SetComputeIntParam(shader, id, value);
         public override void SetVector(ComputeShader shader, int id, Vector4 value) => Cmd.SetComputeVectorParam(shader, id, value);
         public override void SetInts(ComputeShader shader, int id, int x, int y, int z, int w) => Cmd.SetComputeIntParams(shader, id, x, y, z, w);
@@ -71,6 +73,15 @@ namespace McKrill.Avbd
                 cmd.SetBuffer(Asset, kernel, id, buffer);
             else
                 Asset.SetBuffer(kernel, id, buffer);
+        }
+
+        public void SetTexture(int kernel, int id, Texture texture)
+        {
+            AvbdRecorder cmd = AvbdRecording.Current;
+            if (cmd != null)
+                cmd.SetTexture(Asset, kernel, id, texture);
+            else
+                Asset.SetTexture(kernel, id, texture);
         }
 
         public void SetInt(int id, int value)

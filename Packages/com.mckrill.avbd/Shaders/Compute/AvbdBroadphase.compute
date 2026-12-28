@@ -47,6 +47,8 @@
 //   large bodies            every solved body is tested against the large list; a large solved body against the other large bodies and
 //                           nothing else (it looks at no grid); a fixed body against the large solved bodies (BpPairsFixed).
 //   static-static pairs     are not generated.
+//   the heightfield body    is not in the broadphase (AVBD_BODY_FLAG_NO_BROADPHASE: Classify treats it like a free slot): the heightfield stage
+//                           (AvbdHeightfieldNarrowphase.compute) finds its pairs.
 //
 // Pairs go into two bins of one buffer (pair kinds). Body A of a pair is the one with the higher slot, like the reference solver's pair
 // loop. Pairs joined by a joint or spring are left out, like AvbdBody.ConstrainedTo.
@@ -89,7 +91,7 @@ StructuredBuffer<BodyRangeRecord>   _BodyRange;
 StructuredBuffer<uint>              _ConstraintOther; // per entry of the constraint lists: the body on the other side (AVBD_INVALID for a world pin); the layout of the lists, written by stage G
 
 RWStructuredBuffer<uint>            _BpControl;
-RWStructuredBuffer<uint>            _GridStart;   // per hashed cell (table size + 1 words): the number of bodies, then the start of the cell's range in _GridSorted; the last word is the total
+RWStructuredBuffer<uint>            _GridStart;   // per hashed cell (table size + 1 words): the number of bodies, then the start of the cell's range in _GridRecords; the last word is the total
 RWStructuredBuffer<uint4>           _GridRecords; // the bodies of the grid, ordered by cell, two uint4 each: [2k] = cell xyz, flags | slot << AVBD_BP_RANK_SHIFT (the grid word with the slot where the rank was); [2k + 1] = the bounding sphere as bits
 RWStructuredBuffer<uint>            _GridBlocks;  // sums of the scan blocks
 RWStructuredBuffer<float4>          _BodySphere;  // per body of the grid or the large list: xyz = position, w = radius of the bounding sphere (16 B; written by BpCount, read by the pair kernels)
@@ -110,7 +112,9 @@ uint _StaticPairCapacity;
 uint Classify(uint slot)
 {
     uint flags = _BodyFlags[slot];
-    if (flags & AVBD_BODY_FLAG_FREE)
+    // A body with AVBD_BODY_FLAG_NO_BROADPHASE is not in the broadphase at all, like a free slot. That is the heightfield body (a static terrain): its candidates are found by its own stage (AvbdHeightfieldNarrowphase.compute),
+    // from the terrain and not from a bounding sphere, which for a terrain would be huge and say nothing.
+    if (flags & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_NO_BROADPHASE))
         return CLASS_FREE;
     if (AvbdIsSolved(flags, _BodyMass[slot].momentMass.w))
         return CLASS_SOLVED;

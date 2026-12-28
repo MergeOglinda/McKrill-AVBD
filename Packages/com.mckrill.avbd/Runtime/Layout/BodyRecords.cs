@@ -36,6 +36,12 @@ namespace McKrill.Avbd
 
         /// <summary>Request to wake a sleeping body (set on an asleep body only, cleared by stage Z).</summary>
         Wake = 1u << 4,
+
+        /// <summary>
+        /// The broadphase passes over the body as over a free slot, so it has no pairs: the heightfield, whose contacts come from a stage of their own. Set
+        /// by the spawn and never changed. Owner: stage E.
+        /// </summary>
+        NoBroadphase = 1u << 5,
     }
 
     /// <summary>Shape type, stored in the high 8 bits of the flags word (rule P7).</summary>
@@ -48,6 +54,13 @@ namespace McKrill.Avbd
         /// inertia is that of a solid sphere, and the rotation does not change what it collides with, only where its contact anchors are.
         /// </summary>
         Sphere = 1,
+
+        /// <summary>
+        /// A terrain: a static body whose surface is a grid of heights (<see cref="HeightfieldData"/>) in its local frame, solid and without a bottom below it. The heights are
+        /// not in the body records: there is one heightfield at a time, in a texture of its own that the narrow phase and ray cast read (<see cref="AvbdBodyBuffers.Heightfield"/>).
+        /// The shape record holds a box around the whole terrain (<see cref="HeightfieldData.BoundingSize"/>), which makes the body a large one.
+        /// </summary>
+        Heightfield = 2,
     }
 
     /// <summary>Packing of the flags word: low 24 bits are flags, high 8 bits are the shape kind.</summary>

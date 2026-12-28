@@ -25,6 +25,7 @@ This guide tells you how to use the public API of the package. It does not descr
 | [Force fields](api-forces.md) | `ForceFieldDescriptor` and the force field functions of the solver. |
 | [Groups](api-groups.md) | `AvbdGroupLabeler`, `AvbdGroupMover` and `GroupBitAllocator`. |
 | [Group rotation](api-group-rotation.md) | `AvbdGroupRotator`, `AvbdConnectivity` and the group drives. |
+| [Heightfield](api-heightfield.md) | `HeightfieldData` and the heightfield body: a ground with hills and valleys. |
 | [Ray casts](api-raycaster.md) | `AvbdRaycaster` and `AvbdRayHit`. |
 | [Rendering](rendering.md) | `AvbdShaderSet`, the box shader, `RenderState` and the URP renderer feature. |
 | [Problems](troubleshooting.md) | Exceptions, error values and their causes. |

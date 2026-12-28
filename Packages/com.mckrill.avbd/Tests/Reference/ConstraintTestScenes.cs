@@ -110,6 +110,8 @@ namespace McKrill.Avbd.Tests
             for (int i = 0; i < descriptors.Count; i++)
             {
                 scene.descriptors.Add(descriptors[i]);
+                if (descriptors[i].heightfield != null)
+                    scene.bodies.Heightfield = descriptors[i].heightfield;
                 if (queue.Spawn(descriptors[i]).Slot != i)
                     throw new InvalidOperationException("Slots are not allocated in order.");
             }

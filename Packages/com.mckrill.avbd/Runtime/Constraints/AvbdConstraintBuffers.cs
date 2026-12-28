@@ -15,7 +15,8 @@ namespace McKrill.Avbd
     ///
     /// Contacts: with a nonzero <c>contactCapacity</c> the object also owns the manifold pool of stage N (see <see cref="ContactLayout"/>):
     /// <c>contactCapacity</c> slots, each holding the manifold of one pair of bodies as a 32 B pair record and up to 8 contact points of 64 B. The pairs come
-    /// from the broadphase (stage B), which <see cref="AvbdSolver"/> runs when there are contacts. After the narrow phase,
+    /// from the broadphase (stage B), which <see cref="AvbdSolver"/> runs when there are contacts. After those slots the pool has a region of
+    /// <c>groundContactCapacity</c> slots for the contacts of bodies with the ground (the heightfield body), which is not in the broadphase. After the narrow phase,
     /// <see cref="RefreshContactTopology"/> rebuilds the lists (stage G) and the coloring (stage C), because they change every step. The lists
     /// are built from the pool and the records where they are, with no readback. The coloring keeps the colors of the step before and recolors
     /// only the bodies that now clash (<see cref="PersistentColoring"/>), so the host never waits for it: the number of colors the sweep dispatches
@@ -76,9 +77,10 @@ namespace McKrill.Avbd
         GraphicsBuffer statusBuffer;
         GraphicsBuffer contactPairBuffer;  // per manifold slot: the pair of bodies (AVBD_INVALID for a free slot), the contact count, the stick bits, the normal and the friction
         GraphicsBuffer contactPointBuffer; // ContactLayout.MaxContactsPerPair contact points per manifold slot
-        GraphicsBuffer pairTableBuffer;    // hash table from a pair to its slot (scratch of stage N)
-        GraphicsBuffer freeListBuffer;     // stack of free manifold slots
+        GraphicsBuffer pairTableBuffer;    // hash table from a pair of bodies to its slot (scratch of stage N)
+        GraphicsBuffer freeListBuffer;     // two stacks of free manifold slots: of the pairs of bodies, then of the ground
         GraphicsBuffer poolControlBuffer;  // AVBD_NP_*
+        GraphicsBuffer groundSlotBuffer;   // per body: the slot of its manifold with the ground, or AVBD_INVALID
         GraphicsBuffer npArgsBuffer;       // indirect dispatch arguments of stage N and of the contacts' dual update, AVBD_NP_ARGS_*
         GraphicsBuffer dirtyBuffer;        // bit per body slot: spawned or removed since the last narrow phase
         GraphicsBuffer plasticHotBuffer;   // PlasticHotRecord (rest, limits) of every joint, at the joint's index; null without a plastic capacity
@@ -94,7 +96,8 @@ namespace McKrill.Avbd
         bool warnedFractureBelowYield;
         bool warnedFractureLinearBelowYield;
 
-        readonly int contactSlots;
+        readonly int contactSlots;       // manifold slots of the pairs of bodies, [0, contactSlots)
+        readonly int groundContactSlots; // manifold slots of the ground, the contactSlots + groundContactSlots after them
         readonly int tableSize;
         readonly uint[] dirtyBits;
         readonly HashSet<int> dirtySlots = new HashSet<int>();
@@ -113,10 +116,14 @@ namespace McKrill.Avbd
         /// <param name="shaderSet">The compute shaders; null loads the package's shader set.</param>
         /// <param name="contactCapacity">Number of manifold slots (pairs of touching bodies that can have contacts at once), or 0 for no
         /// contacts. At most <see cref="MaxContactManifolds"/>. Pairs that find no free slot get no contacts until one is free
-        /// (<see cref="ReadContacts"/> reports it).</param>
+        /// (<see cref="ReadContacts"/> reports it). The contacts with the ground do not take these slots.</param>
         /// <param name="plasticCapacity">Number of joints that can be plastic (see <see cref="AddJoint"/>'s yield), or 0 for none: then no plastic
         /// array is allocated and the solver runs the joint kernels without the plastic code. At most <paramref name="capacity"/>.</param>
-        public AvbdConstraintBuffers(AvbdBodyBuffers bodies, int capacity, AvbdShaderSet shaderSet = null, int contactCapacity = 0, int plasticCapacity = 0)
+        /// <param name="groundContactCapacity">Number of manifold slots of the ground (bodies that can touch the heightfield body at once: one slot each), or 0
+        /// for none, which saves the memory in a world without a heightfield. Null: the smaller of <paramref name="contactCapacity"/> and the body capacity.
+        /// At most <see cref="MaxContactManifolds"/>, and 0 without contacts.</param>
+        public AvbdConstraintBuffers(AvbdBodyBuffers bodies, int capacity, AvbdShaderSet shaderSet = null, int contactCapacity = 0, int plasticCapacity = 0,
+            int? groundContactCapacity = null)
         {
             this.bodies = bodies ?? throw new ArgumentNullException(nameof(bodies));
             if (capacity < 1 || capacity > MaxConstraints)
@@ -125,6 +132,9 @@ namespace McKrill.Avbd
                 throw new ArgumentOutOfRangeException(nameof(contactCapacity), "contactCapacity must be between 0 and " + MaxContactManifolds + ".");
             if (plasticCapacity < 0 || plasticCapacity > capacity)
                 throw new ArgumentOutOfRangeException(nameof(plasticCapacity), "plasticCapacity must be between 0 and the constraint capacity.");
+            int groundCapacity = groundContactCapacity ?? Math.Min(contactCapacity, bodies.Capacity);
+            if (groundCapacity < 0 || groundCapacity > (contactCapacity == 0 ? 0 : MaxContactManifolds))
+                throw new ArgumentOutOfRangeException(nameof(groundContactCapacity), "groundContactCapacity must be between 0 and " + MaxContactManifolds + ", and 0 without contacts.");
             if (!SystemInfo.supportsComputeShaders)
                 throw new InvalidOperationException("Compute shaders are not supported on this device.");
 
@@ -137,11 +147,13 @@ namespace McKrill.Avbd
                 plasticCold = new PlasticColdRecord[plasticCapacity];
             }
             contactSlots = contactCapacity;
+            groundContactSlots = groundCapacity;
+            int allSlots = contactSlots + groundContactSlots;
             int tableEntries = 64;
             while (tableEntries < contactSlots * 2)
                 tableEntries <<= 1;
             tableSize = tableEntries;
-            int slotCount = Math.Max(1, contactSlots);
+            int slotCount = Math.Max(1, allSlots);
             var freePairs = new ContactPairRecord[slotCount];
             for (int s = 0; s < freePairs.Length; s++)
                 freePairs[s].ident = new uint4(AvbdConst.Invalid, AvbdConst.Invalid, 0u, 0u);
@@ -153,17 +165,18 @@ namespace McKrill.Avbd
                 throw new InvalidOperationException("The AvbdShaderSet asset was not found.");
             islandShaders = shaders;
             coloring = new AvbdGraphColoring(shaders.Coloring);
-            lists = new AvbdConstraintLists(shaders.Lists, bodies.Capacity, (capacity + contactSlots) * 2); // a joint or a manifold is listed for at most two bodies
+            lists = new AvbdConstraintLists(shaders.Lists, bodies.Capacity, (capacity + allSlots) * 2); // a joint or a manifold is listed for at most two bodies
 
             try
             {
                 recordBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, ConstraintRecordStrides.Constraint);
-                listBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (capacity + contactSlots) * 2, sizeof(uint));
+                listBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (capacity + allSlots) * 2, sizeof(uint));
                 contactPairBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, slotCount, ContactRecordStrides.Pair);
                 contactPointBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, slotCount * ContactLayout.MaxContactsPerPair, ContactRecordStrides.Point);
                 pairTableBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, tableSize, sizeof(uint));
                 freeListBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, slotCount, sizeof(uint));
                 poolControlBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, ContactLayout.PoolControlWords, sizeof(uint));
+                groundSlotBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, bodies.Capacity, sizeof(uint));
                 // Written by a compute shader (a raw byte-address buffer) and read by DispatchIndirect.
                 npArgsBuffer = new GraphicsBuffer(GraphicsBuffer.Target.IndirectArguments | GraphicsBuffer.Target.Raw,
                     ContactLayout.PoolArgsCount * AvbdIndirect.ArgsStride / sizeof(uint), sizeof(uint));
@@ -197,14 +210,23 @@ namespace McKrill.Avbd
                 plasticHotBuffer.SetData(plasticHot);
                 plasticColdBuffer.SetData(plasticCold);
             }
-            listBuffer.SetData(new uint[(capacity + contactSlots) * 2]);
+            listBuffer.SetData(new uint[(capacity + allSlots) * 2]);
             contactPairBuffer.SetData(freePairs);
             pairTableBuffer.SetData(new uint[tableSize]);
             var freeList = new uint[slotCount];
             for (int i = 0; i < contactSlots; i++)
                 freeList[i] = (uint)(contactSlots - 1 - i); // the stack pops slot 0 first
+            for (int i = 0; i < groundContactSlots; i++)
+                freeList[contactSlots + i] = (uint)(allSlots - 1 - i); // and the ground's stack the first slot of its region
             freeListBuffer.SetData(freeList);
-            poolControlBuffer.SetData(new uint[] { (uint)contactSlots, 0u, 0u }); // all slots free, nothing dropped, no slot taken yet
+            var control = new uint[ContactLayout.PoolControlWords]; // all slots free, nothing dropped, no slot taken yet
+            control[ContactLayout.PoolFreeTopWord] = (uint)contactSlots;
+            control[ContactLayout.PoolGroundFreeTopWord] = (uint)groundContactSlots;
+            poolControlBuffer.SetData(control);
+            var noGroundSlot = new uint[bodies.Capacity];
+            for (int i = 0; i < noGroundSlot.Length; i++)
+                noGroundSlot[i] = AvbdConst.Invalid;
+            groundSlotBuffer.SetData(noGroundSlot);
             var emptyArgs = new uint[ContactLayout.PoolArgsCount * 3];
             for (int i = 0; i < ContactLayout.PoolArgsCount; i++)
             {
@@ -253,6 +275,9 @@ namespace McKrill.Avbd
 
         /// <summary>Number of manifold slots: the pairs of bodies that can have contacts at once.</summary>
         public int ContactCapacity => contactSlots;
+
+        /// <summary>Number of manifold slots of the ground: the bodies that can have contacts with the heightfield body at once. They follow the <see cref="ContactCapacity"/> slots.</summary>
+        public int GroundContactCapacity => groundContactSlots;
 
         /// <summary>
         /// True if the object has a plastic array (it was created with a plastic capacity above 0). <see cref="AvbdSolver"/> then runs the variants of the
@@ -540,6 +565,7 @@ namespace McKrill.Avbd
         internal GraphicsBuffer PairTableBuffer => pairTableBuffer;
         internal GraphicsBuffer FreeListBuffer => freeListBuffer;
         internal GraphicsBuffer PoolControlBuffer => poolControlBuffer;
+        internal GraphicsBuffer GroundSlotBuffer => groundSlotBuffer;
 
         /// <summary>Indirect dispatch arguments of stage N and of the dual update of the contacts, <see cref="AvbdIndirect.ArgsStride"/> bytes per entry (<c>ContactLayout.PoolArgs*</c>).</summary>
         internal GraphicsBuffer NpArgsBuffer => npArgsBuffer;
@@ -1023,7 +1049,8 @@ namespace McKrill.Avbd
         // Stage G: the lists of the per-body constraints, from the joints and springs on the GPU and the manifold pool.
         void BuildLists(int bodyCount)
         {
-            lists.Run(bodies, bodyCount, recordBuffer, uploadedCount, listBuffer, contactPairBuffer, contactSlots, poolControlBuffer, npArgsBuffer);
+            lists.Run(bodies, bodyCount, recordBuffer, uploadedCount, listBuffer, contactPairBuffer, contactSlots + groundContactSlots, contactSlots,
+                poolControlBuffer, npArgsBuffer);
         }
 
         /// <summary>Reads the manifold pool back from the GPU (this waits for the GPU): the pairs, their slots and contact counts, the free slots and the overflow count.</summary>
@@ -1043,7 +1070,7 @@ namespace McKrill.Avbd
                 bodiesOfSlot[s] = new uint4(pairs[s].ident.x, pairs[s].ident.y, 0u, 0u);
             }
             return new ContactSnapshot(counts, bodiesOfSlot, (int)control[ContactLayout.PoolFreeTopWord], (int)control[ContactLayout.PoolOverflowWord],
-                (int)control[ContactLayout.PoolHighWaterWord]);
+                (int)control[ContactLayout.PoolHighWaterWord], (int)control[ContactLayout.PoolGroundFreeTopWord], (int)control[ContactLayout.PoolGroundHighWaterWord]);
         }
 
         /// <summary>
@@ -1192,6 +1219,7 @@ namespace McKrill.Avbd
             Release(ref pairTableBuffer);
             Release(ref freeListBuffer);
             Release(ref poolControlBuffer);
+            Release(ref groundSlotBuffer);
             Release(ref npArgsBuffer);
             Release(ref dirtyBuffer);
             Release(ref plasticHotBuffer);

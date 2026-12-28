@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using Unity.Mathematics;
 using UnityEngine;
+using UnityEngine.Experimental.Rendering;
 using UnityEngine.Rendering;
 
 namespace McKrill.Avbd
@@ -41,6 +42,10 @@ namespace McKrill.Avbd
         static readonly int BodyFlagsId = Shader.PropertyToID("_BodyFlags");
         static readonly int BodyColorId = Shader.PropertyToID("_BodyColor");
         static readonly int BodySolveId = Shader.PropertyToID("_BodySolve");
+        static readonly int HeightfieldId = Shader.PropertyToID("_Heightfield");
+        static readonly int HeightfieldSlopesId = Shader.PropertyToID("_HeightfieldSlopes");
+        static readonly int HeightfieldGridId = Shader.PropertyToID("_HeightfieldGrid");
+        static readonly int HeightfieldRangeId = Shader.PropertyToID("_HeightfieldRange");
 
         readonly BodyEditQueue queue;
         readonly ComputeShader shader;
@@ -63,6 +68,10 @@ namespace McKrill.Avbd
         GraphicsBuffer color;
         GraphicsBuffer solve;
         GraphicsBuffer commands;
+        Texture2D heightfield;
+        Texture2D heightfieldSlopes;
+        HeightfieldData heightfieldData;
+        BodyHandle heightfieldBody;
         bool disposed;
 
         /// <summary>Set by the solver from <see cref="AvbdSolverSettings.enableSleeping"/>: the constraint buffers then ask a sleeping body to wake when a joint is added to it.</summary>
@@ -103,6 +112,7 @@ namespace McKrill.Avbd
                 color = Create(capacity, BodyRecordStrides.Color);
                 solve = Create(capacity, BodyRecordStrides.Solve);
                 commands = Create(commandBatchSize, EditCommandStride.Size);
+                ReplaceHeightfield(null);
             }
             catch
             {
@@ -186,6 +196,94 @@ namespace McKrill.Avbd
         /// <summary>The primal sweep's view of every body (<see cref="BodySolveRecord"/>), derived once per step by <see cref="AvbdSolver.DispatchSolveHeader"/>. Stale between edits and that dispatch.</summary>
         public GraphicsBuffer Solve => solve;
 
+        /// <summary>
+        /// The heights that the narrow phase and the ray cast read: an R32_SFloat texture with one texel per vertex, texel (i, j) the height of vertex (i, j) (see
+        /// AvbdHeightfield.hlsl). One texture for the one heightfield body there can be: while there is none it is a 1 x 1 placeholder, and it is never null. It is a new
+        /// texture after a heightfield is spawned or removed, so bind it for every dispatch (<see cref="BindTo"/> does, with the parameters of the grid).
+        /// </summary>
+        public Texture2D Heightfield => heightfield;
+
+        /// <summary>The precomputed slopes of the terrain, which the narrow phase makes its normals from: R32G32_SFloat, one texel per vertex. It is replaced along with <see cref="Heightfield"/>.</summary>
+        internal Texture2D HeightfieldSlopes => heightfieldSlopes;
+
+        /// <summary>The terrain of the heightfield body that is alive, or null.</summary>
+        public HeightfieldData HeightfieldTerrain => heightfieldData;
+
+        /// <summary>The handle of the heightfield body, invalid if there is none (and after it was removed).</summary>
+        public BodyHandle HeightfieldBody => heightfieldBody;
+
+        void RequireNoHeightfield()
+        {
+            if (heightfieldBody.IsValid && queue.IsAlive(heightfieldBody))
+                throw new InvalidOperationException("There is a heightfield body already: only one can exist at a time. Remove it first.");
+        }
+
+        // Checked before the body is spawned: the device must be able to hold the heights in a texture.
+        static void RequireHeightfieldTexture(HeightfieldData terrain)
+        {
+            if (terrain.CountX > SystemInfo.maxTextureSize || terrain.CountZ > SystemInfo.maxTextureSize)
+                throw new InvalidOperationException("The heightfield has more vertices along a side than the largest texture of this device (" + SystemInfo.maxTextureSize + ").");
+            if (!SystemInfo.IsFormatSupported(GraphicsFormat.R32_SFloat, GraphicsFormatUsage.Linear)
+                || !SystemInfo.IsFormatSupported(GraphicsFormat.R32G32_SFloat, GraphicsFormatUsage.Linear))
+                throw new InvalidOperationException("This device cannot filter R32_SFloat and R32G32_SFloat textures, which a heightfield needs.");
+        }
+
+        // The terrain goes to the GPU when its body is spawned (not with ApplyEdits: the texture is not part of the edit commands). The kernels that read it are not running: the
+        // async work is finished first, and a step that is being recorded cannot be changed under its own feet.
+        void AttachHeightfield(BodyHandle handle, HeightfieldData terrain)
+        {
+            if (AvbdRecording.Current != null)
+                throw new InvalidOperationException("A heightfield cannot be spawned while the solver records a step for the async compute queue.");
+            WaitForAsyncWork();
+            heightfieldBody = handle;
+            ReplaceHeightfield(terrain);
+        }
+
+        // Textures of the size of the terrain; for none, a single texel each (the parameters then say that there are no vertices).
+        void ReplaceHeightfield(HeightfieldData terrain)
+        {
+            int countX = terrain != null ? terrain.CountX : 1;
+            int countZ = terrain != null ? terrain.CountZ : 1;
+            Texture2D heights = HeightfieldTexture("AVBD heightfield", countX, countZ, TextureFormat.RFloat, terrain != null ? terrain.ToTexels() : new float[1]);
+            Texture2D slopes = HeightfieldTexture("AVBD heightfield slopes", countX, countZ, TextureFormat.RGFloat, terrain != null ? terrain.ToSlopeTexels() : new float2[1]);
+
+            ReleaseHeightfield();
+            heightfield = heights;
+            heightfieldSlopes = slopes;
+            heightfieldData = terrain;
+        }
+
+        static Texture2D HeightfieldTexture<T>(string name, int width, int height, TextureFormat format, T[] texels)
+        {
+            var texture = new Texture2D(width, height, format, false, true)
+            {
+                name = name,
+                hideFlags = HideFlags.HideAndDontSave,
+                filterMode = FilterMode.Bilinear,
+                wrapMode = TextureWrapMode.Clamp,
+            };
+            texture.SetPixelData(texels, 0); // row by row, the row is z
+            texture.Apply(false, true); // no mips; the CPU copy is in heightfieldData
+            return texture;
+        }
+
+        void ReleaseHeightfield()
+        {
+            DestroyTexture(ref heightfield);
+            DestroyTexture(ref heightfieldSlopes);
+        }
+
+        static void DestroyTexture(ref Texture2D texture)
+        {
+            if (texture == null)
+                return;
+            if (Application.isPlaying)
+                UnityEngine.Object.Destroy(texture);
+            else
+                UnityEngine.Object.DestroyImmediate(texture);
+            texture = null;
+        }
+
         // ---- edits (recorded now, applied by ApplyEdits) ------------------------------------------------
 
         /// <summary>
@@ -195,7 +293,15 @@ namespace McKrill.Avbd
         public BodyHandle Spawn(in BodyDescriptor descriptor)
         {
             ThrowIfDisposed();
-            return queue.Spawn(descriptor);
+            if (descriptor.heightfield != null)
+            {
+                RequireNoHeightfield();
+                RequireHeightfieldTexture(descriptor.heightfield);
+            }
+            BodyHandle handle = queue.Spawn(descriptor);
+            if (descriptor.heightfield != null && handle.IsValid)
+                AttachHeightfield(handle, descriptor.heightfield);
+            return handle;
         }
 
         /// <summary>
@@ -210,14 +316,44 @@ namespace McKrill.Avbd
         public void SpawnBatch(IReadOnlyList<BodyDescriptor> descriptors, BodyHandle[] handles, bool spatialOrder = true)
         {
             ThrowIfDisposed();
+            int heightfields = 0;
+            for (int i = 0; i < descriptors.Count; i++)
+            {
+                if (descriptors[i].heightfield != null)
+                {
+                    RequireHeightfieldTexture(descriptors[i].heightfield);
+                    heightfields++;
+                }
+            }
+            if (heightfields > 1)
+                throw new ArgumentException("A batch can hold only one heightfield.", nameof(descriptors));
+            if (heightfields == 1)
+                RequireNoHeightfield();
+
             queue.SpawnBatch(descriptors, handles, spatialOrder);
+
+            if (heightfields == 1)
+            {
+                for (int i = 0; i < descriptors.Count; i++)
+                {
+                    if (descriptors[i].heightfield != null && handles[i].IsValid)
+                        AttachHeightfield(handles[i], descriptors[i].heightfield);
+                }
+            }
         }
 
         /// <summary>Frees the body. Returns false for an invalid or stale handle.</summary>
         public bool Remove(BodyHandle handle)
         {
             ThrowIfDisposed();
-            return queue.Remove(handle);
+            bool removed = queue.Remove(handle);
+            if (removed && handle == heightfieldBody)
+            {
+                WaitForAsyncWork();
+                heightfieldBody = BodyHandle.Invalid;
+                ReplaceHeightfield(null);
+            }
+            return removed;
         }
 
         /// <summary>Teleports the body; also resets its step-start pose. Returns false for an invalid or stale handle.</summary>
@@ -238,6 +374,8 @@ namespace McKrill.Avbd
         public bool SetShape(BodyHandle handle, float3 size, float density)
         {
             ThrowIfDisposed();
+            if (handle == heightfieldBody && handle.IsValid)
+                return false; // the shape of a terrain is its heights: spawn another heightfield
             return queue.SetShape(handle, size, density);
         }
 
@@ -245,6 +383,8 @@ namespace McKrill.Avbd
         public bool SetRadius(BodyHandle handle, float radius, float density)
         {
             ThrowIfDisposed();
+            if (handle == heightfieldBody && handle.IsValid)
+                return false;
             return queue.SetRadius(handle, radius, density);
         }
 
@@ -462,7 +602,7 @@ namespace McKrill.Avbd
 
         /// <summary>
         /// Binds all eleven body arrays to a kernel under the standard names (_BodyState, _BodyPose, _BodyInertial, _BodyMass,
-        /// _BodyMotion, _BodyShape, _BodyMeta, _BodyRange, _BodyFlags, _BodyColor, _BodySolve). A kernel that does not declare one of them ignores it.
+        /// _BodyMotion, _BodyShape, _BodyMeta, _BodyRange, _BodyFlags, _BodyColor, _BodySolve), and the terrain as the textures _Heightfield and _HeightfieldSlopes with the parameters of its grid. A kernel that does not declare one of them ignores it.
         /// </summary>
         internal void BindTo(Cs target, int kernel)
         {
@@ -477,6 +617,10 @@ namespace McKrill.Avbd
             target.SetBuffer(kernel, BodyFlagsId, flags);
             target.SetBuffer(kernel, BodyColorId, color);
             target.SetBuffer(kernel, BodySolveId, solve);
+            target.SetTexture(kernel, HeightfieldId, heightfield);
+            target.SetTexture(kernel, HeightfieldSlopesId, heightfieldSlopes);
+            target.SetVector(HeightfieldGridId, heightfieldData != null ? heightfieldData.GridParams : Vector4.zero);
+            target.SetVector(HeightfieldRangeId, heightfieldData != null ? heightfieldData.RangeParams : Vector4.zero);
         }
 
         void ThrowIfDisposed()
@@ -506,6 +650,7 @@ namespace McKrill.Avbd
             Release(ref color);
             Release(ref solve);
             Release(ref commands);
+            ReleaseHeightfield();
         }
 
         static void Release(ref GraphicsBuffer buffer)

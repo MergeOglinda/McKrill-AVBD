@@ -110,8 +110,8 @@ namespace McKrill.Avbd.Tests.Performance
             Constraints.ColoringReductionPasses = 4;
             Solver = new AvbdSolver(Bodies, settings, null, Constraints);
 
-            // Ground: a static slab whose top face is the plane y = 0.
-            Bodies.Spawn(BodyDescriptor.Box(new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f), 0f, new float3(0f, -0.5f, 0f)));
+            // Ground: a flat heightfield whose surface is the plane y = 0.
+            Bodies.Spawn(PerformanceHarness.Ground(GroundHalfExtent * 2f));
 
             float yield = c.plasticJoints ? c.yieldThreshold : float.PositiveInfinity;
             float bendLimit = c.plasticJoints && c.bendBreak ? Mathf.Min(c.bendBreakDegrees * Mathf.Deg2Rad, Mathf.PI) : float.PositiveInfinity;

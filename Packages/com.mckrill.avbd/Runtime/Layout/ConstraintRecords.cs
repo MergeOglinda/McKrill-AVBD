@@ -287,21 +287,28 @@ namespace McKrill.Avbd
         /// </summary>
         public const int SphereFeature = 3 << 24;
 
-        /// <summary>Mirrors AVBD_NP_FREE_TOP: the free-slot count in the pool's control buffer.</summary>
+        /// <summary>Mirrors AVBD_NP_FREE_TOP: the free-slot count of the pairs of bodies in the pool's control buffer.</summary>
         public const int PoolFreeTopWord = 0;
 
-        /// <summary>Mirrors AVBD_NP_OVERFLOW: candidate pairs dropped because no slot was free.</summary>
+        /// <summary>Mirrors AVBD_NP_OVERFLOW: candidate pairs dropped because no slot was free, in either region.</summary>
         public const int PoolOverflowWord = 1;
 
         /// <summary>
-        /// Mirrors AVBD_NP_HIGH_WATER: the highest slot ever taken + 1. Every used slot is below it, and it only grows, so it is the peak number
-        /// of manifolds that were ever in use at once (a freed slot is the next to be taken, so the slots in use stay packed at the bottom).
-        /// The kernels of stage N and the dual update of the contacts run over this many slots, not over the capacity.
+        /// Mirrors AVBD_NP_HIGH_WATER: the highest slot of the pairs of bodies ever taken + 1. Every used one is below it, and it only grows, so it is the peak
+        /// number of their manifolds that were ever in use at once (a freed slot is the next to be taken, so the slots in use stay packed at the bottom).
+        /// The kernels of stage N run over this many slots, not over the capacity; the lists and the dual update of the contacts over this many and
+        /// <see cref="PoolGroundHighWaterWord"/> of the ground.
         /// </summary>
         public const int PoolHighWaterWord = 2;
 
+        /// <summary>Mirrors AVBD_NP_GROUND_FREE_TOP: the free-slot count of the ground (the pairs of a body with the heightfield).</summary>
+        public const int PoolGroundFreeTopWord = 3;
+
+        /// <summary>Mirrors AVBD_NP_GROUND_HIGH_WATER: <see cref="PoolHighWaterWord"/> for the ground, counted from the start of its region.</summary>
+        public const int PoolGroundHighWaterWord = 4;
+
         /// <summary>Mirrors AVBD_NP_CONTROL_WORDS.</summary>
-        public const int PoolControlWords = 3;
+        public const int PoolControlWords = 5;
 
         // Entries of the indirect dispatch arguments of stage N, AvbdIndirect.ArgsStride bytes each. Mirror AVBD_NP_ARGS_*.
         public const int PoolArgsRetire = 0;
@@ -309,7 +316,8 @@ namespace McKrill.Avbd
         public const int PoolArgsAllocateStatic = 2;
         public const int PoolArgsNarrowphase = 3;
         public const int PoolArgsDual = 4;
-        public const int PoolArgsCount = 5;
+        public const int PoolArgsGround = 5;
+        public const int PoolArgsCount = 6;
 
         /// <summary>Number of pairs of <paramref name="bodyCount"/> bodies.</summary>
         public static long PairCount(int bodyCount) => (long)bodyCount * (bodyCount - 1) / 2;

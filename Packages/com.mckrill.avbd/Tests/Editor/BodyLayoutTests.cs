@@ -94,7 +94,7 @@ namespace McKrill.Avbd.Tests
         [Test]
         public void Flags_AreDistinctSingleBitsInTheLow24()
         {
-            BodyFlags[] flags = { BodyFlags.Free, BodyFlags.Kinematic, BodyFlags.Asleep, BodyFlags.Driven, BodyFlags.Wake };
+            BodyFlags[] flags = { BodyFlags.Free, BodyFlags.Kinematic, BodyFlags.Asleep, BodyFlags.Driven, BodyFlags.Wake, BodyFlags.NoBroadphase };
             uint seen = 0;
             foreach (BodyFlags flag in flags)
             {
@@ -121,6 +121,7 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)BodyFlags.Kinematic, BodyFlagLayout.UserSettable);
             Assert.AreEqual(0u, BodyFlagLayout.UserSettable & (uint)BodyFlags.Free);
             Assert.AreEqual(0u, BodyFlagLayout.UserSettable & (uint)BodyFlags.Asleep);
+            Assert.AreEqual(0u, BodyFlagLayout.UserSettable & (uint)BodyFlags.NoBroadphase);
         }
 
         // ---- C# mirrors against the HLSL includes -----------------------------------------------------
@@ -138,10 +139,12 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)BodyFlags.Asleep, d["AVBD_BODY_FLAG_ASLEEP"]);
             Assert.AreEqual((uint)BodyFlags.Driven, d["AVBD_BODY_FLAG_DRIVEN"]);
             Assert.AreEqual((uint)BodyFlags.Wake, d["AVBD_BODY_FLAG_WAKE"]);
+            Assert.AreEqual((uint)BodyFlags.NoBroadphase, d["AVBD_BODY_FLAG_NO_BROADPHASE"]);
             Assert.AreEqual(BodyFlagLayout.FlagsMask, d["AVBD_BODY_FLAGS_MASK"]);
             Assert.AreEqual((uint)BodyFlagLayout.KindShift, d["AVBD_BODY_KIND_SHIFT"]);
             Assert.AreEqual((uint)ShapeKind.Box, d["AVBD_KIND_BOX"]);
             Assert.AreEqual((uint)ShapeKind.Sphere, d["AVBD_KIND_SPHERE"]);
+            Assert.AreEqual((uint)ShapeKind.Heightfield, d["AVBD_KIND_HEIGHTFIELD"]);
 
             Assert.AreEqual((uint)EditKind.Spawn, d["AVBD_EDIT_SPAWN"]);
             Assert.AreEqual((uint)EditKind.Remove, d["AVBD_EDIT_REMOVE"]);
@@ -548,17 +551,21 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)ContactLayout.PoolFreeTopWord, d["AVBD_NP_FREE_TOP"]);
             Assert.AreEqual((uint)ContactLayout.PoolOverflowWord, d["AVBD_NP_OVERFLOW"]);
             Assert.AreEqual((uint)ContactLayout.PoolHighWaterWord, d["AVBD_NP_HIGH_WATER"]);
+            Assert.AreEqual((uint)ContactLayout.PoolGroundFreeTopWord, d["AVBD_NP_GROUND_FREE_TOP"]);
+            Assert.AreEqual((uint)ContactLayout.PoolGroundHighWaterWord, d["AVBD_NP_GROUND_HIGH_WATER"]);
             Assert.AreEqual((uint)ContactLayout.PoolControlWords, d["AVBD_NP_CONTROL_WORDS"]);
-            Assert.Less(Math.Max(ContactLayout.PoolFreeTopWord, Math.Max(ContactLayout.PoolOverflowWord, ContactLayout.PoolHighWaterWord)),
-                ContactLayout.PoolControlWords, "every control word is inside the buffer");
+            var words = new[] { ContactLayout.PoolFreeTopWord, ContactLayout.PoolOverflowWord, ContactLayout.PoolHighWaterWord, ContactLayout.PoolGroundFreeTopWord, ContactLayout.PoolGroundHighWaterWord };
+            CollectionAssert.AreEquivalent(new[] { 0, 1, 2, 3, 4 }, words, "the control words are numbered without a gap");
+            Assert.AreEqual(words.Length, ContactLayout.PoolControlWords);
 
             Assert.AreEqual((uint)ContactLayout.PoolArgsRetire, d["AVBD_NP_ARGS_RETIRE"]);
             Assert.AreEqual((uint)ContactLayout.PoolArgsAllocateDynamic, d["AVBD_NP_ARGS_ALLOCATE_DYNAMIC"]);
             Assert.AreEqual((uint)ContactLayout.PoolArgsAllocateStatic, d["AVBD_NP_ARGS_ALLOCATE_STATIC"]);
             Assert.AreEqual((uint)ContactLayout.PoolArgsNarrowphase, d["AVBD_NP_ARGS_NARROWPHASE"]);
             Assert.AreEqual((uint)ContactLayout.PoolArgsDual, d["AVBD_NP_ARGS_DUAL"]);
+            Assert.AreEqual((uint)ContactLayout.PoolArgsGround, d["AVBD_NP_ARGS_GROUND"]);
             Assert.AreEqual((uint)ContactLayout.PoolArgsCount, d["AVBD_NP_ARGS_COUNT"]);
-            Assert.AreEqual(ContactLayout.PoolArgsCount - 1, ContactLayout.PoolArgsDual, "the entries are numbered without a gap");
+            Assert.AreEqual(ContactLayout.PoolArgsCount - 1, ContactLayout.PoolArgsGround, "the entries are numbered without a gap");
         }
 
         [Test]
@@ -664,6 +671,22 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(AvbdConstraintLists.ContactFlag, d["AVBD_LIST_CONTACT_FLAG"]);
             Assert.Less((uint)AvbdConstraintBuffers.MaxConstraints, AvbdConstraintLists.ContactFlag, "constraint ids stay below the contact flag");
             Assert.Less((uint)AvbdConstraintBuffers.MaxContactManifolds, AvbdConstraintLists.ContactFlag, "manifold slots stay below the contact flag");
+        }
+
+        [Test]
+        public void HeightfieldGpuLayout_MatchesTheShader()
+        {
+            // The two uniforms, component by component as AvbdHfLoad reads them, and the texels row by row.
+            HeightfieldData terrain = HeightfieldData.Create(3, 4, 0.5f, new Unity.Mathematics.float2(-1f, 2f), new float[12] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 });
+            UnityEngine.Vector4 grid = terrain.GridParams;
+            UnityEngine.Vector4 range = terrain.RangeParams;
+            Assert.AreEqual(new float[] { 3f, 4f, 0.5f, -1f }, new[] { grid.x, grid.y, grid.z, grid.w });
+            Assert.AreEqual(new float[] { 2f, 0f, 11f }, new[] { range.x, range.y, range.z });
+            Assert.GreaterOrEqual(range.w, 1f, "the reach scale");
+            Assert.AreEqual(12, terrain.ToTexels().Length);
+            Assert.AreEqual(5f, terrain.ToTexels()[5], "row by row: vertex (2, 1)");
+            Assert.AreEqual(12, terrain.ToSlopeTexels().Length);
+            Assert.AreEqual(new Unity.Mathematics.float2(2f, 6f), terrain.ToSlopeTexels()[5], "1 per cell along x and 3 along z, in cells of 0.5");
         }
 
         [Test]

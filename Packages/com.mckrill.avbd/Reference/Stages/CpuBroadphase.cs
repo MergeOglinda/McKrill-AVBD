@@ -36,6 +36,38 @@ namespace McKrill.Avbd.Reference
         /// <summary>True if the body is a sphere (the shape kind in the flags word).</summary>
         public static bool IsSphere(CpuBodyArrays bodies, int slot) => BodyFlagLayout.KindOf(bodies.Flags[slot]) == ShapeKind.Sphere;
 
+        /// <summary>True if the body is the heightfield (the shape kind in the flags word).</summary>
+        public static bool IsHeightfield(CpuBodyArrays bodies, int slot) => BodyFlagLayout.KindOf(bodies.Flags[slot]) == ShapeKind.Heightfield;
+
+        /// <summary>
+        /// Mirrors HeightfieldSeparated in the shader: true if a body (its center, rotation, full size; a sphere by its radius) is above the terrain of the heightfield body, apart
+        /// by more than <see cref="AvbdBroadphase.SeparationPad"/>: the lowest point of the body against the highest surface under its footprint, in the frame of the heightfield.
+        /// </summary>
+        public static bool HeightfieldSeparated(HeightfieldData terrain, float3 heightfieldPosition, quaternion heightfieldRotation, bool sphere, float3 center, quaternion rotation, float3 size)
+        {
+            quaternion inverse = AvbdQuat.Conjugate(heightfieldRotation);
+            float3 c = AvbdQuat.Rotate(inverse, center - heightfieldPosition);
+            float3 e;
+            float reach = 1f;
+            if (sphere)
+            {
+                float radius = size.x * 0.5f;
+                e = new float3(radius);
+                reach = terrain.ReachScale;
+            }
+            else
+            {
+                float3 half = size * 0.5f;
+                float3 a0 = AvbdQuat.Rotate(inverse, AvbdQuat.Rotate(rotation, new float3(1f, 0f, 0f)));
+                float3 a1 = AvbdQuat.Rotate(inverse, AvbdQuat.Rotate(rotation, new float3(0f, 1f, 0f)));
+                float3 a2 = AvbdQuat.Rotate(inverse, AvbdQuat.Rotate(rotation, new float3(0f, 0f, 1f)));
+                e = math.abs(a0) * half.x + math.abs(a1) * half.y + math.abs(a2) * half.z;
+            }
+            float lowest = c.y - e.y * reach;
+            float top = terrain.MaxOver(c.x - e.x, c.x + e.x, c.z - e.z, c.z + e.z);
+            return lowest > top + AvbdBroadphase.SeparationPad;
+        }
+
         /// <summary>The radius of the bounding sphere: half the diagonal of a box, the radius of a sphere (half of size.x, its diameter).</summary>
         public static float Radius(CpuBodyArrays bodies, int slot)
         {
@@ -185,6 +217,8 @@ namespace McKrill.Avbd.Reference
                 float radius = Radius(bodies, s);
                 if (kind == BodyClass.Free)
                     continue;
+                if (IsHeightfield(bodies, s))
+                    continue; // not in the broadphase (Classify of the shader treats it like a free slot): the heightfield stage finds its pairs
                 int bin = RadiusBin(radius);
                 all[bin]++;
                 model.LiveCount++;
@@ -226,8 +260,8 @@ namespace McKrill.Avbd.Reference
         /// </summary>
         public static bool UsesHalfShell(int liveCount, int solvedCount) => 14L * liveCount < 27L * solvedCount;
 
-        /// <param name="constraints">Constraint records; contacts and the ones with a world end exclude nothing.</param>
-        public static SortedSet<ulong> Pairs(CpuBodyArrays bodies, int bodyCount, ConstraintRecord[] constraints, int constraintCount)
+        // The pairs that a joint or spring joins (contacts and the constraints with a world end join nothing), as keys with the kind DynamicDynamic.
+        static HashSet<ulong> JoinedPairs(ConstraintRecord[] constraints, int constraintCount)
         {
             var joined = new HashSet<ulong>();
             for (int i = 0; i < constraintCount; i++)
@@ -242,6 +276,45 @@ namespace McKrill.Avbd.Reference
                     continue; // the reference solver removes a broken joint at the next step's initialize
                 joined.Add(Key(System.Math.Max(a, b), System.Math.Min(a, b), PairKind.DynamicDynamic));
             }
+            return joined;
+        }
+
+        /// <summary>
+        /// The candidates of the heightfield stage (HfAllocate in the shader): the slots of the solved bodies that are not joined to the terrain by a joint or spring and not
+        /// <see cref="HeightfieldSeparated"/> from it. The terrain is not in <see cref="Pairs"/>; empty with no heightfield body.
+        /// </summary>
+        public static SortedSet<int> HeightfieldCandidates(CpuBodyArrays bodies, int bodyCount, ConstraintRecord[] constraints, int constraintCount)
+        {
+            var result = new SortedSet<int>();
+            int terrain = -1;
+            for (int s = 0; s < bodyCount; s++)
+                if (IsHeightfield(bodies, s) && Classify(bodies, s) != BodyClass.Free)
+                    terrain = s;
+            if (terrain < 0)
+                return result;
+
+            HashSet<ulong> joined = JoinedPairs(constraints, constraintCount);
+            for (int s = 0; s < bodyCount; s++)
+            {
+                if (s == terrain || Classify(bodies, s) != BodyClass.Solved)
+                    continue;
+                float3 position = bodies.State[s].position.xyz;
+                if (!math.all(math.isfinite(position)))
+                    continue;
+                if (HeightfieldSeparated(bodies.Heightfield, bodies.State[terrain].position.xyz, new quaternion(bodies.State[terrain].rotation), IsSphere(bodies, s),
+                                         position, new quaternion(bodies.State[s].rotation), bodies.Shape[s].sizeFriction.xyz))
+                    continue;
+                if (joined.Contains(Key((uint)System.Math.Max(s, terrain), (uint)System.Math.Min(s, terrain), PairKind.DynamicDynamic)))
+                    continue;
+                result.Add(s);
+            }
+            return result;
+        }
+
+        /// <param name="constraints">Constraint records; contacts and the ones with a world end exclude nothing.</param>
+        public static SortedSet<ulong> Pairs(CpuBodyArrays bodies, int bodyCount, ConstraintRecord[] constraints, int constraintCount)
+        {
+            HashSet<ulong> joined = JoinedPairs(constraints, constraintCount);
 
             var result = new SortedSet<ulong>();
             for (int a = bodyCount - 1; a >= 0; a--)
@@ -257,6 +330,9 @@ namespace McKrill.Avbd.Reference
                     if (classB == BodyClass.Free || (classA != BodyClass.Solved && classB != BodyClass.Solved))
                         continue;
                     float3 positionB = bodies.State[b].position.xyz;
+
+                    if (IsHeightfield(bodies, a) || IsHeightfield(bodies, b))
+                        continue; // the terrain is not in the broadphase (HeightfieldCandidates)
 
                     float3 dp = positionA - positionB;
                     float r = Radius(bodies, a) + Radius(bodies, b);

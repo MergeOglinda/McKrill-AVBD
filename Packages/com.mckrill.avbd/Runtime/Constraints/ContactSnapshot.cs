@@ -15,19 +15,27 @@ namespace McKrill.Avbd
         /// <summary>Per slot: x = body A (the higher slot), y = body B; both AVBD_INVALID for a free slot.</summary>
         public readonly uint4[] Bodies;
 
-        /// <summary>Slots on the free stack.</summary>
+        /// <summary>Slots of the pairs of bodies on their free stack.</summary>
         public readonly int FreeSlots;
 
-        /// <summary>Candidate pairs dropped because no slot was free, since the buffers were made.</summary>
+        /// <summary>Slots of the ground on its free stack.</summary>
+        public readonly int GroundFreeSlots;
+
+        /// <summary>Candidate pairs dropped because no slot was free, in either region, since the buffers were made.</summary>
         public readonly int Overflow;
 
-        /// <summary>The highest slot ever taken + 1 (<see cref="ContactLayout.PoolHighWaterWord"/>): every used slot is below it.</summary>
+        /// <summary>The highest slot of the pairs of bodies ever taken + 1 (<see cref="ContactLayout.PoolHighWaterWord"/>): every used one is below it.</summary>
         public readonly int HighWater;
+
+        /// <summary>The same for the slots of the ground, counted from the start of their region (<see cref="ContactLayout.PoolGroundHighWaterWord"/>).</summary>
+        public readonly int GroundHighWater;
 
         readonly Dictionary<ulong, int> slotOfPair = new Dictionary<ulong, int>();
 
-        public ContactSnapshot(uint[] counts, uint4[] bodies, int freeSlots, int overflow, int highWater)
+        public ContactSnapshot(uint[] counts, uint4[] bodies, int freeSlots, int overflow, int highWater, int groundFreeSlots, int groundHighWater)
         {
+            GroundFreeSlots = groundFreeSlots;
+            GroundHighWater = groundHighWater;
             Counts = counts;
             Bodies = bodies;
             FreeSlots = freeSlots;
@@ -43,7 +51,7 @@ namespace McKrill.Avbd
                 }
         }
 
-        /// <summary>Slots that hold a pair.</summary>
+        /// <summary>Slots that hold a pair, in both regions.</summary>
         public int UsedSlots => slotOfPair.Count + DuplicatePairs;
 
         /// <summary>Pairs that appear in more than one slot. Must be zero.</summary>

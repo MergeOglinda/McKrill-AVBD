@@ -12,12 +12,14 @@
 #define AVBD_BODY_FLAG_ASLEEP    (1u << 2) // resting, left out of the solve and collided as a fixed body. Owner: Z (stage E may set it on a removed slot, see AvbdBodyEdits.compute)
 #define AVBD_BODY_FLAG_DRIVEN    (1u << 3) // driven for good (AvbdGroupMover.SetDriven): the sleep test of the body is the force test. A body that the group rotator moves in a step is driven for that step without it (Meta.state.w). Owner: the caller
 #define AVBD_BODY_FLAG_WAKE      (1u << 4) // request to wake a sleeping body, ORed by stage B and E and by the wake pass of stage Z, cleared by Z. Only ever set on an ASLEEP body
+#define AVBD_BODY_FLAG_NO_BROADPHASE (1u << 5) // the broadphase passes over the body as over a free slot: the heightfield. Set by the spawn. Owner: E.
 
 #define AVBD_BODY_FLAGS_MASK 0x00FFFFFFu
 #define AVBD_BODY_KIND_SHIFT 24
 
 #define AVBD_KIND_BOX    0u
 #define AVBD_KIND_SPHERE 1u // the shape record holds the diameter in x, y and z
+#define AVBD_KIND_HEIGHTFIELD 2u // a static terrain; the shape record holds a box around the whole grid, the heights are in the texture _Heightfield (AvbdHeightfield.hlsl)
 
 // The shape kind of a body, from the flags word (_BodyFlags[slot]).
 uint AvbdBodyKind(uint flagsWord)

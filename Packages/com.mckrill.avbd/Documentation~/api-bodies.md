@@ -40,6 +40,14 @@ Makes a solid sphere at rest. The radius must be above 0. The rotation is the id
 
 A sphere touches a box or a sphere in one contact point.
 
+### Heightfield
+
+```csharp
+public static BodyDescriptor Heightfield(HeightfieldData terrain, float3 position)
+```
+
+Makes a static ground from a grid of heights. Refer to [Heightfield](api-heightfield.md).
+
 ## BodyHandle
 
 `BodyHandle` identifies a body. For the rules about handles, see [Concepts](concepts.md).

@@ -111,6 +111,7 @@ The changes in this table do not wake a sleeping body. Call `Wake` when you make
 | --- | --- | --- |
 | You remove a body that holds other bodies up. | The sleeping bodies stay in the air. | Call `Wake` for a body that stays, in the same frame as `Remove`. |
 | You move or spawn a kinematic body or a static body. | The new or moved body goes into the sleeping bodies. | Call `Wake` for the bodies near it. For a body that moves, do this in each frame. |
+| You remove the heightfield body, or spawn a new one to change its heights. | The sleeping bodies stay where they are. They can stay in the air or in the ground. | Call `Wake` for the bodies on it. |
 | You move a kinematic body that has a joint to a sleeping body. | The sleeping body does not follow. | Call `Wake` for the sleeping body. |
 | You move bodies with `AvbdGroupMover` (`Move` or `Hold`). | The bodies move, but they stay asleep. They can stay in the air. | Call `Wake` for the bodies. While you hold bodies, do this in each frame. |
 | You move bodies with `AvbdGroupRotator` or with a group drive. | The bodies move, but they stay asleep. | Call `Wake` before you start the move. |
@@ -195,7 +196,7 @@ These items do not hold bodies together:
 
 - Springs.
 - Joints to the world.
-- Joints and contacts with a static body or a kinematic body. Thus the ground does not make one island of all the bodies on it.
+- Joints and contacts with a static body or a kinematic body. Thus the ground, a box or a [heightfield](api-heightfield.md), does not make one island of all the bodies on it.
 
 The island pass runs a fixed number of iterations. If this number is too small, one island can get two or more labels. Then the parts can fall asleep separately. If this occurs, make `islandIterations` larger.
 

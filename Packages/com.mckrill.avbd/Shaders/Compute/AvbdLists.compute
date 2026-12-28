@@ -62,12 +62,13 @@ RWStructuredBuffer<uint>            _ConstraintOther; // one per list entry, sor
 RWStructuredBuffer<uint>            _ListWork;        // see above
 RWStructuredBuffer<uint>            _ListControl;
 StructuredBuffer<ContactPairRecord> _ContactPairs;
-StructuredBuffer<uint>              _NpControl;       // the manifold pool's control words (the high-water mark)
+StructuredBuffer<uint>              _NpControl;       // the manifold pool's control words (the high-water marks)
 
 uint _Base;
 uint _Count;       // end of the range: items [_Base, _Count)
 uint _BodyCount;   // body slots in use
 uint _WorkStride;  // start of the cursors in _ListWork
+uint _GroundSlotStart; // first manifold slot of the ground's region of the pool
 
 bool IsSolved(uint slot)
 {
@@ -94,10 +95,10 @@ bool ReadSlot(uint slot, out uint a, out uint b)
     return ident.z != 0u && ident.x != AVBD_INVALID;
 }
 
-// Manifold slots to visit: below the high-water mark every used slot is.
+// Manifold slots to visit: in each region of the pool every used slot is below its high-water mark.
 uint SlotsInUse()
 {
-    return _NpControl[AVBD_NP_HIGH_WATER];
+    return _NpControl[AVBD_NP_HIGH_WATER] + _NpControl[AVBD_NP_GROUND_HIGH_WATER];
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -142,9 +143,10 @@ void ListCountRecords(uint3 id : SV_DispatchThreadID)
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void ListCountContacts(uint3 id : SV_DispatchThreadID)
 {
-    uint slot = AvbdIndirectItem(id);
-    if (slot >= SlotsInUse())
+    uint item = AvbdIndirectItem(id);
+    if (item >= SlotsInUse())
         return;
+    uint slot = AvbdSlotOfItem(item, _NpControl[AVBD_NP_HIGH_WATER], _GroundSlotStart);
 
     uint a, b;
     if (!ReadSlot(slot, a, b))
@@ -255,9 +257,10 @@ void ListFillRecords(uint3 id : SV_DispatchThreadID)
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void ListFillContacts(uint3 id : SV_DispatchThreadID)
 {
-    uint slot = AvbdIndirectItem(id);
-    if (slot >= SlotsInUse())
+    uint item = AvbdIndirectItem(id);
+    if (item >= SlotsInUse())
         return;
+    uint slot = AvbdSlotOfItem(item, _NpControl[AVBD_NP_HIGH_WATER], _GroundSlotStart);
 
     uint a, b;
     if (!ReadSlot(slot, a, b))
