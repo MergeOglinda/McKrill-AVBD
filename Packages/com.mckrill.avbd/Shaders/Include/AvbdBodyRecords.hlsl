@@ -10,12 +10,14 @@
 #define AVBD_BODY_FLAG_FREE      (1u << 0) // slot holds no body. Owner: E
 #define AVBD_BODY_FLAG_KINEMATIC (1u << 1) // moved by the user, not solved. Owner: E
 #define AVBD_BODY_FLAG_ASLEEP    (1u << 2) // resting. Owner: Z
+#define AVBD_BODY_FLAG_NO_BROADPHASE (1u << 5) // the broadphase passes over the body as over a free slot: the heightfield. Set by the spawn. Owner: E. Bits 3 and 4 are kept for sleeping
 
 #define AVBD_BODY_FLAGS_MASK 0x00FFFFFFu
 #define AVBD_BODY_KIND_SHIFT 24
 
 #define AVBD_KIND_BOX    0u
 #define AVBD_KIND_SPHERE 1u // the shape record holds the diameter in x, y and z
+#define AVBD_KIND_HEIGHTFIELD 2u // a static terrain; the shape record holds a box around the whole grid, the heights are in the texture _Heightfield (AvbdHeightfield.hlsl)
 
 // The shape kind of a body, from the flags word (_BodyFlags[slot]).
 uint AvbdBodyKind(uint flagsWord)

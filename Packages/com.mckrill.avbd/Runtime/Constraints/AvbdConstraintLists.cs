@@ -66,6 +66,7 @@ namespace McKrill.Avbd
         static readonly int ContactPairsId = Shader.PropertyToID("_ContactPairs");
         static readonly int BodyCountId = Shader.PropertyToID("_BodyCount");
         static readonly int WorkStrideId = Shader.PropertyToID("_WorkStride");
+        static readonly int GroundSlotStartId = Shader.PropertyToID("_GroundSlotStart");
 
         /// <summary>Number of builds so far. Anything cached from <see cref="ReadControl"/> is out of date when this changes.</summary>
         public int Version { get; private set; }
@@ -112,11 +113,12 @@ namespace McKrill.Avbd
         /// <param name="records">Joint and spring records, [0, recordCount).</param>
         /// <param name="list">Receives the entries: constraint ids, and manifold slots with <see cref="ContactFlag"/>. It must hold as many entries as the listCapacity of the constructor.</param>
         /// <param name="contactPairs">The pair records of the manifold slots (the bodies, AVBD_INVALID = free, and the contact count), or null without contacts.</param>
-        /// <param name="slotCount">Number of manifold slots.</param>
-        /// <param name="poolControl">The pool's control words (the high-water mark), or null without contacts.</param>
-        /// <param name="poolArgs">The narrow phase's indirect arguments; its retire entry is one thread per slot below the high-water mark.</param>
+        /// <param name="slotCount">Number of manifold slots, both regions of the pool.</param>
+        /// <param name="groundSlotStart">The first slot of the ground's region.</param>
+        /// <param name="poolControl">The pool's control words (the high-water marks), or null without contacts.</param>
+        /// <param name="poolArgs">The narrow phase's indirect arguments; its retire entry is one thread per slot below the high-water marks.</param>
         public void Run(AvbdBodyBuffers bodies, int bodyCount, GraphicsBuffer records, int recordCount, GraphicsBuffer list,
-            GraphicsBuffer contactPairs, int slotCount, GraphicsBuffer poolControl, GraphicsBuffer poolArgs)
+            GraphicsBuffer contactPairs, int slotCount, int groundSlotStart, GraphicsBuffer poolControl, GraphicsBuffer poolArgs)
         {
             if (disposed) throw new ObjectDisposedException(nameof(AvbdConstraintLists));
             if (bodyCount > bodyCapacity) throw new ArgumentOutOfRangeException(nameof(bodyCount));
@@ -145,6 +147,7 @@ namespace McKrill.Avbd
             }
             shader.SetInt(BodyCountId, bodyCount);
             shader.SetInt(WorkStrideId, bodyCapacity);
+            shader.SetInt(GroundSlotStartId, groundSlotStart);
 
             uint retireArgs = (uint)(ContactLayout.PoolArgsRetire * AvbdIndirect.ArgsStride);
 
