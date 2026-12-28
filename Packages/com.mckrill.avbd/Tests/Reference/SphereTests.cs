@@ -442,11 +442,12 @@ namespace McKrill.Avbd.Tests
 
         // Rolls a sphere on the ground for the given number of steps with the given rolling resistance. Returns the speed and the spin at the end, and
         // how far it got along x.
-        static void RollForSteps(float rate, int steps, float spinInTheAir, out float speed, out float spin, out float distance)
+        static void RollForSteps(float rate, int steps, float spinInTheAir, out float speed, out float spin, out float distance, float linearRate = 0f)
         {
             const float radius = 0.5f;
             AvbdSolverSettings settings = AvbdSolverSettings.Default;
             settings.sphereContactAngularDamping = rate;
+            settings.sphereContactLinearDamping = linearRate;
             using (var buffers = new AvbdBodyBuffers(Capacity))
             using (var constraints = new AvbdConstraintBuffers(buffers, 4, null, ContactSlots))
             {
@@ -482,6 +483,18 @@ namespace McKrill.Avbd.Tests
             Assert.Greater(plainSpeed, 1.5f, "without the damping it is still rolling after two seconds (the same as the test above)");
             Assert.Less(speed, 0.3f, "with it the sphere has come (nearly) to rest");
             Assert.Less(spin, 0.6f, "and does not spin");
+            Assert.Less(distance, 0.5f * plainDistance, "it got much less far");
+        }
+
+        [Test]
+        public void Gpu_Step_LinearDamping_BringsARollingSphereToRest()
+        {
+            ContactTests.RequireCompute();
+            // Linear damping alone (the contact kernel has to be picked for it): a rolling ball slows at about rate / 1.4.
+            RollForSteps(0f, 120, 0f, out _, out _, out float plainDistance);
+            RollForSteps(0f, 120, 0f, out float speed, out _, out float distance, 6f);
+
+            Assert.Less(speed, 0.3f, "the sphere has come (nearly) to rest");
             Assert.Less(distance, 0.5f * plainDistance, "it got much less far");
         }
 

@@ -138,6 +138,42 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(plain, SpinOfATurnedBody(BodyDescriptor.Sphere(0.5f, 1f, float3.zero), s, new[] { true }), 1e-4f * plain, "rate 0 is off");
         }
 
+        // A body that moved 0.1 m along x in the step, so that stage U derives a linear velocity of 0.1 / dt.
+        static float SpeedOfAMovedBody(BodyDescriptor d, AvbdSolverSettings s, bool[] touching)
+        {
+            CpuBodyArrays bodies = Spawn(out BodyHandle h, d);
+            bodies.State[h.Slot].startPosition = float4.zero;
+            bodies.State[h.Slot].position = new float4(0.1f, 0f, 0f, 0f);
+            CpuVelocity.Run(bodies, s, 1, touching);
+            return bodies.Motion[h.Slot].linearVel.x;
+        }
+
+        [Test]
+        public void Oracle_LinearDamping_SlowsOnlyASphereThatTouchesSomething()
+        {
+            AvbdSolverSettings s = AvbdSolverSettings.Default;
+            s.sphereContactLinearDamping = 6f;
+            float plain = 0.1f / s.dt;
+            BodyDescriptor sphere = BodyDescriptor.Sphere(0.5f, 1f, float3.zero);
+
+            Assert.AreEqual(plain * math.exp(-6f * s.dt), SpeedOfAMovedBody(sphere, s, new[] { true }), 1e-4f * plain, "velocity times exp(-rate dt)");
+            Assert.AreEqual(plain, SpeedOfAMovedBody(sphere, s, new[] { false }), 1e-4f * plain, "a sphere in the air");
+            Assert.AreEqual(plain, SpeedOfAMovedBody(BodyDescriptor.Box(new float3(1f), 1f, float3.zero), s, new[] { true }), 1e-4f * plain, "a box that touches something");
+
+            s.sphereContactLinearDamping = 0f;
+            Assert.AreEqual(plain, SpeedOfAMovedBody(sphere, s, new[] { true }), 1e-4f * plain, "rate 0 is off");
+        }
+
+        [Test]
+        public void Settings_RejectANegativeOrNonFiniteLinearDamping()
+        {
+            AvbdSolverSettings s = AvbdSolverSettings.Default;
+            s.sphereContactLinearDamping = -1f;
+            Assert.Throws<System.ArgumentException>(() => s.Validate());
+            s.sphereContactLinearDamping = float.NaN;
+            Assert.Throws<System.ArgumentException>(() => s.Validate());
+        }
+
         [Test]
         public void Settings_RejectANegativeOrNonFiniteRollingResistance()
         {

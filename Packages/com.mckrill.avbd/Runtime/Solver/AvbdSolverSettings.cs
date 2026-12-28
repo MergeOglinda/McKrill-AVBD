@@ -40,10 +40,19 @@ namespace McKrill.Avbd
         /// Rolling resistance of spheres: the rate in 1/s at which the angular velocity of a sphere body decays while the sphere touches another body (a manifold
         /// with at least one contact point in its constraint list). Joints and springs do not exempt a sphere, so the spheres of a jointed object that touch each other
         /// or the ground are damped too. At the end of each step the angular velocity is multiplied by exp(-rate dt). A rolling sphere then slips a little against the
-        /// ground, friction takes the slip out of its linear velocity, and it comes to rest instead of rolling on. 0 is off (the default: the velocity update is then
-        /// exactly the plain stage U). Boxes, and spheres without a contact, are not damped.
+        /// ground, friction takes the slip out of its linear velocity, and it comes to rest instead of rolling on. 0 is off (the default; with
+        /// <see cref="sphereContactLinearDamping"/> 0 too, the velocity update is then exactly the plain stage U). Boxes, and spheres without a contact, are not damped.
         /// </summary>
         public float sphereContactAngularDamping;
+
+        /// <summary>
+        /// Linear velocity damping of spheres: the rate in 1/s at which the linear velocity of a sphere body decays while the sphere touches another body, under
+        /// the same conditions as <see cref="sphereContactAngularDamping"/>. At the end of each step the linear velocity is multiplied by exp(-rate dt). The whole
+        /// velocity is damped, in the world frame: a sphere that falls while it touches another body, or rides on a moving one, is slowed as well. It does not
+        /// hold a sphere still on a slope (gravity moves it within each step), it only lowers the speed of the creep. 0 is off (the default). Boxes, and spheres
+        /// without a contact, are not damped.
+        /// </summary>
+        public float sphereContactLinearDamping;
 
         /// <summary>
         /// Lets bodies fall asleep (off by default: every other stage then runs exactly as without sleeping). A body is quiet in a step if its position has not moved further than
@@ -110,6 +119,7 @@ namespace McKrill.Avbd
             penaltyMin = 1f,
             penaltyMax = 1e10f,
             sphereContactAngularDamping = 0f,
+            sphereContactLinearDamping = 0f,
             enableSleeping = false,
             sleepMinSteps = 30,
             sleepDistance = 0.01f,
@@ -142,6 +152,8 @@ namespace McKrill.Avbd
                 throw new ArgumentException("penaltyMax must be finite and at least penaltyMin.", nameof(penaltyMax));
             if (!(sphereContactAngularDamping >= 0f) || !math.isfinite(sphereContactAngularDamping))
                 throw new ArgumentException("sphereContactAngularDamping must be finite and not negative.", nameof(sphereContactAngularDamping));
+            if (!(sphereContactLinearDamping >= 0f) || !math.isfinite(sphereContactLinearDamping))
+                throw new ArgumentException("sphereContactLinearDamping must be finite and not negative.", nameof(sphereContactLinearDamping));
             if (islandIterations < 0)
                 throw new ArgumentException("islandIterations must not be negative.", nameof(islandIterations));
             if (enableSleeping)

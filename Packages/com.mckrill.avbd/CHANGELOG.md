@@ -22,6 +22,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 
+- `AvbdSolverSettings.sphereContactLinearDamping` (1/s, default 0 = off): at the end of a step the linear velocity of a sphere that touches another body is multiplied by `exp(-rate dt)`, under the same conditions as `sphereContactAngularDamping` and in the same kernel (`VelocityContact`, now chosen with either rate above 0). The whole velocity is damped, so a sphere also falls more slowly while it touches another body. Both rates are now in the shader uniform `_SphereDamping`. CPU oracle and tests extended. JSON Mesh Import Demo: a `Sphere linear damping` slider (default 0). Not compiled, not run in Unity, not measured.
 - `AvbdConstraintBuffers.AddHinge` takes a `friction` (an angular yield on one of its joints), and the Hinge tool of the *Voxel Object Editor Demo* sets it (**Friction (ang. yield)**); the JSON Mesh Import Demo applies it.
 - *Voxel Object Editor Demo*: a **Snap to grid** toggle for Select > Move (on by default: by whole cells, as before). Off, the selection moves smoothly and voxels can sit between the cells; they are saved in the new optional `voxelOffsets` array of the voxel file, which the JSON Mesh Import Demo reads.
 - *Voxel Object Editor Demo*: the **Hinge tool** sets the stiffness, linear break force, linear yield force and stretch limit of the hinge joints before making them; they are saved with the hinge and the JSON Mesh Import Demo applies them.

@@ -129,6 +129,8 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(1e-3f)] float penaltyMax = 1e10f;
         [Tooltip("Rolling resistance of spheres (AvbdSolverSettings.sphereContactAngularDamping), in 1/s: the spin of a sphere that touches something decays at this rate, so a ball comes to rest instead of rolling for a long time; a rolling ball slows down at about a third of it. The voxels of an object that touch something are damped too. Only with Spheres instead of boxes. 0 is off.")]
         [SerializeField, Min(0f)] float sphereRollingDamping = 5f;
+        [Tooltip("Linear velocity damping of spheres (AvbdSolverSettings.sphereContactLinearDamping), in 1/s: the velocity of a sphere that touches something decays at this rate, in every direction, so it also falls and slides more slowly while it touches something; a rolling ball slows down at about 0.7 of it. The voxels of an object that touch something are damped too. Only with Spheres instead of boxes. 0 is off.")]
+        [SerializeField, Min(0f)] float sphereLinearDamping;
         [Tooltip("Lets quiet objects fall asleep (AvbdSolverSettings.enableSleeping): bodies that joints or contacts hold together are one island (the solver finds the islands on the GPU every step; the ground joins nothing), so an object, and the objects piled on it, sleep together, when every awake voxel of the island is quiet (only its position counts, not its rotation), and wake together. A sleeping voxel leaves the solve and is a fixed body to the others until something wakes it. The demo builds the settings from these fields every frame, so set the sleeping values here or in the panel, not on the solver.")]
         [SerializeField] bool enableSleeping;
         [Tooltip("Steps in a row that a voxel has to be quiet before it can sleep (AvbdSolverSettings.sleepMinSteps). Every twice this many steps the awake voxels take a new reference position and count again.")]
@@ -1728,6 +1730,7 @@ namespace McKrill.Avbd.Samples
                 penaltyMin = lowest,
                 penaltyMax = Mathf.Max(penaltyMax, lowest),
                 sphereContactAngularDamping = Mathf.Max(sphereRollingDamping, 0f),
+                sphereContactLinearDamping = Mathf.Max(sphereLinearDamping, 0f),
                 // The other sleeping values are the solver's defaults: this struct is built from zeros, so every field has to be given.
                 enableSleeping = enableSleeping,
                 sleepMinSteps = Mathf.Max(sleepMinSteps, 1),
@@ -2638,6 +2641,7 @@ namespace McKrill.Avbd.Samples
                 penaltyMin = 2000f; // the demo's own lowest penalty
                 penaltyMax = d.penaltyMax;
                 sphereRollingDamping = 5f; // the demo's own default (the solver's is off)
+                sphereLinearDamping = d.sphereContactLinearDamping;
                 enableSleeping = d.enableSleeping;
                 sleepMinSteps = d.sleepMinSteps;
                 sleepDistance = d.sleepDistance;
@@ -2842,6 +2846,8 @@ namespace McKrill.Avbd.Samples
 
             GUILayout.Label("Sphere rolling damping: " + sphereRollingDamping.ToString("0.0") + " /s   (spin decay of a sphere that touches something; 0 is off)");
             sphereRollingDamping = GUILayout.HorizontalSlider(sphereRollingDamping, 0f, 20f);
+            GUILayout.Label("Sphere linear damping: " + sphereLinearDamping.ToString("0.0") + " /s   (velocity decay of a sphere that touches something; 0 is off)");
+            sphereLinearDamping = GUILayout.HorizontalSlider(sphereLinearDamping, 0f, 20f);
 
             // Sleeping: the thresholds are on a log scale (the distance 0.0001 to 10 m, the force 0.001 to 1,000,000).
             GUILayout.Space(4f);

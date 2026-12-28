@@ -861,13 +861,13 @@ namespace McKrill.Avbd
         }
 
         // Stage U over every slot that has ever been used. Reads the pose and the start-of-step pose, writes the Motion record.
-        // With sphereContactAngularDamping above 0 and a manifold pool, the kernel that also damps the spin of the spheres that touch something (it reads the
+        // With sphereContactLinearDamping or sphereContactAngularDamping above 0 and a manifold pool, the kernel that also damps the spheres that touch something (it reads the
         // constraint lists and the pairs, which the plain kernel does not need, so the plain one stays the one that every other scene runs).
         internal void DispatchVelocity()
         {
             Cs shader = shaders.Velocity;
             SolverUniforms.Bind(shader, settings);
-            bool damping = settings.sphereContactAngularDamping > 0f && constraints != null && constraints.HasContacts;
+            bool damping = (settings.sphereContactLinearDamping > 0f || settings.sphereContactAngularDamping > 0f) && constraints != null && constraints.HasContacts;
             int kernel = damping ? velocityContactKernel : velocityKernel;
             bodies.BindTo(shader, kernel);
             shader.SetBuffer(kernel, BodyResidualId, ResidualBuffer()); // read with sleeping on only, bound always
