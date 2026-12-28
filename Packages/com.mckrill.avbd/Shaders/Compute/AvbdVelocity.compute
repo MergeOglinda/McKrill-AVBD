@@ -4,10 +4,11 @@
 //
 // Two kernels, the same arithmetic:
 //   Velocity         the plain update. Needs only the body arrays.
-//   VelocityContact  the same, and then the angular velocity of a sphere that touches another body (a manifold of its list with at least one contact point)
-//                    is multiplied by exp(-rate dt), the rate being sphereContactAngularDamping of the solver settings: the rolling resistance that lets a
-//                    ball come to rest. Joints and springs do not exempt a sphere. The host picks this kernel only with a rate above 0 and a manifold pool,
-//                    because it also reads the constraint lists and the pairs.
+//   VelocityContact  the same, and then the velocity of a sphere that touches another body (a manifold of its list with at least one contact point) is damped:
+//                    the linear velocity is multiplied by exp(-rate dt) of sphereContactLinearDamping, the angular velocity by that of
+//                    sphereContactAngularDamping (both of the solver settings). The angular one is the rolling resistance that lets a ball come to rest. Joints and
+//                    springs do not exempt a sphere. The host picks this kernel only with a rate above 0 and a manifold pool, because it also reads the
+//                    constraint lists and the pairs.
 
 #pragma kernel Velocity
 #pragma kernel VelocityContact AVBD_VELOCITY_CONTACT
@@ -85,7 +86,10 @@ void UpdateVelocity(uint slot)
                 touching = (entry & AVBD_LIST_CONTACT_FLAG) != 0u && _ContactPairs[entry & ~AVBD_LIST_CONTACT_FLAG].ident.z > 0u;
             }
             if (touching)
+            {
+                v.linearVel.xyz *= exp(-AVBD_SPHERE_CONTACT_LINEAR_DAMPING * dt);
                 v.angularVel.xyz *= exp(-AVBD_SPHERE_CONTACT_ANGULAR_DAMPING * dt);
+            }
         }
 #endif
     }
