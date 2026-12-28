@@ -126,6 +126,9 @@ All the functions in this table record an edit. They return `true` if the handle
 | `SetGroupMask(BodyHandle handle, uint groupMask)` | Sets the group mask. |
 | `SetAppearanceId(BodyHandle handle, uint appearanceId)` | Sets the number for your own use. The value 0xFFFFFFFF is reserved. |
 | `SetKinematic(BodyHandle handle, bool kinematic)` | Makes the body kinematic or not kinematic. |
+| `Wake(BodyHandle handle)` | Asks a sleeping body to wake before the next step. It does nothing to a body that is awake. |
+
+With sleeping on, each function in this table also wakes a sleeping body, but `SetAppearanceId` does not. `Remove` does not wake the bodies that stay. See [Sleeping](sleeping.md).
 
 ### ApplyEdits
 

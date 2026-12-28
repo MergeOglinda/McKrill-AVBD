@@ -41,7 +41,10 @@ namespace McKrill.Avbd
         /// <summary>The Kinematic flag bit, taken from the flags word of the command.</summary>
         Kinematic = 1u << 6,
 
-        All = 0x7Fu,
+        /// <summary>Not a field: asks a sleeping body to wake up (<c>AvbdBodyBuffers.Wake</c>). Changing any field but the appearance of a sleeping body wakes it as well.</summary>
+        Wake = 1u << 7,
+
+        All = 0xFFu,
     }
 
     /// <summary>

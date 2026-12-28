@@ -21,7 +21,7 @@ Use these classes in this way:
 | Group | The bodies that turn. You give them as a `BodySelection`. |
 | Pivot body, pivot point | The body that holds the center of rotation, and the point in the frame of this body. The GPU finds the world position when the call runs. The pivot body can be in the group. |
 | Border joint | A joint with exactly one body in the group. These joints are patched. A joint with both bodies in the group, or none, is not changed. |
-| Master | A body in the core of an object. A body is connected if intact joints join it to the master. |
+| Master | A body in the core of an object. A body is connected if a chain of intact joints between dynamic bodies joins it to the master. |
 | Candidates | The bodies that can turn, for example the voxels of a plate. A candidate turns only if it is connected to the master. |
 
 ## How the rotation works
@@ -29,6 +29,7 @@ Use these classes in this way:
 - The bodies turn as a teleport, as `AvbdGroupMover` moves bodies. The new position is `pivot + R * (position - pivot)`. The new rotation is `R * rotation`. The start pose follows, unless you set an option (see `GroupRotateOptions`).
 - The velocities do not change. Each velocity vector is the same after the rotation as before it.
 - Static bodies and free slots never turn. Kinematic bodies turn.
+- A move does not wake a sleeping body. Call `AvbdBodyBuffers.Wake` before you move bodies that sleep. See [Sleeping](sleeping.md).
 - A border joint stays where it is in the world and keeps its deformation. The joint does not apply a force because of the rotation.
 - A plastic joint gets a new rest rotation that matches the turn. A joint that is not plastic has no rest rotation. If it has an angle lock, it keeps pulling the bodies to the relative rotation that they had. The package then writes a warning one time. Make such joints plastic (use a large `yield`) to turn them.
 - Multipliers and penalties are not changed.
@@ -218,7 +219,13 @@ The values `AxisInPivotFrame` and `OnlyConnected` are for the package. Do not gi
 
 `AvbdConnectivity` finds which bodies of an object are still joined to its master body. A plate that broke off the object is not marked. Use one instance for each object.
 
-`Refresh` runs on the GPU and does not read data back. It does a connected-components search in a fixed number of iterations. It first counts the links that are no longer intact. If nothing broke since the last call, the other dispatches stop at once.
+The package finds the [joint islands](sleeping.md#islands) of the full scene one time in each step. `Refresh` marks the bodies that are in the same island as the master. It runs on the GPU and does not read data back. All instances of one set of constraint buffers use the same islands.
+
+These rules apply:
+
+- Only joints between dynamic bodies connect bodies. Springs, joints to the world, and joints to static or kinematic bodies do not.
+- A kinematic or static master is alone in its island.
+- Two objects that a joint connects are one island.
 
 ### Constructor
 
@@ -227,26 +234,32 @@ public AvbdConnectivity(AvbdBodyBuffers bodies, AvbdConstraintBuffers constraint
                         AvbdShaderSet shaderSet = null)
 ```
 
+After you make an instance, `AvbdSolver.Step` finds the islands in each step.
+
 ### SetObject
 
 ```csharp
-public void SetObject(BodyHandle master, IReadOnlyList<int> joints)
+public void SetObject(BodyHandle master)
 ```
 
-Sets the object. Nothing is marked until `Refresh`. The old marks are cleared. Call it again to change the master or the list.
+Sets the object. Nothing is marked until `Refresh`. The old marks are cleared. Call it again to change the master.
 
 | Parameter | Description |
 | --- | --- |
 | `master` | A body in the core of the object. It must be alive. If you remove it later, nothing is marked. |
-| `joints` | The indices of all joints that hold the object together: the joints in the object, and the joints between a plate and the rest. Springs and joints to the world are ignored. The joints need a `Rebuild` after you add them. |
 
 ### Refresh
 
 ```csharp
 public void Refresh()
+public void Refresh(bool computeIslands)
 ```
 
-Walks from the master over the intact joints and marks the bodies that it reaches. It applies the pending body edits first. It runs in order with the work that you submitted before it. Call it after the steps that can break joints, and before the rotations of a frame. The marks are a snapshot. A joint that breaks after the call is not seen until the next `Refresh`.
+Marks the bodies that are in the island of the master. It applies the pending body edits first. It runs in order with the work that you submitted before it. The marks are a snapshot.
+
+`Refresh` uses the islands of the last step. A joint that breaks is seen after the step in which it breaks. Nothing is marked before the first step.
+
+Outside `AvbdSolver.Step`, for example in a test, use `Refresh(true)`. It finds the islands first. Call `AvbdConstraintBuffers.Rebuild` before it, if you added joints.
 
 ### Other members
 
@@ -254,11 +267,11 @@ Walks from the master over the intact joints and marks the bodies that it reache
 | --- | --- |
 | `Master` | The master body that you gave to the last `SetObject`. |
 | `HasObject` | `true` after `SetObject`. |
-| `MaxIterations` | The number of iterations that `Refresh` issues. At least 1. The default is 3. If the iterations are not enough, the marks are a subset of the connected bodies. `ReadStatus` tells you. |
-| `CompressPasses` | The number of pointer-jumping passes after each iteration. At least 1. The default is 4. A higher number only adds dispatches. The result does not depend on it. |
 | `ReadMarks()` | Returns a `BodySelection` of the bodies that the last `Refresh` marked. It reads the GPU and waits. Use it for tests, not in every frame. |
-| `ReadStatus()` | Returns `(bool valid, bool limitHit)`. `valid` is `true` if a `Refresh` has run. `limitHit` is `true` if the search stopped at its limit of iterations. The marks can then be incomplete. It reads the GPU and waits. |
+| `ReadStatus()` | Returns `(bool valid, bool limitHit)`. `valid` is `true` if the marks come from islands that exist. `limitHit` is `true` if the last island pass stopped at its limit of iterations. The marks can then be incomplete. It reads the GPU and waits. |
 | `Dispose()` | Releases the GPU buffers. You can call it more than one time. |
+
+The number of iterations of the island pass is `AvbdSolverSettings.islandIterations`. See [Islands](sleeping.md#islands).
 
 ## AvbdGroupRotationDriver
 
@@ -370,10 +383,9 @@ This code turns a flap by 30 degrees in 0.5 seconds.
 ```csharp
 // Setup. "flap" is a BodySelection of the flap voxels.
 // "hingeJoints" are the joints between the flap and the wing.
-// "wingJoints" are all joints of the wing object.
 var rotator = new AvbdGroupRotator(bodies, constraints);
 var connectivity = new AvbdConnectivity(bodies, constraints);
-connectivity.SetObject(masterVoxel, wingJoints);
+connectivity.SetObject(masterVoxel);
 GroupRotateSet set = rotator.CreateSet(flap, hingeJoints);
 var driver = new AvbdGroupRotationDriver(solver, rotator);
 GroupRotationDrive drive = driver.AddDrive(connectivity, set, hingeVoxel,
