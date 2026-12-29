@@ -1,8 +1,3 @@
-// Startup / same-device recreate diagnostic probe core (STE-3003, docs/STARTUP_PROFILING.md).
-// Device-free and clock-injectable: the Node script and the dev-only browser page own the GPU device
-// and renderer, and pass them in only through the callbacks below. Not a benchmark: no summed total,
-// no compile-time figure, no cache-hit inference. Nothing here imports the model, the library or Three.js,
-// so the hosts' dynamic import of the model stays a measurable window.
 import { INTERLOCKING } from './interlocking-scene.ts';
 import { sanitizeMessage } from './interlocking-trial.ts';
 
@@ -10,7 +5,6 @@ export const STARTUP_SCHEMA = 'three-avbd/startup-profile/v1';
 export const STARTUP_MAX_CYCLES = 4;
 export const STARTUP_STEPS_PER_CYCLE = 3;
 export type Unavailable = { value: null; reason: string };
-/** A measured duration, or why it was not measured. A real 0 is a measured zero, never "missing". */
 export type Ms = { value: number } | Unavailable;
 export const unavailable = (reason: string): Unavailable => ({ value: null, reason });
 const ms = (value: number): Ms => ({ value });
@@ -28,53 +22,31 @@ export const STARTUP_LIMITS = [
   'compilationInfo covers only modules created by the instrumented device while hooks are installed; observing a promise marks a rejection as handled',
 ];
 
-// ---- device-call instrumentation --------------------------------------------------------------------
-
 export interface DeviceCalls {
   shaderModules: number;
   computePipelinesSync: number; computePipelinesAsync: number;
   renderPipelinesSync: number; renderPipelinesAsync: number;
   bindGroupLayouts: number; pipelineLayouts: number; autoLayoutPipelines: number;
-  /** Main-thread time inside sync createComputePipeline/createRenderPipeline calls. NOT compile time. */
   syncPipelineCallWallMs: number;
-  /** Main-thread time inside createShaderModule calls. */
   shaderModuleCallWallMs: number;
-  /** One per async request issued in this window that settled before the window ended, in request order. */
   asyncRequestToSettleMs: number[];
-  /** Async requests issued in this window still pending when it ended (absent from the list above). */
   asyncUnsettledAtEnd: number;
   asyncRejected: number; maxAsyncInFlight: number;
-  /** Computed after the window closes, by source value (modules) and request variant (pipelines). */
   distinctModuleSources: number; distinctPipelineKeys: number;
   buffersCreated: number; bufferBytesCreated: number;
   queueWrites: number; queueWriteBytes: number;
-  /** getCompilationInfo() requests on probe-created shader modules, or why they are not observable. */
   compilationInfo: CompilationInfoCalls | Unavailable;
 }
 
-/**
- * getCompilationInfo() API request→settle wall. NOT shader compile time, binary compile time or a cache
- * signal: it is the wall between the call and the observer callback of its promise (up to a microtask
- * turn later), kept separate from createComputePipelineAsync intervals and from shaderModuleCallWallMs.
- * Message text, source and positions are never exported.
- */
 export interface CompilationInfoCalls {
-  /** Calls made while the window was open, including ones that threw synchronously. */
   requests: number;
-  /** Calls whose original method threw synchronously (same error delivered to the caller). */
   syncThrown: number;
-  /** Calls that returned something this probe could not observe (not a thenable, or the observer could not be attached). */
   unobserved: number;
-  /** Raw wall of requests issued in this window that settled with a measured interval before it ended, in request order. */
   requestToSettleMs: number[];
-  /** Requests issued in this window that settled before it ended but whose interval the clock could not give. */
   settledUnmeasured: number;
-  /** Requests issued in this window still pending when it ended (absent from the lists above). */
   unsettledAtEnd: number;
   rejected: number;
-  /** Highest concurrent info requests seen while open; starts at the number already in flight at open. */
   maxInFlight: number;
-  /** Message types in fulfilled results of requests that settled before the window ended. */
   messageCounts: { error: number; warning: number; info: number };
 }
 
@@ -90,21 +62,18 @@ const QUEUE_METHODS = ['writeBuffer'] as const;
 interface InfoState {
   requests: number; syncThrown: number; unobserved: number; rejected: number; maxInFlight: number;
   messageCounts: { error: number; warning: number; info: number };
-  settles: (number | null | undefined)[]; // request order; undefined while pending, null settled but unmeasured
+  settles: (number | null | undefined)[];
 }
 
 interface WindowState {
   calls: Omit<DeviceCalls, 'asyncRequestToSettleMs' | 'asyncUnsettledAtEnd' | 'distinctModuleSources' | 'distinctPipelineKeys' | 'compilationInfo'>;
   info: InfoState;
-  settles: (number | undefined)[]; // request order; undefined while pending
-  sources: string[];               // references only; compared after the window closes
-  pipelines: object[];             // descriptor references; keyed after the window closes
+  settles: (number | undefined)[];
+  sources: string[];
+  pipelines: object[];
   open: boolean;
 }
 
-/** Collapses a descriptor into a request-variant key without stringifying GPU objects: plain data is
- * serialized, shader modules map to their source (by value, after the window), any other object
- * (explicit layouts, unknown modules) to an opaque identity. Labels are ignored. */
 function variantKey(value: unknown, sourceOf: WeakMap<object, string>, sourceIds: Map<string, number>, ids: WeakMap<object, number>, next: { id: number }): string {
   const identity = (o: object) => { let id = ids.get(o); if (id === undefined) ids.set(o, id = next.id++); return `#${id}`; };
   const walk = (v: unknown, field?: string): string => {
@@ -131,13 +100,6 @@ const byteLength = (data: unknown, dataOffset: unknown, size: unknown): number =
   return typeof d?.byteLength === 'number' ? Math.max(0, d.byteLength - (typeof dataOffset === 'number' ? dataOffset : 0) * unit) : 0;
 };
 
-/**
- * Shadows the probe-owned device's creation methods (and its queue's writeBuffer) with own properties
- * that call the originals with the real `this` and return their exact result (or throw/reject with the
- * exact error). No Proxy: the same object reaches World and Three.js. Each original own descriptor is
- * saved and restored exactly; a shadow is deleted only where there was none. If any hook cannot be
- * installed, every hook already installed is rolled back and the result is `available: false`.
- */
 export function instrumentDevice(device: GPUDevice, now: () => number): Instrumentation {
   const open = new Set<WindowState>();
   const sourceOf = new WeakMap<object, string>();
@@ -155,7 +117,6 @@ export function instrumentDevice(device: GPUDevice, now: () => number): Instrume
       targets.forEach(w => { w.calls.shaderModules++; if (typeof descriptor?.code === 'string') w.sources.push(descriptor.code); });
       const module = timed(() => original.apply(this, args), e => targets.forEach(w => { w.calls.shaderModuleCallWallMs += e; }));
       if (module && typeof module === 'object' && typeof descriptor?.code === 'string') sourceOf.set(module, descriptor.code);
-      // Outside the timed call: hooking never counts as module-create wall and never throws into the caller.
       if (module && typeof module === 'object' && !restored) hookModule(module);
       return module;
     },
@@ -188,7 +149,7 @@ export function instrumentDevice(device: GPUDevice, now: () => number): Instrume
       w.settles.push(undefined); return w.settles.length - 1;
     });
     const t0 = now();
-    const result = original.apply(this, args); // a synchronous throw propagates unchanged and counts no request in flight
+    const result = original.apply(this, args);
     if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
       inFlight++;
       each(w => { w.calls.maxAsyncInFlight = Math.max(w.calls.maxAsyncInFlight, inFlight); });
@@ -198,24 +159,21 @@ export function instrumentDevice(device: GPUDevice, now: () => number): Instrume
         try { elapsed = now() - t0; } catch { elapsed = NaN; }
         targets.forEach((w, i) => { if (rejected) w.calls.asyncRejected++; if (Number.isFinite(elapsed)) w.settles[slots[i]] = elapsed; });
       };
-      // Observation only: the handlers never throw, so this derived promise never rejects.
-      // The caller still receives the original promise and its original rejection.
       (result as PromiseLike<unknown>).then(() => settle(false), () => settle(true));
     }
     return result;
   };
-  // ---- getCompilationInfo on modules created by this device (hooks installed per module, restored first) ----
   let restored = false;
   let infoInFlight = 0;
-  const moduleHookFailures: string[] = []; // sanitised reasons; sticky: windows ending after one see no counters
+  const moduleHookFailures: string[] = [];
   const hooked: { target: object; prior: PropertyDescriptor | undefined; wrapper: Fn }[] = [];
   const infoWrapper = (original: Fn): Fn => function (this: unknown, ...args) {
     const targets = [...open];
     targets.forEach(w => { w.info.requests++; });
     let t0: number | undefined;
-    try { t0 = now(); } catch { /* clock failure: this request's interval is unmeasured, never 0 */ }
+    try { t0 = now(); } catch { }
     let result: unknown;
-    try { result = original.apply(this, args); } // a synchronous throw reaches the caller unchanged
+    try { result = original.apply(this, args); }
     catch (error) { targets.forEach(w => { w.info.syncThrown++; }); throw error; }
     let then: unknown;
     try { then = result && (typeof result === 'object' || typeof result === 'function') ? (result as { then?: unknown }).then : undefined; } catch { then = undefined; }
@@ -226,7 +184,7 @@ export function instrumentDevice(device: GPUDevice, now: () => number): Instrume
     const settle = (rejected: boolean, value?: unknown) => {
       infoInFlight--;
       let elapsed: number | null = null;
-      try { const t1 = now(); if (t0 !== undefined && Number.isFinite(t1 - t0) && t1 - t0 >= 0) elapsed = t1 - t0; } catch { /* unmeasured */ }
+      try { const t1 = now(); if (t0 !== undefined && Number.isFinite(t1 - t0) && t1 - t0 >= 0) elapsed = t1 - t0; } catch { }
       let counts: { error: number; warning: number; info: number } | null = null;
       if (!rejected) {
         try {
@@ -238,16 +196,14 @@ export function instrumentDevice(device: GPUDevice, now: () => number): Instrume
         } catch { counts = null; }
       }
       targets.forEach((w, i) => {
-        if (!w.open) return; // a window that has ended keeps the snapshot it exported
+        if (!w.open) return;
         if (rejected) w.info.rejected++;
         w.info.settles[slots[i]] = elapsed;
         if (counts) for (const k of ['error', 'warning', 'info'] as const) w.info.messageCounts[k] += counts[k];
       });
     };
-    // Observation only: the handlers never throw, so the derived promise never rejects; the caller still
-    // receives the original promise and, on rejection, its original error. Attaching a handler marks it handled.
     try { (then as Fn).call(result, (value: unknown) => { settle(false, value); }, () => { settle(true); }); }
-    catch { // could not observe: the slots were the last entries (nothing ran in between)
+    catch {
       infoInFlight--;
       targets.forEach(w => { w.info.settles.pop(); w.info.unobserved++; });
     }
@@ -257,7 +213,7 @@ export function instrumentDevice(device: GPUDevice, now: () => number): Instrume
     let defined = false, prior: PropertyDescriptor | undefined, wrapper: Fn | undefined;
     try {
       const original = (module as Record<string, unknown>).getCompilationInfo;
-      if (typeof original !== 'function') return; // nothing callable to observe
+      if (typeof original !== 'function') return;
       prior = Object.getOwnPropertyDescriptor(module, 'getCompilationInfo');
       wrapper = infoWrapper(original as Fn);
       Object.defineProperty(module, 'getCompilationInfo', { value: wrapper, writable: true, configurable: true, enumerable: prior?.enumerable ?? false });
@@ -266,7 +222,7 @@ export function instrumentDevice(device: GPUDevice, now: () => number): Instrume
       if ((module as Record<string, unknown>).getCompilationInfo !== wrapper) throw new Error('getCompilationInfo shadow not visible');
     } catch (e) {
       let reason = `getCompilationInfo could not be shadowed on a shader module: ${sanitizeMessage(e)}`;
-      if (defined) { // partially installed: take this module's hook back out now
+      if (defined) {
         const entry = hooked.pop()!;
         try { restoreOne(entry); } catch (r) { hooked.push(entry); reason += `; ${sanitizeMessage(r)}`; }
       }
@@ -334,7 +290,7 @@ export function instrumentDevice(device: GPUDevice, now: () => number): Instrume
       let exported: DeviceCalls | undefined;
       return {
         end(): DeviceCalls {
-          if (exported) return exported; // a second call returns the first snapshot, never newer data
+          if (exported) return exported;
           open.delete(state);
           state.open = false;
           const settled = state.settles.filter((v): v is number => v !== undefined);
@@ -346,14 +302,12 @@ export function instrumentDevice(device: GPUDevice, now: () => number): Instrume
               requestToSettleMs: measured, settledUnmeasured: state.info.settles.filter(v => v === null).length,
               unsettledAtEnd: state.info.settles.filter(v => v === undefined).length, rejected: state.info.rejected,
               maxInFlight: state.info.maxInFlight, messageCounts: { ...state.info.messageCounts } };
-          // Value comparison happens only now, outside the timed window.
           const sourceIds = new Map<string, number>(), ids = new WeakMap<object, number>(), next = { id: 0 };
           const keys = new Set(state.pipelines.map(p => variantKey(p, sourceOf, sourceIds, ids, next)));
           return exported = { ...snapshot, distinctModuleSources: new Set(state.sources).size, distinctPipelineKeys: keys.size, compilationInfo };
         },
       };
     },
-    /** Module hooks first, then queue and device methods (reverse of acquisition). Every step is attempted. */
     restore() {
       if (restored) return;
       restored = true; open.clear();
@@ -364,8 +318,6 @@ export function instrumentDevice(device: GPUDevice, now: () => number): Instrume
     },
   };
 }
-
-// ---- one cycle -----------------------------------------------------------------------------------
 
 export interface ProbeModel {
   metadata: { setupMs?: Partial<Record<'seeds' | 'worldCreate' | 'sdfEnable', number>> } & Record<string, unknown>;
@@ -384,15 +336,10 @@ export interface CycleRecord {
 }
 export interface CycleHost {
   now: () => number;
-  /** Cycle 0 only: the host's dynamic import of the model module; resolves with the model factory. */
   importModel?: () => Promise<() => Promise<ProbeModel>>;
-  /** The factory from an earlier cycle (cycles after 0). */
   createModel?: () => Promise<ProbeModel>;
-  /** queue.onSubmittedWorkDone() on the probe's own device. */
   drain: () => Promise<void>;
-  /** Throws when the host saw an uncaptured GPU error or device loss. */
   check?: () => void;
-  /** Browser, cycle 0 only: syncs meshes to the last poses and calls renderer.render once. */
   render?: { call(poses: unknown[]): void; nextFrame(): Promise<void> };
   instrumentation?: Instrumentation | null;
 }
@@ -400,12 +347,6 @@ export const SINGLE_PHASES = ['modelImport', 'modelCreate', 'seeds', 'worldCreat
   'renderCall', 'renderDrain', 'nextFrame', 'dispose', 'cycleWall'] as const;
 export const STEP_PHASES = ['stepEncode', 'stepDrain', 'read'] as const;
 
-/**
- * Runs one bounded cycle: [import] → create → drain → 3 × (step, drain, read) → [render] → dispose.
- * Never throws for model/GPU failures: the failing phase is recorded, the phases after it are
- * `unavailable('not reached')`, and dispose is still attempted on any created model.
- * `cycleWall` runs from the model-creation call to the first read resolving (modelImport excluded).
- */
 export async function profileCycle(index: number, host: CycleHost): Promise<{ record: CycleRecord; factory?: () => Promise<ProbeModel> }> {
   const kind: CycleKind = index === 0 ? 'first-on-device' : 'same-device-recreate';
   const phases: CycleRecord['phases'] = {}, calls: CycleRecord['deviceCalls'] = {};
@@ -416,7 +357,6 @@ export async function profileCycle(index: number, host: CycleHost): Promise<{ re
   const noCounters = unavailable('instrumentation disabled (--no-instrument / ?instrument=0)');
   const open = (name: string) => inst ? inst.window(name) : { end: () => noCounters };
   let current = 'setup';
-  /** Times one window; a throw inside it (or from the clock) is recorded as that phase's failure. */
   async function measure<T>(name: string, run: () => T | Promise<T>, slot?: { list: Ms[]; callList: (DeviceCalls | Unavailable)[] }): Promise<T> {
     current = slot ? `${name}[${slot.list.length + 1}]` : name;
     const w = open(current);
@@ -476,15 +416,14 @@ export async function profileCycle(index: number, host: CycleHost): Promise<{ re
   } catch (e) {
     record.error = { phase: current, message: sanitizeMessage(e) };
   }
-  // dispose: always attempted on a created model, even after a phase, read or clock failure
   if (model) {
     const w = open('dispose');
     let t0: number | undefined;
-    try { t0 = host.now(); } catch { /* clock failure: duration unavailable, dispose still runs */ }
+    try { t0 = host.now(); } catch { }
     try { model.dispose(); } catch (e) { record.disposeError = sanitizeMessage(e); }
     calls.dispose = w.end();
     let t1: number | undefined;
-    try { t1 = host.now(); } catch { /* as above */ }
+    try { t1 = host.now(); } catch { }
     phases.dispose = t0 !== undefined && t1 !== undefined && !record.disposeError ? ms(t1 - t0)
       : unavailable(record.disposeError ? 'dispose threw' : 'clock failed around dispose');
   } else { phases.dispose = unavailable('no model was created'); calls.dispose = phases.dispose; }
@@ -513,8 +452,6 @@ function fillUnreached(record: CycleRecord, index: number, rendering: boolean) {
   }
 }
 
-/** Fixed sequence on one device: cycle 0 then same-device recreates. Stops after a failed cycle; later
- * cycles are listed with every phase `unavailable`. Each model is disposed before the next is created. */
 export async function profileSequence(cycles: number, host: Omit<CycleHost, 'createModel'>): Promise<CycleRecord[]> {
   if (!Number.isInteger(cycles) || cycles < 1 || cycles > STARTUP_MAX_CYCLES) throw new RangeError(`cycles must be 1..${STARTUP_MAX_CYCLES}`);
   const out: CycleRecord[] = [];
@@ -536,8 +473,6 @@ export async function profileSequence(cycles: number, host: Omit<CycleHost, 'cre
   return out;
 }
 
-// ---- report ------------------------------------------------------------------------------------
-
 export interface StartupReport {
   schema: typeof STARTUP_SCHEMA;
   status: 'completed' | 'failed' | 'refused';
@@ -556,7 +491,6 @@ export interface StartupReport {
   limits: string[];
 }
 
-/** Scene settings, read from the shared authored inputs and the model's own metadata (never retyped). */
 export function probeSettings(metadata: Record<string, unknown> | null, cycles: number, instrument: boolean) {
   const from = (key: string) => metadata && key in metadata ? metadata[key] : unavailable('no model was created');
   return { scene: 'interlocking-avbd' as const, dt: INTERLOCKING.dt, iterations: INTERLOCKING.iterations, maxBodies: 4 as const,
@@ -564,7 +498,6 @@ export function probeSettings(metadata: Record<string, unknown> | null, cycles: 
     cycles, stepsPerCycle: STARTUP_STEPS_PER_CYCLE, push: false, instrument };
 }
 
-/** `completed` only when every cycle ran clean and nothing (GPU error, device loss, teardown error) says otherwise. */
 export function statusOf(cycles: readonly CycleRecord[], expected: number, gpuErrors: readonly string[], deviceLost: string | null = null,
   teardownErrors: readonly string[] = []): 'completed' | 'failed' {
   return cycles.length === expected && cycles.every(c => !c.error && !c.disposeError) && gpuErrors.length === 0 && !deviceLost && teardownErrors.length === 0 ? 'completed' : 'failed';
@@ -576,8 +509,6 @@ export function sanitizeLabel(label: unknown): string {
   return clean || 'unlabelled';
 }
 
-/** A resource-timing name without credentials, query or fragment; Vite /@fs/ machine paths and other
- * absolute paths are redacted, and cross-origin entries keep only their origin. */
 export function sanitizeResourceName(name: string, pageOrigin: string): string {
   let url: URL;
   try { url = new URL(name, pageOrigin); } catch { return '<unparseable>'; }
@@ -599,7 +530,6 @@ const isMs = (v: unknown): boolean => {
 };
 const isUnavailable = (v: unknown) => isMs(v) && (v as Ms).value === null;
 
-/** Problems with a report; empty when it is valid. Applied before any report is emitted. */
 export function validateStartupReport(report: unknown): string[] {
   const problems: string[] = [];
   const walk = (v: unknown, path: string) => {
@@ -644,11 +574,7 @@ export function validateStartupReport(report: unknown): string[] {
   return problems;
 }
 
-// ---- tab visibility during one run ----------------------------------------------------------------
-
 export interface VisibilityRecord { atStart: string; changed: boolean; changes: { at: number; state: string }[] }
-/** Records `visibilitychange` events from start until `finish()`. `finish()` removes the listener and returns a
- * deeply frozen record, so a tab switch after a completed run can never rewrite what the report says. */
 export function recordVisibility(target: Pick<EventTarget, 'addEventListener' | 'removeEventListener'>, state: () => string, now: () => number) {
   const live: VisibilityRecord = { atStart: state(), changed: false, changes: [] };
   const listener = () => { live.changed = true; live.changes.push({ at: now(), state: state() }); };
@@ -657,7 +583,6 @@ export function recordVisibility(target: Pick<EventTarget, 'addEventListener' | 
     changes: Object.freeze(live.changes.map(change => Object.freeze({ ...change }))) as VisibilityRecord['changes'] });
   let finished: Readonly<VisibilityRecord> | undefined;
   return {
-    /** A frozen copy of what has been seen so far. */
     snapshot: frozen,
     finish(): Readonly<VisibilityRecord> {
       if (!finished) { target.removeEventListener('visibilitychange', listener); finished = frozen(); }
@@ -665,8 +590,6 @@ export function recordVisibility(target: Pick<EventTarget, 'addEventListener' | 
     },
   };
 }
-
-// ---- CLI arguments (validated before any GPU import) --------------------------------------------
 
 export class StartupRefusal extends Error {}
 export interface StartupArgs { cycles: number; json?: string; label: string; instrument: boolean; help: boolean }
@@ -688,7 +611,6 @@ export function parseStartupArgs(argv: readonly string[]): StartupArgs {
   return out;
 }
 
-/** Smallest non-zero difference between consecutive clock reads (bounded sample), or null if none seen. */
 export function observeTimerStep(now: () => number, samples = 2000): number | null {
   let min = Infinity, previous = now();
   for (let i = 0; i < samples; i++) {

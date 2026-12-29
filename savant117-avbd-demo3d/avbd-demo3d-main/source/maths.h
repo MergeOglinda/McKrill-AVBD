@@ -4,8 +4,6 @@
 
 using namespace std;
 
-// Math types
-
 struct float2
 {
     float x, y;
@@ -55,8 +53,6 @@ struct float3x3
     float3 col(int i) const { return float3{row[0][i], row[1][i], row[2][i]}; }
 };
 
-// float2 operators
-
 float dot(float2 a, float2 b);
 
 inline float2 operator+=(float2 &a, float2 b)
@@ -102,8 +98,6 @@ inline float2 operator*(float2x2 a, float2 b)
 {
     return {dot(a[0], b), dot(a[1], b)};
 }
-
-// float3 operators
 
 float dot(float3 a, float3 b);
 
@@ -153,8 +147,6 @@ inline float3 operator*(float3x3 a, float3 b)
     return {dot(a[0], b), dot(a[1], b), dot(a[2], b)};
 }
 
-// float2x2 operators
-
 inline float2x2 operator+(float2x2 a, float2x2 b)
 {
     return {a[0] + b[0], a[1] + b[1]};
@@ -181,8 +173,6 @@ inline float2x2 operator*(float2x2 a, float2x2 b)
         float2{dot(a.row[0], b.col(0)), dot(a.row[0], b.col(1))},
         float2{dot(a.row[1], b.col(0)), dot(a.row[1], b.col(1))}};
 }
-
-// float3x3 operators
 
 inline float3x3 &operator+=(float3x3 &a, float3x3 b)
 {
@@ -225,8 +215,6 @@ inline float3x3 operator*(float3x3 a, float3x3 b)
         float3{dot(a.row[2], b.col(0)), dot(a.row[2], b.col(1)), dot(a.row[2], b.col(2))}};
 }
 
-// quat operators
-
 quat normalize(quat q);
 quat inverse(quat q);
 quat conjugate(quat q);
@@ -264,8 +252,6 @@ inline quat operator+(quat a, float3 b)
 {
     return normalize(a + quat{b.x, b.y, b.z, 0} * a * 0.5f);
 }
-
-// Math functions
 
 inline float rad(float deg)
 {
@@ -447,7 +433,6 @@ inline float3x3 rotation(quat q)
     const float xy = x * y, xz = x * z, yz = y * z;
     const float wx = w * x, wy = w * y, wz = w * z;
 
-    // Row-major 3x3
     return float3x3{
         1.0f - 2.0f * (yy + zz), 2.0f * (xy + wz), 2.0f * (xz - wy),
         2.0f * (xy - wz), 1.0f - 2.0f * (xx + zz), 2.0f * (yz + wx),
@@ -469,7 +454,6 @@ inline float3x3 diagonalize(float3x3 m)
 
 inline void solve(float3x3 aLin, float3x3 aAng, float3x3 aCross, float3 bLin, float3 bAng, float3 &xLin, float3 &xAng)
 {
-    // Extract elements from lower triangle storage
     float A11 = aLin[0][0];
     float A21 = aLin[1][0], A22 = aLin[1][1];
     float A31 = aLin[2][0], A32 = aLin[2][1], A33 = aLin[2][2];
@@ -477,7 +461,6 @@ inline void solve(float3x3 aLin, float3x3 aAng, float3x3 aCross, float3 bLin, fl
     float A51 = aCross[1][0], A52 = aCross[1][1], A53 = aCross[1][2], A54 = aAng[1][0], A55 = aAng[1][1];
     float A61 = aCross[2][0], A62 = aCross[2][1], A63 = aCross[2][2], A64 = aAng[2][0], A65 = aAng[2][1], A66 = aAng[2][2];
 
-    // Step 1: LDL^T decomposition
     float L21 = A21 / A11;
     float L31 = A31 / A11;
     float L41 = A41 / A11;
@@ -510,7 +493,6 @@ inline void solve(float3x3 aLin, float3x3 aAng, float3x3 aCross, float3 bLin, fl
 
     float D6 = A66 - (L61 * L61 * D1 + L62 * L62 * D2 + L63 * L63 * D3 + L64 * L64 * D4 + L65 * L65 * D5);
 
-    // Step 2: Forward substitution: Solve Ly = b
     float y1 = bLin[0];
     float y2 = bLin[1] - L21 * y1;
     float y3 = bLin[2] - L31 * y1 - L32 * y2;
@@ -518,7 +500,6 @@ inline void solve(float3x3 aLin, float3x3 aAng, float3x3 aCross, float3 bLin, fl
     float y5 = bAng[1] - L51 * y1 - L52 * y2 - L53 * y3 - L54 * y4;
     float y6 = bAng[2] - L61 * y1 - L62 * y2 - L63 * y3 - L64 * y4 - L65 * y5;
 
-    // Step 3: Diagonal solve: Solve Dz = y
     float z1 = y1 / D1;
     float z2 = y2 / D2;
     float z3 = y3 / D3;
@@ -526,7 +507,6 @@ inline void solve(float3x3 aLin, float3x3 aAng, float3x3 aCross, float3 bLin, fl
     float z5 = y5 / D5;
     float z6 = y6 / D6;
 
-    // Step 4: Backward substitution: Solve L^T x = z
     xAng[2] = z6;
     xAng[1] = z5 - L65 * xAng[2];
     xAng[0] = z4 - L54 * xAng[1] - L64 * xAng[2];

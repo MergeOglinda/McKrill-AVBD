@@ -1,5 +1,4 @@
 #!/bin/sh
-# Fetch the upstream AVBD C++ demos (Chris Giles) into reference/ for porting side by side.
 set -e
 cd "$(dirname "$0")/.."
 mkdir -p reference

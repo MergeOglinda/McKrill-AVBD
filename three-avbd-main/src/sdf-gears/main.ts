@@ -41,7 +41,6 @@ async function main() {
     const bearing = new THREE.Mesh(new THREE.CylinderGeometry(.22, .27, .8, 32), metal);
     bearing.rotation.x = Math.PI / 2; bearing.position.set(x, y, -.1); bearing.castShadow = true; scene.add(bearing);
   }
-  // Decorative hubs, index marks and fasteners share the simulated body transform.
   const hardware = gears.map(gear => {
     const pieces: THREE.BufferGeometry[] = [];
     const hub = new THREE.CylinderGeometry(.25, .29, .15, 32); hub.rotateX(Math.PI / 2); hub.translate(0, 0, .23); pieces.push(hub);
@@ -149,7 +148,6 @@ async function main() {
       if (!drag || drag.id !== event.pointerId || drag.element !== element) return;
       const angle = eventAngle(event, drag.screen); if (angle === null) return;
       manualTarget += angleDelta(angle, drag.angle); drag.angle = angle;
-      // Avoid an enormous queued turn after a fast mouse gesture.
       manualTarget = clamp(manualTarget, inputAngle - Math.PI, inputAngle + Math.PI);
     });
     element.addEventListener('pointerup', release); element.addEventListener('pointercancel', release); element.addEventListener('lostpointercapture', release);

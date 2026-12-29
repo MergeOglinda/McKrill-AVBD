@@ -1,39 +1,4 @@
-// Stage G: builds the constraint list of every solved body (CSR), on the GPU.
-//
-// A body is "solved" (not free, not kinematic, mass above zero) or not. Only a solved body gets a list. A constraint to a body that is not
-// solved (and the world) is listed for its solved side only. A fractured joint or spring (flag Broken, set by stage D) is left out: the
-// reference solver removes it. Contacts come from the manifold pool: slot s is a pair record (_ContactPairs[s]: .ident.x = body A, .y = body B,
-// AVBD_INVALID = free slot, .z = the number of contact points) and is listed once for each of its solved bodies, with the entry
-// AVBD_LIST_CONTACT_FLAG | s, however many points it has. Only the slots below the pool's high-water mark are visited (the contact kernels are
-// dispatched indirectly with the narrow phase's arguments for them).
-//
-// The list of a body is ordered like the CPU oracle (ConstraintTopology): the contacts first, by pair (body A, then body B, ascending), then the
-// joints and springs from the newest (highest id) to the oldest. The fill order of the threads is arbitrary, so every list is
-// sorted afterwards; the result does not depend on the slots the pool happened to hand out or on thread timing.
-//
-// The fill kernels write an unsorted copy of every entry: _ListKey (the sort key: contacts (body A, body B), joints and springs
-// (0xFFFFFFFF, 0xFFFFFFFF - id), so after every contact and newest first) and _ListItem (the entry (see above) and the body on the other side,
-// AVBD_INVALID for a world pin). The sort reads those and writes the sorted _ConstraintList and _ConstraintOther (stage C reads the latter
-// instead of dereferencing the record of every entry in every coloring round), so it never reads a constraint record and needs no barriers.
-// Output: _ConstraintList (ids grouped per body) and _BodyRange (x = offset, y = count, z = how many of the entries are contacts, w = 0).
-// The contacts come first in a list (see below), so the joints and springs are the entries [x + z, x + y): a reader that wants only those
-// (the broadphase) skips the contacts without visiting them.
-//
-// _ListWork holds, in words (S = _WorkStride = the body capacity): [0, S) the count of every body, [S, 2S) the offset of every body and then
-// the next free entry (the fill cursor), [2S, 3S) the number of contacts of every body, [3S, 3S + blocks) the sums of the scan blocks.
-//
-// Kernels, in the order the host runs them:
-//   ListClear          zeroes the counts of every body (and, from body 0, the control words)
-//   ListCountRecords   counts the joints and springs of each solved body (and the fractured ones left out)
-//   ListCountContacts  counts the contacts of each solved body (indirect: one thread per slot below the high-water mark)
-//   ListScanBlock      scan, 1: every group scans the counts of AVBD_LIST_SCAN_GROUP bodies (exclusive, inside the block); writes the block's sum
-//   ListScanTop        scan, 2: one group scans the block sums; writes the total
-//   ListScanApply      scan, 3: offset = block offset + offset inside the block; writes _BodyRange and the fill cursor
-//   ListFillRecords    writes the entries of the joints and springs
-//   ListFillContacts   writes the entries of the contacts (indirect, like the count)
-//   ListSort           AVBD_LIST_SORT_LANES threads per body rank the entries of its list and write the sorted list
-// Mirrored by Reference/Stages (the CPU oracle is Runtime/Constraints/ConstraintTopology.cs), which the tests compare against.
-
+#pragma use_dxc d3d12
 #pragma kernel ListClear
 #pragma kernel ListCountRecords
 #pragma kernel ListCountContacts
@@ -56,19 +21,19 @@ StructuredBuffer<BodyMassRecord>    _BodyMass;
 RWStructuredBuffer<BodyRangeRecord> _BodyRange;
 StructuredBuffer<ConstraintRecord>  _Constraints;
 RWStructuredBuffer<uint>            _ConstraintList;
-RWStructuredBuffer<uint2>           _ListKey;         // one per list entry, unsorted, see above
-RWStructuredBuffer<uint2>           _ListItem;        // one per list entry, unsorted, see above
-RWStructuredBuffer<uint>            _ConstraintOther; // one per list entry, sorted, see above
-RWStructuredBuffer<uint>            _ListWork;        // see above
+RWStructuredBuffer<uint2>           _ListKey;
+RWStructuredBuffer<uint2>           _ListItem;
+RWStructuredBuffer<uint>            _ConstraintOther;
+RWStructuredBuffer<uint>            _ListWork;
 RWStructuredBuffer<uint>            _ListControl;
 StructuredBuffer<ContactPairRecord> _ContactPairs;
-StructuredBuffer<uint>              _NpControl;       // the manifold pool's control words (the high-water marks)
+StructuredBuffer<uint>              _NpControl;
 
 uint _Base;
-uint _Count;       // end of the range: items [_Base, _Count)
-uint _BodyCount;   // body slots in use
-uint _WorkStride;  // start of the cursors in _ListWork
-uint _GroundSlotStart; // first manifold slot of the ground's region of the pool
+uint _Count;
+uint _BodyCount;
+uint _WorkStride;
+uint _GroundSlotStart;
 
 bool IsSolved(uint slot)
 {
@@ -80,13 +45,11 @@ bool IsBroken(ConstraintRecord r)
     return (r.ident.z & AVBD_CONSTRAINT_FLAG_BROKEN) != 0u;
 }
 
-// Orders the entries of one list, see the key above: contacts by (A, B), then joints and springs by falling id.
 bool KeyLess(uint2 a, uint2 b)
 {
     return a.x != b.x ? a.x < b.x : a.y < b.y;
 }
 
-// Reads the bodies of a manifold slot. False for a free slot or an empty one.
 bool ReadSlot(uint slot, out uint a, out uint b)
 {
     uint4 ident = _ContactPairs[slot].ident;
@@ -95,7 +58,6 @@ bool ReadSlot(uint slot, out uint a, out uint b)
     return ident.z != 0u && ident.x != AVBD_INVALID;
 }
 
-// Manifold slots to visit: in each region of the pool every used slot is below its high-water mark.
 uint SlotsInUse()
 {
     return _NpControl[AVBD_NP_HIGH_WATER] + _NpControl[AVBD_NP_GROUND_HIGH_WATER];
@@ -167,7 +129,6 @@ void ListCountContacts(uint3 id : SV_DispatchThreadID)
 
 groupshared uint g_scan[AVBD_LIST_SCAN_GROUP];
 
-// Inclusive scan of one value per thread of the group (Hillis-Steele). Every thread of the group must call it.
 uint GroupScanInclusive(uint t, uint value)
 {
     g_scan[t] = value;
@@ -182,7 +143,6 @@ uint GroupScanInclusive(uint t, uint value)
     return g_scan[t];
 }
 
-// One group per AVBD_LIST_SCAN_GROUP bodies: the offset of every body inside its block goes to the cursor word, the sum of the block to the block-sum word.
 [numthreads(AVBD_LIST_SCAN_GROUP, 1, 1)]
 void ListScanBlock(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex, uint3 gid : SV_GroupID)
 {
@@ -197,7 +157,6 @@ void ListScanBlock(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex, uint3
         _ListWork[3u * _WorkStride + gid.x] = inclusive;
 }
 
-// One group: the exclusive scan of the block sums (at most AVBD_LIST_SCAN_GROUP blocks, which the host checks), and the total.
 [numthreads(AVBD_LIST_SCAN_GROUP, 1, 1)]
 void ListScanTop(uint t : SV_GroupIndex)
 {
@@ -220,7 +179,7 @@ void ListScanApply(uint3 id : SV_DispatchThreadID)
         return;
 
     uint offset = _ListWork[3u * _WorkStride + body / AVBD_LIST_SCAN_GROUP] + _ListWork[_WorkStride + body];
-    _ListWork[_WorkStride + body] = offset; // from here on the cursor of the fill
+    _ListWork[_WorkStride + body] = offset;
 
     BodyRangeRecord r;
     r.range = uint4(offset, _ListWork[body], _ListWork[2u * _WorkStride + body], 0u);
@@ -280,10 +239,6 @@ void ListFillContacts(uint3 id : SV_DispatchThreadID)
     }
 }
 
-// AVBD_LIST_SORT_LANES threads per body, the lanes adjacent (so they share a group). Item i of the dispatch is lane i % lanes of body i / lanes.
-// Lane l ranks the entries l, l + lanes, ...: the rank of an entry is the number of entries of the list before it in key order (equal keys
-// by their place in the unsorted list, so the ranks are always a permutation), and it writes the entry there. The unsorted arrays are only
-// read and the sorted ones only written, so the lanes do not need to wait for each other.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void ListSort(uint3 id : SV_DispatchThreadID)
 {

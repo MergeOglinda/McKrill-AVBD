@@ -1,10 +1,8 @@
-// Released scene inputs are immutable oracle captures, not regenerated goldens.
 import * as THREE from 'three';
 import { World, type Body, type Quat, type Vec3, type WorldOptions } from '../lib/world.ts';
 import { AnalyticField, VoxelField, curvatureSeeds, principalInertia, type AnalyticSpec, type Field, type CollisionParams } from '../lib/sdf.ts';
 import { fieldSurface } from './mesher.ts';
 
-/** All eleven sdf-dcd-demo scenes, in its own order. */
 export const releasedScenes = [{id:0,name:'Box Stack'}, {id:1,name:'Gear Stack'}, {id:2,name:'Falling Boxes'}, {id:3,name:'Falling Boxes: Bend'},
   {id:4,name:'Falling Boxes: Twist'}, {id:5,name:'Falling Boxes: Displace'}, {id:6,name:'Pile of Chairs'}, {id:7,name:'Spiky Wheel'},
   {id:8,name:'Cows on Spikes'}, {id:9,name:'Bunny Pile'}, {id:10,name:'Primitives'}] as const;
@@ -12,7 +10,6 @@ export type ReadAsset = (path: string) => Promise<ArrayBuffer>;
 export interface RecordedBody {
   position: Vec3; origin: Vec3; orientation: Quat; scale: number; static: boolean;
   velocity: Vec3; angularVelocity: Vec3; mass: number; inertia: number[][]; friction: number;
-  /** An AnalyticSpec (box, sphere, …, warp, spike-plate, spiky-wheel) or a voxel asset reference. */
   shape: {kind: AnalyticSpec['kind'] | 'voxel'; asset?: string; halfExtents?: Vec3; centerOfMass: Vec3; bounds: {min:Vec3;max:Vec3}; convex:boolean; [parameter:string]:unknown};
 }
 export interface Sample {
@@ -37,7 +34,6 @@ const q = (v:Quat) => new THREE.Quaternion(...v).normalize();
 async function binary(read:ReadAsset, folder:string, name:string):Promise<Float32Array> {
   const manifest=await json(read,`${folder}/manifest.json`);
   const compressed=await read(`${folder}/${name}.bin.gz`);
-  // Some static servers transparently decode .gz via Content-Encoding. Hash either path.
   const header=new Uint8Array(compressed,0,Math.min(2,compressed.byteLength));
   const data=header[0]===0x1f&&header[1]===0x8b
     ? await new Response(new Blob([compressed]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer()
@@ -45,13 +41,11 @@ async function binary(read:ReadAsset, folder:string, name:string):Promise<Float3
   const expected=(manifest.grids??manifest.surfaces)[name];
   const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)),v=>v.toString(16).padStart(2,'0')).join('');
   if(data.byteLength!==expected.bytes || hash!==expected.sha256)throw new Error(`Oracle asset checksum mismatch: ${folder}/${name}`);
-  // Explicit little-endian decode keeps the loader independent of host byte order.
   const view=new DataView(data), floats=new Float32Array(data.byteLength/4);
   for(let i=0;i<floats.length;i++)floats[i]=view.getFloat32(i*4,true);
   return floats;
 }
 
-/** Paper Table 5 warp strengths captured on the released Falling Boxes scenes (oracle `--warp-k`). */
 export const warpVariants:Readonly<Record<number,readonly string[]>>={3:['0.15','0.55','0.95'],4:['0.50','2.50','5.00'],5:['0.05','0.10','0.20']};
 
 export async function loadReleasedScene(id:number,read:ReadAsset,warpK?:string):Promise<ReleasedScene> {
@@ -63,7 +57,6 @@ export async function loadReleasedScene(id:number,read:ReadAsset,warpK?:string):
   const bodies:PreparedBody[]=[];
   try {
     for(const original of capture.initialBodies) {
-      // Upstream finalizes every library shape except Ground, its only static box.
       const ground=original.static&&original.shape.kind==='box';
       const key=JSON.stringify([original.shape,ground]);
       let shape=fields.get(key);
@@ -74,7 +67,6 @@ export async function loadReleasedScene(id:number,read:ReadAsset,warpK?:string):
           field.centerOfMass=[...centerOfMass];
           field.seeds=ground?[]:curvatureSeeds(field);
           const half=original.shape.halfExtents;
-          // Smooth primitives mesh well at 48 cells; spikes and warps keep 72 (about 3x fewer samples).
           const cells=['spike-plate','spiky-wheel','warp'].includes(original.shape.kind)?72:48;
           const geometry=original.shape.kind==='box'?new THREE.BoxGeometry(2*half![0],2*half![1],2*half![2]).toNonIndexed():fieldSurface(field,cells);
           shape={field,geometry};
@@ -110,10 +102,7 @@ export async function loadReleasedScene(id:number,read:ReadAsset,warpK?:string):
 }
 
 export type ReleasedProfile = 'reference' | 'mesh-quality';
-/** Quality settings are explicit; immutable released inputs remain available for comparisons. */
 export function releasedSettings(scene:ReleasedScene,profile:ReleasedProfile='mesh-quality') {
-  // Quality settings apply to every non-convex scene (meshes, warps, spikes, tori); vertex contacts
-  // need source triangles, so only voxel meshes request them.
   const mesh=scene.bodies.some(body=>body.original.shape.kind==='voxel');
   const quality=profile==='mesh-quality'&&scene.bodies.some(body=>!body.original.shape.convex);
   return {substeps:scene.capture.solver.substeps,collision:{...scene.capture.params,...(quality?{

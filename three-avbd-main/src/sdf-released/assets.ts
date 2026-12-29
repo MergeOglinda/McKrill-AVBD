@@ -1,4 +1,3 @@
-// URLs are emitted by Vite; assets stay lazy and are loaded only for the selected scene.
 import type { ReadAsset } from './scenes.ts';
 const urls=import.meta.glob('../../tests/fixtures/oracle-sdf{,-grids,-surfaces}/*',{query:'?url',import:'default',eager:true}) as Record<string,string>;
 export const readBrowserAsset:ReadAsset=async path=>{

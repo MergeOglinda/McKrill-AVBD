@@ -1,72 +1,4 @@
-// Stage B: broadphase. Finds the pairs of bodies whose bounding spheres overlap, with a two-level counting-sort grid like three-avbd's, and drops
-// the ones whose boxes are visibly apart.
-//
-// A body's bounding sphere is centered on its position and has the radius |size| / 2 (half the box diagonal; for a sphere body its radius), which is what the
-// reference solver's broadphase uses: two bodies are a pair when |dp|^2 <= (rA + rB)^2 and no constraint joins them.
-// The bounding spheres of boxes overlap far more often than the boxes do (a long bar and its neighbor, a ground slab under everything), and
-// every such candidate costs a manifold lookup and a full collision test in the narrow phase, again every step. So a candidate that passes
-// the sphere test must also pass two cheap tests on the boxes themselves (BoxesSeparated): the world bounding boxes overlap, and no face
-// axis of either box separates them. Each rejects only a pair that the narrow phase would find no contact for (the margin is
-// AVBD_BP_SEPARATION_PAD, see AvbdBroadphaseParams.hlsl), so the contacts, and the manifolds the narrow phase keeps for pairs that
-// already have contacts, do not change.
-//
-// Bodies are "solved" (not free, not kinematic, mass above zero) or "static" (live, but not solved: mass 0 or kinematic).
-//
-// The sizes of the bodies decide the grid, and they are only known on the GPU, so the classification of three-avbd (GpuSolver3D.uploadStatics,
-// radii.ts) is done here, from histograms of the radii (BpHistogram, BpClassify), without a readback:
-//   large bodies    a body above AVBD_BP_LARGE_FACTOR_BINS (a factor of 2) times the median radius, and at most AVBD_BP_MAX_LARGE of the
-//                   largest, is large. A large body is not in the grid and does not size the cells: it is tested against every body that
-//                   looks for pairs, and the fixed ones (BpPairsFixed) against the large movers. Ground slabs and the one huge ball.
-//   small bodies    all the others. Their largest radius sizes the cells.
-//   two levels      if a few of the small bodies are much larger than the bodies that move (more than twice), the movers and what is up to
-//                   twice their size go into a fine level and the rest of the small bodies into a coarse one, each with cells a little larger
-//                   than twice its largest radius. Otherwise there is one level (the coarse cells and the fine cells are the same).
-//   radii           a bin holds a radius within a factor of 2^(1/16); the cell sizes use the upper edge of the bin of the largest body, so
-//                   they are at most 4.4% larger than twice that radius, and a body's class never depends on rounding between kernels.
-//
-// The grid is a counting sort, like three-avbd's: BpCount counts the bodies of every (hashed) cell (the count it takes the body's rank in the cell from, which it stores
-// in the body's grid word), a scan turns the counts into the start of
-// every cell's range, BpScatter writes the bodies into a list ordered by cell (at the start of the range plus the rank). The cell of every body is stored per slot (_BodyCell: cell
-// coordinates, flags, rank) so that a probe can drop a hash collision without reading the body, and the bounding sphere (position and radius, 16 B) per slot too (_BodySphere), so the
-// sphere test of a candidate reads one record and not the state and the shape of the body; the box tests that follow are only reached when the spheres overlap.
-// BpScatter also writes both in the order of the list (_GridRecords, 32 B per body: the cell coordinates, the flags and the slot, then the sphere), so that a probe, which walks a
-// cell's range, reads the records of its candidates one after the other and no body's own record at a random place; the slot is read from the record, and the body's state and
-// shape only when the spheres overlap. A cell is the cell of the body's position at its level; the table index of a cell is the hash of its row (y, z, level) plus x, so that the cells x - 1,
-// x and x + 1 are next to each other in the table and their bodies are one range of the list: a probe reads nine such ranges for its 27 cells (see HashCell, WalkCells).
-//   dynamic-dynamic pairs   a solved body looks at the 27 cells around its own at its own level. Two bodies of one level are found by the
-//                           one with the higher slot, which is body A. A fine body also looks at the 27 coarse cells around its position:
-//                           a pair of two levels belongs to the fine body (the coarse body never looks at the fine level).
-//   dynamic-static pairs    a static body of the grid is in the cells too and found by the solved body, so only solved bodies look. A fine
-//                           static body is not found by a coarse mover, so BpPairsFixed lets it look for coarse movers itself.
-//   half shell              (AVBD_BP_HALF_SHELL, chosen by BpClassify) At one level the neighbor relation is symmetric, so a pair needs to be looked for by one of its two bodies
-//                           only: every body that looks, the fixed ones too, visits its own cell and the 13 cells "forward" of it (the offsets that are lexicographically
-//                           after (0,0,0) in z, y, x), and in its own cell only the bodies of a higher slot; of two bodies in different cells one has the other in its
-//                           forward half. That is 14 cell visits for every solved and every fixed body instead of 27 for every solved one, so it is used when the
-//                           fixed bodies of the grid are fewer than 93% of the solved ones (see UsesHalfShell in the oracle), and the 27-cell search otherwise. The look from a fine body
-//                           at the coarse level (27 cells) and from a fixed fine body (BpPairsFixed) is the same in both.
-//   large bodies            every solved body is tested against the large list; a large solved body against the other large bodies and
-//                           nothing else (it looks at no grid); a fixed body against the large solved bodies (BpPairsFixed).
-//   static-static pairs     are not generated.
-//   the heightfield body    is not in the broadphase (AVBD_BODY_FLAG_NO_BROADPHASE: Classify treats it like a free slot): the heightfield stage
-//                           (AvbdHeightfieldNarrowphase.compute) finds its pairs.
-//
-// Pairs go into two bins of one buffer (pair kinds). Body A of a pair is the one with the higher slot, like the reference solver's pair
-// loop. Pairs joined by a joint or spring are left out, like AvbdBody.ConstrainedTo.
-// The order of pairs inside a bin is unspecified and varies between runs (atomic append).
-//
-// Kernels, in the order the host runs them:
-//   BpClearGrid      zeroes the control words and the histograms, and the cell counts (one kernel: the two are independent, and one dispatch is less than two)
-//   BpHistogram      histograms of the radii of the live bodies and of the solved ones
-//   BpClassify       one group: from the histograms, which bodies are large, whether there are two levels, and the cell sizes
-//   BpCount          the cell, level, flags and rank in the cell of every body (_BodyCell) and its bounding sphere (_BodySphere); counts the bodies of every cell; puts the large bodies in the list
-//   BpScanBlock      scan of the counts, 1: every group scans AVBD_BP_SCAN_GROUP cells inside; writes the sum of the block
-//   BpScanTop        scan, 2: one group scans the block sums, and writes the total behind the last cell
-//   BpScanApply      scan, 3: adds the offset of the block
-//   BpScatter        writes every body into the range of its cell, at its rank
-//   BpPairs          a solved body walks its cells and the large list
-//   BpPairsFixed     a small fixed body walks the coarse cells (two levels) and the large list for large solved bodies, and its own cells too in the half shell
-// Mirrored by Reference/Stages/CpuBroadphase.cs, which the tests compare against.
-
+#pragma use_dxc d3d12
 #pragma kernel BpClearGrid
 #pragma kernel BpHistogram
 #pragma kernel BpClassify
@@ -83,25 +15,25 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBroadphaseParams.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdQuaternion.hlsl"
 
-StructuredBuffer<BodyPoseRecord>    _BodyPose;    // position and rotation, 32 B per body (the broadphase never needs the start-of-step pose)
+StructuredBuffer<BodyPoseRecord>    _BodyPose;
 StructuredBuffer<BodyMassRecord>    _BodyMass;
 StructuredBuffer<BodyShapeRecord>   _BodyShape;
-RWStructuredBuffer<uint>             _BodyFlags;  // written only to ask a sleeping body to wake (AVBD_BODY_FLAG_WAKE, an atomic OR in TestPair)
+RWStructuredBuffer<uint>             _BodyFlags;
 StructuredBuffer<BodyRangeRecord>   _BodyRange;
-StructuredBuffer<uint>              _ConstraintOther; // per entry of the constraint lists: the body on the other side (AVBD_INVALID for a world pin); the layout of the lists, written by stage G
+StructuredBuffer<uint>              _ConstraintOther;
 
 RWStructuredBuffer<uint>            _BpControl;
-RWStructuredBuffer<uint>            _GridStart;   // per hashed cell (table size + 1 words): the number of bodies, then the start of the cell's range in _GridRecords; the last word is the total
-RWStructuredBuffer<uint4>           _GridRecords; // the bodies of the grid, ordered by cell, two uint4 each: [2k] = cell xyz, flags | slot << AVBD_BP_RANK_SHIFT (the grid word with the slot where the rank was); [2k + 1] = the bounding sphere as bits
-RWStructuredBuffer<uint>            _GridBlocks;  // sums of the scan blocks
-RWStructuredBuffer<float4>          _BodySphere;  // per body of the grid or the large list: xyz = position, w = radius of the bounding sphere (16 B; written by BpCount, read by the pair kernels)
-RWStructuredBuffer<uint4>           _BodyCell;    // per body: xyz = cell coordinates (int bits), w = AVBD_BP_*_FLAG bits (and AVBD_INVALID if the body is in neither the grid nor the list)
-RWStructuredBuffer<uint>            _LargeList;   // the large bodies
-RWStructuredBuffer<PairRecord>      _Pairs;       // bin 0 (dynamic-dynamic) at [0, _DynamicPairCapacity), then bin 1 (dynamic-static)
+RWStructuredBuffer<uint>            _GridStart;
+RWStructuredBuffer<uint4>           _GridRecords;
+RWStructuredBuffer<uint>            _GridBlocks;
+RWStructuredBuffer<float4>          _BodySphere;
+RWStructuredBuffer<uint4>           _BodyCell;
+RWStructuredBuffer<uint>            _LargeList;
+RWStructuredBuffer<PairRecord>      _Pairs;
 
 uint _Base;
-uint _Count;               // end of the range: items [_Base, _Count)
-uint _TableMask;           // number of hashed cells (a power of two, at least AVBD_BP_SCAN_GROUP) minus one
+uint _Count;
+uint _TableMask;
 uint _DynamicPairCapacity;
 uint _StaticPairCapacity;
 
@@ -112,13 +44,11 @@ uint _StaticPairCapacity;
 uint Classify(uint slot)
 {
     uint flags = _BodyFlags[slot];
-    // A body with AVBD_BODY_FLAG_NO_BROADPHASE is not in the broadphase at all, like a free slot. That is the heightfield body (a static terrain): its candidates are found by its own stage (AvbdHeightfieldNarrowphase.compute),
-    // from the terrain and not from a bounding sphere, which for a terrain would be huge and say nothing.
     if (flags & (AVBD_BODY_FLAG_FREE | AVBD_BODY_FLAG_NO_BROADPHASE))
         return CLASS_FREE;
     if (AvbdIsSolved(flags, _BodyMass[slot].momentMass.w))
         return CLASS_SOLVED;
-    return CLASS_STATIC; // kinematic, mass 0, or asleep: a sleeping body is a fixed one to the pairs
+    return CLASS_STATIC;
 }
 
 bool IsSphere(uint slot)
@@ -126,8 +56,6 @@ bool IsSphere(uint slot)
     return AvbdBodyKind(_BodyFlags[slot]) == AVBD_KIND_SPHERE;
 }
 
-// The radius of the bounding sphere: half the diagonal of a box, the radius of a sphere (half of its diameter, which is in size.x). Only the passes that
-// build the grid read it: the candidate loop takes the radius from the sphere record (_BodySphere).
 float Radius(uint slot)
 {
     float3 size = _BodyShape[slot].sizeFriction.xyz;
@@ -136,20 +64,17 @@ float Radius(uint slot)
     return length(size * 0.5);
 }
 
-// The radius bin of a radius: AVBD_BP_BINS_PER_OCTAVE bins per doubling, centered on 1 m.
 uint RadiusBin(float radius)
 {
     float scaled = log2(max(radius, 1.0e-30)) * (float)AVBD_BP_BINS_PER_OCTAVE + (float)(AVBD_BP_BIN_OCTAVES * AVBD_BP_BINS_PER_OCTAVE);
     return (uint)clamp(floor(scaled), 0.0, (float)(AVBD_BP_RADIUS_BINS - 1));
 }
 
-// A radius at least as large as every radius of the bin (a thousandth of margin for the rounding of log2 and exp2).
 float BinUpper(uint bin)
 {
     return exp2((float)(bin + 1u) / (float)AVBD_BP_BINS_PER_OCTAVE - (float)AVBD_BP_BIN_OCTAVES) * 1.001;
 }
 
-// What BpClassify decided.
 struct BpGrid
 {
     uint smallBin;
@@ -177,9 +102,6 @@ int3 CellOf(float3 position, float cellSize)
     return (int3)clamp(floor(position / cellSize), -1.0e9, 1.0e9);
 }
 
-// The table index of a cell. The row of the cell (y, z and the level, so that the two levels share one table) is hashed and x is added, so that cells that are next to each other in x are next
-// to each other in the table (it wraps at the end): the bodies of the three cells x - 1, x and x + 1 of a row are one range of the list ordered by cell, and a probe reads a row of three cells
-// with one hash and one range, nine of them for its 27 cells. Rows that overlap in the table, like cells that share an index, are told apart by the cell stored with every body.
 uint RowHash(int cellY, int cellZ, uint level)
 {
     uint h = ((uint)cellY * 19349663u) ^ ((uint)cellZ * 83492791u) ^ (level * 2654435769u);
@@ -194,15 +116,8 @@ uint HashCell(int3 cell, uint level)
     return (RowHash(cell.y, cell.z, level) + (uint)cell.x) & _TableMask;
 }
 
-// True if a joint or a spring joins `solvedBody` and `other`. The list of a solved body holds every constraint on it, including the ones
-// to static bodies, and stage G writes beside it the body on the other side of every entry (_ConstraintOther, in the same order), so this reads
-// a run of consecutive words and no constraint record. Contacts (kind CONTACT, written by the narrowphase) are in the lists too and do not count: a pair with a contact is
-// exactly a pair that must stay a candidate. They are the first range.z entries of the list (stage G), skipped by range.
-// A fractured joint still counts, like AvbdBody.ConstrainedTo, until the list build (stage G) drops it, one step after it broke.
 bool Constrained(uint solvedBody, uint other)
 {
-    // The contacts (manifold slots, AVBD_LIST_CONTACT_FLAG) are the first range.z entries of the list (stage G); only the joints and springs after
-    // them matter. This runs for every candidate pair, so visiting the contacts would cost more than the rest of the pair test.
     uint3 range = _BodyRange[solvedBody].range.xyz;
     for (uint e = range.z; e < range.y; e++)
     {
@@ -219,7 +134,6 @@ bool SpheresOverlap(float3 positionA, float radiusA, float3 positionB, float rad
     return dot(dp, dp) <= r * r;
 }
 
-// A body as the box tests see it: its center, half extents, world axes, and the half extents of its world bounding box.
 struct BpBox
 {
     float3 center;
@@ -236,9 +150,6 @@ BpBox MakeBpBox(uint slot, bool sphere)
     BpBox box;
     box.center = pose.position.xyz;
     box.halfSize = _BodyShape[slot].sizeFriction.xyz * 0.5;
-    // A sphere is tested as the cube around it, along the world axes (its rotation changes nothing): its bounding box and its "face axes" are then
-    // exact for the world axes and a little too wide for the others, so a sphere is never rejected wrongly. The axes of that cube are the unit vectors and its
-    // bounding box is its half size: no rotation to compute (the same numbers as rotating by the identity quaternion).
     if (sphere)
     {
         box.axis0 = float3(1.0, 0.0, 0.0);
@@ -255,9 +166,6 @@ BpBox MakeBpBox(uint slot, bool sphere)
     return box;
 }
 
-// True if a sphere is apart from a box by more than AVBD_BP_SEPARATION_PAD: the distance from the center of the sphere to the closest point of the box (in the
-// frame of the box) against the radius, which is what the narrow phase tests (AvbdCollideSphereBox) with the pad added. A center inside the box has distance 0.
-// A NaN never separates.
 bool SphereBoxSeparated(float3 sphereCenter, float radius, BpBox box)
 {
     float3 d = sphereCenter - box.center;
@@ -267,21 +175,16 @@ bool SphereBoxSeparated(float3 sphereCenter, float radius, BpBox box)
     return dot(e, e) > reach * reach;
 }
 
-// Half width of the box along the unit vector n.
 float BpExtent(BpBox box, float3 n)
 {
     return box.halfSize.x * abs(dot(n, box.axis0)) + box.halfSize.y * abs(dot(n, box.axis1)) + box.halfSize.z * abs(dot(n, box.axis2));
 }
 
-// True if the unit axis n (a face axis of one of the boxes) separates the boxes by more than AVBD_BP_SEPARATION_PAD; d is the center of a minus
-// the center of b.
 bool AxisSeparates(BpBox a, BpBox b, float3 d, float3 n)
 {
     return abs(dot(d, n)) - BpExtent(a, n) - BpExtent(b, n) > AVBD_BP_SEPARATION_PAD;
 }
 
-// True if the boxes are apart by more than AVBD_BP_SEPARATION_PAD: along a world axis (their world bounding boxes do not overlap), or along
-// a face axis of either box. Written so that a NaN never separates (a comparison with NaN is false, so the pair stays a candidate).
 bool BoxesSeparated(BpBox a, BpBox b)
 {
     float3 d = a.center - b.center;
@@ -308,11 +211,8 @@ void Emit(uint bodyA, uint bodyB, uint kind, uint shapeBits)
     }
 }
 
-// ---- classification ------------------------------------------------------------------------------------------------
-
 groupshared uint g_scan[AVBD_BP_SCAN_GROUP];
 
-// Inclusive scan of one value per thread of the group (Hillis-Steele). Every thread of the group must call it.
 uint GroupScanInclusive(uint t, uint value)
 {
     g_scan[t] = value;
@@ -327,14 +227,8 @@ uint GroupScanInclusive(uint t, uint value)
     return g_scan[t];
 }
 
-// The radius histograms have AVBD_BP_RADIUS_BINS bins and BpClassify runs them in one group of AVBD_BP_SCAN_GROUP threads, a bin for each of the first threads
-// (the group is larger than the histogram: AVBD_BP_RADIUS_BINS <= AVBD_BP_SCAN_GROUP). The counts of the histogram are scanned in the group, and the searches below find a bin
-// by the predicate of every thread's own bin and an atomic min or max in groupshared memory. Every thread calls them (they have barriers), with the same arguments except
-// its own bin's numbers.
 groupshared uint g_found;
 
-// The bin that holds the body of rank `rank` (0 = the smallest) of a histogram: the first bin whose cumulative count (`cumulative`, this thread's bin) is above the rank, and
-// the last bin if there is none.
 uint GroupRankBin(uint t, uint cumulative, uint rank)
 {
     if (t == 0u)
@@ -344,11 +238,10 @@ uint GroupRankBin(uint t, uint cumulative, uint rank)
         InterlockedMin(g_found, t);
     GroupMemoryBarrierWithGroupSync();
     uint bin = g_found;
-    GroupMemoryBarrierWithGroupSync(); // everybody has read it before the next search starts
+    GroupMemoryBarrierWithGroupSync();
     return bin;
 }
 
-// The highest bin at or below `limit` that holds a body (`count`: this thread's bin; 0 if there is none).
 uint GroupHighestBinBelow(uint t, uint count, uint limit)
 {
     if (t == 0u)
@@ -362,9 +255,6 @@ uint GroupHighestBinBelow(uint t, uint count, uint limit)
     return bin;
 }
 
-// The largest bin that still holds a small body (three-avbd's largestSmall): up to a factor of 2 above the median, and past AVBD_BP_MAX_LARGE
-// larger bodies, the bin of the largest one left. `total` is the number of bodies in the histogram. The same value as the serial search it replaces, for an empty histogram too
-// (the barriers are not in a branch that depends on the data, so both rank searches always run).
 uint GroupSmallBin(uint t, uint cumulative, uint count, uint total)
 {
     uint cut = min(GroupRankBin(t, cumulative, total >> 1) + AVBD_BP_LARGE_FACTOR_BINS, AVBD_BP_RADIUS_BINS - 1u);
@@ -374,16 +264,12 @@ uint GroupSmallBin(uint t, uint cumulative, uint count, uint total)
     return GroupHighestBinBelow(t, count, cut);
 }
 
-// Every group counts its bodies into histograms in groupshared memory and adds the bins that are not empty to the global ones when it is done. The bodies of a scene have a few
-// radii, so a group touches a few bins, and the global atomics are a few per group instead of two to four per body on the same handful of addresses. The number of live and
-// of solved bodies is no longer counted here: BpClassify takes them from the sums of the histograms.
 groupshared uint g_histAll[AVBD_BP_RADIUS_BINS];
 groupshared uint g_histSolved[AVBD_BP_RADIUS_BINS];
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void BpHistogram(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
 {
-    // No early return: the group has barriers.
     for (uint clearBin = t; clearBin < AVBD_BP_RADIUS_BINS; clearBin += AVBD_GROUP_SIZE)
     {
         g_histAll[clearBin] = 0u;
@@ -418,27 +304,20 @@ void BpHistogram(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
     }
 }
 
-// One group. three-avbd's uploadStatics, on bins: which radius is the largest small one, where the fine level ends, the cell sizes. The 640-bin histograms are scanned in
-// the group and searched in groupshared memory (see GroupRankBin); the serial loop over the bins in global memory that this replaces sat between BpHistogram and BpCount
-// with the rest of the GPU idle. The results are the same.
 [numthreads(AVBD_BP_SCAN_GROUP, 1, 1)]
 void BpClassify(uint t : SV_GroupIndex)
 {
-    // No early return before the searches: they have barriers. With no live body the histograms are empty and the searches give nothing that is used.
     uint countAll = t < AVBD_BP_RADIUS_BINS ? _BpControl[AVBD_BP_HIST_ALL + t] : 0u;
     uint countSolved = t < AVBD_BP_RADIUS_BINS ? _BpControl[AVBD_BP_HIST_SOLVED + t] : 0u;
 
-    // The inclusive scan of the last thread (whose bin is past the histogram and empty) is the sum: the number of live bodies, and then of solved ones.
     uint cumulativeAll = GroupScanInclusive(t, countAll);
     uint live = g_scan[AVBD_BP_SCAN_GROUP - 1u];
-    GroupMemoryBarrierWithGroupSync(); // everybody has read the sum before the next scan overwrites it
+    GroupMemoryBarrierWithGroupSync();
     uint cumulativeSolved = GroupScanInclusive(t, countSolved);
     uint solved = g_scan[AVBD_BP_SCAN_GROUP - 1u];
 
     uint smallBin = GroupSmallBin(t, cumulativeAll, countAll, live);
 
-    // A few large pieces (held slabs) must not force the small moving ones into slab-sized cells: the fine level holds the movers and what is
-    // up to twice their size, the largest of the bodies that are not large being the coarse level.
     uint solvedSmallBin = GroupSmallBin(t, cumulativeSolved, countSolved, solved);
     uint targetBin = smallBin;
     if (solved > 0u)
@@ -448,7 +327,7 @@ void BpClassify(uint t : SV_GroupIndex)
     if (t != 0u)
         return;
 
-    _BpControl[AVBD_BP_LIVE_COUNT] = live;   // for the host (ReadClassification); the histograms are what counts them
+    _BpControl[AVBD_BP_LIVE_COUNT] = live;
     _BpControl[AVBD_BP_SOLVED_COUNT] = solved;
 
     if (live == 0u)
@@ -463,7 +342,7 @@ void BpClassify(uint t : SV_GroupIndex)
         return;
     }
 
-    bool twoLevels = fineBin + AVBD_BP_LARGE_FACTOR_BINS < smallBin; // the fine radius is less than half the coarse one
+    bool twoLevels = fineBin + AVBD_BP_LARGE_FACTOR_BINS < smallBin;
 
     float coarseCell = max(2.0 * BinUpper(smallBin) * AVBD_BP_CELL_MARGIN, 1.0e-4);
     float fineCell = twoLevels ? max(2.0 * BinUpper(fineBin) * AVBD_BP_CELL_MARGIN, 1.0e-4) : coarseCell;
@@ -475,15 +354,9 @@ void BpClassify(uint t : SV_GroupIndex)
     _BpControl[AVBD_BP_FINE_CELL] = asuint(fineCell);
     _BpControl[AVBD_BP_MAX_RADIUS] = asuint(BinUpper(smallBin));
 
-    // 14 cell visits for each solved and each fixed body against 27 for each solved one: the half shell is cheaper while 14 * (solved + fixed) < 27 * solved (the fixed count includes the
-    // large bodies, which do not look at the grid; the choice does not change the pairs, only the cost).
     _BpControl[AVBD_BP_HALF_SHELL] = (14u * live < 27u * solved) ? 1u : 0u;
 }
 
-// ---- grid ------------------------------------------------------------------------------------------------------------
-
-// Item i of the range is word i of the control buffer (the pair counters, the statistics, the histograms) and, independently, cell i of the table, including the
-// word behind the last cell, which holds the total. The host dispatches max(cells + 1, AVBD_BP_CONTROL_WORDS) items, so each part guards its own size.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void BpClearGrid(uint3 id : SV_DispatchThreadID)
 {
@@ -511,7 +384,6 @@ void BpCount(uint3 id : SV_DispatchThreadID)
     float3 position = _BodyPose[slot].position.xyz;
     float radius = Radius(slot);
 
-    // The sphere the pair tests read for every candidate: one 16 B record instead of the position (state record) and the size (shape record).
     _BodySphere[slot] = float4(position, radius);
 
     BpGrid grid = LoadGrid();
@@ -519,7 +391,6 @@ void BpCount(uint3 id : SV_DispatchThreadID)
     uint bin = RadiusBin(radius);
     if (bin > grid.smallBin)
     {
-        // Large: too big for a cell. Every body that looks for pairs is tested against these.
         uint listIndex;
         InterlockedAdd(_BpControl[AVBD_BP_LARGE_COUNT], 1u, listIndex);
         _LargeList[listIndex] = slot;
@@ -530,13 +401,11 @@ void BpCount(uint3 id : SV_DispatchThreadID)
     uint level = (grid.twoLevels && bin > grid.fineBin) ? 1u : 0u;
     int3 cell = CellOf(position, level == 1u ? grid.coarseCell : grid.fineCell);
 
-    // The count before this body is its rank among the bodies of the table index: BpScatter puts it at that place of the range, with no atomic of its own.
     uint rank;
     InterlockedAdd(_GridStart[HashCell(cell, level)], 1u, rank);
     _BodyCell[slot] = uint4(asuint(cell), flags | level | ((rank & AVBD_BP_RANK_MASK) << AVBD_BP_RANK_SHIFT));
 }
 
-// One group per AVBD_BP_SCAN_GROUP cells (the host dispatches exactly the cells of the table): the exclusive scan of the counts inside the block.
 [numthreads(AVBD_BP_SCAN_GROUP, 1, 1)]
 void BpScanBlock(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex, uint3 gid : SV_GroupID)
 {
@@ -547,7 +416,6 @@ void BpScanBlock(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex, uint3 g
         _GridBlocks[gid.x] = inclusive;
 }
 
-// One group: the exclusive scan of the block sums (at most AVBD_BP_SCAN_GROUP blocks, which the host checks), and the total behind the last cell.
 [numthreads(AVBD_BP_SCAN_GROUP, 1, 1)]
 void BpScanTop(uint t : SV_GroupIndex)
 {
@@ -563,7 +431,7 @@ void BpScanTop(uint t : SV_GroupIndex)
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void BpScanApply(uint3 id : SV_DispatchThreadID)
 {
-    uint cell = _Base + id.x; // the table is a power of two of at least AVBD_BP_SCAN_GROUP cells: the dispatch has no thread past it
+    uint cell = _Base + id.x;
     _GridStart[cell] += _GridBlocks[cell / AVBD_BP_SCAN_GROUP];
 }
 
@@ -576,19 +444,16 @@ void BpScatter(uint3 id : SV_DispatchThreadID)
 
     uint4 slotCell = _BodyCell[slot];
     if (slotCell.w == AVBD_INVALID || (slotCell.w & AVBD_BP_LARGE_FLAG))
-        return; // not in the grid
+        return;
 
     uint cellIndex = HashCell(asint(slotCell.xyz), slotCell.w & AVBD_BP_COARSE_FLAG);
     uint rank = (slotCell.w >> AVBD_BP_RANK_SHIFT) & AVBD_BP_RANK_MASK;
     uint place = _GridStart[cellIndex] + rank;
     uint flags = slotCell.w & (AVBD_BP_STATIC_FLAG | AVBD_BP_SPHERE_FLAG | AVBD_BP_LARGE_FLAG | AVBD_BP_COARSE_FLAG);
-    _GridRecords[2u * place] = uint4(slotCell.xyz, flags | (slot << AVBD_BP_RANK_SHIFT)); // the slot takes the place of the rank
+    _GridRecords[2u * place] = uint4(slotCell.xyz, flags | (slot << AVBD_BP_RANK_SHIFT));
     _GridRecords[2u * place + 1u] = asuint(_BodySphere[slot]);
 }
 
-// ---- pairs -----------------------------------------------------------------------------------------------------------
-
-// A body that looks for pairs, as the tests need it, loaded once.
 struct BpProbe
 {
     uint slot;
@@ -608,28 +473,19 @@ BpProbe MakeProbe(uint slot, bool solved)
     probe.position = sphereRecord.xyz;
     probe.radius = sphereRecord.w;
     probe.sphere = IsSphere(slot);
-    probe.box = MakeBpBox(slot, probe.sphere); // once per body, not once per candidate
+    probe.box = MakeBpBox(slot, probe.sphere);
     return probe;
 }
 
-// `other` is a body of the grid or of the large list (live). Emits the pair if the tests pass. The tests nest, so that the box
-// tests are only evaluated for a pair whose spheres overlap, whether or not && short-circuits, and the lists only for a pair whose boxes touch (a pair of two
-// spheres has no box test, see below).
-// The grid word (_BodyCell.w) and the bounding sphere (_BodySphere) of `other` are arguments: the grid loops have the word already, and the loops over the large bodies
-// have both in groupshared memory.
 void TestPairWith(BpProbe probe, uint other, uint otherWord, float4 otherRecord)
 {
     bool otherStatic = (otherWord & AVBD_BP_STATIC_FLAG) != 0u;
     if (!probe.solved && otherStatic)
-        return; // two static bodies make no pair
+        return;
 
-    bool otherSphere = (otherWord & AVBD_BP_SPHERE_FLAG) != 0u; // from the grid word: no flags read per candidate
+    bool otherSphere = (otherWord & AVBD_BP_SPHERE_FLAG) != 0u;
     if (SpheresOverlap(probe.position, probe.radius, otherRecord.xyz, otherRecord.w))
     {
-        // Two spheres: the sphere test above is the exact test of the narrow phase, and the box test could not reject a pair that passes it (the cube
-        // around a sphere contains the sphere, and the box test has the pad besides), so it is not made: no box for the other body, no axis tests.
-        // A sphere and a box: the sphere against the box exactly, not the cube around the sphere (a cube is 1.9 times the volume of its sphere, so the
-        // cube lets through the candidates near its corners, which the narrow phase then finds apart).
         bool boxesApart = false;
         if (probe.sphere != otherSphere)
         {
@@ -642,20 +498,15 @@ void TestPairWith(BpProbe probe, uint other, uint otherWord, float4 otherRecord)
             boxesApart = BoxesSeparated(probe.box, MakeBpBox(other, false));
         if (!boxesApart)
         {
-            // The list of the solved body of the pair has the joints and springs that exclude it.
             bool excluded = probe.solved ? Constrained(probe.slot, other) : Constrained(other, probe.slot);
             if (!excluded)
             {
-                // A solved body that touches a sleeping one wakes it (the sleeper is a static body to the pair, see Classify): stage Z applies the request before the predict.
-                // A joint neighbor is excluded above, and wakes by the rule of stage Z for joints.
-                // (A static probe, BpPairsFixed, has a solved body as `other`: the probe is the one that may sleep.)
                 uint sleeper = probe.solved ? (otherStatic ? other : AVBD_INVALID) : probe.slot;
                 if (sleeper != AVBD_INVALID && (_BodyFlags[sleeper] & AVBD_BODY_FLAG_ASLEEP))
                 {
                     uint ignored;
                     InterlockedOr(_BodyFlags[sleeper], AVBD_BODY_FLAG_WAKE, ignored);
                 }
-                // Body A of the pair is the higher slot.
                 bool probeIsA = probe.slot > other;
                 uint shapeBits = ((probeIsA ? probe.sphere : otherSphere) ? AVBD_PAIR_SPHERE_A : 0u) | ((probeIsA ? otherSphere : probe.sphere) ? AVBD_PAIR_SPHERE_B : 0u);
                 Emit(max(probe.slot, other), min(probe.slot, other), (probe.solved && !otherStatic) ? AVBD_PAIR_DYNAMIC_DYNAMIC : AVBD_PAIR_DYNAMIC_STATIC, shapeBits);
@@ -664,9 +515,6 @@ void TestPairWith(BpProbe probe, uint other, uint otherWord, float4 otherRecord)
     }
 }
 
-// The large bodies (at most AVBD_BP_MAX_LARGE) are the same list for every body that looks for pairs, and a body reads each of them, its grid word and its sphere: the group
-// loads them once into groupshared memory (slot, grid word, sphere: 24 B each) and its threads read them from there. Every thread of the group calls this before it can return
-// (it has a barrier). A list longer than the staging, which the classification does not make, is read from global memory past the staged ones.
 groupshared uint   g_largeSlot[AVBD_BP_MAX_LARGE];
 groupshared uint   g_largeWord[AVBD_BP_MAX_LARGE];
 groupshared float4 g_largeSphere[AVBD_BP_MAX_LARGE];
@@ -686,14 +534,10 @@ void StageLarge(uint t, uint largeCount)
     GroupMemoryBarrierWithGroupSync();
 }
 
-// How WalkCells treats the bodies it finds.
-#define BP_WALK_ALL   0u // every body of the level (a look at another level: nobody else looks at this one)
-#define BP_WALK_LOWER 1u // the 27 cells of the own level; the solved bodies of a higher slot are skipped (they find the pair themselves)
-#define BP_WALK_HALF  2u // the half shell; in the own cell the bodies of a lower slot are skipped (they find the pair themselves)
+#define BP_WALK_ALL   0u
+#define BP_WALK_LOWER 1u
+#define BP_WALK_HALF  2u
 
-// Tests the probe against the bodies of the list ordered by cell in [begin, end): the cells of one row (y, z) with x from xMin to xMax, which are next to each other in the table. A table index
-// can be shared by several cells and by the two levels (and a range by several rows): only the bodies whose cell is in the row's range count. `skipFixed`: a fixed probe pairs with solved
-// bodies only. `center` is the cell of the probe (of its level, or of the coarse level around it for the look at another level).
 void WalkRange(BpProbe probe, uint begin, uint end, int3 center, int xMin, int xMax, int y, int z, uint level, uint mode, bool skipFixed)
 {
     for (uint k = begin; k < end; k++)
@@ -702,23 +546,20 @@ void WalkRange(BpProbe probe, uint begin, uint end, int3 center, int xMin, int x
         int3 cell = asint(otherCell.xyz);
         if ((otherCell.w & AVBD_BP_COARSE_FLAG) != level || cell.y != y || cell.z != z || (uint)(cell.x - xMin) > (uint)(xMax - xMin))
             continue;
-        uint other = (otherCell.w >> AVBD_BP_RANK_SHIFT) & AVBD_BP_RANK_MASK; // the slot
+        uint other = (otherCell.w >> AVBD_BP_RANK_SHIFT) & AVBD_BP_RANK_MASK;
         if (other == probe.slot)
             continue;
         bool otherStatic = (otherCell.w & AVBD_BP_STATIC_FLAG) != 0u;
         if (skipFixed && otherStatic)
             continue;
         if (mode == BP_WALK_LOWER && other > probe.slot && !otherStatic)
-            continue; // the pair is found by the other one
+            continue;
         if (mode == BP_WALK_HALF && other < probe.slot && all(cell == center))
-            continue; // the same: in the own cell, the lower slot finds the higher
+            continue;
         TestPairWith(probe, other, otherCell.w, asfloat(_GridRecords[2u * k + 1u]));
     }
 }
 
-// Tests the probe against the bodies of `level` in the 27 cells around `center`, as nine rows of three cells: one range of the list each. The half shell (BP_WALK_HALF) is the own cell and
-// the 13 cells forward of it: the rows after the own row in z, then y (three cells each), and in the own row the cell and the one after it. Of every cell offset d and -d (the two ways to look at
-// the same two cells) exactly one is forward.
 void WalkCells(BpProbe probe, int3 center, uint level, uint mode, bool skipFixed)
 {
     [loop]
@@ -747,7 +588,6 @@ void WalkCells(BpProbe probe, int3 center, uint level, uint mode, bool skipFixed
             }
             else
             {
-                // The row runs over the end of the table: its cells are not one range.
                 [loop]
                 for (uint c = 0u; c < cells; c++)
                 {
@@ -771,7 +611,7 @@ void BpPairs(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
 
     uint4 selfCell = _BodyCell[self];
     if (selfCell.w == AVBD_INVALID || (selfCell.w & AVBD_BP_STATIC_FLAG))
-        return; // not in the grid or the list (free), or a static body: only solved bodies look for pairs
+        return;
 
     BpGrid grid = LoadGrid();
     BpProbe probe = MakeProbe(self, true);
@@ -779,16 +619,12 @@ void BpPairs(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
 
     if (!selfLarge)
     {
-        // Full search: two solved bodies of one level are found by the one with the higher slot; a static one by the solved body. Half shell: by the body that has the other in its
-        // forward cells, the fixed bodies looking too (BpPairsFixed). A pair of two levels belongs to the fine body, which is why a body looks at its own level and every level above
-        // it. Every cell of a level is larger than twice the largest radius of the level, so the 27 cells around the body cover every overlap.
         uint ownLevel = selfCell.w & AVBD_BP_COARSE_FLAG;
         WalkCells(probe, asint(selfCell.xyz), ownLevel, grid.halfShell ? BP_WALK_HALF : BP_WALK_LOWER, false);
         if (grid.twoLevels && ownLevel == 0u)
             WalkCells(probe, CellOf(probe.position, grid.coarseCell), 1u, BP_WALK_ALL, false);
     }
 
-    // The large bodies. A pair of two large solved bodies is found by the one with the lower slot.
     uint staged = min(largeCount, (uint)AVBD_BP_MAX_LARGE);
     for (uint k = 0u; k < staged; k++)
     {
@@ -800,7 +636,7 @@ void BpPairs(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
             continue;
         TestPairWith(probe, large, largeWord, g_largeSphere[k]);
     }
-    for (uint k2 = staged; k2 < largeCount; k2++) // not reached with the classification's at most AVBD_BP_MAX_LARGE
+    for (uint k2 = staged; k2 < largeCount; k2++)
     {
         uint large = _LargeList[k2];
         if (large == self)
@@ -812,8 +648,6 @@ void BpPairs(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
     }
 }
 
-// A small static body does not look for pairs in BpPairs. It finds the pairs that the solved bodies cannot: with the large solved bodies, which look
-// at no grid, and, with two levels, with the coarse solved bodies, which look at the coarse level only and so do not see a fine static body.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void BpPairsFixed(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
 {
@@ -831,11 +665,9 @@ void BpPairsFixed(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
     BpGrid grid = LoadGrid();
     BpProbe probe = MakeProbe(self, false);
 
-    // The half shell: the fixed bodies look at their own level too (only for solved bodies; the solved bodies look at the fixed ones in the cells that are forward of theirs).
     if (grid.halfShell)
         WalkCells(probe, asint(selfCell.xyz), selfCell.w & AVBD_BP_COARSE_FLAG, BP_WALK_HALF, true);
 
-    // A fine fixed body looks at the coarse level, which the coarse solved bodies do not do.
     if (grid.twoLevels && (selfCell.w & AVBD_BP_COARSE_FLAG) == 0u)
         WalkCells(probe, CellOf(probe.position, grid.coarseCell), 1u, BP_WALK_ALL, true);
 
@@ -845,7 +677,7 @@ void BpPairsFixed(uint3 id : SV_DispatchThreadID, uint t : SV_GroupIndex)
         if ((g_largeWord[k] & AVBD_BP_STATIC_FLAG) == 0u)
             TestPairWith(probe, g_largeSlot[k], g_largeWord[k], g_largeSphere[k]);
     }
-    for (uint k2 = staged; k2 < largeCount; k2++) // not reached with the classification's at most AVBD_BP_MAX_LARGE
+    for (uint k2 = staged; k2 < largeCount; k2++)
     {
         uint large = _LargeList[k2];
         uint largeWord = _BodyCell[large].w;

@@ -1,5 +1,3 @@
-// Bounded per-pair history: detector separation, actual mesh-vertex depth and solved forces.
-// Optional overrides are diagnostic only; production settings are unchanged.
 import { readFile, writeFile } from 'node:fs/promises';
 import * as THREE from 'three';
 import { create, globals } from 'webgpu';
@@ -24,7 +22,6 @@ const source=await loadReleasedScene(sceneId,read);
 const scene=jitterReleased(meshVertexContacts?{...source,capture:{...source.capture,params:{...source.capture.params,meshVertexContacts:true}}}:source,jitter);
 const {world,bodies}=await instantiateReleased(scene,{device});
 if(alpha!==undefined)world.solver.params.alpha=alpha;
-/** Deepest vertex of `from` inside `into`'s field (positive = penetration depth). */
 const vertexDepth=(from:number,into:number)=>{
   const b=bodies[into],field=new SdfBody(scene.bodies[into].field,b.position,
     new THREE.Quaternion(...b.rotation).multiply(new THREE.Quaternion(...scene.bodies[into].fieldRotation)).toArray() as Quat,scene.bodies[into].original.scale,b.fixed);

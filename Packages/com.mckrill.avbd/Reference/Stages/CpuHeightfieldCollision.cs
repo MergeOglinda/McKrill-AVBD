@@ -2,11 +2,6 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU oracle of Include/AvbdHeightfieldCollision.hlsl: the heightfield body against a sphere (one contact: the surface under the center) or a box (one contact for every
-    /// corner that is below the surface, the corner index as the feature key). Bodies are given at the start-of-step pose (PositionLin, PositionAng), with Size the full size of the
-    /// shape record. The same contact merge as AvbdAddContact: a contact whose midpoint is within a thousandth of a meter of an earlier one is dropped.
-    /// </summary>
     internal static class CpuHeightfieldCollision
     {
         const float MergeDistanceSq = 1.0e-6f;
@@ -16,10 +11,6 @@ namespace McKrill.Avbd.Reference
             return new float3((k & 1) != 0 ? half.x : -half.x, (k & 2) != 0 ? half.y : -half.y, (k & 4) != 0 ? half.z : -half.z);
         }
 
-        /// <summary>
-        /// Collides the heightfield (body A if <paramref name="heightfieldIsA"/>, else B) with the other body, a box or a sphere. Returns the number of contacts, writes them into
-        /// <paramref name="contacts"/> (offsets in the body spaces) and the contact basis, whose first row is the normal from B to A.
-        /// </summary>
         public static int Collide(HeightfieldData terrain, bool heightfieldIsA, bool otherIsBox, AvbdBody bodyA, AvbdBody bodyB, AvbdManifold.Contact[] contacts, ref float3x3 basis)
         {
             AvbdBody hf = heightfieldIsA ? bodyA : bodyB;

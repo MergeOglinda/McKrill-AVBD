@@ -4,9 +4,6 @@ using UnityEngine;
 
 namespace ProfilerDataExporter
 {
-	/// <summary>
-	/// Wrapper for unity internal GUIClip class
-	/// </summary>
 	public class GUIClip
 	{
 		private static readonly Func<Rect> VisibleRectDelegate;

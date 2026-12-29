@@ -1,27 +1,12 @@
-// Pose cache codec: a JSON manifest plus little-endian binary pose chunks.
-//
-// EXPERIMENTAL DRAFT (schema `three-avbd.pose-cache/v0-draft`). Internal module: not exported from the package, not
-// a supported public format, and NOT a World snapshot, checkpoint, recorder or input replay. It holds, per sampled
-// step, each live body's position (m) and unit quaternion (x y z w) as float32; no velocities, joints, contacts or
-// events. Existing boxes and spheres only. docs/POSE_CACHE.md is the format description and the path to freezing a v1.
-//
-// Pure CPU code: no Three.js, GPU, DOM or Node import. Input text and bytes are never retained or mutated and every
-// returned array is freshly allocated. Order of work everywhere: argument and budget checks on counts and byte sizes,
-// then structure, then values, and typed arrays are allocated only once their size is bounded by both the limits and
-// the bytes the caller actually supplied.
-
 export const POSE_CACHE_SCHEMA = 'three-avbd.pose-cache/v0-draft';
-/** Revision of the binary chunk layout, written in every chunk header. */
 export const POSE_CACHE_CHUNK_REVISION = 1;
 export const POSE_CACHE_CONVENTIONS = Object.freeze({
   length: 'metre', time: 'second', handedness: 'right', up: '+y', rotation: 'quaternion-xyzw',
   pose: 'position-xyz-then-rotation-xyzw', byteOrder: 'little', floatFormat: 'float32',
 } as const);
-/** Numbers per body slot: position x y z, then quaternion x y z w. */
 export const POSE_FLOATS = 7;
 export const POSE_SLOT_BYTES = POSE_FLOATS * 4;
 export const CHUNK_HEADER_BYTES = 36;
-/** Bytes of one frame record: u32 step, one slot per body, u32 CRC-32 of the step and slots. */
 export const poseFrameBytes = (bodyCount: number): number => 8 + POSE_SLOT_BYTES * bodyCount;
 
 export interface PoseCacheLimits {
@@ -29,19 +14,15 @@ export interface PoseCacheLimits {
   maxFrames: number;
   maxChunks: number;
   maxChunkBytes: number;
-  /** Sum of all chunk byte lengths (headers included), manifest excluded. */
   maxTotalBytes: number;
   maxManifestBytes: number;
 }
-/** What a reader applies when the caller passes nothing. */
 export const POSE_CACHE_DEFAULT_LIMITS: Readonly<PoseCacheLimits> = Object.freeze({
   maxBodies: 4096, maxFrames: 36_000, maxChunks: 1024, maxChunkBytes: 16 * 1024 * 1024, maxTotalBytes: 256 * 1024 * 1024, maxManifestBytes: 1024 * 1024,
 });
-/** Ceilings no caller-supplied limit may exceed; a bigger scene is a different tool, not a bigger number. */
 export const POSE_CACHE_HARD_LIMITS: Readonly<PoseCacheLimits> = Object.freeze({
   maxBodies: 65_536, maxFrames: 1_000_000, maxChunks: 65_536, maxChunkBytes: 64 * 1024 * 1024, maxTotalBytes: 1024 * 1024 * 1024, maxManifestBytes: 16 * 1024 * 1024,
 });
-/** Value ranges (not budgets). They match the example-local pose track. */
 export const POSE_CACHE_VALUE_LIMITS = Object.freeze({
   maxCoordinate: 1e6, maxSize: 1e3, maxDt: 1, quaternionTolerance: 1e-3, maxId: 0x7fffffff,
   provenanceKeys: 32, provenanceStringLength: 256,
@@ -58,25 +39,19 @@ const TERMINATIONS: readonly string[] = ['complete', 'cancelled', 'budget', 'rec
 export type PoseCacheProvenance = Readonly<Record<string, string | number | boolean | null>>;
 
 export interface PoseCacheBody {
-  /** Stable, unique across the cache. A body that disappears and returns is a different id (one lifetime range per id). */
   id: number;
   shape: 'box' | 'sphere';
-  /** Full widths (m); a sphere's diameter on every axis. */
   size: [number, number, number];
   fixed: boolean;
-  /** Alive in frames [firstFrame, endFrame). endFrame === frameCount means alive to the end. */
   firstFrame: number;
   endFrame: number;
 }
 
-/** A validated cache. `poses` is frame-major: ((frame * bodies.length) + slot) * 7 + [px py pz qx qy qz qw]; a slot outside its body's lifetime is all +0. */
 export interface PoseCache {
-  /** Caller-assigned u32, unique for each bake in its collection (not authentication). */
   cacheId: number;
   dt: number;
   termination: PoseCacheTermination;
   bodies: readonly PoseCacheBody[];
-  /** The World step each frame was read at, strictly increasing. */
   steps: Uint32Array;
   poses: Float32Array;
   provenance: PoseCacheProvenance | null;
@@ -89,7 +64,6 @@ export interface PoseCacheManifest {
   cacheId: number;
   termination: PoseCacheTermination;
   dt: number;
-  /** CRC-32 of cacheId, dt and the immutable body table (id, shape, fixed, size), bound into every chunk header. */
   bodyTableCrc32: number;
   bodies: readonly PoseCacheBody[];
   frameCount: number;
@@ -100,19 +74,13 @@ export interface PoseCacheManifest {
 
 export interface PoseCacheProblem { chunk: number | null; frame: number | null; code: PoseCacheErrorCode; reason: string }
 export interface PoseCacheRecovery {
-  /** A fully valid cache of the recovered prefix, or null when not even one frame survived. */
   cache: PoseCache | null;
-  /** True only when nothing was lost; then `cache` equals what decodePoseCache returns. */
   complete: boolean;
   declaredFrames: number;
   recoveredFrames: number;
-  /** Bodies with no alive frame inside the recovered prefix; they are not in `cache`. */
   omittedBodyIds: number[];
-  /** Why recovery stopped; null exactly when complete. */
   problem: PoseCacheProblem | null;
 }
-
-// ---- small helpers ------------------------------------------------------------------------------
 
 function fail(code: PoseCacheErrorCode, message: string): never { throw new PoseCacheError(code, message); }
 const isRecord = (v: unknown): v is Record<string, unknown> => {
@@ -132,14 +100,12 @@ const CRC_TABLE = (() => {
   for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; table[n] = c >>> 0; }
   return table;
 })();
-/** CRC-32 (IEEE, as zlib) of bytes[start, end), continuing a finalized prior CRC when supplied. */
 export function crc32(bytes: Uint8Array, start = 0, end = bytes.length, previous = 0): number {
   let c = (previous ^ 0xffffffff) >>> 0;
   for (let i = start; i < end; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
 
-/** Validate caller limits against the hard ceilings and return a complete set. Unknown keys and non-integers are refused. */
 export function resolvePoseCacheLimits(partial?: Partial<PoseCacheLimits>): PoseCacheLimits {
   const out: PoseCacheLimits = { ...POSE_CACHE_DEFAULT_LIMITS };
   if (partial === undefined) return out;
@@ -153,11 +119,8 @@ export function resolvePoseCacheLimits(partial?: Partial<PoseCacheLimits>): Pose
   return out;
 }
 
-// ---- bodies, provenance, values -----------------------------------------------------------------
-
 const BODY_KEYS = ['id', 'shape', 'size', 'fixed', 'firstFrame', 'endFrame'] as const;
 
-/** Copy and validate one body table entry; `frameCount` bounds the lifetime range. */
 function normalizeBody(b: unknown, at: string, frameCount: number, code: PoseCacheErrorCode): PoseCacheBody {
   if (!isRecord(b)) fail(code, `${at}: expected an object`);
   checkKeys(b, BODY_KEYS, at, code);
@@ -190,7 +153,6 @@ function normalizeBodies(list: unknown, frameCount: number, limits: PoseCacheLim
 
 const PROVENANCE_KEY = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 const PROVENANCE_TEXT = /^[\x20-\x7e]*$/;
-/** Provenance is a flat, bounded record of printable-ASCII strings, finite numbers, booleans and nulls; `undefined` and `null` mean none. */
 function normalizeProvenance(v: unknown, code: PoseCacheErrorCode): PoseCacheProvenance | null {
   if (v === undefined || v === null) return null;
   if (!isRecord(v)) fail(code, 'provenance must be an object when present');
@@ -207,7 +169,6 @@ function normalizeProvenance(v: unknown, code: PoseCacheErrorCode): PoseCachePro
   return Object.freeze(out);
 }
 
-/** CRC-32 over a fixed little-endian encoding of cacheId, dt and each body's id, shape, fixed flag and size (lifetimes excluded). */
 export function poseBodyTableCrc32(dt: number, bodies: readonly PoseCacheBody[], cacheId: number): number {
   const bytes = new Uint8Array(16 + 30 * bodies.length), v = new DataView(bytes.buffer);
   v.setUint32(0, cacheId, true); v.setUint32(4, bodies.length, true); v.setFloat64(8, dt, true);
@@ -219,7 +180,6 @@ export function poseBodyTableCrc32(dt: number, bodies: readonly PoseCacheBody[],
   return crc32(bytes);
 }
 
-/** Why a body's slot is wrong at a frame, or null. Alive: finite, bounded position, unit quaternion. Not alive: exactly +0 everywhere. */
 function slotProblem(p: Float32Array, o: number, alive: boolean): string | null {
   if (!alive) {
     for (let k = 0; k < POSE_FLOATS; k++) if (!Object.is(p[o + k], 0)) return 'a slot outside its lifetime must be all +0';
@@ -231,7 +191,6 @@ function slotProblem(p: Float32Array, o: number, alive: boolean): string | null 
   if (!(Math.abs(length - 1) <= POSE_CACHE_VALUE_LIMITS.quaternionTolerance)) return `rotation must be a unit quaternion (length ${length.toPrecision(4)})`;
   return null;
 }
-/** Check one frame's slots (frame-local array `p` starting at `base`). */
 function frameProblem(p: Float32Array, base: number, bodies: readonly PoseCacheBody[], frame: number): string | null {
   for (let i = 0; i < bodies.length; i++) {
     const b = bodies[i], problem = slotProblem(p, base + i * POSE_FLOATS, frame >= b.firstFrame && frame < b.endFrame);
@@ -240,13 +199,10 @@ function frameProblem(p: Float32Array, base: number, bodies: readonly PoseCacheB
   return null;
 }
 
-// ---- manifest -----------------------------------------------------------------------------------
-
 const TOP_KEYS = ['schema', 'conventions', 'cacheId', 'termination', 'dt', 'bodyTableCrc32', 'bodies', 'frameCount', 'chunks', 'budget', 'provenance'];
 const CHUNK_KEYS = ['index', 'firstFrame', 'frameCount', 'byteLength'];
 const BUDGET_KEYS = ['maxBodies', 'maxFrames', 'maxBytes'];
 
-/** The one accepted text form: compact JSON, fixed key order, no surrounding whitespace. Writers and readers agree on it byte for byte. */
 function serializeManifest(m: PoseCacheManifest): string {
   const value: Record<string, unknown> = {
     schema: POSE_CACHE_SCHEMA, conventions: POSE_CACHE_CONVENTIONS, cacheId: m.cacheId, termination: m.termination, dt: m.dt, bodyTableCrc32: m.bodyTableCrc32,
@@ -271,7 +227,6 @@ function readBudget(v: unknown): PoseCacheBudget {
 
 function readManifest(text: unknown, limits: PoseCacheLimits): PoseCacheManifest {
   if (typeof text !== 'string') fail('argument', 'Pose cache manifest: expected text');
-  // The canonical form is ASCII, so a text longer than the limit is refused before it is parsed
   if (text.length > limits.maxManifestBytes) fail('budget', `Pose cache manifest is ${text.length} characters; the limit is ${limits.maxManifestBytes}`);
   let value: unknown;
   try { value = JSON.parse(text); } catch { return fail('manifest', 'Pose cache manifest is not valid JSON (truncated or corrupt?)'); }
@@ -291,7 +246,6 @@ function readManifest(text: unknown, limits: PoseCacheLimits): PoseCacheManifest
   if (!finite(dt) || dt <= 0 || dt > POSE_CACHE_VALUE_LIMITS.maxDt) fail('manifest', `dt must be a number above 0 and at most ${POSE_CACHE_VALUE_LIMITS.maxDt}`);
   if (!isInt(value.bodyTableCrc32, 0, 0xffffffff)) fail('manifest', 'bodyTableCrc32 must be an unsigned 32-bit integer');
 
-  // Counts before any per-element work
   const frameCount = value.frameCount;
   if (!isInt(frameCount, 1, POSE_CACHE_HARD_LIMITS.maxFrames)) fail('manifest', `frameCount must be an integer from 1 to ${POSE_CACHE_HARD_LIMITS.maxFrames}`);
   if (frameCount > limits.maxFrames) fail('budget', `${frameCount} frames exceed the limit of ${limits.maxFrames}`);
@@ -326,17 +280,13 @@ function readManifest(text: unknown, limits: PoseCacheLimits): PoseCacheManifest
 
   const provenance = normalizeProvenance(value.provenance, 'manifest');
   const manifest: PoseCacheManifest = { cacheId, termination: termination as PoseCacheTermination, dt, bodyTableCrc32: value.bodyTableCrc32, bodies, frameCount, chunks, budget, provenance };
-  // Duplicate keys, other number spellings, whitespace and key order are all rejected here: one text per manifest
   if (serializeManifest(manifest) !== text) fail('manifest', 'Pose cache manifest is not in canonical form (compact JSON, fixed key order, no duplicate keys, no surrounding whitespace)');
   return manifest;
 }
 
-/** Parse and validate a manifest alone (for tools that only read the body table or budgets). */
 export function parsePoseCacheManifest(text: string, limits?: Partial<PoseCacheLimits>): PoseCacheManifest {
   return readManifest(text, resolvePoseCacheLimits(limits));
 }
-
-// ---- in-memory cache validation -----------------------------------------------------------------
 
 interface NormalizedCache { cacheId: number; dt: number; termination: PoseCacheTermination; bodies: PoseCacheBody[]; steps: Uint32Array; poses: Float32Array; provenance: PoseCacheProvenance | null }
 const CACHE_KEYS = ['cacheId', 'dt', 'termination', 'bodies', 'steps', 'poses', 'provenance'];
@@ -344,7 +294,6 @@ const CACHE_KEYS = ['cacheId', 'dt', 'termination', 'bodies', 'steps', 'poses', 
 function normalizeCache(cache: unknown, limits: PoseCacheLimits): NormalizedCache {
   if (!isRecord(cache)) fail('argument', 'Pose cache: expected a plain object');
   checkKeys(cache, CACHE_KEYS, 'Pose cache', 'argument');
-  // Each property is read exactly once
   const { cacheId, dt, termination = 'complete', bodies: bodiesIn, steps, poses, provenance: provenanceIn } = cache;
   if (!isInt(cacheId, 0, 0xffffffff)) fail('data', 'cacheId must be a caller-assigned unsigned 32-bit integer');
   if (!finite(dt) || dt <= 0 || dt > POSE_CACHE_VALUE_LIMITS.maxDt) fail('data', `dt must be a number above 0 and at most ${POSE_CACHE_VALUE_LIMITS.maxDt}`);
@@ -356,7 +305,6 @@ function normalizeCache(cache: unknown, limits: PoseCacheLimits): NormalizedCach
   if (frames > limits.maxFrames) fail('budget', `${frames} frames exceed the limit of ${limits.maxFrames}`);
   const bodies = normalizeBodies(bodiesIn, frames, limits, 'data');
   if (poses.length !== frames * bodies.length * POSE_FLOATS) fail('data', `poses must hold frames × bodies × 7 = ${frames * bodies.length * POSE_FLOATS} numbers, found ${poses.length}`);
-  // Refuse an impossible encoding budget before scanning potentially large pose arrays.
   const frameBytes = poseFrameBytes(bodies.length);
   const perChunk = Math.floor((limits.maxChunkBytes - CHUNK_HEADER_BYTES) / frameBytes);
   if (perChunk < 1) fail('budget', `one frame of ${bodies.length} bodies (${frameBytes} bytes) does not fit the chunk limit of ${limits.maxChunkBytes} bytes`);
@@ -374,26 +322,17 @@ function normalizeCache(cache: unknown, limits: PoseCacheLimits): NormalizedCach
   return { cacheId, dt, termination: termination as PoseCacheTermination, bodies, steps, poses, provenance };
 }
 
-/** Throw PoseCacheError unless `cache` is a complete, consistent, in-budget cache. Allocates nothing proportional to the data. */
 export function validatePoseCache(cache: unknown, limits?: Partial<PoseCacheLimits>): void {
   normalizeCache(cache, resolvePoseCacheLimits(limits));
 }
 
-// ---- encode -------------------------------------------------------------------------------------
-
 export interface EncodePoseCacheOptions {
-  /** Frames per chunk; default fills each chunk up to limits.maxChunkBytes. */
   framesPerChunk?: number;
   limits?: Partial<PoseCacheLimits>;
-  /** Declared maxima written to the manifest; default the cache's own counts. Must not be below them. */
   budget?: Partial<PoseCacheBudget>;
 }
 export interface EncodedPoseCache { manifest: string; chunks: Uint8Array[] }
 
-/**
- * Validate everything first, then allocate. Neither `cache` nor its arrays are retained or modified, and the returned
- * chunks are fresh, separate buffers.
- */
 export function encodePoseCache(cache: PoseCacheInput, options: EncodePoseCacheOptions = {}): EncodedPoseCache {
   if (!isRecord(options)) fail('argument', 'options must be a plain object');
   checkKeys(options, ['framesPerChunk', 'limits', 'budget'], 'options', 'argument');
@@ -426,7 +365,6 @@ export function encodePoseCache(cache: PoseCacheInput, options: EncodePoseCacheO
   const bodyTableCrc32 = poseBodyTableCrc32(c.dt, c.bodies, c.cacheId);
   const manifestObject: PoseCacheManifest = { cacheId: c.cacheId, termination: c.termination, dt: c.dt, bodyTableCrc32, bodies: c.bodies, frameCount: frames, chunks: entries, budget: { maxBodies: budget.maxBodies, maxFrames: budget.maxFrames, maxBytes: budget.maxBytes }, provenance: c.provenance };
   const manifest = serializeManifest(manifestObject);
-  // The encoder must never emit what its own reader refuses, including a manifest over the manifest limit
   readManifest(manifest, limits);
 
   const stride = n * POSE_FLOATS, chunks: Uint8Array[] = [];
@@ -448,10 +386,7 @@ export function encodePoseCache(cache: PoseCacheInput, options: EncodePoseCacheO
   return { manifest, chunks };
 }
 
-// ---- decode and recovery ------------------------------------------------------------------------
-
 interface ChunkHeader { headerCrc: number; frameCount: number; firstFrame: number; payloadBytes: number }
-/** Check a chunk header against its manifest entry; returns the header or a reason string. */
 function readChunkHeader(c: Uint8Array, entry: PoseCacheChunkEntry, manifest: PoseCacheManifest): ChunkHeader | string {
   const at = `chunk ${entry.index}`;
   if (c.length < CHUNK_HEADER_BYTES) return `${at}: ends inside its ${CHUNK_HEADER_BYTES}-byte header (${c.length} bytes)`;
@@ -470,16 +405,10 @@ function readChunkHeader(c: Uint8Array, entry: PoseCacheChunkEntry, manifest: Po
   return { headerCrc: v.getUint32(32, true), frameCount: entry.frameCount, firstFrame: entry.firstFrame, payloadBytes };
 }
 
-/** The array itself when it is already exactly `length` long (it is fresh, so no copy is needed), else a right-sized copy. */
 function trim<T extends Uint32Array | Float32Array>(a: T, length: number): T { return a.length === length ? a : a.slice(0, length) as T; }
 
 interface Walked { steps: Uint32Array; poses: Float32Array; frames: number; problem: PoseCacheProblem | null }
 
-/**
- * Read chunks in order until the first thing that is not exactly what the manifest promised. Allocation is bounded by
- * the bytes the caller supplied (frames that fit in them, never more than the manifest's validated count), so a
- * manifest that promises a lot and arrives with little allocates little.
- */
 function walkChunks(manifest: PoseCacheManifest, chunks: unknown): Walked {
   if (!Array.isArray(chunks)) fail('argument', 'chunks must be an array of Uint8Array');
   if (chunks.length > manifest.chunks.length) fail('chunk', `${chunks.length} chunks given; the manifest lists ${manifest.chunks.length}`);
@@ -516,17 +445,12 @@ function walkChunks(manifest: PoseCacheManifest, chunks: unknown): Walked {
     if (available < h.frameCount) { problem = { chunk: i, frame: frames, code: 'chunk', reason: `chunk ${i}: truncated after ${available} of ${h.frameCount} frames` }; break; }
     if (c.length > CHUNK_HEADER_BYTES + h.payloadBytes) { problem = { chunk: i, frame: null, code: 'chunk', reason: `chunk ${i}: ${c.length - CHUNK_HEADER_BYTES - h.payloadBytes} unexpected bytes after its last frame` }; break; }
   }
-  // A problem found while reading headers can only be at or after the frames read above, so the earlier problem wins
   if (!problem && list.length < manifest.chunks.length) {
     problem = { chunk: list.length, frame: manifest.chunks[list.length].firstFrame, code: 'chunk', reason: `chunk ${list.length} of ${manifest.chunks.length} is missing` };
   }
   return { steps, poses, frames, problem };
 }
 
-/**
- * Decode a complete cache. Anything the manifest did not promise, or that does not verify, throws PoseCacheError;
- * there is no partial result (see recoverPoseCachePrefix). Returned arrays do not alias the input.
- */
 export function decodePoseCache(manifestText: string, chunks: readonly Uint8Array[], limits?: Partial<PoseCacheLimits>): PoseCache {
   const manifest = readManifest(manifestText, resolvePoseCacheLimits(limits));
   const { steps, poses, frames, problem } = walkChunks(manifest, chunks);
@@ -534,13 +458,6 @@ export function decodePoseCache(manifestText: string, chunks: readonly Uint8Arra
   return { cacheId: manifest.cacheId, dt: manifest.dt, termination: manifest.termination, bodies: manifest.bodies.map(b => ({ ...b, size: [...b.size] as [number, number, number] })), steps: trim(steps, frames), poses: trim(poses, frames * manifest.bodies.length * POSE_FLOATS), provenance: manifest.provenance };
 }
 
-/**
- * Recover the longest prefix that verifies. This is NOT a lenient decode: the result says `complete: false` and why it
- * stopped, the prefix is a whole number of CRC-verified, fully validated frames, and nothing after the first problem
- * is used. A damaged or missing manifest, or a chunk whose header cannot be verified, leaves nothing to trust: the
- * manifest is the only authority on the body table, dt and chunk layout, so an unreadable manifest throws.
- * The recovered cache keeps only bodies that are alive in the prefix, with lifetimes clipped to it.
- */
 export function recoverPoseCachePrefix(manifestText: string, chunks: readonly Uint8Array[], limits?: Partial<PoseCacheLimits>): PoseCacheRecovery {
   const manifest = readManifest(manifestText, resolvePoseCacheLimits(limits));
   const { steps, poses, frames, problem } = walkChunks(manifest, chunks);
@@ -562,25 +479,10 @@ export function recoverPoseCachePrefix(manifestText: string, chunks: readonly Ui
   return { cache, complete: problem === null, declaredFrames, recoveredFrames: frames, omittedBodyIds: manifest.bodies.filter(b => b.firstFrame >= frames).map(b => b.id), problem };
 }
 
-// ---- sampling -----------------------------------------------------------------------------------
-
-/** Seconds from the first frame to the last, by the step stamps. */
 export function poseCacheDuration(cache: Pick<PoseCache, 'dt' | 'steps'>): number {
   return (cache.steps[cache.steps.length - 1] - cache.steps[0]) * cache.dt;
 }
 
-/**
- * Write the poses at `time` (seconds from the first frame, clamped into the cache) into `out` (bodies × 7) and, for every
- * body, 1 or 0 into `alive`. Allocates nothing. `cache` must be one this module returned or validated.
- *
- * - At a frame's own time the result is that frame exactly (float32 values, that frame's alive set).
- * - Between two frames a body is present only if it is alive in BOTH; then position is linear and rotation the
- *   normalized shortest-arc blend (q and -q are the same rotation; an exact cancellation keeps the earlier frame's
- *   rotation). A body that is born or ends between two frames is absent in between: no extrapolation, no holding,
- *   no blending across a lifetime boundary. No cap is placed on the step gap between frames.
- * - A body that is not alive reads as all +0 with alive = 0.
- * Throws RangeError on a non-finite time or wrong-sized arrays.
- */
 export function samplePoseCache(cache: PoseCache, time: number, out: Float32Array | Float64Array, alive: Uint8Array): void {
   const n = cache.bodies.length, steps = cache.steps, frames = steps.length, p = cache.poses;
   if (!Number.isFinite(time)) throw new RangeError('samplePoseCache: time must be finite');
@@ -589,7 +491,6 @@ export function samplePoseCache(cache: PoseCache, time: number, out: Float32Arra
   if (frames < 1 || p.length !== frames * n * POSE_FLOATS) throw new RangeError('samplePoseCache: not a valid cache');
   const first = steps[0], dt = cache.dt, at = (k: number) => (steps[k] - first) * dt;
   const t = Math.min(Math.max(time, 0), at(frames - 1));
-  // Last frame whose time is <= t, compared in the same expression frame times are written in, so a frame's own time finds it exactly
   let lo = 0, hi = frames - 1;
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (at(mid) <= t) lo = mid; else hi = mid - 1; }
   const span = lo === frames - 1 ? 0 : at(lo + 1) - at(lo);
@@ -604,7 +505,6 @@ export function samplePoseCache(cache: PoseCache, time: number, out: Float32Arra
     if (exact) { for (let k = 0; k < POSE_FLOATS; k++) out[o + k] = p[x + k]; continue; }
     for (let k = 0; k < 3; k++) out[o + k] = p[x + k] + (p[y + k] - p[x + k]) * f;
     const dot = p[x + 3] * p[y + 3] + p[x + 4] * p[y + 4] + p[x + 5] * p[y + 5] + p[x + 6] * p[y + 6], s = dot < 0 ? -1 : 1;
-    // Blend into `out`, then normalize in place
     let length = 0;
     for (let k = 3; k < 7; k++) { out[o + k] = p[x + k] + (s * p[y + k] - p[x + k]) * f; length += out[o + k] * out[o + k]; }
     length = Math.sqrt(length);

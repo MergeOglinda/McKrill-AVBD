@@ -1,7 +1,3 @@
-// In-browser GPU benchmark for the 3D solver: the suite in ../avbd3d/bench-cases.ts, timed on
-// this machine's GPU, with results to copy back. Meant for measuring the target hardware (M1,
-// GTX 1080) directly instead of extrapolating from the development machine.
-
 import { BENCH_CASES, type BenchReport, type BenchResult, measureCase, type Tier } from '../avbd3d/bench-cases.ts';
 import { PHASES } from '../avbd3d/gpu/solver.ts';
 
@@ -22,10 +18,6 @@ async function getAdapter(): Promise<Gpu> {
   return { adapter, info: [i.vendor, i.architecture, i.device, i.description].filter(Boolean).join(' · ') || 'unknown adapter' };
 }
 
-/**
- * A fresh adapter and device per case (an adapter makes one device), so a case that runs out of
- * memory and loses its device cannot sink the rest.
- */
 async function device(): Promise<GPUDevice> {
   const { adapter } = await getAdapter();
   const requiredFeatures = (['timestamp-query'] as GPUFeatureName[]).filter((f) => adapter.features.has(f));

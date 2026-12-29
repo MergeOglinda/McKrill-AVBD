@@ -1,7 +1,3 @@
-# Cuts the Mona Lisa Tower clip (clips/tower.mp4, from shots.js S.tower) for posting: full
-# frame, no text.
-#
-#   python3 tools/trailer/tower.py [--out mona-lisa-tower.mp4]
 import argparse, os, subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))

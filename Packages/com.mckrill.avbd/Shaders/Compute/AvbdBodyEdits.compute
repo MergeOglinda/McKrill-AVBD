@@ -1,6 +1,4 @@
-// Stage E: clears the per-body arrays and applies edit commands (spawn, remove, property change).
-// Semantics are mirrored exactly by Reference/Edits/CpuBodyArrays.cs, which the tests compare against bit for bit.
-
+#pragma use_dxc d3d12
 #pragma kernel ClearBodies
 #pragma kernel ApplyEdits
 #pragma kernel CopyState
@@ -9,24 +7,23 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdEditCommand.hlsl"
 
 RWStructuredBuffer<BodyStateRecord>    _BodyState;
-RWStructuredBuffer<BodyPoseRecord>     _BodyPose;     // a copy of the pose in _BodyState, kept in step with it
+RWStructuredBuffer<BodyPoseRecord>     _BodyPose;
 RWStructuredBuffer<BodyInertialRecord> _BodyInertial;
 RWStructuredBuffer<BodyMassRecord>     _BodyMass;
 RWStructuredBuffer<BodyMotionRecord>   _BodyMotion;
 RWStructuredBuffer<BodyShapeRecord>    _BodyShape;
 RWStructuredBuffer<BodyMetaRecord>     _BodyMeta;
 RWStructuredBuffer<BodyRangeRecord>    _BodyRange;
-RWStructuredBuffer<uint>               _BodyFlags;    // flags | kind << 24 of every body (not in _BodyMeta)
-RWStructuredBuffer<uint>               _BodyColor;    // graph color of every body (not in _BodyMeta); AVBD_INVALID until stage C colors the body
+RWStructuredBuffer<uint>               _BodyFlags;
+RWStructuredBuffer<uint>               _BodyColor;
 StructuredBuffer<EditCommand>          _Commands;
-RWStructuredBuffer<BodyStateRecord>    _RenderState;  // CopyState: the copy of _BodyState that the renderer draws
+RWStructuredBuffer<BodyStateRecord>    _RenderState;
 
-uint _Capacity;     // number of body slots
-uint _Base;         // first slot (ClearBodies) of this dispatch, so more than 65535 groups can be covered
-uint _CommandCount; // commands in _Commands (ApplyEdits)
-uint _Count;        // CopyState: the end of the range of slots to copy
+uint _Capacity;
+uint _Base;
+uint _CommandCount;
+uint _Count;
 
-// The compact copy of a slot's pose (see BodyPoseRecord): every write of the pose in _BodyState is followed by one of these.
 void WritePose(uint slot, float4 position, float4 rotation)
 {
     BodyPoseRecord p;
@@ -35,7 +32,6 @@ void WritePose(uint slot, float4 position, float4 rotation)
     _BodyPose[slot] = p;
 }
 
-// Puts a slot into the free state (rule P9): zeroed data, identity rotations, Free flag, invalid ids.
 void WriteFreeSlot(uint slot)
 {
     const float4 identity = float4(0, 0, 0, 1);
@@ -114,7 +110,6 @@ void ApplySpawn(uint slot, EditCommand c)
     sh.sizeFriction = c.sizeFriction;
     _BodyShape[slot] = sh;
 
-    // The slot is live now: clear the Free bit, keep the kind and the Kinematic bit from the command.
     _BodyFlags[slot] = c.meta.x & ~AVBD_BODY_FLAG_FREE;
     _BodyColor[slot] = AVBD_INVALID;
 
@@ -153,7 +148,6 @@ void ApplySet(uint slot, EditCommand c)
 
     if (fields & AVBD_EDIT_FIELD_POSE)
     {
-        // A teleport also resets the step-start pose.
         BodyStateRecord s = _BodyState[slot];
         s.position = c.position;
         s.rotation = c.rotation;
@@ -165,7 +159,6 @@ void ApplySet(uint slot, EditCommand c)
 
     if (fields & AVBD_EDIT_FIELD_VELOCITY)
     {
-        // Previous linear velocity follows, so the adaptive warm start sees no acceleration.
         BodyMotionRecord v;
         v.linearVel = c.linearVel;
         v.angularVel = c.angularVel;
@@ -203,7 +196,6 @@ void ApplySet(uint slot, EditCommand c)
     if (fields & AVBD_EDIT_FIELD_KINEMATIC)
         _BodyFlags[slot] = (_BodyFlags[slot] & ~AVBD_BODY_FLAG_KINEMATIC) | (c.meta.x & AVBD_BODY_FLAG_KINEMATIC);
 
-    // An edit of a sleeping body, other than of its appearance, asks it to wake (stage Z does it before the predict of the next step). Nothing changes when nothing sleeps.
     if ((fields & ~AVBD_EDIT_FIELD_APPEARANCE) != 0u && (_BodyFlags[slot] & AVBD_BODY_FLAG_ASLEEP))
         _BodyFlags[slot] |= AVBD_BODY_FLAG_WAKE;
 }
@@ -225,7 +217,6 @@ void ApplyEdits(uint3 id : SV_DispatchThreadID)
         ApplySet(slot, c);
 }
 
-// The poses for rendering, one frame behind the physics (AvbdBodyBuffers.UpdateRenderState): every slot below _Count is copied as it is, including the step-start pose.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void CopyState(uint3 id : SV_DispatchThreadID)
 {

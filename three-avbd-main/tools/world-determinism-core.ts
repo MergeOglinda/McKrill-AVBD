@@ -1,21 +1,10 @@
-// Same-device determinism probe through the public World: pure runner, scene, comparison, report and argument logic
-// (STE-3003, roadmap F1, first slice). No GPU, file or process access lives here; tools/world-determinism.ts is the
-// Node + Dawn host. The runner takes a host that makes Worlds, so CPU tests drive the real runner with fakes.
-//
-// What one probe is: two Worlds, built one after the other on the same externally owned device from the same authored
-// inputs and fixed storage, each stepped the same number of times with no body readback in between, then read ONCE
-// (World.read) and compared bit for bit on the public fields listed in OBSERVED_FIELDS. Nothing else is compared.
 import { sanitizeMessage } from '../src/comparison/interlocking-trial.ts';
 
 export const WORLD_DETERMINISM_SCHEMA = 'three-avbd.world-determinism/1';
-/** `bodies` counts dynamic bodies; a fixed floor is added, so the World holds bodies + 1 (at most 4096). */
 export const PROBE_LIMITS = { steps: { min: 1, max: 600, default: 240 }, bodies: { min: 2, max: 4095, default: 16 } } as const;
 export const MAX_TOTAL_BODIES = PROBE_LIMITS.bodies.max + 1;
-/** `sync`: step() calls back to back, so counter readbacks World issues itself cannot land between steps.
- *  `yield`: one event-loop turn after every step(), so they can (the interleaving an application's frame loop has). */
 export const PACINGS = ['sync', 'yield'] as const;
 export type Pacing = typeof PACINGS[number];
-/** Fixed for every probe and written into the report. */
 export const PROBE_WORLD = { dt: 1 / 60, iterations: 10, gravity: [0, -9.81, 0] } as const;
 export const USAGE = 'Usage: world-determinism [--steps 1..600 (default 240)] [--bodies 2..4095 (dynamic, default 16; a fixed floor is added)] [--pacing sync|yield (default sync)] [--json <new file>.json]';
 
@@ -27,7 +16,6 @@ export class ProbeRefusal extends Error {
 export interface ProbeConfig { steps: number; bodies: number; pacing: Pacing }
 export const PROBE_DEFAULTS: Readonly<ProbeConfig> = Object.freeze({ steps: PROBE_LIMITS.steps.default, bodies: PROBE_LIMITS.bodies.default, pacing: 'sync' });
 
-/** Strict: unknown or repeated flags, missing values and anything but plain decimal integers in range are refused. */
 export function parseProbeArgs(argv: readonly string[]): { help: true } | { help: false; config: ProbeConfig; json?: string } {
   if (argv.includes('--help') || argv.includes('-h')) return { help: true };
   const values = new Map<string, string>();
@@ -50,7 +38,6 @@ export function parseProbeArgs(argv: readonly string[]): { help: true } | { help
   return { help: false, config: resolveProbeConfig(raw), ...(json !== undefined ? { json } : {}) };
 }
 
-/** Apply defaults and refuse anything out of range. Used by the argument parser and again by the runner, before anything is acquired. */
 export function resolveProbeConfig(raw: unknown): ProbeConfig {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new ProbeRefusal('input', 'The probe configuration must be an object');
   const given = raw as Record<string, unknown>;
@@ -66,19 +53,12 @@ export function resolveProbeConfig(raw: unknown): ProbeConfig {
   return { steps: integer('steps'), bodies: integer('bodies'), pacing: pacing as Pacing };
 }
 
-// ---- authored inputs ------------------------------------------------------------------------------
-
 type V3 = [number, number, number];
 type V4 = [number, number, number, number];
 export interface SceneBody { shape: 'box' | 'sphere'; size: V3; position: V3; rotation: V4; fixed: boolean }
 export interface SceneJoint { a: number; b: number; anchorA: V3; anchorB: V3 }
 export interface Scene { bodies: SceneBody[]; joints: SceneJoint[] }
 
-/**
- * Authored inputs, no randomness: a fixed floor (body 0); a ball-jointed pair of boxes beside the lattice (bodies 1 and 2,
- * joint between them); then boxes and spheres dropped from a staggered 8 x 8 lattice, layer on layer. Every value is a
- * function of the body count, so two builds from the same count are identical.
- */
 export function authoredScene(dynamic: number): Scene {
   if (!Number.isInteger(dynamic) || dynamic < PROBE_LIMITS.bodies.min || dynamic > PROBE_LIMITS.bodies.max) throw new ProbeRefusal('input', `bodies must be a whole number from ${PROBE_LIMITS.bodies.min} to ${PROBE_LIMITS.bodies.max}`);
   const bodies: SceneBody[] = [
@@ -86,7 +66,6 @@ export function authoredScene(dynamic: number): Scene {
     { shape: 'box', size: [1, 1, 1], position: [-0.6, 2, -10], rotation: [0, 0, 0, 1], fixed: false },
     { shape: 'box', size: [1, 1, 1], position: [0.6, 2, -10], rotation: [0, 0, 0, 1], fixed: false },
   ];
-  // The anchors meet at (0, 2, -10): the joint starts unstressed
   const joints: SceneJoint[] = [{ a: 1, b: 2, anchorA: [0.6, 0, 0], anchorB: [-0.6, 0, 0] }];
   for (let k = 0; k < dynamic - 2; k++) {
     const col = k % 8, row = Math.floor(k / 8) % 8, layer = Math.floor(k / 64), odd = layer % 2 === 1;
@@ -100,11 +79,6 @@ export function authoredScene(dynamic: number): Scene {
 }
 
 export interface FixedStorageRequest { growth: 'fixed'; pairs: number; contacts: number; manifolds: number; joints: number; hullVec4s: number }
-/**
- * Explicit fixed capacities, roomy on purpose (tools/determinism.ts used the same per-body ratios on a 4k pile): an overflow
- * drops records in an order that depends on thread timing, which would be a different cause than the one being probed.
- * The public World does not report overflow, so this is a precaution and not an observation.
- */
 export function fixedStorageFor(totalBodies: number): FixedStorageRequest {
   return { growth: 'fixed', pairs: Math.max(4096, 16 * totalBodies), contacts: Math.max(8192, 32 * totalBodies), manifolds: Math.max(4096, 8 * totalBodies), joints: 256, hullVec4s: 4096 };
 }
@@ -115,8 +89,6 @@ export function worldSetupFor(config: ProbeConfig): WorldSetup {
   return { maxBodies: total, dt: PROBE_WORLD.dt, iterations: PROBE_WORLD.iterations, gravity: [...PROBE_WORLD.gravity], storage: fixedStorageFor(total) };
 }
 
-// ---- the public World surface the probe uses ------------------------------------------------------
-
 export interface ProbeBody {
   readonly id: number;
   readonly position: readonly number[];
@@ -124,9 +96,7 @@ export interface ProbeBody {
   readonly velocity: readonly number[];
   readonly angularVelocity: readonly number[];
 }
-/** The structural subset of the public `World` the probe touches. The real class must satisfy it (checked by the host's typecheck). */
 export interface ProbeWorld {
-  /** Automatic readback period. The probe requires 0 and never assigns it. */
   readbackEvery: number;
   readonly stepCount: number;
   readonly storageInfo: Readonly<{ growth: string }>;
@@ -139,18 +109,13 @@ export interface ProbeWorld {
 }
 
 export interface ProbeHost {
-  /** Make a World on the host's device. The host owns the device; the runner never touches it. */
   createWorld(setup: WorldSetup): Promise<ProbeWorld>;
-  /** After a World is destroyed: wait for submitted GPU work. */
   settle?(): Promise<void>;
-  /** Throws when the device has recorded an error (uncaptured error, loss). */
   check?(): void;
-  /** One event-loop turn; used by `yield` pacing. */
   yieldTurn(): Promise<void>;
   now(): Date;
 }
 
-/** Create the scene's bodies and joints in World order; a World that refuses any is a failure, not a smaller scene. */
 export function populate(world: ProbeWorld, scene: Scene): ProbeBody[] {
   const handles: ProbeBody[] = [];
   scene.bodies.forEach((s, i) => {
@@ -163,9 +128,6 @@ export function populate(world: ProbeWorld, scene: Scene): ProbeBody[] {
   return handles;
 }
 
-// ---- what is observed -----------------------------------------------------------------------------
-
-/** The public per-body fields compared, in order. Each is the float32 value World.read() put in Body.<field>. */
 export const OBSERVED_FIELDS = [
   { name: 'position', components: ['x', 'y', 'z'] },
   { name: 'rotation', components: ['x', 'y', 'z', 'w'] },
@@ -175,7 +137,6 @@ export const OBSERVED_FIELDS = [
 export const FLOATS_PER_BODY = OBSERVED_FIELDS.reduce((n, f) => n + f.components.length, 0);
 const SLOT_LABELS: string[] = OBSERVED_FIELDS.flatMap(f => f.components.map(c => `${f.name}.${c}`));
 
-/** Copy the bodies' public fields as float32. A wrong length, a non-number, a non-finite value or one that is not exactly a float32 is a failed read, not data. */
 export function observeBodies(bodies: readonly ProbeBody[]): Float32Array {
   const out = new Float32Array(bodies.length * FLOATS_PER_BODY);
   bodies.forEach((body, i) => {
@@ -194,7 +155,6 @@ export function observeBodies(bodies: readonly ProbeBody[]): Float32Array {
   return out;
 }
 
-/** FNV-1a over the float32 bit patterns, for matching reports across runs. Not a security hash and not a comparison: comparison is word by word. */
 export function digest(values: Float32Array): string {
   const words = new Uint32Array(values.buffer, values.byteOffset, values.length);
   let h = 0x811c9dc5;
@@ -209,18 +169,14 @@ export interface Comparison {
   status: 'identical' | 'different';
   bodiesCompared: number;
   bytesCompared: number;
-  /** 32-bit words whose bit patterns differ (so +0 against -0 differs). No tolerance exists. */
   differingWords: number;
   differingBodies: number;
-  /** The first differing word in body order then field order. */
   first: { body: number; field: string; run0: ValueDiff; run1: ValueDiff } | null;
-  /** Informational only: the largest distance between the two position triples of differing bodies, in metres. Never used to decide the status. */
   maxPositionGap: number | null;
 }
 
 const bitsOf = (words: Uint32Array, i: number): string => words[i].toString(16).padStart(8, '0');
 
-/** Bit-for-bit comparison of two observations of the same shape. */
 export function compareObservations(a: Float32Array, b: Float32Array): Comparison {
   if (a.length !== b.length || a.length % FLOATS_PER_BODY !== 0) throw new Error(`Observations are not comparable: ${a.length} and ${b.length} values`);
   const wa = new Uint32Array(a.buffer, a.byteOffset, a.length), wb = new Uint32Array(b.buffer, b.byteOffset, b.length);
@@ -244,26 +200,20 @@ export function compareObservations(a: Float32Array, b: Float32Array): Compariso
   return { status: words === 0 ? 'identical' : 'different', bodiesCompared: bodies, bytesCompared: a.byteLength, differingWords: words, differingBodies: differing, first, maxPositionGap: gap };
 }
 
-// ---- the runner -----------------------------------------------------------------------------------
-
 export type ProbePhase = 'create' | 'verify' | 'scene' | 'step' | 'read' | 'observe' | 'dispose' | 'settle' | 'gpu-check' | 'compare';
 export interface ProbeError { phase: ProbePhase; message: string }
 export interface RunRecord {
   index: 0 | 1;
   status: 'observed' | 'failed';
-  /** The step World.read() reported, and World.stepCount after it. */
   stepStamp: number | null;
   stepCount: number | null;
   observedBytes: number | null;
   digest: string | null;
-  /** The resolved storage plan the World reported (numbers only). */
   storage: Record<string, number | string> | null;
   error: ProbeError | null;
-  /** A dispose failure after the run's own failure, kept next to it. */
   disposeError: ProbeError | null;
 }
 
-/** What the probe observed and what it did not. Written into every report. */
 export const DECLARED_SCOPE = Object.freeze({
   compared: 'After the final step, one World.read() of all bodies, then for every body in creation order the float32 bit patterns of Body.position (3), Body.rotation (4), Body.velocity (3), Body.angularVelocity (3): 13 values, 52 bytes a body. Equal means every one of those 32-bit words is identical; there is no tolerance.',
   singleRead: 'Nothing is read between steps, so a mismatch cannot be placed at a step: there is no first-divergent-step result in this slice.',
@@ -286,7 +236,6 @@ export const NOT_RUN = Object.freeze([
 
 export interface ProbeReport {
   schema: typeof WORLD_DETERMINISM_SCHEMA;
-  /** matched: two runs, identical on the declared fields · mismatch: two runs, a difference (evidence, nothing loosened) · failed: an error before both runs were observed and compared · refused: nothing ran. */
   status: 'matched' | 'mismatch' | 'failed' | 'refused';
   diagnostic: true;
   benchmark: false;
@@ -300,7 +249,6 @@ export interface ProbeReport {
   comparison: Comparison | { status: 'not-compared'; reason: string };
   error: (ProbeError & { run: number | null }) | null;
   notRun: readonly string[];
-  /** Host errors discovered while draining or destroying its own device, after the runner returns. */
   gpuErrors?: readonly string[];
   teardownErrors?: readonly string[];
 }
@@ -329,7 +277,6 @@ async function oneRun(index: 0 | 1, config: ProbeConfig, scene: Scene, host: Pro
   if (world) {
     try {
       phase = 'verify';
-      // No silent fallback: an adaptive World, or one already reading back on its own, is not the configuration being probed
       if (world.storageInfo.growth !== 'fixed') throw new Error(`The World reports storage growth "${String(world.storageInfo.growth)}", not "fixed"`);
       if (world.readbackEvery !== 0) throw new Error(`The World's readbackEvery is ${String(world.readbackEvery)}, not 0`);
       if (world.stepCount !== 0) throw new Error(`A new World reports stepCount ${world.stepCount}, not 0`);
@@ -354,10 +301,8 @@ async function oneRun(index: 0 | 1, config: ProbeConfig, scene: Scene, host: Pro
       record.observedBytes = observed.byteLength;
       record.digest = digest(observed);
     } catch (e) { record.error = errorOf(phase, e); observed = null; }
-    // Every acquired World is destroyed, on success and on failure, before anything else is made
     try { world.destroy(); } catch (e) {
       const failure = errorOf('dispose', e);
-      // The run's own failure stays the error; a dispose failure alone is the error of an otherwise good run
       if (record.error) record.disposeError = failure; else record.error = failure;
       observed = null;
     }
@@ -372,11 +317,6 @@ async function oneRun(index: 0 | 1, config: ProbeConfig, scene: Scene, host: Pro
   return { record, observed: record.status === 'observed' ? observed : null };
 }
 
-/**
- * Run the probe: two Worlds one after the other. Invalid input throws ProbeRefusal before the host is asked for anything.
- * Any engine-work failure becomes a `failed` report (a run's own error first, then its dispose error); the second run is
- * not attempted after the first fails. The runner never touches the device.
- */
 export async function runWorldDeterminism(rawConfig: unknown, host: ProbeHost, context: { source: unknown; environment: unknown }): Promise<ProbeReport> {
   const config = resolveProbeConfig(rawConfig);
   const scene = authoredScene(config.bodies);
@@ -402,7 +342,6 @@ export async function runWorldDeterminism(rawConfig: unknown, host: ProbeHost, c
   };
 }
 
-/** A report for a probe that never ran (host-level refusal such as no qualified GPU). */
 export function refusedReport(reason: string, parts: { source: unknown; environment: unknown; config: ProbeConfig | null; now: Date }): ProbeReport {
   const setup = parts.config ? worldSetupFor(parts.config) : null;
   return {
@@ -413,7 +352,6 @@ export function refusedReport(reason: string, parts: { source: unknown; environm
   };
 }
 
-/** Publish only after host cleanup: a byte match cannot conceal a device or teardown failure. */
 export function finalizeProbeReport(report: ProbeReport, gpuErrors: readonly string[], teardownErrors: readonly string[]): ProbeReport {
   if (gpuErrors.length === 0 && teardownErrors.length === 0) return report;
   const gpu = gpuErrors.map(sanitizeMessage), teardown = teardownErrors.map(sanitizeMessage);

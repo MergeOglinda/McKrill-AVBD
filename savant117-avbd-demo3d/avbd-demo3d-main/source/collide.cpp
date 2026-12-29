@@ -421,7 +421,7 @@ inline int buildEdgeContact(Rigid* bodyA, Rigid* bodyB, const OBB& boxA, const O
     return contactCount;
 }
 
-} // namespace
+}
 
 int Manifold::collide(Rigid* bodyA, Rigid* bodyB, Contact* contacts, float3x3& basisOut)
 {

@@ -1,7 +1,6 @@
 import { rotate, vec3 } from '../avbd3d/ref/math.ts';
 import type { Scene } from './scenes.ts';
 
-// Common snapshot: position (3), quaternion (4), linear velocity (3), angular velocity (3).
 export const STATE_SIZE = 13;
 export function quality(scene: Scene, state: Float64Array) {
   if (state.length !== scene.bodies.length * STATE_SIZE) throw new Error('Snapshot body count mismatch');
@@ -32,8 +31,6 @@ export function quality(scene: Scene, state: Float64Array) {
         v[axis] = width / 2;
         return sum + Math.abs(rotate(vec3(), q, v)[worldAxis]);
       }, 0);
-    // The plane metric is exact only while the complete footprint lies over the ground.
-    // Exclude edge/off-floor bodies and report the loss of coverage; never call them passing.
     if ([0, 1].some((axis) => Math.abs(s[axis] - floor.position[axis]) + extentAt(axis) > floor.size[axis] / 2)) {
       outsideFloorBodies++;
     } else {
@@ -52,7 +49,6 @@ export function quality(scene: Scene, state: Float64Array) {
 }
 
 export type Quality = ReturnType<typeof quality>;
-/** A narrow, predeclared floor-contact criterion; not overall physical accuracy. */
 export const FLOOR_TARGET = 0.01;
 export function passesFloorTarget(q: Quality): boolean {
   return q.nonFiniteBodies === 0 && q.invalidRotations === 0 && q.outsideFloorBodies === 0 &&

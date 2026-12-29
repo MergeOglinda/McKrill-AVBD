@@ -1,15 +1,4 @@
-// Stage U: velocity update. Derives each body's velocity from how far it moved during the step (BDF1) and snapshots the
-// linear velocity for the next step's adaptive warm start.
-// Mirrored by Reference/Stages/CpuVelocity.cs, which the tests compare against.
-//
-// Two kernels, the same arithmetic:
-//   Velocity         the plain update. Needs only the body arrays.
-//   VelocityContact  the same, and then the velocity of a sphere that touches another body (a manifold of its list with at least one contact point) is damped:
-//                    the linear velocity is multiplied by exp(-rate dt) of sphereContactLinearDamping, the angular velocity by that of
-//                    sphereContactAngularDamping (both of the solver settings). The angular one is the rolling resistance that lets a ball come to rest. Joints and
-//                    springs do not exempt a sphere. The host picks this kernel only with a rate above 0 and a manifold pool, because it also reads the
-//                    constraint lists and the pairs.
-
+#pragma use_dxc d3d12
 #pragma kernel Velocity
 #pragma kernel VelocityContact AVBD_VELOCITY_CONTACT
 
@@ -25,32 +14,26 @@ StructuredBuffer<BodyStateRecord>   _BodyState;
 RWStructuredBuffer<BodyMotionRecord> _BodyMotion;
 StructuredBuffer<BodyMassRecord>    _BodyMass;
 StructuredBuffer<uint>               _BodyFlags;
-// Sleeping (read and written only with sleeping on, but always bound): the shape for the bounding radius, the meta record for the sleep counter in state.y, and the
-// residual of the last primal sweep (AvbdSleep.Residual: x = linear in m/s, y = angular in rad/s, written by AvbdPrimal.compute).
 StructuredBuffer<BodyShapeRecord>   _BodyShape;
 RWStructuredBuffer<BodyMetaRecord>  _BodyMeta;
 StructuredBuffer<float2>            _BodyResidual;
-// One float4 per body (AvbdSleep.Anchor): xyz = the position that the sleep test compares the body with, w = 1 once it has been written (0: never seen). Written when the body is not quiet.
 RWStructuredBuffer<float4>          _SleepAnchor;
 #ifdef AVBD_VELOCITY_CONTACT
-StructuredBuffer<BodyRangeRecord>   _BodyRange;      // z = the contacts among the entries of the body's list (the first z)
-StructuredBuffer<uint>               _ConstraintList; // the list entries, grouped per body
-StructuredBuffer<ContactPairRecord> _ContactPairs;   // ident.z = number of points of a manifold
+StructuredBuffer<BodyRangeRecord>   _BodyRange;
+StructuredBuffer<uint>               _ConstraintList;
+StructuredBuffer<ContactPairRecord> _ContactPairs;
 #endif
 
 uint _Base;
-uint _Count; // slots to process: [0, _Count)
-uint _SleepRebase; // 1 in every (2 * sleepMinSteps)th step with sleeping on: the awake bodies take a new anchor and count from the start again
+uint _Count;
+uint _SleepRebase;
 
 void UpdateVelocity(uint slot)
 {
-    // Free slots hold no body and stay cleared.
     uint flags = _BodyFlags[slot];
     if (flags & AVBD_BODY_FLAG_FREE)
         return;
 
-    // Driven: a driver (the group rotator, between the last solve and this update) moved the body in this step, which it marks in state.w and this update consumes, or the body
-    // carries the DRIVEN flag (AvbdGroupMover.SetDriven). A sleeping body is moved by a driver as well and has the mark taken off here too.
     bool driven = false;
     if (AVBD_SLEEP_ENABLED)
     {
@@ -59,14 +42,12 @@ void UpdateVelocity(uint slot)
             _BodyMeta[slot].state.w = 0u;
     }
     if (flags & AVBD_BODY_FLAG_ASLEEP)
-        return; // a sleeping body has no velocity and keeps its zero one
+        return;
 
     BodyMotionRecord v = _BodyMotion[slot];
 
-    // Snapshot for the adaptive warm start of the next step. Every live body does it, like the reference solver.
     v.prevLinearVel = v.linearVel;
 
-    // Only bodies the solver moved get a new velocity. Kinematic and static bodies keep the velocity they were given.
     if (!(flags & AVBD_BODY_FLAG_KINEMATIC) && _BodyMass[slot].momentMass.w > 0.0)
     {
         BodyStateRecord s = _BodyState[slot];
@@ -77,7 +58,6 @@ void UpdateVelocity(uint slot)
 #ifdef AVBD_VELOCITY_CONTACT
         if (AvbdBodyKind(flags) == AVBD_KIND_SPHERE)
         {
-            // The sphere touches something if one of its manifolds has points. Its contacts are the first range.z entries of its list.
             uint4 range = _BodyRange[slot].range;
             bool touching = false;
             for (uint e = 0u; e < range.z && !touching; e++)
@@ -96,25 +76,16 @@ void UpdateVelocity(uint slot)
 
     _BodyMotion[slot] = v;
 
-    // The sleep counter (stage Z): the steps in a row that the body was quiet. A body that nothing drives is quiet when its position has not moved further than a distance from a reference
-    // position (the anchor). Only the position counts: the rotation does not, so a body that turns on the spot is quiet. It does not look at forces. A body that is driven moves by
-    // the driver, so the distance says nothing about it: it is quiet when the unbalanced force on it is small (the residual of the last sweep, which is already a speed: what the force
-    // would give the body in one step). A body that moves further, or is not quiet, makes its current position the anchor and starts counting again, and so does every step of a driven body,
-    // so the distance test of a body whose driving stops starts from where it is; the anchor of a body that was never seen is not a position (its w is 0) and is replaced at once.
-    // The counter also starts again when the body starts or stops being driven (state.z remembers whether it was). Only a body the solver moves counts: kinematic and static bodies never sleep.
-    // Every 2 * sleepMinSteps steps (_SleepRebase) every awake body takes its current position as the anchor and its counter starts again, all in the same step, so the counts of a pile
-    // stay in step and a distance is measured over less than 2 * sleepMinSteps steps. The step itself is judged as usual and is the first of the new count: a quiet body gets 1, not 0,
-    // because 0 means "not quiet" to the wake test of the sleep stage, which would wake the sleeping joint neighbors. A sleeping body left above and keeps both.
     if (AVBD_SLEEP_ENABLED && !(flags & AVBD_BODY_FLAG_KINEMATIC) && _BodyMass[slot].momentMass.w > 0.0)
     {
         BodyStateRecord pose = _BodyState[slot];
         float4 size = _BodyShape[slot].sizeFriction;
         float radius = AvbdBodyKind(flags) == AVBD_KIND_SPHERE ? 0.5 * size.x : 0.5 * length(size.xyz);
         float2 residual = _BodyResidual[slot];
-        bool forceOk = residual.x <= AVBD_SLEEP_FORCE && residual.y * radius <= AVBD_SLEEP_FORCE; // false for a NaN
+        bool forceOk = residual.x <= AVBD_SLEEP_FORCE && residual.y * radius <= AVBD_SLEEP_FORCE;
 
         float4 anchor = _SleepAnchor[slot];
-        bool still = anchor.w > 0.5 && length(pose.position.xyz - anchor.xyz) <= AVBD_SLEEP_DISTANCE; // false for a NaN
+        bool still = anchor.w > 0.5 && length(pose.position.xyz - anchor.xyz) <= AVBD_SLEEP_DISTANCE;
 
         bool quiet = driven ? forceOk : still;
         uint counter = _BodyMeta[slot].state.y;

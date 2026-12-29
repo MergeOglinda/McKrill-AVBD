@@ -5,27 +5,20 @@
  * representations about the suitability of this software for any purpose.
  * It is provided "as is" without express or implied warranty.
  */
-// CPU mesh preparation. No renderer, device, or Three.js runtime dependency.
 import type { BufferGeometry } from 'three';
 import { bounds, cross, dot, minus, plus, scale, normalize, length, type Vec, type Aabb } from './math.ts';
 import { VoxelField } from './voxel.ts';
 
 export interface TriangleMesh { positions: ArrayLike<number>; indices?: ArrayLike<number> }
 export interface BakeOptions {
-  /** Cells along the longest bounding-box axis. Default 32; integer 4–256. Upstream
-   * sdf-dcd-demo always bakes at 100 (see SDF_BAKING.md, "Differences from upstream"). */
   resolution?: number;
-  /** Normalize longest axis to one; default false (preserve geometry units). Upstream
-   * always normalizes; pass `{ resolution: 100, normalize: true }` to match its grids. */
   normalize?: boolean;
-  /** Grid allocation ceiling, excluding input/BVH. Default 64 MiB. */
   maxGridBytes?: number;
   signal?: AbortSignal;
   onProgress?: (fraction: number) => void;
 }
 export interface BakedSdf {
   field: VoxelField;
-  /** bakedPoint = (originalPoint - center) * scale */
   transform: { center: Vec; scale: number };
   watertight: boolean;
   warnings: string[];
@@ -40,7 +33,6 @@ function tree(triangles: Triangle[]): Node {
   const mid = triangles.length >> 1;
   return { box, left: tree(triangles.slice(0, mid)), right: tree(triangles.slice(mid)) };
 }
-// Closest point on triangle, Ericson's vertex/edge/face Voronoi regions.
 function closest(p: Vec, [a, b, c]: Triangle): Vec {
   const ab = minus(b, a), ac = minus(c, a), ap = minus(p, a);
   const d1 = dot(ab, ap), d2 = dot(ac, ap);
@@ -91,7 +83,6 @@ function inputMesh(input: TriangleMesh | BufferGeometry): TriangleMesh {
   }
   return input;
 }
-/** Cooperative CPU bake; each yielded slice is a cancellation/progress boundary. */
 function* bake(input: TriangleMesh | BufferGeometry, options: BakeOptions): Generator<number, BakedSdf> {
   abort(options.signal);
   const resolution = options.resolution ?? 32, limit = options.maxGridBytes ?? 64 * 1024 * 1024;
@@ -135,12 +126,8 @@ function* bake(input: TriangleMesh | BufferGeometry, options: BakeOptions): Gene
   const watertight = [...edges.values()].every(e => e.count === 2 && e.winding === 0);
   const signedVolume = triangles.reduce((s, t) => s + dot(t[0], cross(t[1], t[2])) / 6, 0);
   if (signedVolume < 0) for (const t of triangles) [t[1], t[2]] = [t[2], t[1]];
-  // Retain the source corner order for oracle-compatible area sampling, before
-  // canonical distance-query ordering or BVH sorting changes the triangle list.
   const surfaceTriangles = new Float32Array(triangles.length * 9);
   triangles.forEach((t, i) => t.forEach((v, j) => surfaceTriangles.set(v, i * 9 + j * 3)));
-  // Canonical cyclic order makes floating-point distance queries independent of
-  // which corner became first when a consistently reversed mesh was corrected.
   for (const t of triangles) {
     let first = 0;
     const compare = (a: Vec, b: Vec) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
@@ -149,7 +136,6 @@ function* bake(input: TriangleMesh | BufferGeometry, options: BakeOptions): Gene
     if (first === 2) t.unshift(t.pop()!);
   }
   const votes = new Uint8Array(dims[0] * dims[1] * dims[2]);
-  // Three-axis winding votes, matching the oracle's jittered scanline convention.
   for (let a = 0; a < 3; a++) {
     const b = (a + 1) % 3, c = (a + 2) % 3;
     for (let k = 0; k < dims[c]; k++) {
@@ -192,12 +178,10 @@ function* bake(input: TriangleMesh | BufferGeometry, options: BakeOptions): Gene
   return { field: new VoxelField(dims, origin, cell, grid, box, surfaceTriangles), transform: { center, scale: factor }, watertight,
     warnings: watertight ? [] : ['Mesh has open, non-manifold, or inconsistently oriented edges; interior signs may be unreliable.'] };
 }
-/** Synchronous CPU bake, intended for offline tools or a dedicated worker. */
 export function bakeVoxelSdf(input: TriangleMesh | BufferGeometry, options: BakeOptions = {}): BakedSdf {
   const work = bake(input, options);
   for (;;) { const step = work.next(); if (step.done) return step.value; options.onProgress?.(step.value); abort(options.signal); }
 }
-/** Yields to the event loop between slices; use inside a Worker for expensive meshes. */
 export async function bakeVoxelSdfAsync(input: TriangleMesh | BufferGeometry, options: BakeOptions = {}): Promise<BakedSdf> {
   const work = bake(input, options);
   for (;;) {

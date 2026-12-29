@@ -1,23 +1,7 @@
-// 3D collision detection on the GPU, structured like the 2D pipeline
-// (../../avbd2d/gpu/wgsl-collision.ts):
-//
-// - broadphase: uniform 3D grid (counting sort by atomics + prefix scan) and pair emission,
-//   oversized bodies (the ground) tested brute-force, connected pairs skipped;
-// - contacts: box-box SAT with face clipping (up to 8 contacts, a port of ../ref/collide.ts)
-//   and sphere contacts, written as a pair record plus its contact points. Each point is
-//   warm-started from last step's point with the same feature in the same pair, found
-//   through a hash table of last step's pairs.
-
 import { BODY_LIFECYCLE_WGSL, PRELUDE_3D, REUSE_ANG_TOL, REUSE_LIN_TOL } from './layout.ts';
 import { HULL_WGSL } from './wgsl-hull.ts';
 
-/**
- * Per-body reference poses for contact reuse: a body that has moved or turned beyond the
- * tolerance since its reference pose takes its current pose as the new reference and records
- * the step in inertialPos.w. A pair whose contact points were computed no earlier than both
- * bodies' last move can keep them (narrowphase, FLAG_REUSE_CONTACTS).
- */
-export const refsWGSL = /* wgsl */ `
+export const refsWGSL = `
 ${PRELUDE_3D}
 ${BODY_LIFECYCLE_WGSL}
 
@@ -37,7 +21,6 @@ fn updateRefs(@builtin(global_invocation_id) gid: vec3u) {
   let pos = bodies[i].pos.xyz;
   let rot = bodies[i].rot;
   let last = refs[i];
-  // A zero quaternion marks a body without a reference yet
   let moved = dot(last.rot, last.rot) == 0.0
     || length(pos - last.pos.xyz) > ${REUSE_LIN_TOL}
     || length(qsub(rot, last.rot)) > ${REUSE_ANG_TOL};
@@ -48,8 +31,7 @@ fn updateRefs(@builtin(global_invocation_id) gid: vec3u) {
 }
 `;
 
-export const IGNORE_PAIRS_WGSL = /* wgsl */ `
-/** Binary search of the (hi, lo) no-collide list; false if every connecting joint has broken. */
+export const IGNORE_PAIRS_WGSL = `
 fn ignored(hi: u32, lo: u32) -> bool {
   let base = params.largeCount;
   var first = 0u;
@@ -77,25 +59,21 @@ fn ignored(hi: u32, lo: u32) -> bool {
 
 `;
 
-export const broadphaseWGSL = /* wgsl */ `
+export const broadphaseWGSL = `
 ${PRELUDE_3D}
 ${BODY_LIFECYCLE_WGSL}
 
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read> bodies: array<Body>;
-// Grid: bucketStart[tableMask + 2] | cursor[tableMask + 1] | sorted[bodies] | cell[3 * bodies]
 @group(0) @binding(2) var<storage, read_write> grid: array<atomic<u32>>;
 @group(0) @binding(3) var<storage, read_write> pairs: array<vec2u>;
 @group(0) @binding(4) var<storage, read_write> counters: array<atomic<u32>>;
-// Static: large body indices[largeCount] | noCollide (hi, lo, joint) triples, sorted by (hi, lo)
 @group(0) @binding(5) var<storage, read> statics: array<u32>;
 @group(0) @binding(6) var<storage, read> joints: array<Joint>;
-// Per body: its collision groups and the groups it collides with (GpuSolver3D.setFilters)
 @group(0) @binding(7) var<storage, read> filters: array<vec2u>;
 
 @compute @workgroup_size(1)
 fn beginFrame() {
-  // Last step's pairs and contacts become "previous" (they sit in the other ping-pong buffers)
   atomicStore(&counters[C_PREV_MANIFOLDS], min(atomicLoad(&counters[C_MANIFOLDS]), params.manifoldCapacity));
   atomicStore(&counters[C_PREV_CONTACTS], min(atomicLoad(&counters[C_CONTACTS]), params.contactCapacity));
   atomicStore(&counters[C_MANIFOLDS], 0u);
@@ -147,7 +125,6 @@ fn gridScatter(@builtin(global_invocation_id) gid: vec3u) {
 
 ${IGNORE_PAIRS_WGSL}
 
-/** Body i as the broadphase sees it: world axes and half extents (a sphere: its radius). */
 struct Shape {
   ax: array<vec3f, 3>,
   h: vec3f,
@@ -165,23 +142,16 @@ fn shapeOf(i: u32) -> Shape {
   return s;
 }
 
-/** Half width of a shape along unit axis n. */
 fn extent(s: Shape, n: vec3f) -> f32 {
   if (s.sphere) { return s.h.x; }
   return s.h.x * abs(dot(n, s.ax[0])) + s.h.y * abs(dot(n, s.ax[1])) + s.h.z * abs(dot(n, s.ax[2]));
 }
 
-/** Half extents of a shape's world-space bounding box. */
 fn aabbHalf(s: Shape) -> vec3f {
   if (s.sphere) { return vec3f(s.h.x); }
   return abs(s.ax[0]) * s.h.x + abs(s.ax[1]) * s.h.y + abs(s.ax[2]) * s.h.z;
 }
 
-/**
- * A face axis of either shape separates them by more than 1 mm (d: centre A minus centre B).
- * The narrowphase rejects any pair a separating axis finds (it tests these axes and the edge
- * axes), so this only drops pairs it would drop; the millimetre keeps round-off out of it.
- */
 fn faceSeparated(A: Shape, B: Shape, d: vec3f) -> bool {
   for (var k = 0u; k < 3u; k++) {
     if (abs(dot(d, A.ax[k])) - extent(A, A.ax[k]) - extent(B, A.ax[k]) > 1e-3) { return true; }
@@ -190,7 +160,6 @@ fn faceSeparated(A: Shape, B: Shape, d: vec3f) -> bool {
   return false;
 }
 
-/** What the pair tests need of the body a findPairs thread starts from, loaded once. */
 struct Probe {
   index: u32,
   pos: vec3f,
@@ -208,17 +177,12 @@ fn probeOf(i: u32) -> Probe {
 fn testPair(P: Probe, j: u32) {
   if (!bodyEnabled(j)) { return; }
   if (!P.dynamic && bodies[j].size.w <= 0.0) { return; }
-  // Each in a group the other collides with
   let fi = filters[P.index];
   let fj = filters[j];
   if ((fi.x & fj.y) == 0u || (fj.x & fi.y) == 0u) { return; }
   let d = P.pos - bodies[j].pos.xyz;
   let r = P.radius + radius(j);
   if (dot(d, d) > r * r) { return; }
-  // Bounding spheres of boxes overlap far more often than the boxes do (neighbouring
-  // columns, rows of bricks); world AABBs are a cheap, conservative second test (with a
-  // small pad for f32 round-off), and face axes a third: rings of bricks and piles sent
-  // 48-72% of their pairs to the narrowphase only to be found apart.
   let B = shapeOf(j);
   if (any(abs(d) > P.aabb + aabbHalf(B) + vec3f(1e-4))) { return; }
   if (faceSeparated(P.shape, B, d)) { return; }
@@ -233,12 +197,6 @@ fn testPair(P: Probe, j: u32) {
   pairs[slot] = vec2u(a, b);
 }
 
-/**
- * Only dynamic bodies probe: a pair with a fixed body (or one sleeping as fixed) is emitted
- * from its dynamic body. Fixed invocations return before loading shapes or scanning the grid,
- * without a probe-list allocation, atomic append or indirect-argument dispatch. Their pairs with
- * the large dynamic bodies, which scan no grid, are findFixedLarge's.
- */
 @compute @workgroup_size(64)
 fn findPairs(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
@@ -248,9 +206,6 @@ fn findPairs(@builtin(global_invocation_id) gid: vec3u) {
   if (small) {
     let ownLevel = levelOf(i);
     let lastLevel = select(0u, 1u, params.fineGrid.x < params.cellSize);
-    // Same-level dynamic pairs belong to the higher index, fixed pairs to the mover;
-    // cross-level pairs belong to the finer body (fixed ones use findFixedLarge). Each queried cell is at least twice the
-    // largest radius in that level, so 27 cells conservatively cover every overlap.
     for (var level = ownLevel; level <= lastLevel; level++) {
       let c = cellAt(i, level);
       for (var oz = -1; oz <= 1; oz++) {
@@ -272,8 +227,6 @@ fn findPairs(@builtin(global_invocation_id) gid: vec3u) {
       }
     }
   }
-  // Large bodies against everything: a dynamic large-large pair once (from the smaller index),
-  // a fixed large body from this dynamic one
   for (var k = 0u; k < params.largeCount; k++) {
     let l = statics[k];
     if (l == i || (!small && l < i && bodies[l].size.w > 0.0)) { continue; }
@@ -281,13 +234,10 @@ fn findPairs(@builtin(global_invocation_id) gid: vec3u) {
   }
 }
 
-/** Small fixed bodies against the large dynamic ones; dispatched only while there are any. */
 @compute @workgroup_size(64)
 fn findFixedLarge(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= params.bodyCount || !bodyEnabled(i) || bodies[i].size.w > 0.0 || isLarge(i)) { return; }
-  // Fine fixed bodies own their pairs with coarse movers, since fixed bodies do not
-  // run findPairs and a coarse body cannot cover fine cells with just 27 probes.
   if (params.fineGrid.z > 0.0 && levelOf(i) == 0u) {
     let c = cellAt(i, 1u);
     let F = probeOf(i);
@@ -323,11 +273,7 @@ fn findFixedLarge(@builtin(global_invocation_id) gid: vec3u) {
 }
 `;
 
-/**
- * The contacts module; with `hulls`, it also binds the hull buffer (binding 9) and collides hull
- * shapes (./wgsl-hull.ts). Without, hull bodies are written as boxes (GpuSolver3D).
- */
-const makeContactsTemplate = (hulls: boolean, sensorProof: boolean): string => /* wgsl */ `
+const makeContactsTemplate = (hulls: boolean, sensorProof: boolean): string => `
 ${PRELUDE_3D}
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -345,18 +291,11 @@ fn pairHash(a: u32, b: u32) -> u32 {
   return hash32((a * 0x9e3779b1u) ^ hash32(b));
 }
 
-/**
- * Last step's pairs into the table (slot value = pair index + 1), linear probing. Slots are
- * claimed by atomicExchange, not compare-exchange (Safari's Metal backend fails to compile
- * atomicCompareExchangeWeak, github issue 1): a taken slot's occupant is swapped out and
- * carried on to the next slot, which keeps it on its own probe chain.
- */
 @compute @workgroup_size(64)
 fn hashInsert(@builtin(global_invocation_id) gid: vec3u) {
   let m = gid.x;
   if (m >= atomicLoad(&counters[C_PREV_MANIFOLDS])) { return; }
   let ids = prevManifolds[m].ids;
-  // Rewritten slots have no contact history, even at exactly the same pose.
   if (bodies[ids.x].initialPos.w != 0.0 || bodies[ids.y].initialPos.w != 0.0) { return; }
   var h = pairHash(ids.x, ids.y) & params.hashMask;
   var value = m + 1u;
@@ -367,7 +306,6 @@ fn hashInsert(@builtin(global_invocation_id) gid: vec3u) {
   }
 }
 
-/** Index of last step's pair (a, b), or -1. */
 fn hashFind(a: u32, b: u32) -> i32 {
   var h = pairHash(a, b) & params.hashMask;
   for (var probe = 0u; probe <= params.hashMask; probe++) {
@@ -379,8 +317,6 @@ fn hashFind(a: u32, b: u32) -> i32 {
   }
   return -1;
 }
-
-// --- Narrowphase: OBB SAT + clipping (../ref/collide.ts) -----------------------------------
 
 const MAX_CONTACTS = 8u;
 const MAX_POLY = 8u;
@@ -402,7 +338,7 @@ struct Sat {
   ia: u32,
   ib: u32,
   sep: f32,
-  n: vec3f,  // from A towards B
+  n: vec3f,
   valid: bool,
 }
 
@@ -428,7 +364,6 @@ fn projRadius(b: Box, n: vec3f) -> f32 {
   return b.h.x * abs(dot(n, b.ax[0])) + b.h.y * abs(dot(n, b.ax[1])) + b.h.z * abs(dot(n, b.ax[2]));
 }
 
-/** SAT test of one axis; false when it separates the boxes. Tracks the least-separated axis. */
 fn testAxis(A: Box, B: Box, delta: vec3f, axis: vec3f, kind: u32, ia: u32, ib: u32, best: ptr<function, Sat>) -> bool {
   let lenSq = dot(axis, axis);
   if (lenSq < SAT_AXIS_EPSILON) { return true; }
@@ -458,11 +393,6 @@ fn addFound(f: ptr<function, Found>, xA: vec3f, xB: vec3f, feature: u32) {
   (*f).count++;
 }
 
-/**
- * Sutherland-Hodgman: clip src (n verts) against dot(pn, x) <= offset into dst. A quad
- * clipped by four planes has at most 8 vertices (the reference allows 16 but never needs them),
- * and the vertex order is the reference's, so contact indices (feature keys) match.
- */
 fn clipPlane(src: ptr<function, array<vec3f, 8>>, n: u32, dst: ptr<function, array<vec3f, 8>>, pn: vec3f, offset: f32) -> u32 {
   if (n == 0u) { return 0u; }
   var count = 0u;
@@ -486,7 +416,6 @@ fn clipPlane(src: ptr<function, array<vec3f, 8>>, n: u32, dst: ptr<function, arr
   return count;
 }
 
-/** Face-axis (u, v) extents: axis 0 -> (1, 2), 1 -> (0, 2), 2 -> (0, 1). */
 fn faceU(k: u32) -> u32 { return select(0u, 1u, k == 0u); }
 fn faceV(k: u32) -> u32 { return select(1u, 2u, k != 2u); }
 
@@ -500,7 +429,6 @@ fn faceManifold(A: Box, B: Box, refIsA: bool, refAxis: u32, nAB: vec3f) -> Found
   }
   let outward = select(-nAB, nAB, refIsA);
 
-  // Reference face
   let rs = select(-1.0, 1.0, dot(outward, R.ax[refAxis]) >= 0.0);
   let rn = R.ax[refAxis] * rs;
   let rc = R.c + rn * R.h[refAxis];
@@ -509,7 +437,6 @@ fn faceManifold(A: Box, B: Box, refIsA: bool, refAxis: u32, nAB: vec3f) -> Found
   let eu = R.h[faceU(refAxis)];
   let ev = R.h[faceV(refAxis)];
 
-  // Incident face: the incident box's face most anti-parallel to the reference normal
   var incAxis = 0u;
   var bestDot = -1.0;
   for (var k = 0u; k < 3u; k++) {
@@ -559,7 +486,6 @@ fn edgeContact(A: Box, B: Box, ia: u32, ib: u32, nAB: vec3f) -> Found {
   var found: Found;
   let ea = supportEdge(A, ia, nAB);
   let eb = supportEdge(B, ib, -nAB);
-  // Closest points between the two segments
   let p0 = ea[0];
   let q0 = eb[0];
   let d1 = ea[1] - p0;
@@ -571,7 +497,6 @@ fn edgeContact(A: Box, B: Box, ia: u32, ib: u32, nAB: vec3f) -> Found {
   var s = 0.0;
   var t = 0.0;
   if (a <= SAT_AXIS_EPSILON && e <= SAT_AXIS_EPSILON) {
-    // both degenerate: s = t = 0
   } else if (a <= SAT_AXIS_EPSILON) {
     t = clamp(f / e, 0.0, 1.0);
   } else {
@@ -598,9 +523,6 @@ fn edgeContact(A: Box, B: Box, ia: u32, ib: u32, nAB: vec3f) -> Found {
   return found;
 }
 
-// --- Spheres (GPU-only extension, ../shapes.ts) -------------------------------------------
-
-/** Sphere against sphere: one contact, normal along the centre line. */
 fn sphereSphere(A: Box, B: Box, sat: ptr<function, Sat>) -> Found {
   var found: Found;
   let d = B.c - A.c;
@@ -617,16 +539,15 @@ struct SphereBoxHit {
   hit: bool,
   onSphere: vec3f,
   onBox: vec3f,
-  n: vec3f,  // from the sphere towards the box
+  n: vec3f,
 }
 
-/** Sphere S against box X: closest point of the box, or the shallowest face when inside. */
 fn sphereBox(S: Box, X: Box, qX: vec4f) -> SphereBoxHit {
   var out: SphereBoxHit;
   let p = qrotate(qconj(qX), S.c - X.c);
   let q = clamp(p, -X.h, X.h);
   let r = S.h.x;
-  var nLocal: vec3f;  // from the box towards the sphere, box frame
+  var nLocal: vec3f;
   var onBox = q;
   if (any(p != q)) {
     let d = p - q;
@@ -634,7 +555,6 @@ fn sphereBox(S: Box, X: Box, qX: vec4f) -> SphereBoxHit {
     if (dist > r) { return out; }
     nLocal = d / dist;
   } else {
-    // Centre inside the box: push out through the face of least penetration
     let depth = X.h - abs(p);
     var k = 0u;
     if (depth.y < depth[k]) { k = 1u; }
@@ -652,7 +572,6 @@ fn sphereBox(S: Box, X: Box, qX: vec4f) -> SphereBoxHit {
   return out;
 }
 
-/** Collide boxes a and b; the contact normal (B to A) is -sat.n. */
 fn collide(A: Box, B: Box, sat: ptr<function, Sat>) -> Found {
   var none: Found;
   let delta = B.c - A.c;
@@ -666,11 +585,6 @@ fn collide(A: Box, B: Box, sat: ptr<function, Sat>) -> Found {
     }
   }
   if (!face.valid) { return none; }
-  // Prefer a face axis unless an edge axis is clearly better (stabler manifolds). The demo
-  // scales the edge separation by 0.95, which for penetrating boxes (negative separations)
-  // favours the edge: a box sunk 0.7 into another, faces aligned, gets a single edge contact
-  // and never recovers (docs/FINDINGS.md). FLAG_FACE_BIAS scales the face separation instead
-  // (as Box2D does), so an edge must beat the face by a margin that grows with penetration.
   var best = face;
   if (edge.valid) {
     var edgeWins = 0.95 * edge.sep > face.sep + 0.01;
@@ -682,20 +596,6 @@ fn collide(A: Box, B: Box, sat: ptr<function, Sat>) -> Found {
   return faceManifold(A, B, best.kind == AXIS_FACE_A, select(best.ib, best.ia, best.kind == AXIS_FACE_A), best.n);
 }
 
-/**
- * Keep pair (a, b)'s contact points from last step, skipping SAT and clipping, when they were
- * computed no earlier than both bodies last moved beyond the reuse tolerance (refsWGSL). The
- * points keep their warm-start data; C(x-) is recomputed from the current poses. Returns
- * false when the pair must go through the narrowphase.
- */
-/**
- * A contact's least normal penalty with FLAG_MASS_PENALTY: the lighter dynamic body's mass over
- * dt², its inertia term in the primal Hessian. From the demo's PENALTY_MIN the ramp (β|C| an
- * iteration) takes many steps to catch up with a heavy body, which sinks through the floor
- * meanwhile; at m/dt² a contact removes about half its error an iteration from the start,
- * whatever the mass. Not in the paper; for unit-scale bodies it is ~10³, below where their
- * penalties settle anyway. Friction rows keep the demo's ramp (Coulomb stopping distances).
- */
 fn contactPenaltyMin(a: u32, b: u32) -> f32 {
   if ((params.flags & FLAG_MASS_PENALTY) == 0u) { return PENALTY_MIN; }
   let mA = select(bodies[a].size.w, 3.4e38, bodies[a].size.w <= 0.0);
@@ -716,8 +616,6 @@ fn reuseContacts(a: u32, b: u32) -> bool {
   return true;
 }
 
-// Refresh C(x-) and warm-start values without generating a new contact set. The caller
-// explicitly opts into retaining normals/anchors across the remaining substeps.
 fn copyContacts(prev: Manifold) {
   let a = prev.ids.x;
   let b = prev.ids.y;
@@ -742,7 +640,6 @@ fn copyContacts(prev: Manifold) {
   let basis = orthonormal(prev.geo.xyz);
   for (var i = 0u; i < count; i++) {
     var k = prevContacts[prev.ids.z + i];
-    // C(x-) at the current poses, then the usual warm start (Eq. 19)
     let d = (qrotate(qA, k.rA) + pA) - (qrotate(qB, k.rB) + pB);
     k.c0x = dot(basis[0], d) + params.contactMargin;
     k.c0y = dot(basis[1], d);
@@ -778,9 +675,8 @@ fn narrowphase(@builtin(global_invocation_id) gid: vec3u) {
   let sphereB = bodies[b].angVel.w == SHAPE_SPHERE;
   if (sphereA && sphereB) {
     found = sphereSphere(A, B, &sat);
-  }${hulls ? /* wgsl */ ` else if (isHull(a) || isHull(b)) {
+  }${hulls ? ` else if (isHull(a) || isHull(b)) {
     if (sphereA || sphereB) {
-      // sat.n points from A towards B
       if (sphereA) {
         let h = sphereHull(A.c, A.h.x, polyOf(b));
         sat.n = h.n;
@@ -794,7 +690,6 @@ fn narrowphase(@builtin(global_invocation_id) gid: vec3u) {
       found = collidePoly(polyOf(a), polyOf(b), &sat);
     }
   }` : ''} else if (sphereA || sphereB) {
-    // sat.n points from A towards B
     var h: SphereBoxHit;
     if (sphereA) {
       h = sphereBox(A, B, bodies[b].rot);
@@ -810,7 +705,6 @@ fn narrowphase(@builtin(global_invocation_id) gid: vec3u) {
   }
   if (found.count == 0u) { return; }
 
-  // Reserve the pair record and its consecutive contact points
   let m = atomicAdd(&counters[C_MANIFOLDS], 1u);
   if (m >= params.manifoldCapacity) {
     atomicOr(&counters[C_OVERFLOW], 4u);
@@ -830,7 +724,6 @@ fn narrowphase(@builtin(global_invocation_id) gid: vec3u) {
   let qB = bodies[b].rot;
   let basis = orthonormal(n);
   let anySphere = sphereA || sphereB;
-  // Last step's contacts of this pair (at most 8, consecutive)
   var prevFirst = 0u;
   var prevCount = 0u;
   let pm = hashFind(a, b);
@@ -849,8 +742,6 @@ fn narrowphase(@builtin(global_invocation_id) gid: vec3u) {
     var lam = vec3f(0.0);
     var stick = 0u;
 
-    // Warm start from last step's point with this feature; with matchNearest, fall back to
-    // the pair's previous point nearest in A-local anchor position
     var j = -1;
     for (var c = prevFirst; c < prevFirst + prevCount; c++) {
       if ((prevContacts[c].key & ${sensorProof ? '~(STICK_BIT | 0x04000000u)' : '~STICK_BIT'}) == found.feature[i]) { j = i32(c); break; }
@@ -870,19 +761,15 @@ fn narrowphase(@builtin(global_invocation_id) gid: vec3u) {
       pen = prev.pen;
       lam = prev.lam;
       stick = prev.key & STICK_BIT;
-      // Static friction last step: keep the old anchors. Not for spheres: their contact point
-      // moves over both surfaces as they roll, and pinned anchors would rotate away with them
       if (stick != 0u && !anySphere) {
         rA = prev.rA;
         rB = prev.rB;
       }
     }
 
-    // C(x-) in the contact basis, plus the collision margin on the normal row
     let d = (qrotate(qA, rA) + A.c) - (qrotate(qB, rB) + B.c);
     let c0 = vec3f(dot(basis[0], d) + params.contactMargin, dot(basis[1], d), dot(basis[2], d));
 
-    // Warm start the dual variables and penalty parameters (Eq. 19)
     lam = lam * params.alpha * params.gamma;
     pen = clamp(pen * params.gamma, vec3f(PENALTY_MIN), vec3f(PENALTY_MAX));
     pen.x = max(pen.x, penaltyMin);
@@ -897,9 +784,7 @@ export const makeContactsWGSL = (hulls: boolean): string => makeContactsTemplate
 export const contactsWGSL = makeContactsWGSL(false);
 export const contactsHullWGSL = makeContactsWGSL(true);
 
-/** @internal Experimental standard-contact proof only; bit26 is occupied in SDF. */
 export const sensorProofContactsWGSL = makeContactsTemplate(false, true);
 
-// Private native activation variants; the proof retains its separate host restrictions.
 export const nativeSensorContactsWGSL = makeContactsTemplate(false, true);
 export const nativeSensorContactsHullWGSL = makeContactsTemplate(true, true);

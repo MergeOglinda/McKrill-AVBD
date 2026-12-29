@@ -1,7 +1,3 @@
-// BodyMesh: a Three.js mesh drawing a world's bodies straight from the solver's body buffer
-// (as the demo's ../app3d/gpu-bodies3d.ts): one instance per body, placed, turned and sized in
-// the vertex shader from the buffer the solver writes. No copies, no readback.
-
 import { cross, instanceIndex, materialColor, normalGeometry, normalize, positionGeometry, select, storage, transformNormalToView, varying } from 'three/tsl';
 import * as THREE from 'three/webgpu';
 import { B_POS, B_ROT, B_SIZE, BODY_FLOATS } from '../avbd3d/gpu/layout.ts';
@@ -15,28 +11,21 @@ type Vec4 = THREE.Node<'vec4'>;
 
 const VEC4_PER_BODY = BODY_FLOATS / 4;
 
-/** v turned by the unit quaternion q = (u, w): v + 2w(u × v) + 2u × (u × v). */
 function rotate(q: Vec4, v: Vec3): Vec3 {
   const t = cross(q.xyz, v).mul(2);
   return v.add(t.mul(q.w)).add(cross(q.xyz, t));
 }
 
-/** Materials a BodyMesh has set its nodes on. */
 const claimed = new WeakSet<THREE.Material>();
 
 const isHull = (w: unknown): w is HullShape => typeof w === 'object' && w !== null && !Array.isArray(w) && 'faces' in w;
 
-/**
- * A hull's faces as triangles, at unit size (divided by the hull's size, as BodyMesh scales it
- * back up), each face flat-shaded.
- */
 export function hullGeometry(shape: HullShape): THREE.BufferGeometry {
   const v = shape.vertices;
   const unit = (i: number) => [v[3 * i] / shape.size[0], v[3 * i + 1] / shape.size[1], v[3 * i + 2] / shape.size[2]];
   const positions: number[] = [];
   const normals: number[] = [];
   for (const face of shape.faces) {
-    // A fan from the first vertex (the face is convex, counter-clockwise from outside)
     const p = face.verts.map(unit);
     const e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
     const e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
@@ -56,23 +45,9 @@ export function hullGeometry(shape: HullShape): THREE.BufferGeometry {
 }
 
 export interface BodyMeshOptions {
-  /** Draw retained disabled bodies for debugging (default false). */
   includeDisabled?: boolean;
-  /**
-   * Which bodies to draw: a shape (every body of it, as they come and go), a hull shape (every
-   * body made from it), a list, or a test. Default: every box.
-   */
   bodies?: 'box' | 'sphere' | HullShape | Body[] | ((body: Body) => boolean);
-  /**
-   * The shape drawn for each body, at unit size: scaled by the body's size (a unit box, or a
-   * sphere of diameter 1, fits the body exactly). Default: a box, a sphere for 'sphere', the
-   * hull itself (hullGeometry) for a hull shape.
-   */
   geometry?: THREE.BufferGeometry;
-  /**
-   * A node material: its position, normal and colour nodes are set here, so a material already
-   * drawing another BodyMesh is copied. Default: MeshStandardNodeMaterial.
-   */
   material?: THREE.NodeMaterial;
 }
 
@@ -100,7 +75,6 @@ export class BodyMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.No
     geometry.setAttribute('normal', source.getAttribute('normal'));
     if (source.getAttribute('uv')) geometry.setAttribute('uv', source.getAttribute('uv'));
     geometry.instanceCount = 0;
-    // Each mesh sets its own nodes on its material: one already in use is copied
     let material = options.material ?? new THREE.MeshStandardNodeMaterial();
     if (claimed.has(material)) material = material.clone();
     claimed.add(material);
@@ -110,7 +84,6 @@ export class BodyMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.No
     this.includeDisabled = options.includeDisabled ?? false;
     this.colorIds = new Uint32Array(n);
 
-    // Each instance's body, then the body's record in the solver's buffer
     this.ids = new THREE.StorageInstancedBufferAttribute(new Uint32Array(n), 1);
     this.colors = new THREE.StorageInstancedBufferAttribute(new Float32Array(n * 4), 4);
     const bodies = storage(world.bodyAttribute, 'vec4', n * VEC4_PER_BODY).toReadOnly();
@@ -120,11 +93,7 @@ export class BodyMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.No
     const rot = bodies.element(base.add(B_ROT / 4)) as unknown as Vec4;
     const size = bodies.element(base.add(B_SIZE / 4)).xyz as unknown as Vec3;
     material.positionNode = rotate(rot, positionGeometry.mul(size)).add(pos.xyz);
-    // The normal turned with the body (worked out in the vertex stage, where the body's record
-    // is at hand, and interpolated); divided by the size first, so a stretched shape's normals
-    // stay square to its faces
     material.normalNode = transformNormalToView(normalize(varying(rotate(rot, normalGeometry.div(size)))));
-    // Colour per body (setColor), else the material's own
     const paint = storage(this.colors, 'vec4', n).toReadOnly().element(body);
     material.colorNode = select(paint.w.greaterThan(0.5), paint.rgb, materialColor.rgb) as unknown as THREE.Node<'color'>;
     this.frustumCulled = false;
@@ -137,7 +106,6 @@ export class BodyMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.No
     });
   }
 
-  /** Paint one body (null: back to the material's colour). */
   setColor(body: Body, color: THREE.ColorRepresentation | null): void {
     this.world.assertLive('BodyMesh.setColor');
     assertOwner(this.world, body);
@@ -152,7 +120,6 @@ export class BodyMesh extends THREE.Mesh<THREE.InstancedBufferGeometry, THREE.No
     this.colors.needsUpdate = true;
   }
 
-  /** Redraw the list of bodies (automatic as they come and go; call after changing a list). */
   refresh(): void {
     const w = this.which;
     const all = this.world.bodies;

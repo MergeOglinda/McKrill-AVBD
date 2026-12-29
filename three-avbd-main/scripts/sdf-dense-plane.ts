@@ -1,10 +1,7 @@
-// Diagnostic-only plane oracle. Exhaustively tests every precomputed surface sample;
-// no optimizer, cache ranking, point reduction, or mesh-witness fallback is used.
 import * as THREE from 'three';
 import { PRELUDE_3D } from '../src/avbd3d/gpu/layout.ts';
 import type { GpuSolver3D, GpuCollisionBackend3D, GpuCollisionContext3D } from '../src/avbd3d/gpu/solver.ts';
 
-/** Deterministic area-stratified triangle samples (not the paper's unpublished grid sample set). */
 export function denseSurfacePoints(geometry:THREE.BufferGeometry,count=1000):THREE.Vector3[]{
   if(!Number.isInteger(count)||count<1||count>1000)throw new Error('Dense sample count must be 1..1000');
   const p=geometry.getAttribute('position'),idx=geometry.index,n=idx?.count??p.count;
@@ -25,7 +22,7 @@ export function denseSurfacePoints(geometry:THREE.BufferGeometry,count=1000):THR
   });
 }
 
-const shader=/* wgsl */ `
+const shader= `
 ${PRELUDE_3D}
 struct Oracle { counts:vec4u, distances:vec4f }
 @group(0) @binding(0) var<uniform> params:Params;
@@ -68,7 +65,6 @@ struct Oracle { counts:vec4u, distances:vec4f }
 }
 `;
 
-/** Limited to a fixed horizontal floor in slot 0 and contiguous dynamic drops in slots 1..N. */
 export class DensePlaneOracle implements GpuCollisionBackend3D{
   private buffers:GPUBuffer[]=[];private current=0;
   private solver:GpuSolver3D;private pipeline:GPUComputePipeline;private count:number;private uniform:GPUBuffer;private samples:GPUBuffer;private slots:GPUBuffer[];

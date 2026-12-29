@@ -1,5 +1,3 @@
-/* Text-only pages for the headless examples and the interlocking studies. The pages are dark, so they say so
-   (native buttons and inputs follow); link and focus colours are the dark set of src/ui/tokens.css. */
 @import '../src/ui/tokens.css';
 
 html, body { margin: 0; background: #101216; color: #e6e8eb; color-scheme: dark; font: 15px/1.5 var(--avbd-font-ui); }

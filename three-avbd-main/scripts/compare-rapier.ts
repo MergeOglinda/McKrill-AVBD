@@ -1,6 +1,3 @@
-// pnpm compare:rapier [pile-100,pile-1k,ring-9k] [--steps 120 --lead 60 --repeats 3]
-//   [--avbd-iterations 4 --rapier-iterations 4 --avbd-margin 0.01 --sleep --json report.json --machine name]
-//   [--jitter 0.001 --jitter-seed 1 --final-window 60 --dump-movers 10]   (--engines rapier opens no GPU device)
 import { writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { cpus, platform, release, totalmem } from 'node:os';
@@ -10,7 +7,6 @@ import type { FinalWindow } from '../src/comparison/final-window.ts';
 import type { MoverBody, MoverDump } from '../src/comparison/movers.ts';
 import { gitProvenance, type GitProvenance } from './git-provenance.ts';
 
-// Unknown provenance (a source archive) is null, never a guessed revision
 const provenanceFields = (git: GitProvenance) =>
   ({ gitHead: git.head, dirty: git.dirty, gitChanges: git.source === 'git' ? git.changes : null, gitProvenance: git.source === 'git' ? 'git' : `unknown: ${git.reason}` });
 
@@ -55,10 +51,7 @@ if (sleep >= 0) { args.splice(sleep, 1); config.rapierSleeping = true; }
 if (args.length > 1 || args.some((s) => s.startsWith('--'))) throw new Error('Unknown arguments');
 const cases = (args[0] ?? 'pile-100,pile-1k').split(',');
 if (cases.some((c) => !CASES.includes(c as typeof CASES[number]))) throw new Error(`Cases: ${CASES.join(', ')}`);
-// Rapier is WASM on the CPU: a Rapier-only run never opens a GPU device.
 let device: GPUDevice | undefined;
-// Keep Dawn's GPU instance reachable for the whole run: if it is collected while the device is in
-// use, Dawn aborts ("mutex lock failed") or segfaults.
 let gpu: GPU | undefined;
 const errors: string[] = [];
 if (engines.includes('avbd')) {
@@ -89,5 +82,4 @@ try {
   if (json) { writeFileSync(json, JSON.stringify(output, null, 2) + '\n'); console.log(`Saved ${json}`); }
   process.exitCode = report.results.some((r) => r.status !== 'completed') ? 1 : 0;
 } finally { device?.destroy(); }
-// Dawn's native event runner can keep Node alive after resources are released.
 process.exit(process.exitCode ?? 0);

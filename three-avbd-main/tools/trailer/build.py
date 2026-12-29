@@ -1,11 +1,3 @@
-# Cuts the recorded clips (clips/*.mp4, from shots.js) into the trailer: trims each shot,
-# captions it with the numbers measured while it was recorded (clips/stats.json), and joins
-# them. Needs ffmpeg with libfreetype. See README.md.
-#
-#   python3 tools/trailer/build.py [--machine "Apple M1 Pro"] [--out trailer.mp4]
-#
-# Cut for a phone's feed: a plain-language hook first, big type, and no more than a couple of
-# seconds without something breaking.
 import argparse, json, os, re, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -30,19 +22,14 @@ if missing:
 
 
 def step(name):
-    """The shot's measured time per step, e.g. '7.7 ms per step'."""
     m = re.match(r'([\d.]+)\s*ms', shots[name]['step'])
     return f'{m.group(1)} ms per step' if m else ''
 
 
 def thousands(name):
-    """The shot's body count to the nearest thousand, e.g. '110,000'."""
     return f"{round(shots[name]['bodies'], -3):,}"
 
 
-# (clip, in, duration, [(caption, sub, from, to)]), in cut order: the smashes first, then the
-# small scenes with a breaking wall among them, and the 100k grab and reveal to close (X loops
-# it back to the opening smash)
 SHOTS = [
     ('ring', 0.3, 3.6, [(f"{thousands('ring')} rigid bodies", step('ring'), 2.2, 3.6)]),
     ('walls', 0.3, 3.4, [('Cannonballs', 'size and mass set live', 0.0, 3.4)]),
@@ -59,7 +46,6 @@ SHOTS = [
 HOOK = (f"{thousands('ring')} bricks. Real time. In your browser.", 'Augmented Vertex Block Descent (SIGGRAPH 2025) on WebGPU')
 TAG = 'Recorded live in Chrome' + (f'  ·  {args.machine}' if args.machine else '')
 
-# A shot under 60 fps ran its simulation slower than real time: say so before captioning it
 slow = [f"{n} ({s['fps']} fps)" for n, s in shots.items() if s['fps'] < 58]
 if slow:
     print('WARNING: below 60 fps, so slower than real time:', ', '.join(slow), file=sys.stderr)
@@ -91,15 +77,12 @@ for i, (clip, start, dur, caps) in enumerate(SHOTS):
     inputs += ['-ss', str(start), '-t', str(dur), '-i', os.path.join(CLIPS, f'{clip}.mp4')]
     f = [f'[{i}:v]fps=60,scale=1920:1080,setsar=1,setpts=PTS-STARTPTS']
     for j, (cap, sub, t0, t1) in enumerate(caps):
-        # The last caption holds to the final frame
         if i == len(SHOTS) - 1 and j == len(caps) - 1:
             t1 = dur + 1
         f.append(draw(f'{clip}{j}', f'{cap}  ·  {sub}' if sub else cap, 96, 'h-180', 56, t0, t1))
     if clip == 'ring':
-        # The hook, on screen from the first frame
         f.append(draw('title', HOOK[0], 96, 96, 76, -1, 2.1))
         f.append(draw('title2', HOOK[1], 96, 222, 38, -1, 2.1, color=MUTED))
-    # The tag waits for the hook to clear the top of the frame
     f.append(draw(f'{clip}live', TAG, 'w-tw-84', 72, 34, 2.1 if clip == 'ring' else -1, dur + 1, color=MUTED))
     chains.append(','.join(f) + f'[v{i}]')
     labels.append(f'[v{i}]')

@@ -3,20 +3,6 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU reference of the AVBD rigid-body solver: a port of upstream avbd-demo3d's Solver. It is the
-    /// oracle the GPU kernels are tested against, so it favors fidelity and readability over speed.
-    /// It is managed, allocating code, not Burst code.
-    ///
-    /// One <see cref="Step"/> does: broadphase (O(n^2) pairs), force initialization and warm start,
-    /// body initialization and the adaptive warm start, then <c>iterations</c> rounds of primal sweep
-    /// (every dynamic body solves its 6x6 system once) followed by the dual update of every force, and
-    /// finally the BDF1 velocity update.
-    ///
-    /// <see cref="GaussSeidelMode.Sequential"/> reproduces upstream exactly (bodies visited in list
-    /// order, newest first, each seeing its predecessors' updates). <see cref="GaussSeidelMode.Colored"/>
-    /// sweeps graph colors instead, which is what a GPU can execute in parallel.
-    /// </summary>
     public sealed class ReferenceSolver
     {
         readonly List<AvbdBody> bodies = new List<AvbdBody>();
@@ -25,21 +11,14 @@ namespace McKrill.Avbd.Reference
 
         public AvbdSolverParams Params { get; } = new AvbdSolverParams();
 
-        /// <summary>Counters of the last step.</summary>
         public AvbdStepStats Stats { get; private set; }
 
-        /// <summary>All bodies in creation order.</summary>
         public IReadOnlyList<AvbdBody> Bodies => bodies;
 
-        /// <summary>All forces in creation order. Manifolds are created and removed by the solver.</summary>
         public IReadOnlyList<AvbdForce> Forces => forces;
 
-        /// <summary>Body groups of the last Colored step (empty in Sequential mode), color 0 first.</summary>
         public IReadOnlyList<List<AvbdBody>> ColorGroups => colorGroups;
 
-        // ---- scene building --------------------------------------------------------------------------
-
-        /// <summary>Adds a box. Density 0 makes it static.</summary>
         public AvbdBody AddBody(float3 size, float density, float friction, float3 position, float3 velocity = default)
         {
             var body = new AvbdBody(size, density, friction, position, velocity) { Index = bodies.Count };
@@ -47,7 +26,6 @@ namespace McKrill.Avbd.Reference
             return body;
         }
 
-        /// <summary>Adds a ball-socket joint. Pass a null bodyA to pin bodyB to the world point rA.</summary>
         public AvbdJoint AddJoint(
             AvbdBody bodyA, AvbdBody bodyB, float3 rA, float3 rB,
             float stiffnessLin = float.PositiveInfinity, float stiffnessAng = 0f, float fracture = float.PositiveInfinity,
@@ -73,7 +51,6 @@ namespace McKrill.Avbd.Reference
             return ignore;
         }
 
-        /// <summary>Registers a force with the solver and with both of its bodies.</summary>
         public void AddForce(AvbdForce force)
         {
             forces.Add(force);
@@ -101,16 +78,10 @@ namespace McKrill.Avbd.Reference
             force.BodyB?.Forces.Remove(force);
         }
 
-        /// <summary>
-        /// Rotation error a - b. Upstream's formula unless
-        /// <see cref="AvbdSolverParams.canonicalizeQuatDifference"/> is set.
-        /// </summary>
         public float3 QuatDifference(quaternion a, quaternion b)
         {
             return Params.canonicalizeQuatDifference ? AvbdQuat.Difference(a, b) : AvbdQuat.DifferenceRaw(a, b);
         }
-
-        // ---- stepping ---------------------------------------------------------------------------------
 
         public void Step()
         {
@@ -119,9 +90,6 @@ namespace McKrill.Avbd.Reference
             float3 gravity = p.gravity;
             var stats = new AvbdStepStats();
 
-            // Broadphase: naive O(n^2) over all pairs, newest body first like upstream's list walk.
-            // A pair gets a manifold if the bounding spheres overlap and no force already joins it
-            // (which includes an existing manifold, so manifolds persist across steps).
             for (int i = bodies.Count - 1; i >= 0; i--)
             {
                 AvbdBody bodyA = bodies[i];
@@ -135,7 +103,6 @@ namespace McKrill.Avbd.Reference
                 }
             }
 
-            // Initialize and warm-start forces; forces that report inactive are removed.
             for (int i = forces.Count - 1; i >= 0; i--)
             {
                 AvbdForce force = forces[i];
@@ -151,19 +118,15 @@ namespace McKrill.Avbd.Reference
                 }
             }
 
-            // Initialize and warm-start bodies (the primal variables).
             for (int i = bodies.Count - 1; i >= 0; i--)
             {
                 AvbdBody body = bodies[i];
 
-                // Inertial position (Eq. 2).
                 body.InertialLin = body.PositionLin + body.VelocityLin * dt;
                 if (body.IsDynamic)
                     body.InertialLin += gravity * (dt * dt);
                 body.InertialAng = AvbdQuat.IntegrateAngular(body.PositionAng, body.VelocityAng * dt);
 
-                // Adaptive warm start (original VBD paper): the fraction of gravity the body actually
-                // accelerated by last step. Upstream's accel.z * sign(g) / |g| for gravity along -z.
                 float3 accel = (body.VelocityLin - body.PrevVelocityLin) / dt;
                 float gravityLength = math.length(gravity);
                 float accelWeight = gravityLength > 0f
@@ -172,7 +135,6 @@ namespace McKrill.Avbd.Reference
                 if (!math.isfinite(accelWeight))
                     accelWeight = 0f;
 
-                // Save the initial pose (x-) and compute the warm-started pose.
                 body.InitialLin = body.PositionLin;
                 body.InitialAng = body.PositionAng;
                 if (body.IsDynamic)
@@ -182,15 +144,12 @@ namespace McKrill.Avbd.Reference
                 }
             }
 
-            // Order of the primal sweep.
             colorGroups.Clear();
             if (p.mode == GaussSeidelMode.Colored)
                 stats.colors = GraphColoring.Color(bodies, colorGroups);
 
-            // Main solver loop.
             for (int it = 0; it < p.iterations; it++)
             {
-                // Primal update.
                 if (p.mode == GaussSeidelMode.Colored)
                 {
                     for (int c = 0; c < colorGroups.Count; c++)
@@ -206,12 +165,10 @@ namespace McKrill.Avbd.Reference
                         PrimalUpdate(bodies[i], ref stats);
                 }
 
-                // Dual update.
                 for (int i = forces.Count - 1; i >= 0; i--)
                     forces[i].UpdateDual(p.alpha);
             }
 
-            // Velocities (BDF1) after the final iteration.
             for (int i = bodies.Count - 1; i >= 0; i--)
             {
                 AvbdBody body = bodies[i];
@@ -226,8 +183,6 @@ namespace McKrill.Avbd.Reference
             Stats = stats;
         }
 
-        // One body's primal update: assemble the 6x6 system from the inertia term and every force
-        // acting on the body, solve it with LDL^T, and apply the Newton step (Eqs. 4-6).
         void PrimalUpdate(AvbdBody body, ref AvbdStepStats stats)
         {
             if (!body.IsDynamic)
@@ -246,12 +201,9 @@ namespace McKrill.Avbd.Reference
                          * QuatDifference(body.PositionAng, body.InertialAng),
             };
 
-            // Every force on the body stamps its terms into the system (newest force first, like upstream).
             for (int i = body.Forces.Count - 1; i >= 0; i--)
                 body.Forces[i].UpdatePrimal(body, p.alpha, ref system);
 
-            // Solve the symmetric positive definite system (only the lower triangle is read) and apply
-            // the update (Eq. 4).
             var a = new Mat6
             {
                 ll = system.lhsLin,

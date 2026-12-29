@@ -5,18 +5,13 @@ using UnityEngine;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>A named set of voxels of a voxel file (the optional <c>labels</c> key, see <see cref="VoxelMeshData.labels"/>).</summary>
     [Serializable]
     public sealed class VoxelLabelData
     {
         public string name;
-        public int[] voxels; // voxel numbers: positions in the file's voxel array, as in the joints
+        public int[] voxels;
     }
 
-    /// <summary>
-    /// A property of a property set: <c>mode</c> 0 leaves it as the demo's settings have it, 1 turns it off (infinite: rigid, never breaks, no limit; not for the properties of voxels) and 2 gives it
-    /// the number in <c>value</c>. A property that the file leaves out (null) is mode 0.
-    /// </summary>
     [Serializable]
     public sealed class VoxelPropertyData
     {
@@ -24,10 +19,6 @@ namespace McKrill.Avbd.Samples
         public float value;
     }
 
-    /// <summary>
-    /// A voxel property set (the optional <c>voxelSets</c> key; the Voxel Object Editor Demo writes it): the voxels in <see cref="voxels"/> get <see cref="density"/> (a multiple of the density that
-    /// the demo's voxel mass gives; 1 is as it is) and <see cref="friction"/> (the coefficient). A voxel is in at most one set.
-    /// </summary>
     [Serializable]
     public sealed class VoxelSetData
     {
@@ -37,12 +28,6 @@ namespace McKrill.Avbd.Samples
         public int[] voxels;
     }
 
-    /// <summary>
-    /// A joint property set (the optional <c>jointSets</c> key): the joints in <see cref="pairs"/> (two voxel numbers each, every pair a joint of the file) get these properties instead of the
-    /// demo's settings. <c>stiffness</c>: mode 1 is a rigid joint, a number is a soft joint of that stiffness. <c>fracture</c>, <c>yield</c> and <c>bendLimit</c> (degrees) are the angular limits;
-    /// <c>linearFracture</c>, <c>linearYield</c> and <c>stretchLimit</c> (meters) the linear ones, which only a rigid joint can have (a soft joint has none). A pair that is also a hinge pair
-    /// gives the hinge its stiffness and its linear limits. <see cref="scope"/> is for the editor.
-    /// </summary>
     [Serializable]
     public sealed class JointSetData
     {
@@ -52,38 +37,21 @@ namespace McKrill.Avbd.Samples
         public int[] pairs;
     }
 
-    /// <summary>
-    /// A hinge of a voxel file (the optional <c>hinges</c> key, see <see cref="VoxelMeshData.hinges"/>). The demo needs <see cref="axisPoints"/> and <see cref="pairs"/>: each pair of voxels is
-    /// one of the joints of the file, and the demo makes a hinge of it (two ball joints at the two points) instead of an ordinary joint. The other fields are what the Voxel Object Editor
-    /// Demo keeps to edit the hinge again.
-    /// </summary>
     [Serializable]
     public sealed class VoxelHingeData
     {
         public string name;
-        public string piece;  // the label of the rotating piece (editor)
-        public string center; // the label of the voxel that the axis goes through (editor)
-        public float[] axis;  // the direction of the axis (editor)
-        public float[] axisPoints; // six numbers: two points of the axis, in the frame of the file
-        public int[] pairs;        // 2 voxel numbers for each hinge joint
+        public string piece;
+        public string center;
+        public float[] axis;
+        public float[] axisPoints;
+        public int[] pairs;
 
-        // Optional: what the hinge joints get instead of the demo's settings and of a joint property set.
         public VoxelPropertyData stiffness, linearFracture, linearYield, stretchLimit;
 
-        // Optional: mode 2 = the friction of the hinge (AddHinge), mode 0 = none.
         public VoxelPropertyData friction;
     }
 
-    /// <summary>
-    /// The contents of a voxel file written by <c>Tools/Voxelize/voxelize_stl.py</c> (format <c>mckrill-avbd-voxels</c>, version 1; the file format is
-    /// described in <c>Tools/Voxelize/README.md</c>). The field names are the JSON keys, so <see cref="JsonUtility"/> fills the object directly.
-    ///
-    /// Voxel <c>n</c> is the box of edge <see cref="voxelSize"/> centered at <c>origin + (i + 0.5, j + 0.5, k + 0.5) * voxelSize</c>, where <c>(i, j, k)</c> are
-    /// the three integers at <c>voxels[3 * n]</c>. A joint is a pair of voxel numbers at <c>joints[2 * m]</c>.
-    ///
-    /// A file written with <c>--smooth</c> also has the optional chunk arrays: for each of the <see cref="chunkCount"/> voxels on the surface of the object, the
-    /// piece of the smooth surface that belongs to that block, as a closed triangle mesh in the frame of the voxel (<see cref="HasChunks"/>).
-    /// </summary>
     [Serializable]
     public sealed class VoxelMeshData
     {
@@ -103,24 +71,15 @@ namespace McKrill.Avbd.Samples
         public int[] voxels;
         public int[] joints;
 
-        // Optional: how far each voxel is from the middle of its cell, three numbers for each, in cells (-0.5 to 0.5; the Voxel Object Editor Demo writes it for voxels that were moved off the
-        // grid). Null or empty when the file has none.
         public float[] voxelOffsets;
 
-        // Optional: named sets of voxels (the Voxel Object Editor Demo writes them). Null when the file has none.
         public VoxelLabelData[] labels;
 
-        // Optional: hinges (the Voxel Object Editor Demo writes them). The joints of a hinge are joints of the file that are made as hinges: the voxels of the piece turn about the axis relative to the
-        // voxels on the other side. Null when the file has none.
         public VoxelHingeData[] hinges;
 
-        // Optional: property sets (the Voxel Object Editor Demo writes them). Null when the file has none.
         public VoxelSetData[] voxelSets;
         public JointSetData[] jointSets;
 
-        // Optional (the voxelizer's --smooth): chunk c belongs to voxel chunkVoxels[c], has the vertices chunkVertexStart[c] to chunkVertexStart[c + 1] - 1 (three
-        // floats each in chunkPositions and chunkNormals, relative to the center of the voxel, in the units of the file) and the triangles chunkTriangleStart[c]
-        // to chunkTriangleStart[c + 1] - 1 (three indices each in chunkTriangles, counted from the chunk's first vertex).
         public int chunkCount;
         public int[] chunkVoxels;
         public int[] chunkVertexStart;
@@ -129,7 +88,6 @@ namespace McKrill.Avbd.Samples
         public float[] chunkNormals;
         public int[] chunkTriangles;
 
-        /// <summary>The voxel numbers of the first label called <paramref name="name"/> (an exact match), or null if the file has no such label.</summary>
         public int[] FindLabel(string name)
         {
             if (labels == null)
@@ -140,19 +98,12 @@ namespace McKrill.Avbd.Samples
             return null;
         }
 
-        /// <summary>True when the file carries the smooth surface of the blocks on the surface of the object.</summary>
         public bool HasChunks => chunkCount > 0;
 
-        /// <summary>The total number of vertices of all chunks.</summary>
         public int ChunkVertexCount => HasChunks ? chunkVertexStart[chunkCount] : 0;
 
-        /// <summary>The total number of triangles of all chunks.</summary>
         public int ChunkTriangleCount => HasChunks ? chunkTriangleStart[chunkCount] : 0;
 
-        /// <summary>
-        /// The number of joints between voxels that are not neighbors (they differ by more than one cell along some axis). The demo makes them like any other joint: a joint
-        /// between two voxels anywhere in the object, anchored at the middle between their centers.
-        /// </summary>
         public int CountLongJoints()
         {
             int count = 0;
@@ -165,7 +116,6 @@ namespace McKrill.Avbd.Samples
             return count;
         }
 
-        /// <summary>Where voxel <paramref name="number"/> is, in cells: its cell, plus its offset for a voxel off the grid.</summary>
         public float3 VoxelPosition(int number)
         {
             var at = new float3(voxels[3 * number], voxels[3 * number + 1], voxels[3 * number + 2]);
@@ -174,7 +124,6 @@ namespace McKrill.Avbd.Samples
             return at;
         }
 
-        /// <summary>Center of voxel <paramref name="number"/> in the file's own frame.</summary>
         public float3 VoxelCenter(int number)
         {
             float3 at = VoxelPosition(number);
@@ -184,10 +133,6 @@ namespace McKrill.Avbd.Samples
                 origin[2] + (at.z + 0.5f) * voxelSize);
         }
 
-        /// <summary>
-        /// Reads a voxel file. <paramref name="entry"/> is either the path of a file on disk (when it is rooted, for example <c>C:/models/engine.json</c>) or the name of a
-        /// <see cref="TextAsset"/> in a <c>Resources</c> folder, with or without the <c>.json</c> extension (for example <c>JsonMeshImportDemo/Sphere</c>).
-        /// </summary>
         public static bool TryLoad(string entry, out VoxelMeshData data, out string error)
         {
             data = null;
@@ -225,7 +170,6 @@ namespace McKrill.Avbd.Samples
             return TryParse(json, out data, out error);
         }
 
-        /// <summary>Parses the JSON text of a voxel file and checks that the arrays are consistent, so that the demo can index them without further tests.</summary>
         public static bool TryParse(string json, out VoxelMeshData data, out string error)
         {
             data = null;
@@ -247,7 +191,6 @@ namespace McKrill.Avbd.Samples
             return true;
         }
 
-        // Returns null when the data is usable, else what is wrong.
         string Validate()
         {
             if (format != FormatName)
@@ -287,7 +230,7 @@ namespace McKrill.Avbd.Samples
                     return "joint " + m / 2 + " refers to a voxel that does not exist";
             for (int m = 0; m < jointCount; m++)
                 if (joints[2 * m] == joints[2 * m + 1])
-                    return "joint " + m + " joins a voxel to itself"; // any two different voxels can be joined, neighbors or not
+                    return "joint " + m + " joins a voxel to itself";
             string labelError = ValidateLabels();
             if (labelError != null)
                 return labelError;
@@ -298,7 +241,6 @@ namespace McKrill.Avbd.Samples
             return setError ?? ValidateChunks();
         }
 
-        // The labels are optional; a label that names a voxel that does not exist is an error, so that the users of a label can index with its numbers.
         string ValidateLabels()
         {
             if (labels == null)
@@ -317,7 +259,6 @@ namespace McKrill.Avbd.Samples
             return null;
         }
 
-        /// <summary>The number of joints of the file that are hinge joints (the pairs of all its hinges).</summary>
         public int CountHingeJoints()
         {
             int count = 0;
@@ -328,7 +269,6 @@ namespace McKrill.Avbd.Samples
             return count;
         }
 
-        // The hinges are optional; one that is not consistent is an error (a hinge that is silently left out would make a door that is welded shut).
         string ValidateHinges()
         {
             if (hinges == null || hinges.Length == 0)
@@ -373,7 +313,6 @@ namespace McKrill.Avbd.Samples
             return null;
         }
 
-        // The property sets are optional; a set that is not consistent is an error (a silently dropped set would change the physics without a word).
         string ValidatePropertySets()
         {
             if (voxelSets != null)
@@ -433,7 +372,6 @@ namespace McKrill.Avbd.Samples
             return null;
         }
 
-        // Null when the property is usable. A null property is mode 0.
         static string CheckProperty(VoxelPropertyData p, string what, bool allowOff, float minExclusive, float max, bool zeroAllowed)
         {
             if (p == null || p.mode == 0)
@@ -449,7 +387,6 @@ namespace McKrill.Avbd.Samples
 
         static long PairKey(int a, int b) => a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a;
 
-        // The chunk arrays are optional. A file that has some of them but not all, or inconsistent ones, is an error (it is not silently shown as cubes).
         string ValidateChunks()
         {
             bool any = chunkCount != 0 || NotEmpty(chunkVoxels) || NotEmpty(chunkVertexStart) || NotEmpty(chunkTriangleStart) || NotEmpty(chunkPositions)

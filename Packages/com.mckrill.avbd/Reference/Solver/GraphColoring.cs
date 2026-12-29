@@ -2,20 +2,8 @@ using System.Collections.Generic;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// Greedy first-fit graph coloring of the dynamic bodies, used by <see cref="GaussSeidelMode.Colored"/>.
-    /// Two dynamic bodies are adjacent if a force that affects dynamics joins them. Static bodies,
-    /// world-anchored joints and IgnoreCollision forces create no edges. Bodies are visited newest
-    /// first (the order upstream's solver visits them), and each takes the lowest color not used by an
-    /// already-colored neighbor, so the result is deterministic.
-    /// </summary>
     public static class GraphColoring
     {
-        /// <summary>
-        /// Colors the bodies. Sets <see cref="AvbdBody.Color"/> on every body (-1 for static ones) and
-        /// fills <paramref name="groups"/> with one list per color, color 0 first, each list in visit order.
-        /// Returns the number of colors.
-        /// </summary>
         public static int Color(IReadOnlyList<AvbdBody> bodiesInCreationOrder, List<List<AvbdBody>> groups)
         {
             groups.Clear();

@@ -1,15 +1,4 @@
 #!/usr/bin/env python3
-"""Writes the three meshes that the samples of the JSON Mesh Import Demo were voxelized from, as binary STL files: Sphere.stl, Torus.stl and Cube.stl.
-
-    python3 Tools/Voxelize/make_sample_meshes.py some/folder
-
-They are z-up like the output of most modeling tools, the way the samples were made (see the commands in README.md). Voxelizing these meshes gives exactly the voxels
-and joints of the files in Samples~/JsonMeshImportDemo/Resources/JsonMeshImportDemo (the test suite checks it), and with --smooth the chunks.
-
-  * Sphere: a UV sphere of radius 1.5 with 32 segments and 16 rings, the poles on the z axis.
-  * Torus: major radius 1.2, minor radius 0.5, 48 x 16 quads, the axis along z.
-  * Cube: a box from (0, 0, 0) to (2, 2, 2) with a closed cavity (a box from 0.5 to 1.5 whose triangles face into the cavity), to show that the cavity is filled.
-"""
 import os
 import struct
 import sys
@@ -18,7 +7,6 @@ import numpy as np
 
 
 def uv_sphere(radius, segments, rings):
-    """Triangles facing outward (counterclockwise seen from outside); the poles are on +z and -z."""
     def vertex(ring, segment):
         theta = np.pi * ring / rings
         phi = 2.0 * np.pi * (segment % segments) / segments
@@ -62,7 +50,6 @@ def box(lo, hi, inward=False):
 
 
 def outward(triangles):
-    """The winding turned so that the mesh has a positive volume (outward facing)."""
     volume = np.einsum("ij,ij->i", triangles[:, 0], np.cross(triangles[:, 1], triangles[:, 2])).sum() / 6.0
     return triangles if volume > 0 else triangles[:, ::-1]
 
@@ -79,7 +66,6 @@ def write_binary_stl(path, triangles, name):
 
 
 def sample_meshes():
-    """The meshes by name."""
     return {
         "Sphere": outward(uv_sphere(1.5, 32, 16)),
         "Torus": outward(torus(1.2, 0.5, 48, 16)),
@@ -89,7 +75,7 @@ def sample_meshes():
 
 def main(argv):
     if len(argv) != 2:
-        print(__doc__)
+        print("usage: make_sample_meshes.py <output folder>")
         return 1
     os.makedirs(argv[1], exist_ok=True)
     for name, triangles in sample_meshes().items():

@@ -1,7 +1,3 @@
-// 3D AVBD viewer: the site's landing page. A dock with the scene picker (the paper's showcase
-// scenes first) and settings (../ui/controls.ts), orbit camera, mouse drag as in the upstream
-// avbd-demo3d (the body under the pointer is tinted), cannonballs, and a title card.
-
 import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { buildScene3D, createGpuSim3D, GpuSim3D, NO_PAINT } from '../avbd3d/gpu/sim.ts';
@@ -25,18 +21,15 @@ import { Renderer3D } from './renderer3d.ts';
 const canvas = document.querySelector<HTMLCanvasElement>('#view')!;
 const hud = document.querySelector<HTMLDivElement>('#hud')!;
 const timing = document.querySelector<HTMLDivElement>('#timing')!;
-/** Lasting messages (no WebGPU, a solver fallback): the HUD is rewritten twice a second. */
 const notice = document.querySelector<HTMLDivElement>('#notice')!;
 const showNotice = (text: string) => ((notice.textContent = text), (notice.hidden = false));
 
 titleCard('avbd3d-card-collapsed');
 const keysHint = document.querySelector<HTMLDivElement>('#keys')!;
 
-// Ask for the adapter's full storage-binding size, as the 2D app does, for large GPU scenes
 const adapter = 'gpu' in navigator ? await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' }).catch(() => null) : null;
 const renderer = new Renderer3D(
   canvas,
-  // …and its storage buffers per stage: hull contacts bind a ninth (GpuSolver3D.hulls)
   adapter
     ? {
         maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
@@ -54,10 +47,8 @@ if (!gpuAvailable) {
   document.querySelector<HTMLElement>('#no-webgpu')!.hidden = false;
   showNotice('No WebGPU here: the small scenes run on the CPU solver, and the GPU scenes are left out.');
 }
-// The paper's showcase scenes first (GPU only), then the upstream demo's scenes
 const sceneNames = [...allScenes3D.filter((s) => s.gpuOnly && gpuAvailable), ...allScenes3D.filter((s) => !s.gpuOnly)].map((s) => s.name);
 
-/** ms per step of a Custom brick ring of about `bodies` bodies, off screen (no readbacks). */
 async function probe(bodies: number): Promise<number> {
   const device = renderer.device!;
   const kind = CUSTOM_3D.findIndex((k) => k.name === 'Brick Ring');
@@ -67,16 +58,12 @@ async function probe(bodies: number): Promise<number> {
   sim.destroy();
   return ms;
 }
-/** What this device can run (measured on its first visit): see device-budget.ts. */
 const budget = gpuAvailable ? await deviceBudget('3d', adapterName(adapter), probe, [4_000, 24_000, 64_000]) : null;
-/** Too slow for the 28k landing scene in real time: lighter defaults (no AO, no reflections). */
 const weak = budget !== null && budget.realtime < 28_000;
 if (renderer.device) watchDeviceLoss('3d', renderer.device, () => state.scene);
-/** A scene's size, for the budget checks (Custom: the size it will be built at). */
 const sizeOf = (name: string): number =>
   name === 'Custom' ? ({ ...sceneByName3D(name).options, ...state.sceneOptions[name] }.bodies ?? 0) : bodiesInName(name);
 
-/** What a first visit shows: a quarter-size Fig. 1 smash, or a smaller smash on a weaker GPU. */
 const LANDING_SCENE = !budget ? DEFAULT_SCENE : budget.realtime >= 28_000 ? 'Brick Ring (28k)' : budget.realtime >= 2_000 ? 'Wall Smash (2k)' : DEFAULT_SCENE;
 const backendParam = url.searchParams.get('backend');
 const state = {
@@ -84,44 +71,33 @@ const state = {
   backend: ((backendParam ?? (gpuAvailable ? 'gpu' : 'ref')) === 'gpu' ? 'gpu' : 'ref') as Backend3D,
   paused: url.searchParams.has('paused'),
   ballRadius: 0.7,
-  /** kg: 30 times a brick's density at the default radius, heavy enough to knock walls down. */
   ballMass: 43,
   ballSpeed: 45,
-  /** Simulated seconds per real second (slow motion below 1). */
   speed: 1,
-  /** Settings changed in scene panels, per scene (over Scene3D.options). */
   sceneOptions: {} as Record<string, SceneOptions>,
   showContacts: false,
   showJoints: false,
   details: false,
-  // Shadow maps redraw every body again each frame; off helps older GPUs with big scenes
   shadows: url.searchParams.get('shadows') !== '0',
-  /** Ambient occlusion (a post pass at half resolution); off by default on a weak GPU. */
   ambientOcclusion: url.searchParams.has('ao') ? url.searchParams.get('ao') !== '0' : !weak,
-  /** Floor reflections (the scene drawn twice): on by default in scenes up to REFLECT_UP_TO. */
   reflections: true,
 };
-// A heavy scene from a link (or the other demo's menu) asks first too
 if (!confirmHeavy(budget, state.scene, sizeOf(state.scene))) state.scene = LANDING_SCENE;
-/** Solver parameters owned by the app, copied into the solver before every step. */
 const params = gpuParams3D();
-/** The solver's defaults for the backend, with the scene's own settings (the paper's iterations). */
 const defaults = () => ({
   ...gpuParams3D(),
-  // The scenes are the reference's, z-up
   up: REF_UP,
   ...backendParams3D(state.backend),
   ...resolve(sceneByName3D(state.scene).params),
 });
 Object.assign(params, defaults());
 
-// The demo's orbit camera: distance 50, azimuth 90°, elevation 0.35 rad, looking at (0, 0, 5)
 const camera = renderer.camera;
-const controls = new OrbitControls(camera); // connected below, after our pointer handlers
-controls.mouseButtons.MIDDLE = null; // middle click shoots a box, as in the demo
+const controls = new OrbitControls(camera);
+controls.mouseButtons.MIDDLE = null;
 controls.enableDamping = true;
 controls.dampingFactor = 0.15;
-controls.addEventListener('start', () => (flight = null)); // a drag takes the camera back
+controls.addEventListener('start', () => (flight = null));
 
 function resetCamera(): void {
   flight = null;
@@ -132,7 +108,6 @@ function resetCamera(): void {
   controls.update();
 }
 
-/** Where `view` puts the camera, and what it looks at. */
 function cameraPose(view: CameraView | undefined): { target: THREE.Vector3; position: THREE.Vector3; distance: number } {
   let distance = view?.distance ?? 50;
   if (view?.fit) {
@@ -146,27 +121,22 @@ function cameraPose(view: CameraView | undefined): { target: THREE.Vector3; posi
   return { target, position: target.clone().addScaledVector(offset, distance), distance };
 }
 
-/** A camera move under way (flyTo): from and to as target, distance, azimuth, elevation. */
 let flight: { from: number[]; to: number[]; start: number; seconds: number } | null = null;
 
-/** The camera's orbit about its target: [tx, ty, tz, log distance, azimuth, elevation]. */
 function orbitOf(target: THREE.Vector3, position: THREE.Vector3): number[] {
   const d = position.clone().sub(target);
   const distance = d.length();
   return [target.x, target.y, target.z, Math.log(distance), Math.atan2(d.y, d.x), Math.asin(d.z / distance)];
 }
 
-/** Glide the camera to `view` (a touch on the canvas stops it). */
 function flyTo(view: CameraView, seconds = 3): void {
   const to = cameraPose(view);
   const from = orbitOf(controls.target, camera.position);
   const end = orbitOf(to.target, to.position);
-  // The short way round
   end[4] = from[4] + ((((end[4] - from[4]) % (2 * Math.PI)) + 3 * Math.PI) % (2 * Math.PI)) - Math.PI;
   flight = { from, to: end, start: performance.now(), seconds };
 }
 
-/** Move the camera along its flight, if it's on one. */
 function fly(now: number): void {
   if (!flight) return;
   const t = Math.min(1, (now - flight.start) / (1000 * flight.seconds));
@@ -178,11 +148,6 @@ function fly(now: number): void {
   if (t >= 1) flight = null;
 }
 
-/**
- * Build the current scene's sim, in stages the progress bar follows: the scene on the CPU, then
- * the GPU solver (the old sim is freed just before, in the same task). `replace` swaps the new
- * sim in; null means a newer load took over while this one waited.
- */
 async function buildSim(stillWanted: () => boolean): Promise<Sim3D | null> {
   if (state.backend !== 'gpu' && sceneByName3D(state.scene).gpuOnly) {
     state.backend = 'gpu';
@@ -205,7 +170,6 @@ async function buildSim(stillWanted: () => boolean): Promise<Sim3D | null> {
     renderer.detachGpuBodies();
     return createSim3D(state.scene, params, sceneOptions());
   }
-  // A picture scene runs once off screen first, to colour its bodies (painting.ts)
   const picture = sceneByName3D(state.scene).picture;
   let composed: Composed | null = null;
   if (picture) {
@@ -226,19 +190,12 @@ async function buildSim(stillWanted: () => boolean): Promise<Sim3D | null> {
   return next;
 }
 
-/** A picture scene's first run: its bodies' colours, from body `from` on. */
 interface Composed {
   paint: Uint32Array;
   from: number;
 }
-/** Composed pictures by scene, options and parameters: a replay skips the off-screen run. */
 const pictures = new Map<string, Composed>();
 
-/**
- * A picture scene's first run: step it off screen as far as its picture takes (a chunk at a
- * time, so the page and the bar stay live), then colour each emitted body from the image at
- * the spot it came to rest. The scene is deterministic, so the run shown next ends the same.
- */
 async function composePicture(device: GPUDevice, picture: Picture3D, stillWanted: () => boolean): Promise<Composed | null> {
   const options = sceneOptions();
   const image = loadPixels(picture.url);
@@ -256,8 +213,6 @@ async function composePicture(device: GPUDevice, picture: Picture3D, stillWanted
       progress.set(0.1 + 0.75 * (s / total), `Working out where everything lands… ${Math.round((100 * s) / total)}%`);
     }
     const bodies = await off.solver.readBodies();
-    // The bodies taking part: the emitted ones, or every dynamic body the scene is built with
-    // (static ones, and what's emitted, such as a wrecking ball, keep their look)
     const emitted = picture.bodies === 'emitted';
     const from = emitted ? off.firstEmitted : 0;
     const index: number[] = [];
@@ -266,7 +221,6 @@ async function composePicture(device: GPUDevice, picture: Picture3D, stillWanted
     index.forEach((i, k) => p.set(bodies.subarray(i * BODY_FLOATS + B_POS, i * BODY_FLOATS + B_POS + 3), 3 * k));
     const uv = picture.coords(options, p);
     const { data, width, height } = await image;
-    // Each body covers a few of the image's pixels: average a 3 x 3 patch
     const paint = new Uint32Array(off.bodyCount - from).fill(NO_PAINT);
     for (let k = 0; k < index.length; k++) {
       const [u, v] = [uv[2 * k], uv[2 * k + 1]];
@@ -293,7 +247,6 @@ async function composePicture(device: GPUDevice, picture: Picture3D, stillWanted
   }
 }
 
-/** An image's pixels (RGBA). */
 async function loadPixels(url: string): Promise<{ data: Uint8ClampedArray; width: number; height: number }> {
   const bitmap = await createImageBitmap(await (await fetch(url)).blob());
   const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
@@ -302,7 +255,6 @@ async function loadPixels(url: string): Promise<{ data: Uint8ClampedArray; width
   return { data: context.getImageData(0, 0, bitmap.width, bitmap.height).data, width: bitmap.width, height: bitmap.height };
 }
 
-/** Free the current sim's GPU buffers (a new one replaces it at once). */
 function freeSim(): void {
   endDrag();
   if (sim instanceof GpuSim3D) sim.destroy();
@@ -312,24 +264,17 @@ function sceneOptions(): SceneOptions {
   return { ...sceneByName3D(state.scene).options, ...state.sceneOptions[state.scene] };
 }
 
-/** A scene setting that may depend on the scene's options (Scene3D.camera, .params). */
 function resolve<T>(setting: T | ((options: SceneOptions) => T)): T {
   return typeof setting === 'function' ? (setting as (options: SceneOptions) => T)(sceneOptions()) : setting;
 }
 
-/** Bodies up to which a scene starts with floor reflections on. */
 const REFLECT_UP_TO = 30_000;
 
-/** Built by the first loadScene() at the bottom. */
 let sim!: Sim3D;
 
 let pendingLoad = 0;
 const progress = new BuildProgress('3d');
 
-/**
- * (Re)build the current scene. Big scenes take seconds to build, so a progress bar follows the
- * stages, and the old scene keeps running until the new one replaces it.
- */
 async function loadScene(reset = true): Promise<void> {
   const token = ++pendingLoad;
   const stillWanted = () => token === pendingLoad;
@@ -349,15 +294,12 @@ async function loadScene(reset = true): Promise<void> {
     restless = 3;
     if (reset) {
       state.speed = 1;
-      // Reflections draw the scene twice: on for scenes small enough to afford it
       state.reflections = !weak && sim.bodyCount <= REFLECT_UP_TO;
     }
     panel.show(panelFor(state.scene, extras));
     setLabels(sim.labels());
-    // Captions follow their bodies: read poses back more often (label scenes are small)
     if (sim instanceof GpuSim3D && sim.labels().length) sim.readbackEvery = 2;
   }
-  // The first step and frame compile the pipelines (seconds, the first time in a browser)
   await progress.stage('warm', 'Compiling shaders…', 1, sim.bodyCount);
   if (!stillWanted()) return;
   if (!state.paused) stepOnce();
@@ -365,8 +307,6 @@ async function loadScene(reset = true): Promise<void> {
   await renderer.device?.queue.onSubmittedWorkDone();
   if (stillWanted()) progress.done();
 }
-
-// --- Controls --------------------------------------------------------------------------
 
 const toggle = (label: string, key: 'shadows' | 'ambientOcclusion' | 'reflections' | 'showContacts' | 'showJoints' | 'details') =>
   ({ kind: 'toggle', label, get: () => state[key], set: (v: boolean) => (state[key] = v) }) as const;
@@ -383,7 +323,6 @@ const ui = new Controls({
     loadScene();
   },
   buttons: [
-    // A toggle named for what pressing it does when not pressed; the tooltip says what a click does
     { label: 'Pause (P)', title: () => (state.paused ? 'Play (P)' : 'Pause (P)'), pressed: () => state.paused, icon: () => (state.paused ? ICONS.play : ICONS.pause), onClick: () => (state.paused = !state.paused) },
     { label: 'Step once (.)', icon: ICONS.step, disabled: () => !state.paused, onClick: () => stepOnce() },
     { label: 'Restart the scene (R)', icon: ICONS.restart, onClick: () => loadScene(false) },
@@ -400,7 +339,6 @@ const ui = new Controls({
         .map(([value, label]) => ({ label, value })),
       get: () => state.backend,
       set: (v) => {
-        // Keep the user's settings: only the solver's own heuristics follow it
         state.backend = v as Backend3D;
         Object.assign(params, backendParams3D(state.backend));
         loadScene(false);
@@ -439,7 +377,6 @@ const ui = new Controls({
   ],
 });
 
-// The wind panel, for scenes with wind: its dial is the ground as the camera sees it
 const heading = new THREE.Vector3();
 const wind = new WindPanel({
   get: () => ({ speed: params.windSpeed, angle: params.windAngle }),
@@ -453,7 +390,6 @@ const wind = new WindPanel({
   max: 30,
 });
 
-// The scene's own panel, and captions over bodies
 const panel = new ScenePanel();
 const extras: ExtrasContext = {
   restart: () => loadScene(false),
@@ -497,10 +433,6 @@ function setLabels(list: { bodies: number[]; text: string }[]): void {
 }
 const labelPoint = new THREE.Vector3();
 const cameraRight = new THREE.Vector3();
-/**
- * Beside its body (to the right as the camera sees it, clear of it), or above the midpoint of
- * two; hidden behind the camera.
- */
 function placeLabels(): void {
   const rect = canvas.getBoundingClientRect();
   cameraRight.setFromMatrixColumn(camera.matrixWorld, 0);
@@ -519,8 +451,6 @@ function placeLabels(): void {
     el.style.transform = `translate(${x}px, ${y}px) ${pair ? 'translate(-50%, -100%)' : 'translate(0, -50%)'}`;
   }
 }
-
-// --- Input -----------------------------------------------------------------------------
 
 const raycaster = new THREE.Raycaster();
 const ndc = new THREE.Vector2();
@@ -541,13 +471,11 @@ function endDrag(): void {
   canvas.style.cursor = '';
 }
 
-/** The mouse ray while hovering; the body it hits is tinted and shows a grab cursor. */
 let hoverRay: THREE.Ray | null = null;
 let hoverPicked = 0;
 
 function updateHover(now: number): void {
   if (drag) return;
-  // Picking walks every body on the CPU: less often in big scenes
   if (hoverRay && now - hoverPicked < (sim.bodyCount > 50_000 ? 150 : 50)) return;
   hoverPicked = now;
   const hit = hoverRay ? sim.pick(arr(hoverRay.origin), arr(hoverRay.direction)) : null;
@@ -557,10 +485,6 @@ function updateHover(now: number): void {
 
 let lastShot = 0;
 
-/**
- * Fire a cannonball from just in front of the eye along `dir` (default: at the orbit target),
- * as the demo's shootBox does with boxes. Held keys fire at most ~8 a second.
- */
 function shootBall(dir?: THREE.Vector3): void {
   const now = performance.now();
   if (now - lastShot < 120) return;
@@ -570,7 +494,6 @@ function shootBall(dir?: THREE.Vector3): void {
   sim.addBall(state.ballRadius, state.ballMass, 0.5, arr(position), arr(forward.clone().multiplyScalar(state.ballSpeed)));
 }
 
-// Registered before OrbitControls sees the event: grabbing a body disables orbiting
 canvas.addEventListener('pointerdown', (e) => {
   if (e.button === 1) {
     e.preventDefault();
@@ -593,7 +516,6 @@ canvas.addEventListener('pointerdown', (e) => {
 });
 canvas.addEventListener('pointermove', (e) => {
   if (!drag) {
-    // Hovering with the mouse (not orbiting): the frame loop picks along this ray
     hoverRay = e.pointerType === 'mouse' && e.buttons === 0 ? mouseRay(e).clone() : null;
     return;
   }
@@ -606,19 +528,15 @@ canvas.addEventListener('pointerleave', () => {
   pointerInside = false;
 });
 canvas.addEventListener('pointerenter', () => (pointerInside = true));
-// Touch has no hover: poses must always be at hand for a tap to grab
 canvas.addEventListener('pointerdown', (e) => e.pointerType !== 'mouse' && (touched = true), { capture: true });
-// Any input may change what's on screen: render a few frames even when paused (below)
 for (const type of ['pointerdown', 'pointermove', 'wheel', 'keydown', 'resize'] as const) window.addEventListener(type, () => (restless = 3), { passive: true });
 canvas.addEventListener('pointerup', () => drag && endDrag());
 canvas.addEventListener('pointercancel', () => drag && endDrag());
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 window.addEventListener('keyup', (e) => shortcut(e) === 'Space' && e.preventDefault());
 window.addEventListener('keydown', (e) => {
-  // Not with a modifier held, in a field, or on a control focused from the keyboard (viewer-ui.ts)
   const key = shortcut(e);
   if (key === null) return;
-  // Space fires, even with a dock button focused by a click (which would otherwise be clicked)
   if (key === 'Space') {
     e.preventDefault();
     shootBall();
@@ -630,10 +548,7 @@ window.addEventListener('keydown', (e) => {
   ui.refresh();
 });
 
-// OrbitControls listens after us, so a grab can disable it before it starts orbiting
 controls.connect(canvas);
-
-// --- Loop ------------------------------------------------------------------------------
 
 function resize(): void {
   renderer.resize(canvas.clientWidth, canvas.clientHeight);
@@ -660,10 +575,8 @@ const q = new THREE.Quaternion();
 
 let viewScale = 0;
 
-/** The pointer is over the canvas; a touch screen has been used. */
 let pointerInside = false;
 let touched = matchMedia('(hover: none)').matches;
-/** Frames still to render after the last input while paused. */
 let restless = 3;
 
 function frame(now: number): void {
@@ -671,14 +584,9 @@ function frame(now: number): void {
   last = now;
   fly(now);
   const orbiting = controls.update();
-  // Fog, shadow range and far plane follow the zoom
   const distance = camera.position.distanceTo(controls.target);
   if (Math.abs(distance - viewScale) > viewScale * 0.05) renderer.setViewScale((viewScale = distance));
 
-  // Fixed-timestep stepping in real time; cap the catch-up so slow scenes degrade to slow
-  // motion instead of a spiral of death.
-  // A step costing over half a timestep (a huge scene) gets one step a frame: slow motion at
-  // a steady frame rate, rather than catch-up steps stalling every frame
   if (!state.paused) {
     accumulator += elapsed * state.speed;
     const cost = sim instanceof GpuSim3D ? (sim.profile?.total ?? 0) : stepMs;
@@ -709,12 +617,10 @@ function frame(now: number): void {
     anchor.set(...drag.local).applyQuaternion(q.set(o[0], o[1], o[2], o[3])).add(new THREE.Vector3(p[0], p[1], p[2]));
     renderer.dragLine = [arr(anchor), drag.target];
   }
-  // The GPU sim reads back only what's in use (the whole body buffer is megabytes)
   if (sim instanceof GpuSim3D) {
     sim.needJoints = state.details || panel.hasReadouts;
     sim.needPoses = sim.needJoints || pointerInside || touched || drag !== null || labels.length > 0;
   }
-  // Paused and still, the frame wouldn't change: skip it (a hovered body's glow animates)
   if (!state.paused || orbiting || drag || renderer.hovered >= 0 || restless > 0) renderer.render(sim, controls.target);
   restless = Math.max(0, restless - 1);
 
@@ -734,7 +640,6 @@ function updateHud(): void {
   const gpu = sim instanceof GpuSim3D ? sim : null;
   const gs = gpu?.stats();
   const profile = gpu?.profile;
-  // The simulation's own cost per step: GPU timestamps when the device has them
   const simMs = gs?.gpuStepMs ?? (gpu ? undefined : stepMs);
   timing.innerHTML = simMs === undefined ? '' : `<b>${simMs.toFixed(1)} ms</b> <span>/ step</span>`;
   const paused = state.paused ? ' · paused' : '';
@@ -755,7 +660,6 @@ function updateHud(): void {
 
 void loadScene().then(() => requestAnimationFrame(frame));
 
-// Exposed for debugging and automated checks
 function setScene(name: string, backend: Backend3D = state.backend): void {
   if (backend !== state.backend) {
     state.backend = backend;

@@ -3,13 +3,10 @@ using UnityEngine;
 
 namespace McKrill.Avbd
 {
-    /// <summary>What the last list build counted (see <see cref="AvbdConstraintLists.ReadControl"/>).</summary>
     internal readonly struct ConstraintListControl
     {
-        /// <summary>Entries in the list.</summary>
         public readonly int Total;
 
-        /// <summary>Joints and springs left out because they are fractured.</summary>
         public readonly int Broken;
 
         public ConstraintListControl(int total, int broken)
@@ -19,26 +16,15 @@ namespace McKrill.Avbd
         }
     }
 
-    /// <summary>
-    /// Stage G: builds the constraint list of every solved body on the GPU (<c>AvbdLists.compute</c>), with no readback: it counts the
-    /// constraints of each body, scans the counts into offsets (written to the body Range array), fills the lists and sorts each one.
-    /// The contact kernels visit only the manifold slots below the pool's high-water mark (an indirect dispatch with the narrow phase's arguments).
-    /// A manifold is one entry (the slot with the <c>AVBD_LIST_CONTACT_FLAG</c> bit), whatever its number of contact points.
-    /// The order matches <see cref="ConstraintTopology"/>, the CPU oracle: contacts first by pair, then joints and springs newest first.
-    /// A fractured joint or spring is left out.
-    /// </summary>
     internal sealed class AvbdConstraintLists : IDisposable
     {
-        // Mirror AVBD_LIST_*.
         public const int ControlTotal = 0;
         public const int ControlBroken = 1;
         public const int ControlWords = 4;
         public const int ScanGroup = 1024;
 
-        /// <summary>Mirrors AVBD_LIST_CONTACT_FLAG: a list entry with this bit is a manifold slot, not a constraint id.</summary>
         public const uint ContactFlag = 0x80000000u;
 
-        /// <summary>Mirrors AVBD_LIST_SORT_LANES: threads that sort the list of one body.</summary>
         public const int SortLanes = 8;
 
         readonly Cs shader;
@@ -47,9 +33,9 @@ namespace McKrill.Avbd
         readonly int bodyCapacity;
         GraphicsBuffer work;
         GraphicsBuffer control;
-        GraphicsBuffer keys;   // one per list entry, unsorted: the sort key
-        GraphicsBuffer items;  // one per list entry, unsorted: the constraint id and the body on the other side
-        GraphicsBuffer other;  // one per list entry, sorted: the body on the other side of the constraint
+        GraphicsBuffer keys;
+        GraphicsBuffer items;
+        GraphicsBuffer other;
         bool disposed;
 
         static readonly int BodyFlagsId = Shader.PropertyToID("_BodyFlags");
@@ -68,13 +54,10 @@ namespace McKrill.Avbd
         static readonly int WorkStrideId = Shader.PropertyToID("_WorkStride");
         static readonly int GroundSlotStartId = Shader.PropertyToID("_GroundSlotStart");
 
-        /// <summary>Number of builds so far. Anything cached from <see cref="ReadControl"/> is out of date when this changes.</summary>
         public int Version { get; private set; }
 
-        /// <summary>For each list entry, the body on the other side of the constraint (AVBD_INVALID for a world pin); the same layout as the list.</summary>
         public GraphicsBuffer Other => other;
 
-        /// <param name="listCapacity">Entries of the list buffer that <see cref="Run"/> will fill.</param>
         public AvbdConstraintLists(ComputeShader shader, int bodyCapacity, int listCapacity)
         {
             this.shader = shader != null ? shader : throw new InvalidOperationException("The AvbdShaderSet has no lists shader.");
@@ -96,7 +79,6 @@ namespace McKrill.Avbd
                 fillRecordsKernel, fillContactsKernel, sortKernel,
             };
 
-            // Counts, cursors, contacts per body and the sums of the scan blocks (see AvbdLists.compute).
             int blocks = (bodyCapacity + ScanGroup - 1) / ScanGroup;
             work = new GraphicsBuffer(GraphicsBuffer.Target.Structured, Math.Max(1, bodyCapacity * 3 + blocks), sizeof(uint));
             control = new GraphicsBuffer(GraphicsBuffer.Target.Structured, ControlWords, sizeof(uint));
@@ -107,16 +89,6 @@ namespace McKrill.Avbd
             control.SetData(new uint[ControlWords]);
         }
 
-        /// <summary>
-        /// Builds the lists of the solved bodies among slots [0, bodyCount) and writes their offsets and counts into the body Range array.
-        /// </summary>
-        /// <param name="records">Joint and spring records, [0, recordCount).</param>
-        /// <param name="list">Receives the entries: constraint ids, and manifold slots with <see cref="ContactFlag"/>. It must hold as many entries as the listCapacity of the constructor.</param>
-        /// <param name="contactPairs">The pair records of the manifold slots (the bodies, AVBD_INVALID = free, and the contact count), or null without contacts.</param>
-        /// <param name="slotCount">Number of manifold slots, both regions of the pool.</param>
-        /// <param name="groundSlotStart">The first slot of the ground's region.</param>
-        /// <param name="poolControl">The pool's control words (the high-water marks), or null without contacts.</param>
-        /// <param name="poolArgs">The narrow phase's indirect arguments; its retire entry is one thread per slot below the high-water marks.</param>
         public void Run(AvbdBodyBuffers bodies, int bodyCount, GraphicsBuffer records, int recordCount, GraphicsBuffer list,
             GraphicsBuffer contactPairs, int slotCount, int groundSlotStart, GraphicsBuffer poolControl, GraphicsBuffer poolArgs)
         {
@@ -156,7 +128,6 @@ namespace McKrill.Avbd
             if (contacts)
                 shader.DispatchIndirect(countContactsKernel, poolArgs, retireArgs);
 
-            // Scan of the counts: inside blocks of ScanGroup bodies, then over the blocks, then the offsets.
             shader.Dispatch(scanBlockKernel, (bodyCount + ScanGroup - 1) / ScanGroup, 1, 1);
             shader.Dispatch(scanTopKernel, 1, 1, 1);
             AvbdDispatch.Linear(shader, scanApplyKernel, bodyCount);
@@ -167,7 +138,6 @@ namespace McKrill.Avbd
             AvbdDispatch.Linear(shader, sortKernel, bodyCount * SortLanes);
         }
 
-        /// <summary>Reads the counters of the last build back (this waits for the GPU).</summary>
         public ConstraintListControl ReadControl()
         {
             if (disposed) throw new ObjectDisposedException(nameof(AvbdConstraintLists));

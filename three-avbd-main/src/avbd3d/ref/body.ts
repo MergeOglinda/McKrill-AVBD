@@ -1,14 +1,10 @@
-// Rigid body and force base, ported from avbd-demo3d (solver.h, rigid.cpp, force.cpp).
-// As in the 2D port, the C++ intrusive linked lists (head insertion, newest first) become
-// arrays in creation order that the solver walks in reverse where order affects the result.
-
 import { length, mat3, quat, vec3, type M3, type V3 } from './math.ts';
 import type { Solver } from './solver.ts';
 
-export const PENALTY_MIN = 1.0; // Minimum penalty parameter
-export const PENALTY_MAX = 10000000000.0; // Maximum penalty parameter
-export const COLLISION_MARGIN = 0.01; // Margin to avoid flickering contacts
-export const STICK_THRESH = 0.00001; // Position threshold for sticking contacts (static friction)
+export const PENALTY_MIN = 1.0;
+export const PENALTY_MAX = 10000000000.0;
+export const COLLISION_MARGIN = 0.01;
+export const STICK_THRESH = 0.00001;
 
 export class Rigid {
   readonly solver: Solver;
@@ -22,7 +18,6 @@ export class Rigid {
   readonly velocityLin: V3;
   readonly velocityAng = vec3();
   readonly prevVelocityLin: V3;
-  /** Full widths along each local axis. */
   readonly size: V3;
   mass: number;
   readonly moment: V3;
@@ -44,7 +39,6 @@ export class Rigid {
     this.velocityLin = vec3(velocity[0], velocity[1], velocity[2]);
     this.prevVelocityLin = vec3(velocity[0], velocity[1], velocity[2]);
 
-    // Mass properties and bounding radius
     const [sx, sy, sz] = this.size;
     this.mass = sx * sy * sz * density;
     this.moment = vec3(((sy * sy + sz * sz) / 12) * this.mass, ((sx * sx + sz * sz) / 12) * this.mass, ((sx * sx + sy * sy) / 12) * this.mass);
@@ -61,7 +55,6 @@ export class Rigid {
   }
 }
 
-/** The per-body 6x6 linear system (Eqs. 5, 6): [lin, crossᵀ; cross, ang]·dx = -rhs. */
 export interface BodySystem {
   lhsLin: M3;
   lhsAng: M3;
@@ -72,7 +65,6 @@ export interface BodySystem {
 
 export const bodySystem = (): BodySystem => ({ lhsLin: mat3(), lhsAng: mat3(), lhsCross: mat3(), rhsLin: vec3(), rhsAng: vec3() });
 
-/** Common interface for all forces. When bodyA is null the force attaches bodyB to the world. */
 export abstract class Force {
   readonly solver: Solver;
   readonly bodyA: Rigid | null;
@@ -87,7 +79,6 @@ export abstract class Force {
     bodyB.forces.push(this);
   }
 
-  /** Unlink from the solver and both bodies (the C++ destructor). */
   destroy(): void {
     const list = this.solver.forces;
     const i = list.indexOf(this);
@@ -95,7 +86,6 @@ export abstract class Force {
     this.unlinkFromBodies();
   }
 
-  /** Unlink from the bodies only; used when the solver rebuilds its own list in bulk. */
   unlinkFromBodies(): void {
     for (const body of [this.bodyA, this.bodyB]) {
       if (!body) continue;
@@ -104,9 +94,7 @@ export abstract class Force {
     }
   }
 
-  /** Cache anything constant over the step and warm-start. Returning false removes the force. */
   abstract initialize(): boolean;
-  /** Stamp this force's gradient and Hessian for `body` into its linear system. */
   abstract updatePrimal(body: Rigid, alpha: number, sys: BodySystem): void;
   abstract updateDual(alpha: number): void;
 }

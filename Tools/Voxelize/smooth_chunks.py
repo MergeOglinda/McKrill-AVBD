@@ -1,67 +1,34 @@
-"""Bakes a smooth surface into the blocks of a voxelized mesh: for every voxel on the surface, the piece of the original mesh that belongs to it (a "chunk").
-
-voxelize_stl.py --smooth uses this. The union of the chunks of an intact object is the mesh itself (smooth, not stair-stepped), and every chunk is a closed
-solid of its own, so a block that breaks off the object is still a block: it has the curved outside of the mesh and flat faces where it was cut from its
-neighbors. A voxel that has no mesh surface in its cell (the inside of the object) has no chunk: it is a plain box.
-
-How a chunk is made (all in cell units, a cell c is [c, c + 1] along each axis, so the cuts are exact):
-
- 1. The triangles are turned so that they face outward (a shell with a consistent winding as a whole, by the sign of its volume; the triangles of any other
-    shell one by one, with a ray test), and smooth vertex normals are computed (angles of up to --crease degrees are smoothed).
- 2. Every triangle is clipped against the boxes of the cells it overlaps (Sutherland-Hodgman, normals interpolated). The pieces in a cell that is a voxel
-    belong to that voxel. The pieces in a cell that is not a voxel (the mesh passes through a cell whose center is outside) belong to the nearest voxel of the 26
-    cells around it, so that no part of the surface is lost; such a chunk reaches out of its own cell by up to one cell.
- 3. Every face of a cell of a chunk that borders something solid that is not part of the same chunk gets a cap: the cross-section of the mesh with the face, inside
-    the face's square (a slice just inside the cell, cut into trapezoids and triangulated; the inside of the cross-section is found with a ray test, not
-    assumed). The caps are what is seen when the neighbor is gone. A face that borders a cell without any mesh solid gets no cap (the mesh itself is there).
- 4. The vertices are written relative to the center of the voxel, in the units of the output, so that the chunk can be drawn with the pose of the body.
-
-A mesh that is made of several pieces (shells: triangles connected through shared vertices) is treated like the voxelizer treats it (voxelize_stl.py, ShellParity):
-the object is the union of its shells, also where they overlap. Every inside test is made shell by shell and combined with "or" (the crossings of two
-overlapping shells in the overlap would cancel each other in a count over the whole mesh), the winding of every shell is turned outward on its own, and the pieces
-of the surface of a shell that are inside another shell are left out, as the walls of a closed cavity are (they are inside the object). A mesh of one shell is handled as before.
-A piece that the surface of another shell crosses is split into small triangles (down to a sixteenth of the piece) and each is kept or left out by its center, so
-along the line in which two shells meet the chunks are off by a sliver of that width.
-
-The mesh is nudged by at most a thousandth of a cell (GUARD) so that no triangle lies exactly in a cut plane (a box of whole voxels has its faces on the
-planes); that is far below anything visible. Needs numpy.
-"""
 import math
 from collections import defaultdict
 
 import numpy as np
 
-GUARD = 3.0e-4                                       # cells: the mesh is shrunk about the center of the grid by this much on each side
-GUARD_OFFSET = np.array([1.1e-5, 7.3e-6, 5.1e-6])    # cells: and moved by this much (a different amount on each axis), so that no face is exactly on a plane
-CAP_SLICE = 1.0e-4                                   # cells: the cross-section for a cap is taken this far inside the cell
-MIN_AREA = 1.0e-12                                   # cells^2: smaller polygons are dropped
-ORIENT_STEP = 1.0e-3                                 # cells: how far in front of a triangle the ray test looks to find out whether it faces outward
-QUERY_JITTER = np.array([3.1e-7, 1.7e-7])            # cells: the rays of the inside test are shifted by this much, so that they do not run along an edge
-WELD_POSITION = 1.0e5                                # vertices of a chunk closer than 1e-5 (in the units of the output) and with the same normal are one
+GUARD = 3.0e-4
+GUARD_OFFSET = np.array([1.1e-5, 7.3e-6, 5.1e-6])
+CAP_SLICE = 1.0e-4
+MIN_AREA = 1.0e-12
+ORIENT_STEP = 1.0e-3
+QUERY_JITTER = np.array([3.1e-7, 1.7e-7])
+WELD_POSITION = 1.0e5
 WELD_NORMAL = 1.0e3
 
 NEIGHBORS_26 = [(dx, dy, dz) for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1) if (dx, dy, dz) != (0, 0, 0)]
-FACES = [(axis, side) for axis in range(3) for side in (-1, 1)]  # the six faces of a cell: the axis and the direction of the outward normal
+FACES = [(axis, side) for axis in range(3) for side in (-1, 1)]
 
 
-# ---- the inside test ------------------------------------------------------------------------------------------------
-
-MAX_BIN_SIZE = 0.25    # cells: the triangles are binned by their x, y box in bins of about four times the usual size of a triangle, but not above this (the rays of the inside test go along z)
-MIN_BIN_SIZE = 0.002   # cells: and not below this
-MAX_BINS = 20_000_000  # bins: a mesh of tiny triangles over a large grid gets larger bins than that, so that the table of bins stays small
-PAIR_BATCH = 4_000_000  # most (point, triangle) pairs tested in one array operation
+MAX_BIN_SIZE = 0.25
+MIN_BIN_SIZE = 0.002
+MAX_BINS = 20_000_000
+PAIR_BATCH = 4_000_000
 
 
 class PointParity:
-    """Tells for points whether they are inside a closed mesh: the number of crossings of the ray up (+z) from the point is odd. Like RayParity of
-    voxelize_stl.py, but for any point; the triangles are binned by their x, y box (bins of a few triangles a side, see MAX_BIN_SIZE, kept as sorted arrays), so
-    that a point only meets the triangles of its own bin. inside() is for one point, inside_many() for an array of them (the work of a few million points takes seconds)."""
 
     def __init__(self, tris):
         self.tris = tris
         a, b, c = tris[:, 0], tris[:, 1], tris[:, 2]
         self.area2 = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
-        usable = np.nonzero(np.abs(self.area2) > 1e-14)[0]   # a triangle seen edge-on has no crossings
+        usable = np.nonzero(np.abs(self.area2) > 1e-14)[0]
         self.empty = len(usable) == 0
         if self.empty:
             return
@@ -77,7 +44,7 @@ class PointParity:
         low -= self.origin
         high -= self.origin
         self.shape = high.max(axis=0) + 1
-        width = high - low + 1                                # the bins of every triangle: width[0] * width[1] of them
+        width = high - low + 1
         counts = width[:, 0] * width[:, 1]
         owner = np.repeat(np.arange(len(usable)), counts)
         within = np.arange(len(owner)) - np.repeat(np.cumsum(counts) - counts, counts)
@@ -85,11 +52,10 @@ class PointParity:
         bin_y = low[owner, 1] + within // width[owner, 0]
         keys = bin_x * self.shape[1] + bin_y
         order = np.argsort(keys, kind="stable")
-        self.bin_triangles = usable[owner[order]]             # the triangles of every bin, one bin after the other
+        self.bin_triangles = usable[owner[order]]
         self.bin_start = np.searchsorted(keys[order], np.arange(int(self.shape[0]) * int(self.shape[1]) + 1))
 
     def inside_many(self, points):
-        """For an array of points (Q, 3): is each one inside the mesh? A boolean array."""
         points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
         result = np.zeros(len(points), dtype=bool)
         if self.empty or len(points) == 0:
@@ -99,19 +65,18 @@ class PointParity:
         bx = np.floor(x / self.bin).astype(np.int64) - self.origin[0]
         by = np.floor(y / self.bin).astype(np.int64) - self.origin[1]
         valid = (bx >= 0) & (bx < self.shape[0]) & (by >= 0) & (by < self.shape[1])
-        index = np.nonzero(valid)[0]                          # the points that are over a bin that has a chance of having triangles
+        index = np.nonzero(valid)[0]
         key = bx[index] * self.shape[1] + by[index]
         begin = self.bin_start[key]
         length = self.bin_start[key + 1] - begin
         keep = length > 0
         index, begin, length = index[keep], begin[keep], length[keep]
-        # the pairs (point, triangle of its bin), in batches of at most PAIR_BATCH
         cumulative = np.cumsum(length)
         first = 0
         while first < len(index):
             base = cumulative[first - 1] if first else 0
             last = int(np.searchsorted(cumulative, base + PAIR_BATCH, side="right"))
-            last = max(last, first + 1)                        # a single point with a longer list than the batch still goes through
+            last = max(last, first + 1)
             sel = slice(first, last)
             counts = length[sel]
             owner = np.repeat(np.arange(first, last), counts)
@@ -124,7 +89,7 @@ class PointParity:
             ax, ay, az = tri[:, 0, 0], tri[:, 0, 1], tri[:, 0, 2]
             bx_, by_, bz = tri[:, 1, 0], tri[:, 1, 1], tri[:, 1, 2]
             cx, cy, cz = tri[:, 2, 0], tri[:, 2, 1], tri[:, 2, 2]
-            la = ((bx_ - px) * (cy - py) - (by_ - py) * (cx - px)) / s   # barycentric coordinates of the ray in the projected triangle
+            la = ((bx_ - px) * (cy - py) - (by_ - py) * (cx - px)) / s
             lb = ((cx - px) * (ay - py) - (cy - py) * (ax - px)) / s
             lc = 1.0 - la - lb
             hit = (la >= 0) & (lb >= 0) & (lc >= 0) & ((la * az + lb * bz + lc * cz) > pz)
@@ -138,8 +103,6 @@ class PointParity:
 
 
 class ShellPointParity:
-    """PointParity for a mesh of several shells: a point is inside if it is inside at least one of them (see the docstring of the module). `labels` is the shell
-    of every triangle. inside() can leave one shell out: the test of whether a piece of that shell is inside any other."""
 
     def __init__(self, tris, labels):
         self.shells = []
@@ -157,8 +120,6 @@ class ShellPointParity:
         return False
 
     def inside_many(self, points, skip=None):
-        """For an array of points (Q, 3): is each one inside at least one shell? `skip` (an integer array of shape (Q,), or None) leaves out, for every point, the shell
-        with that label."""
         points = np.asarray(points, dtype=np.float64).reshape(-1, 3)
         result = np.zeros(len(points), dtype=bool)
         for label, low, high, parity in self.shells:
@@ -170,7 +131,7 @@ class ShellPointParity:
         return result
 
 
-SPLIT_DEPTH = 4   # how often a piece that straddles the surface of another shell is split in four: the error along the line in which the shells meet is a cell / 2^depth
+SPLIT_DEPTH = 4
 
 
 def _midpoint(a, b):
@@ -178,15 +139,10 @@ def _midpoint(a, b):
 
 
 def polygon_probes(polygon):
-    """The points at which a piece is tested against the other shells: its corners and its center."""
     return [np.array(v[:3]) for v in polygon] + [np.mean([v[:3] for v in polygon], axis=0)]
 
 
 def outside_of_other_shells(polygon, skip, shells, depth=SPLIT_DEPTH, inside=None):
-    """The parts of a convex polygon (a piece of a triangle of shell `skip`) that are not inside another shell, as polygons: the whole polygon if its corners
-    and its center are outside, nothing if they are inside, and else the polygon is cut into triangles that are split in four (the normals interpolated), down to
-    `depth` levels, where a piece is judged by its center. Returns (polygons, count of pieces left out). `inside` is the result of the test at the points of
-    polygon_probes, when the caller has done it for many pieces at once."""
     if inside is None:
         inside = [shells.inside(q, skip=skip) for q in polygon_probes(polygon)]
     if not any(inside):
@@ -206,10 +162,7 @@ def outside_of_other_shells(polygon, skip, shells, depth=SPLIT_DEPTH, inside=Non
     return kept, left_out
 
 
-# ---- the mesh in cell units ----------------------------------------------------------------------------------------------
-
 def to_cell_units(triangles, origin, size, dims):
-    """The triangles in cell units (a cell c is [c, c + 1]), shrunk and nudged by GUARD so that no face lies exactly in a plane between cells."""
     u = (np.asarray(triangles, dtype=np.float64) - origin) / size
     n = np.asarray(dims, dtype=np.float64)
     center = n / 2.0
@@ -217,14 +170,12 @@ def to_cell_units(triangles, origin, size, dims):
 
 
 def consistent_shells(tris, labels):
-    """The shells whose triangles agree about their winding: every edge of the shell is run as often in one direction as in the other (so the shell is also
-    closed). Returns a set of labels."""
     from voxelize_stl import welded_vertex_ids
     ids = welded_vertex_ids(tris)
     a = ids.reshape(-1)
     b = ids[:, [1, 2, 0]].reshape(-1)
     shell = np.repeat(labels, 3)
-    edge = a != b                                        # a side that is shorter than the weld distance is no edge
+    edge = a != b
     a, b, shell = a[edge], b[edge], shell[edge]
     keys = np.stack([shell, np.minimum(a, b), np.maximum(a, b)], axis=1)
     edges, number = np.unique(keys, axis=0, return_inverse=True)
@@ -233,11 +184,7 @@ def consistent_shells(tris, labels):
 
 
 def orient_outward(tris, labels):
-    """Returns the triangles with the winding that faces outward (counterclockwise order seen from outside, the right hand rule), and drops the triangles that
-    have no area, with their shell labels. Each shell is decided on its own. A shell with a consistent winding (consistent_shells) is kept or turned as a whole,
-    by the sign of the volume it encloses. Only in a shell without one is every triangle tested by itself (it is turned if a point just in front of it is inside
-    the shell): that test can be wrong for a triangle at a sharp edge or a narrow gap, and a wrongly turned triangle is a hole in the drawn surface."""
-    consistent = consistent_shells(tris, labels)         # of all triangles: one without area still joins its neighbors
+    consistent = consistent_shells(tris, labels)
     normal = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
     length = np.linalg.norm(normal, axis=1)
     keep = length > 1e-12
@@ -258,8 +205,6 @@ def orient_outward(tris, labels):
 
 
 def corner_normals(tris, crease_degrees):
-    """Smooth normals for the three corners of every triangle (shape (T, 3, 3)): the angle-weighted mean of the normals of the triangles that share the
-    corner (vertices that coincide) and whose normals are within crease_degrees of this triangle's, so that a sharp edge stays sharp."""
     count = len(tris)
     face = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
     face /= np.linalg.norm(face, axis=1)[:, None]
@@ -289,10 +234,7 @@ def corner_normals(tris, crease_degrees):
     return result.reshape(count, 3, 3)
 
 
-# ---- clipping ------------------------------------------------------------------------------------------------------
-
 def _clip_axis(polygon, axis, value, keep_above):
-    """Sutherland-Hodgman against one plane. A vertex is (x, y, z, nx, ny, nz); the vertices on the plane are kept."""
     out = []
     count = len(polygon)
     for i in range(count):
@@ -309,7 +251,6 @@ def _clip_axis(polygon, axis, value, keep_above):
 
 
 def clip_to_cell(polygon, cell):
-    """The part of a convex polygon inside the box of a cell, or None if there is none (or it has no area)."""
     for axis in range(3):
         polygon = _clip_axis(polygon, axis, float(cell[axis]), True)
         if len(polygon) < 3:
@@ -328,11 +269,7 @@ def polygon_area(polygon):
     return 0.5 * float(np.linalg.norm(total))
 
 
-# ---- the caps ------------------------------------------------------------------------------------------------------
-
 def slice_segments(polygons, axis, plane):
-    """The segments in which the convex polygons cross the plane (coordinate `axis` equal to `plane`), as pairs of points in the other two axes
-    (u, v) = ((axis + 1) % 3, (axis + 2) % 3)."""
     u, v = (axis + 1) % 3, (axis + 2) % 3
     segments = []
     for polygon in polygons:
@@ -352,7 +289,6 @@ def slice_segments(polygons, axis, plane):
 
 
 def _chain(segments):
-    """The points of the polyline that the segments form, if they form exactly one open polyline (every point but the two ends is in two segments); else None."""
     nodes = []
 
     def node(p):
@@ -382,8 +318,6 @@ def _chain(segments):
 
 
 def _perimeter(p, u0, u1, v0, v1):
-    """The place of a point on the border of the square as a number in [0, 4) going counterclockwise from the corner (u0, v0) (corners are the whole numbers),
-    or None if the point is not on the border."""
     eps = 1e-7
     du, dv = u1 - u0, v1 - v0
     if abs(p[1] - v0) < eps:
@@ -398,7 +332,6 @@ def _perimeter(p, u0, u1, v0, v1):
 
 
 def triangulate_polygon(points):
-    """Ear clipping of a simple counterclockwise polygon in (u, v): a list of triples of point numbers, or None if it fails (a polygon that is not simple)."""
     count = len(points)
     if count < 3:
         return None
@@ -416,14 +349,13 @@ def triangulate_polygon(points):
         for i in range(len(index)):
             a, b, c = index[i - 1], index[i], index[(i + 1) % len(index)]
             if cross(a, b, c) <= 1e-14:
-                continue   # a reflex corner, or a straight or doubled one
+                continue
             if any(strictly_inside(j, a, b, c) for j in index if j not in (a, b, c)):
                 continue
             triangles.append((a, b, c))
             del index[i]
             break
         else:
-            # no ear: straight or doubled points keep the polygon from shrinking: take them out and go on, or give up
             straight = [i for i in range(len(index)) if abs(cross(index[i - 1], index[i], index[(i + 1) % len(index)])) <= 1e-14]
             if not straight:
                 return None
@@ -434,8 +366,6 @@ def triangulate_polygon(points):
 
 
 def _cap_from_one_chain(chain, u0, u1, v0, v1, is_inside):
-    """The cap when the cross-section within the square is one polyline from a point of the border to another: the polyline cuts the square into two parts, of
-    which one is inside. Returns triangles in (u, v), or None if the case is not this one."""
     ta = _perimeter(chain[0], u0, u1, v0, v1)
     tb = _perimeter(chain[-1], u0, u1, v0, v1)
     if ta is None or tb is None or abs(ta - tb) < 1e-9 or abs(abs(ta - tb) - 4.0) < 1e-9:
@@ -444,25 +374,22 @@ def _cap_from_one_chain(chain, u0, u1, v0, v1, is_inside):
 
     parts = []
     for first, ta_, tb_ in ((chain, ta, tb), (chain[::-1], tb, ta)):
-        # this part is bounded by the polyline (from the point at ta_ to the point at tb_) and the border from tb_ back to ta_, counterclockwise
         polygon = list(first)
         ordered = sorted([k for k in range(4) if 1e-9 < (k - tb_) % 4.0 < (ta_ - tb_) % 4.0 - 1e-9], key=lambda k: (k - tb_) % 4.0)
         polygon += [corners[k] for k in ordered]
         twice_area = sum(polygon[i][0] * polygon[(i + 1) % len(polygon)][1] - polygon[(i + 1) % len(polygon)][0] * polygon[i][1] for i in range(len(polygon)))
         if twice_area < 0.0:
-            return None   # the polyline folds back on itself: not a simple cut
+            return None
         triangles = triangulate_polygon(polygon)
         if triangles is None:
             return None
         parts.append((polygon, triangles))
-    # the two parts together are the square (a check of the cut)
     total = 0.0
     for polygon, triangles in parts:
         for a, b, c in triangles:
             total += 0.5 * ((polygon[b][0] - polygon[a][0]) * (polygon[c][1] - polygon[a][1]) - (polygon[b][1] - polygon[a][1]) * (polygon[c][0] - polygon[a][0]))
     if abs(total - (u1 - u0) * (v1 - v0)) > 1e-6 * (u1 - u0) * (v1 - v0):
         return None
-    # which part is inside: look at the middle of the largest triangle of the first one, which is far from the cut
     polygon, triangles = parts[0]
 
     def triangle_area(t):
@@ -476,12 +403,6 @@ def _cap_from_one_chain(chain, u0, u1, v0, v1, is_inside):
 
 
 def cap_polygons(segments, u0, u1, v0, v1, is_inside):
-    """The inside of a cross-section within the square [u0, u1] x [v0, v1], as triangles in (u, v), counterclockwise. The cross-section is given by
-    its boundary segments (the ones inside the square); is_inside(u, v) tells whether a point of the square is inside it.
-
-    The usual case, one polyline from one point of the border of the square to another, is cut into two polygons that are triangulated (ear clipping). Any
-    other case: the square is cut into slabs at the u of every segment end; in a slab the segments that span it do not cross, so the space between two of
-    them alternates inside, outside."""
     if segments:
         chain = _chain(segments)
         if chain is not None:
@@ -489,7 +410,7 @@ def cap_polygons(segments, u0, u1, v0, v1, is_inside):
             if done is not None:
                 return done
     cuts = sorted({u0, u1} | {p[0] for s in segments for p in s if u0 < p[0] < u1})
-    lines = []  # (u of the start, v there, u of the end, v there), the start has the smaller u
+    lines = []
     for (ua, va), (ub, vb) in segments:
         if ua > ub:
             ua, va, ub, vb = ub, vb, ua, va
@@ -509,9 +430,8 @@ def cap_polygons(segments, u0, u1, v0, v1, is_inside):
                 at_right = va + slope * (right - ua)
                 spanning.append((0.5 * (at_left + at_right), min(max(at_left, v0), v1), min(max(at_right, v0), v1)))
         spanning.sort()
-        borders = [(v0, v0)] + [(a, b) for _, a, b in spanning] + [(v1, v1)]   # the border lines, the edges of the square first and last
+        borders = [(v0, v0)] + [(a, b) for _, a, b in spanning] + [(v1, v1)]
         middles = [0.5 * (a + b) for a, b in borders]
-        # The space between two borders alternates between inside and outside. Look at the thickest space to know which it is: the point is far from any surface.
         thickest = max(range(len(borders) - 1), key=lambda i: middles[i + 1] - middles[i])
         if middles[thickest + 1] - middles[thickest] < 1e-9:
             continue
@@ -529,12 +449,7 @@ def cap_polygons(segments, u0, u1, v0, v1, is_inside):
     return triangles
 
 
-# ---- the baking ------------------------------------------------------------------------------------------------------
-
 class ChunkSet:
-    """The chunks of a voxel object: for chunk i, voxel_numbers[i] is the number of its voxel (its place in the list of voxels), its vertices are
-    positions[vertex_start[i]:vertex_start[i + 1]] (relative to the center of the voxel, in the units of the output) with the same range of normals, and
-    its triangles are triangles[triangle_start[i]:triangle_start[i + 1]], indices into the vertices of the chunk (counted from its first one)."""
 
     def __init__(self):
         self.voxel_numbers = []
@@ -551,26 +466,20 @@ class ChunkSet:
 
 
 def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
-    """Bakes the chunks of the voxels that are on the surface of the mesh.
-
-    triangles: the mesh (T, 3, 3) in the units of the output; origin, size: the grid; solid: the boolean array of the voxels; voxels: (N, 3) the indices of
-    the voxels in the order of the output (voxel n is voxels[n]). Returns a ChunkSet."""
     dims = solid.shape
     solid_cells = {tuple(int(x) for x in v): n for n, v in enumerate(voxels)}
-    from voxelize_stl import shell_labels   # here and not at the top: voxelize_stl.py imports this module
+    from voxelize_stl import shell_labels
     cell_tris = to_cell_units(triangles, origin, size, dims)
     labels, shell_count = shell_labels(cell_tris)
     tris, labels = orient_outward(cell_tris, labels)
     normals = corner_normals(tris, crease_degrees)
 
-    # which cells are worth a look: the voxels and the cells around them (the surface can pass through a cell whose center is outside)
     relevant = set(solid_cells)
     for cell in solid_cells:
         for d in NEIGHBORS_26:
             relevant.add((cell[0] + d[0], cell[1] + d[1], cell[2] + d[2]))
 
-    # 1. clip every triangle against the cells it overlaps
-    pieces = defaultdict(list)   # cell -> [(triangle number, polygon)]
+    pieces = defaultdict(list)
     lows = np.floor(tris.min(axis=1)).astype(np.int64)
     highs = np.floor(tris.max(axis=1)).astype(np.int64)
     for t in range(len(tris)):
@@ -585,11 +494,6 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
                     if polygon is not None:
                         pieces[cell].append((t, polygon))
 
-    # 1a. closed cavities. The wall of one is a connected piece of the mesh of its own (a shell, see shell_labels) that is inside another shell and of which no
-    #     triangle is in a cell that is not a voxel or that has an empty cell next to it (also across an edge or a corner). It is decided for the shell as a
-    #     whole: a triangle of the outer surface can also have voxels all around it (the side of a narrow groove or recess, above all with --surface touch), and
-    #     without it the groove has no sides and the inside test of the caps is wrong for the points above it. The walls are only counted here: 1b leaves them
-    #     out, and the inside test keeps them (inside any shell is inside, so the cavity is solid).
     def on_the_outside(cell):
         if cell not in solid_cells:
             return True
@@ -610,11 +514,8 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
         if len(enclosed):
             cavity_triangles = int(shells.inside_many(tris[enclosed].mean(axis=1), labels[enclosed]).sum())
 
-    # 1b. a mesh of several shells is the union of them: the pieces of a shell that are inside another shell are inside the object, so they are not
-    #     part of its surface (a piece that the surface of another shell crosses is split, see outside_of_other_shells)
     inside_other_shells = 0
     if shells is not None:
-        # the first test of every piece, for all pieces at once (a mesh of hundreds of thousands of triangles has as many pieces)
         probe_points, probe_skip, probe_count = [], [], []
         for cell in pieces:
             for t, polygon in pieces[cell]:
@@ -640,8 +541,7 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
             else:
                 del pieces[cell]
 
-    # 2. who owns what: a cell that is a voxel is its own chunk's; a cell with pieces that is not a voxel goes to the nearest voxel around it
-    owner = {}                   # cell -> the voxel cell that owns its pieces
+    owner = {}
     dropped = 0
     reassigned = 0
     for cell in pieces:
@@ -660,7 +560,7 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
             neighbor = (cell[0] + d[0], cell[1] + d[1], cell[2] + d[2])
             if neighbor not in solid_cells:
                 continue
-            nearest = np.clip(centroid, np.array(neighbor), np.array(neighbor) + 1.0)   # the nearest point of the neighbor's box
+            nearest = np.clip(centroid, np.array(neighbor), np.array(neighbor) + 1.0)
             rank = (float(np.sum((centroid - nearest) ** 2)), sum(abs(x) for x in d), neighbor)
             if best is None or rank < best[0]:
                 best = (rank, neighbor)
@@ -669,14 +569,11 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
         else:
             owner[cell] = best[1]
             reassigned += 1
-    chunk_of = {cell: cell for cell in solid_cells}   # the voxels that have no pieces are plain boxes, but they are solid: a chunk next to one needs a cap
+    chunk_of = {cell: cell for cell in solid_cells}
     chunk_of.update(owner)
 
-    # 3. the geometry of every chunk: its pieces, and the caps of the cells' faces that border another solid
-    # the inside test of the caps looks at every triangle, also those that have no piece (the part of the surface that is not near a voxel, such as a thin wing,
-    # or that is inside another shell): a ray that misses a surface it crosses would turn the inside out
     parity = ShellPointParity(tris, labels)
-    chunks = defaultdict(lambda: {"vertices": [], "triangles": []})   # voxel cell -> lists of (position, normal) and of triples of vertex numbers
+    chunks = defaultdict(lambda: {"vertices": [], "triangles": []})
     cap_count = 0
 
     def add_triangle(chunk, corners):
@@ -697,11 +594,9 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
             step[axis] = side
             across = (cell[0] + step[0], cell[1] + step[1], cell[2] + step[2])
             if chunk_of.get(across) == owner[cell]:
-                continue                                   # the same chunk goes on there: no face
+                continue
             if across not in solid_cells and across not in pieces and across in relevant:
-                continue                                   # no solid there: the surface of the mesh is the end
-            # (a cell that is not worth a look is not clipped: the object can go on there although it has no piece, a thin part that is not near a voxel. The
-            # face is capped where the object goes on, and the cap is empty where it does not.)
+                continue
             plane = cell[axis] + (1.0 if side > 0 else 0.0)
             u, v = (axis + 1) % 3, (axis + 2) % 3
             segments = slice_segments(polygons, axis, plane - side * CAP_SLICE)
@@ -715,7 +610,7 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
 
             for tri in cap_polygons(segments, cell[u], cell[u] + 1.0, cell[v], cell[v] + 1.0, is_inside):
                 corners = []
-                for pu, pv in (tri if side > 0 else (tri[0], tri[2], tri[1])):   # counterclockwise in (u, v) looks along -axis from +axis: normal +axis
+                for pu, pv in (tri if side > 0 else (tri[0], tri[2], tri[1])):
                     point = [0.0, 0.0, 0.0]
                     point[axis] = plane
                     point[u] = pu
@@ -724,8 +619,6 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
                 add_triangle(chunk, corners)
                 cap_count += 1
 
-    # 3b. a voxel that has no pieces of its own but owns the pieces of the cells around it (the surface passes outside of it) is solid all through: its faces
-    #     toward other chunks are whole squares
     for cell in sorted(set(owner.values()) - set(pieces)):
         chunk = chunks[cell]
         for axis, side in FACES:
@@ -751,7 +644,6 @@ def bake(triangles, origin, size, solid, voxels, crease_degrees=50.0):
                 add_triangle(chunk, corners)
                 cap_count += 1
 
-    # 4. out: relative to the center of the voxel, in the units of the output, welded
     result = ChunkSet()
     positions, normals_out, triangles_out = [], [], []
     for voxel_cell in sorted(chunks, key=lambda c: solid_cells[c]):

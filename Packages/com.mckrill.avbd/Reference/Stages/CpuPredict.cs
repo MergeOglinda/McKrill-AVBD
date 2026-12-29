@@ -2,27 +2,19 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU oracle for stage P: the same arithmetic as Shaders/Compute/AvbdPredict.compute, on <see cref="CpuBodyArrays"/>.
-    /// Tests check it against <see cref="ReferenceSolver"/> and check the GPU kernel against it.
-    /// </summary>
     internal static class CpuPredict
     {
-        // Joints and springs in the body's constraint list: the entries (range.y) after the contacts (range.z). Mirrors the shielding of a drag field in the kernel.
         static uint JointCount(CpuBodyArrays bodies, int slot)
         {
             uint4 range = bodies.Range[slot].range;
             return range.y > range.z ? range.y - range.z : 0u;
         }
 
-        /// <param name="explosions">The explosions queued for the step (<see cref="AvbdSolver.Explode"/>), or null for none.</param>
-        /// <param name="forceFields">The table of force fields (<see cref="AvbdSolver.AddForceField"/>), or null for none; looked at in [0, forceFieldSlots).</param>
         public static void Run(CpuBodyArrays bodies, in AvbdSolverSettings settings, int count, CpuExplosion[] explosions = null, int explosionCount = 0,
             ForceFieldRecord[] forceFields = null, int forceFieldSlots = 0)
         {
             float dt = settings.dt;
             float3 gravity = settings.gravity;
-            // The centroids of the springs, over the poses at the start of the step (the kernel ForceFieldAccumulate runs before the predict kernel).
             int[] springSums = forceFields != null && forceFieldSlots > 0 ? CpuForceFieldMath.SpringSums(bodies, count, forceFields, forceFieldSlots) : null;
 
             for (int slot = 0; slot < count; slot++)

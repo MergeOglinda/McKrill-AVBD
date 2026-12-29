@@ -1,62 +1,4 @@
-// Rotates a group of bodies about a point, on the GPU, and rotates the joints that cross the border of the group with them. Used by AvbdGroupRotator.
-// The same file moves a group by an offset (translation): see "Translating" below. Select, the marks and ClearBit are shared.
-// The axis of the rotation is either given in world space (a quaternion) or fixed to the pivot body (AVBD_ROTATE_AXIS_LOCAL: an axis in that body's frame and an angle; ResolvePivot turns it
-// into world space with the pose the body has now, so a plate that is hinged to a rotated body turns about the hinge). ResolvePivot writes the rotation to _RotatePivot[1] for the kernels after it.
-// Marked mode (AVBD_ROTATE_MARKED, AvbdGroupRotator.RotateConnectedAboutLocalAxis): the group is the bitmap the caller gives (the candidates, such as the voxels of a plate) AND the marks of an
-// AvbdConnectivity: the bodies that are in the same island as the object's master body (AvbdIslands: the connected components of the joint graph, found on the GPU once per step and read by
-// sleeping too). A candidate that is not marked (a plate that has broken off) stays where it is, and if the pivot body is not marked nothing rotates. The rotation does no walk of its own: Select
-// just reads the marks. The marks are made by AvbdConnectivity.Refresh from the labels of the islands (kernel IslandMarks of AvbdIslands.compute), which is not part of a rotation.
-// Five kernels, dispatched in this order by one call (the semantics are mirrored by Reference/Stages/CpuGroupRotate.cs):
-//
-//   Select        bitmap -> group mask bit. Every body that is not free gets the bit if its bit in the bitmap is set and loses it otherwise, so the bit means exactly "in the
-//                 group" afterwards, whatever it was before. The bit is a scratch bit that the call took from a GroupBitAllocator and gives back at the end.
-//   ResolvePivot  the center of rotation: the world position of a point given in the frame of one body (the pivot voxel), from the pose that body has NOW (after the steps and the
-//                 rotations before this one in the frame). One thread, before any body moves: the pivot body may be in the group itself.
-//   PatchJoints   for each listed joint that has exactly one body in the group (see below). It reads the poses before the move and computes the poses after it, so it runs before RotateBodies.
-//   RotateBodies  position' = pivot + R (position - pivot), rotation' = R * rotation, as a teleport (the step-start pose follows, like the group mover and the SetPose edit).
-//                 The velocities are not touched.
-//   RotateBodiesWithVelocity  the same move, but the step-start pose is left alone: for a rotation between the solve and the velocity update of a step, whose velocity update then derives
-//                 the velocity of the turn from (pose - step-start pose). The code of RotateBodies minus the two lines that reset the step-start pose, copied, so that neither kernel has a branch for it.
-//   RotateBodiesShiftStart  the same move, and the step-start pose moves with it by the same amount (position' - position added to the start position; the start rotation is changed so that
-//                 the difference rotation - startRotation, which the velocity update turns into the angular velocity, is what it was): the move gives no velocity and takes none away. For a body that
-//                 is moved between the solve and the velocity update and is to leave the step with the velocity that the solve gave it (a plate that is turned about a hinge while the aircraft
-//                 flies): RotateBodies would throw away the whole motion of the step, RotateBodiesWithVelocity would add the turn to it.
-//   ClearBit      takes the scratch bit off every body.
-//
-// Translating (AvbdGroupRotator.Translate*): the same call shape with an offset in place of the rotation and no pivot point.
-//   Select        as above (the candidates, and in marked mode AND the marks).
-//   ResolveOffset the offset in world space: given in world space, or (AVBD_ROTATE_AXIS_LOCAL) in the frame of a frame body, turned by the rotation that body has NOW (after the steps and the
-//                 moves before this one), so a slide fixed to the aircraft moves with it. Written to _RotatePivot[0] (xyz = the offset, w = 1 if it was found; 0: the frame body is free, or in marked
-//                 mode not marked: it is not part of the object any more, its frame is no direction to move along, so nothing moves).
-//   PatchJointsTranslate  for each listed joint with exactly one body in the group: the anchor of the body that moves is re-expressed, anchor' = anchor - R^T t (R the rotation of that body, which
-//                 a translation does not change), so the joint stays where it is in the world and keeps its deformation. The origin of the stretch of a linearly plastic joint follows the anchor on A
-//                 when A moves. The angular row needs nothing: no rotation changes.
-//   TranslateBodies / TranslateBodiesWithVelocity  position' = position + t, as the rotation kernels: the first resets the step-start pose (a teleport), the second leaves it alone (the move of a
-//                 step, whose velocity update then derives the velocity of the move). Two kernels, not a flag.
-//   ClearBit      as above.
-// The CPU oracle is Reference/Stages/CpuGroupTranslate.cs.
-//
-// Absolute targets (AvbdGroupRotator.MoveTo*, RotateTo*): the same dispatches with another resolve kernel. A reference body (the voxel that the target is for, a master) and a point in its frame are
-// given with a target; the kernel reads the pose the reference body has NOW and computes the move that takes it to the target, so no state is kept on the CPU and nothing is read back. The rest of
-// the call (Select, PatchJoints*, the *Bodies kernel of the start-pose mode, ClearBit) is as for a relative move, because the resolve kernels write the same words.
-//   ResolveOffsetTo  _RotateQuat.xyz = the target position of the point, _RotateLocal.xyz = the point in the frame of the reference body (_RotateControl.z), _RotateLocal.w = the longest move (the length
-//                 of the offset is clamped to it, the direction kept: infinite is passed as a very large number). Writes _RotatePivot[0] = (target - point, 1) as ResolveOffset does. Nothing moves (w = 0) if the
-//                 reference body is free or, in marked mode, not marked.
-//   ResolvePivotTo   _RotateQuat = the target orientation of the reference body, _RotateLocal.xyz = the center of the rotation in its frame (the reference point stays where it is), _RotateLocal.w = the
-//                 largest angle in radians. R = target * conj(rotation), the short way (the sign is chosen so that w >= 0), turned only as far as the largest angle if it is more. Writes _RotatePivot[0]
-//                 (the center, 1) and [1] (R) as ResolvePivot does; blocked in the same cases.
-//
-// The group: bodies that are not free, have the scratch bit and have mass (static bodies are never moved; kinematic bodies are), like the bodies AvbdGroupMove.compute moves.
-//
-// Joints. A joint (or spring) with both bodies in the group moves as a whole and is left alone; one with no body in the group too. A joint with exactly one body in the group is
-// cut by the rotation: its two anchors would be apart afterwards, and a rigid joint would pull the group back. PatchJoints keeps the joint where it is in the world and keeps its
-// deformation (the constraint values of its rows, so no force appears from the rotation): the body that moves gets its anchor re-expressed in its new frame (the same world point,
-// in the frame of the rotated body), the other body is not touched. The angular row of a plastic joint is kept the same way: the rest rotation is changed so that the angular error
-// stays what it was, conj(rotA') rotA rest conj(rotB) rotB' (rotA' and rotB' the rotations after the move, the same as before for the body that did not move). The rest rotation at
-// creation (the origin of the bend limit) gets the same two factors, which keeps the bend; the anchor on A at creation (the origin of the stretch limit) is moved with the anchor of
-// A when A is the body that moved. The multipliers and penalties are warm start values and stay as they are.
-// A joint that is not plastic has no rest rotation to change: its angular row, if it has one, keeps the identity as rest and pulls the bodies back to the relative rotation they had.
-
+#pragma use_dxc d3d12
 #pragma kernel Select
 #pragma kernel ResolvePivot
 #pragma kernel ResolvePivotTo
@@ -78,35 +20,33 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdPlasticRecords.hlsl"
 
-#define AVBD_ROTATE_MARKED 4u     // _RotateControl.y: only the bodies marked in _RotateMarks are in the group, and nothing rotates if the pivot body is not marked (see above)
-#define AVBD_ROTATE_AXIS_LOCAL 2u // _RotateControl.y: _RotateQuat is (axis in the frame of the pivot body, angle) instead of a rotation in world space
+#define AVBD_ROTATE_MARKED 4u
+#define AVBD_ROTATE_AXIS_LOCAL 2u
 
 RWStructuredBuffer<BodyStateRecord>  _BodyState;
-RWStructuredBuffer<BodyPoseRecord>   _BodyPose; // a copy of the pose in _BodyState (see BodyPoseRecord)
+RWStructuredBuffer<BodyPoseRecord>   _BodyPose;
 RWStructuredBuffer<BodyMotionRecord> _BodyMotion;
 StructuredBuffer<BodyMassRecord>     _BodyMass;
 StructuredBuffer<uint>                _BodyFlags;
-RWStructuredBuffer<BodyMetaRecord>   _BodyMeta;       // the group mask (ident.y)
+RWStructuredBuffer<BodyMetaRecord>   _BodyMeta;
 
-StructuredBuffer<uint>               _RotateBitmap;   // bit (slot & 31) of word (slot >> 5): the slot is in the group
-StructuredBuffer<uint>               _RotateJoints;   // constraint indices of the joints to patch
-StructuredBuffer<uint>               _RotateMarks;    // the marks of an AvbdConnectivity (same layout as the bitmap), read by Select and ResolvePivot in marked mode
-                                                      // [3]: count of links that are not intact, [4]: the last hooks changed something, [5]: done, [6]: the master is alive, [7]: skip (the marks are as they were)
-RWStructuredBuffer<float4>           _RotatePivot;    // [0]: xyz = the center of rotation in world space, w = 1 if it was found (0: the pivot body is free, nothing rotates); [1]: the rotation R in world space (unit quaternion)
+StructuredBuffer<uint>               _RotateBitmap;
+StructuredBuffer<uint>               _RotateJoints;
+StructuredBuffer<uint>               _RotateMarks;
+RWStructuredBuffer<float4>           _RotatePivot;
 
 RWStructuredBuffer<ConstraintRecord> _Constraints;
-RWStructuredBuffer<PlasticHotRecord>  _PlasticHot;    // by joint index; bound to a placeholder without plastic joints (then _RotateJointControl.y = 0)
-RWStructuredBuffer<PlasticColdRecord> _PlasticCold;   // by plastic slot
+RWStructuredBuffer<PlasticHotRecord>  _PlasticHot;
+RWStructuredBuffer<PlasticColdRecord> _PlasticCold;
 
-float4 _RotateQuat;        // the rotation R, a unit quaternion (x, y, z, w), in world space; with AVBD_ROTATE_AXIS_LOCAL: xyz = the unit axis in the frame of the pivot body, w = the angle in radians
-float4 _RotateLocal;       // xyz: the center of rotation in the frame of the pivot body; for the translation kernels the offset (in the frame of the frame body with AVBD_ROTATE_AXIS_LOCAL, else in world space)
-uint4  _RotateControl;     // x: the scratch bit (a mask with one bit), y: options (AVBD_ROTATE_*), z: slot of the pivot body, w: capacity of the body arrays
-uint4  _RotateJointControl; // x: number of joints in _RotateJoints, y: 1 if the plastic arrays are bound, z: number of constraint records
+float4 _RotateQuat;
+float4 _RotateLocal;
+uint4  _RotateControl;
+uint4  _RotateJointControl;
 
 uint _Base;
-uint _Count; // items to process: [0, _Count)
+uint _Count;
 
-// The compact copy of the pose of a slot (see BodyPoseRecord): every write of the pose in _BodyState is followed by this.
 void WritePose(uint slot, BodyStateRecord s)
 {
     BodyPoseRecord pose;
@@ -115,7 +55,6 @@ void WritePose(uint slot, BodyStateRecord s)
     _BodyPose[slot] = pose;
 }
 
-// The bodies the rotation moves: not free, with the scratch bit, with mass (the ones AvbdGroupMove.compute moves). `slot` must be below the capacity.
 bool IsMember(uint slot)
 {
     if (_BodyFlags[slot] & AVBD_BODY_FLAG_FREE)
@@ -125,7 +64,6 @@ bool IsMember(uint slot)
     return _BodyMass[slot].momentMass.w > 0.0;
 }
 
-// The pose of a body after the rotation.
 void MovedPose(float3 position, float4 rotation, float3 pivot, float4 r, out float3 position2, out float4 rotation2)
 {
     position2 = pivot + AvbdQuatRotate(r, position - pivot);
@@ -144,7 +82,7 @@ void Select(uint3 id : SV_DispatchThreadID)
 
     uint inGroup = (_RotateBitmap[slot >> 5] >> (slot & 31u)) & 1u;
     if (_RotateControl.y & AVBD_ROTATE_MARKED)
-        inGroup &= (_RotateMarks[slot >> 5] >> (slot & 31u)) & 1u; // a candidate that is not joined to the master stays where it is
+        inGroup &= (_RotateMarks[slot >> 5] >> (slot & 31u)) & 1u;
     uint mask = _BodyMeta[slot].ident.y;
     _BodyMeta[slot].ident.y = inGroup != 0u ? (mask | _RotateControl.x) : (mask & ~_RotateControl.x);
 }
@@ -155,7 +93,6 @@ void ResolvePivot(uint3 id : SV_DispatchThreadID)
     uint slot = _RotateControl.z;
     float4 pivot = float4(0.0, 0.0, 0.0, 0.0);
     float4 r = _RotateQuat;
-    // In marked mode a pivot body that is not joined to the master is not part of the object any more: its frame is no hinge to turn about, so nothing rotates.
     bool blocked = (_RotateControl.y & AVBD_ROTATE_MARKED) != 0u && slot < _RotateControl.w && ((_RotateMarks[slot >> 5] >> (slot & 31u)) & 1u) == 0u;
     if (!blocked && slot < _RotateControl.w && !(_BodyFlags[slot] & AVBD_BODY_FLAG_FREE))
     {
@@ -163,7 +100,6 @@ void ResolvePivot(uint3 id : SV_DispatchThreadID)
         pivot = float4(pose.position.xyz + AvbdQuatRotate(pose.rotation, _RotateLocal.xyz), 1.0);
         if (_RotateControl.y & AVBD_ROTATE_AXIS_LOCAL)
         {
-            // The axis is fixed to the pivot body: the world axis is the local one turned by the pose the body has now.
             float3 axis = AvbdQuatRotate(pose.rotation, _RotateQuat.xyz);
             float half = 0.5 * _RotateQuat.w;
             r = float4(axis * sin(half), cos(half));
@@ -173,7 +109,6 @@ void ResolvePivot(uint3 id : SV_DispatchThreadID)
     _RotatePivot[1] = normalize(r);
 }
 
-// The rotation that takes the reference body to the target orientation (see the header: absolute targets). The other kernels of the call are the ones of a relative rotation.
 [numthreads(1, 1, 1)]
 void ResolvePivotTo(uint3 id : SV_DispatchThreadID)
 {
@@ -187,7 +122,7 @@ void ResolvePivotTo(uint3 id : SV_DispatchThreadID)
         pivot = float4(pose.position.xyz + AvbdQuatRotate(pose.rotation, _RotateLocal.xyz), 1.0);
         float4 d = AvbdQuatMul(normalize(_RotateQuat), AvbdQuatConjugate(pose.rotation));
         if (d.w < 0.0)
-            d = -d; // the short way round
+            d = -d;
         float s = length(d.xyz);
         if (s > 1e-7)
         {
@@ -217,7 +152,7 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
 
     uint j = _RotateJoints[item];
     if (j >= _RotateJointControl.z)
-        return; // the rotator does not check the list unless ValidateInput is on
+        return;
 
     ConstraintRecord c = _Constraints[j];
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
@@ -230,12 +165,11 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
     bool inA = a != AVBD_INVALID && IsMember(a);
     bool inB = IsMember(b);
     if (inA == inB)
-        return; // the joint moves as a whole, or does not move
+        return;
 
     float3 pivot = pivotWord.xyz;
     float4 r = _RotatePivot[1];
 
-    // The pose of the body that moves, before and after. Its anchor is re-expressed: the world point it has now, in the frame it will have.
     uint mover = inA ? a : b;
     BodyPoseRecord before = _BodyPose[mover];
     float3 position2;
@@ -256,7 +190,6 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
     if (_RotateJointControl.y == 0u || kind != AVBD_CONSTRAINT_KIND_JOINT)
         return;
 
-    // The origin of the stretch of a linearly plastic joint follows the anchor on A, which is in the frame of A, when A is the body that moved.
     if (inA && (flags & AVBD_CONSTRAINT_FLAG_PLASTIC_LIN))
     {
         PlasticColdRecord cold = _PlasticCold[c.ident.w];
@@ -265,10 +198,9 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
         _PlasticCold[c.ident.w].reserved = cold.reserved;
     }
 
-    // The angular row: rest' = conj(rotA') rotA rest conj(rotB) rotB', so that the angular error rotA * rest ~ rotB is what it was.
     if (flags & AVBD_CONSTRAINT_FLAG_PLASTIC)
     {
-        float4 rotA = float4(0.0, 0.0, 0.0, 1.0); // a joint to the world: rotA is the identity
+        float4 rotA = float4(0.0, 0.0, 0.0, 1.0);
         if (a != AVBD_INVALID)
             rotA = _BodyPose[a].rotation;
         float4 rotB = _BodyPose[b].rotation;
@@ -301,11 +233,11 @@ void RotateBodies(uint3 id : SV_DispatchThreadID)
     MovedPose(s.position.xyz, s.rotation, pivotWord.xyz, r, position2, rotation2);
     s.position.xyz = position2;
     s.rotation = rotation2;
-    s.startPosition = s.position; // the step-start pose follows the move
+    s.startPosition = s.position;
     s.startRotation = s.rotation;
     _BodyState[slot] = s;
     WritePose(slot, s);
-    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
+    _BodyMeta[slot].state.w = 1u;
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -324,13 +256,13 @@ void RotateBodiesShiftStart(uint3 id : SV_DispatchThreadID)
     float3 position2;
     float4 rotation2;
     MovedPose(s.position.xyz, s.rotation, pivotWord.xyz, r, position2, rotation2);
-    s.startPosition.xyz += position2 - s.position.xyz;                                                                    // position - startPosition is what it was
-    s.startRotation = normalize(AvbdQuatMul(AvbdQuatMul(s.startRotation, AvbdQuatConjugate(s.rotation)), rotation2));    // rotation * inverse(startRotation) is what it was
+    s.startPosition.xyz += position2 - s.position.xyz;
+    s.startRotation = normalize(AvbdQuatMul(AvbdQuatMul(s.startRotation, AvbdQuatConjugate(s.rotation)), rotation2));
     s.position.xyz = position2;
     s.rotation = rotation2;
     _BodyState[slot] = s;
     WritePose(slot, s);
-    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
+    _BodyMeta[slot].state.w = 1u;
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -351,12 +283,11 @@ void RotateBodiesWithVelocity(uint3 id : SV_DispatchThreadID)
     MovedPose(s.position.xyz, s.rotation, pivotWord.xyz, r, position2, rotation2);
     s.position.xyz = position2;
     s.rotation = rotation2;
-    _BodyState[slot] = s; // the step-start pose is left alone
+    _BodyState[slot] = s;
     WritePose(slot, s);
-    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
+    _BodyMeta[slot].state.w = 1u;
 }
 
-// The offset that takes a point of the reference body to the target position (see the header: absolute targets). The other kernels of the call are the ones of a relative translation.
 [numthreads(1, 1, 1)]
 void ResolveOffsetTo(uint3 id : SV_DispatchThreadID)
 {
@@ -375,7 +306,6 @@ void ResolveOffsetTo(uint3 id : SV_DispatchThreadID)
     _RotatePivot[0] = word;
 }
 
-// The offset of a translation in world space. One thread, before any body moves. _RotateControl.z is the slot of the frame body (>= the capacity: none, the offset is in world space).
 [numthreads(1, 1, 1)]
 void ResolveOffset(uint3 id : SV_DispatchThreadID)
 {
@@ -385,7 +315,7 @@ void ResolveOffset(uint3 id : SV_DispatchThreadID)
     {
         bool blocked = slot >= _RotateControl.w || (_BodyFlags[slot] & AVBD_BODY_FLAG_FREE);
         if (!blocked && (_RotateControl.y & AVBD_ROTATE_MARKED) != 0u && ((_RotateMarks[slot >> 5] >> (slot & 31u)) & 1u) == 0u)
-            blocked = true; // a frame body that is not joined to the master is no direction to move along
+            blocked = true;
         word = blocked ? float4(0.0, 0.0, 0.0, 0.0) : float4(AvbdQuatRotate(_BodyPose[slot].rotation, _RotateLocal.xyz), 1.0);
     }
     _RotatePivot[0] = word;
@@ -405,7 +335,7 @@ void PatchJointsTranslate(uint3 id : SV_DispatchThreadID)
 
     uint j = _RotateJoints[item];
     if (j >= _RotateJointControl.z)
-        return; // the rotator does not check the list unless ValidateInput is on
+        return;
 
     ConstraintRecord c = _Constraints[j];
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
@@ -418,9 +348,8 @@ void PatchJointsTranslate(uint3 id : SV_DispatchThreadID)
     bool inA = a != AVBD_INVALID && IsMember(a);
     bool inB = IsMember(b);
     if (inA == inB)
-        return; // the joint moves as a whole, or does not move
+        return;
 
-    // The mover's rotation does not change, so a point of its frame is at the world point it was at minus t after the move: anchor' = anchor - R^T t.
     uint mover = inA ? a : b;
     float4 inverse = AvbdQuatConjugate(_BodyPose[mover].rotation);
     float3 shift = AvbdQuatRotate(inverse, offsetWord.xyz);
@@ -437,7 +366,6 @@ void PatchJointsTranslate(uint3 id : SV_DispatchThreadID)
         _Constraints[j].anchorB = anchor;
     }
 
-    // The origin of the stretch of a linearly plastic joint follows the anchor on A, which is in the frame of A, when A is the body that moved.
     if (inA && _RotateJointControl.y != 0u && kind == AVBD_CONSTRAINT_KIND_JOINT && (flags & AVBD_CONSTRAINT_FLAG_PLASTIC_LIN))
     {
         float4 origin = _PlasticCold[c.ident.w].reserved;
@@ -459,11 +387,11 @@ void TranslateBodies(uint3 id : SV_DispatchThreadID)
 
     BodyStateRecord s = _BodyState[slot];
     s.position.xyz = s.position.xyz + offsetWord.xyz;
-    s.startPosition = s.position; // the step-start pose follows the move
+    s.startPosition = s.position;
     s.startRotation = s.rotation;
     _BodyState[slot] = s;
     WritePose(slot, s);
-    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
+    _BodyMeta[slot].state.w = 1u;
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -479,10 +407,10 @@ void TranslateBodiesShiftStart(uint3 id : SV_DispatchThreadID)
 
     BodyStateRecord s = _BodyState[slot];
     s.position.xyz = s.position.xyz + offsetWord.xyz;
-    s.startPosition.xyz = s.startPosition.xyz + offsetWord.xyz; // position - startPosition is what it was: the move gives no velocity and takes none away
+    s.startPosition.xyz = s.startPosition.xyz + offsetWord.xyz;
     _BodyState[slot] = s;
     WritePose(slot, s);
-    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
+    _BodyMeta[slot].state.w = 1u;
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -498,9 +426,9 @@ void TranslateBodiesWithVelocity(uint3 id : SV_DispatchThreadID)
 
     BodyStateRecord s = _BodyState[slot];
     s.position.xyz = s.position.xyz + offsetWord.xyz;
-    _BodyState[slot] = s; // the step-start pose is left alone
+    _BodyState[slot] = s;
     WritePose(slot, s);
-    _BodyMeta[slot].state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
+    _BodyMeta[slot].state.w = 1u;
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]

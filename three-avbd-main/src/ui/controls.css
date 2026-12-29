@@ -1,8 +1,5 @@
 @import './tokens.css';
 
-/* The demos' controls (controls.ts): a dock of buttons with a scene picker and a settings
-   popover, in the look of the 3D page's title card. Pages can override the tokens. */
-
 .avbd-ui {
   --ui-bg: rgb(255 253 249 / 0.9);
   --ui-fg: var(--avbd-light-ink);
@@ -14,7 +11,6 @@
   position: fixed;
   top: 16px;
   right: 16px;
-  /* Above the scene panels, so an open menu is never under one */
   z-index: 12;
   display: flex;
   flex-direction: column;
@@ -122,7 +118,6 @@
 .avbd-ui .popover[hidden] {
   display: none;
 }
-/* Focused itself on opening (controls.ts): a ring only for the keyboard */
 .avbd-ui .popover:focus {
   outline: none;
 }
@@ -131,7 +126,6 @@
   outline-offset: 1px;
 }
 
-/* Collapsible sections (scene groups, settings' Advanced) */
 .avbd-ui .section + .section {
   border-top: 1px solid var(--ui-line);
 }
@@ -192,7 +186,6 @@
   content: '✓';
   margin-left: auto;
 }
-/* Device calibration's remark on a scene (device-budget.ts) */
 .avbd-ui .item .note {
   margin-left: auto;
   font-size: 11px;
@@ -207,7 +200,6 @@
   margin-left: 8px;
 }
 
-/* Settings rows */
 .avbd-ui .row {
   display: grid;
   grid-template-columns: 1fr auto;
@@ -280,7 +272,6 @@
 }
 
 @media (max-width: 760px) {
-  /* Phones: the dock spans the top, the scene name taking what the buttons leave */
   .avbd-ui {
     top: 12px;
     right: 12px;
@@ -309,7 +300,6 @@
   }
 }
 
-/* Scene cards (scene-panel.ts, wind-panel.ts): bottom right above the step time */
 .avbd-wind,
 .avbd-panel {
   --ui-bg: rgb(255 253 249 / 0.9);
@@ -387,7 +377,6 @@
   color: var(--ui-muted);
   text-align: center;
 }
-/* No step time to clear (the 2D page): sit in the corner, except on narrow screens where the card is below */
 @media (min-width: 761px) {
   body:not(:has(#timing)) :is(.avbd-wind, .avbd-panel) {
     bottom: 16px;
@@ -528,7 +517,6 @@
   stroke-linejoin: round;
 }
 
-/* Captions over bodies (labels in main.ts) */
 .avbd-label {
   position: fixed;
   left: 0;

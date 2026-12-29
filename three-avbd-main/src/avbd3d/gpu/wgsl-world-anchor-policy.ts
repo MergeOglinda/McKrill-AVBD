@@ -1,7 +1,5 @@
-// Private pass: ordinary warm-start history first, current-error hard rows second.
-// Uses the existing solve layout/group; no new resource, optional feature or solver variant.
 import { PRELUDE_3D, BODY_LIFECYCLE_WGSL, WORLD_ANCHOR_INERTIAL_HARD } from './layout.ts';
-export const worldAnchorPolicyWGSL = /* wgsl */ `
+export const worldAnchorPolicyWGSL = `
 ${PRELUDE_3D}
 ${BODY_LIFECYCLE_WGSL}
 @group(0) @binding(0) var<uniform> params: Params;

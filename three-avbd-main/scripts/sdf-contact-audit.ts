@@ -1,4 +1,3 @@
-// Bounded audit of detector separation versus retained solver material anchors.
 import { readFile, writeFile } from 'node:fs/promises';
 import { Quaternion, Vector3 } from 'three';
 import { create, globals } from 'webgpu';

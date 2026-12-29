@@ -1,5 +1,3 @@
-// Independent geometric evaluator: sweep-and-prune candidates, exact box/sphere tests.
-// No engine contacts or broadphase are reused. Dense scenes can still cost O(n²).
 import type { Scene } from './scenes.ts';
 import { STATE_SIZE } from './quality.ts';
 
@@ -12,7 +10,6 @@ export function axes(q: ArrayLike<number>): number[][] {
     [2 * (x*z + y*w), 2 * (y*z - x*w), 1 - 2 * (x*x + y*y)],
   ];
 }
-/** Minimum translation distance from the 15 OBB separating axes, including containment. */
 export function boxDepth(a: number[], qa: number[], sa: number[],
   b: number[], qb: number[], sb: number[]): number {
   const aa = axes(qa), bb = axes(qb), delta = b.map((v, i) => v - a[i]);
@@ -34,7 +31,6 @@ export function boxDepth(a: number[], qa: number[], sa: number[],
   return depth;
 }
 
-/** Sphere/OBB minimum translation, including a sphere center inside the box. */
 export function sphereBoxDepth(center: number[], radius: number, position: number[],
   rotation: number[], size: number[]): number {
   const delta = center.map((v, i) => v - position[i]);
@@ -67,7 +63,6 @@ export function contactQuality(scene: Scene, state: Float64Array) {
   poses.sort((a, b) => a.min[axis] - b.min[axis] || a.id - b.id);
   let maxDepth = 0, maxRelativeDepth = 0, candidatePairs = 0;
   let worstPair: number[] | null = null;
-  // Body 0 is the ground, measured separately by quality().
   for (let i = 0; i < poses.length; i++) {
     const a = poses[i];
     for (let j = i + 1; j < poses.length && poses[j].min[axis] < a.max[axis]; j++) {

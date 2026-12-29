@@ -1,11 +1,8 @@
-// GPU scaling for the 2D solver, headless through Dawn: joint lattices (no contacts) and box
-// piles (the full contact pipeline). Reports GPU time (timestamp queries, median of 10 steps)
-// and wall time per step with the queue drained. Usage: pnpm bench2d:gpu [iterations]
 import { boxRain, jointLatticeSoa, pyramid, wreckingBall } from '../src/avbd2d/bench-scenes.ts';
 import { GpuSolver2D, PHASES, type StepProfile } from '../src/avbd2d/gpu/solver.ts';
 import { parallelParams, Solver } from '../src/avbd2d/ref/solver.ts';
 import { SoaSolver2D } from '../src/avbd2d/soa/solver.ts';
-import { device, skip } from '../tests-gpu/device.ts';
+import { device, skip } from './gpu-device.ts';
 
 if (!device) {
   console.log(`skipped: ${skip}`);
@@ -41,7 +38,6 @@ const cases: [string, () => SoaSolver2D][] = [
 
 for (const [name, make] of cases) {
   const gpu = new GpuSolver2D(device, make());
-  // Settle into contact (and let capacities / colour cap adapt), as an app would
   for (let i = 0; i < 240; i++) {
     gpu.step();
     if (i % 60 === 59) gpu.adapt(await gpu.readCounters());
@@ -60,7 +56,6 @@ for (const [name, make] of cases) {
   await device.queue.onSubmittedWorkDone();
   const wall = (performance.now() - t) / frames;
   const c = await gpu.readCounters();
-  // Median per phase over the profiled steps
   const median = (key: keyof StepProfile) => {
     const v = profiles.map((p) => p[key]).sort((a, b) => a - b);
     return v.length ? v[v.length >> 1].toFixed(2) : '—';

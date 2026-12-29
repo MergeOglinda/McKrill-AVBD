@@ -1,11 +1,3 @@
-// CPU-only settling trace for one comparison scene: per-step max speed and final heights.
-// Never opens a GPU device. The AVBD CPU reference (src/avbd3d/ref) collides every body as a
-// box, so `--engine ref` treats spheres as 2r cubes; `--engine ref-sdf` keeps the same
-// reference solver and gives it the opt-in CPU SDF contacts (analytic spheres and boxes).
-//
-// node --experimental-transform-types --no-warnings scripts/settling-trace.ts sphere-pile-100
-//   --engine ref|ref-sdf|rapier [--iterations 4 --steps 600 --dt 0.016666666666666666]
-//   [--jitter 0.001 --jitter-seed 1 --json trace.json]
 import { writeFileSync } from 'node:fs';
 import { createAdapter } from '../src/comparison/adapters.ts';
 import { DEFAULTS } from '../src/comparison/run.ts';
@@ -36,7 +28,6 @@ const scene: Scene = jitterScene(makeScene(args[0]), jitter, jitterSeed);
 
 let step: () => void, state: () => Promise<Float64Array>, destroy = () => {};
 if (engine === 'rapier') {
-  // Rapier ignores the device argument.
   const adapter = await createAdapter('rapier', scene, { ...DEFAULTS, dt, rapierIterations: iterations }, null as unknown as GPUDevice);
   step = () => adapter.step(); state = () => adapter.snapshot(); destroy = () => adapter.destroy();
 } else {
@@ -57,7 +48,6 @@ const initial = await state();
 const top = Math.max(...dynamic.map(i => initial[i * STATE_SIZE + 2]));
 const topLayer = dynamic.filter(i => initial[i * STATE_SIZE + 2] > top - 0.25);
 const maxSpeed: number[] = [];
-/** Is the motion a few stray bodies or the whole scene? Speeds in m/s, energy in J. */
 const distribution = (x: Float64Array) => {
   const v = dynamic.map(i => Math.hypot(x[i * STATE_SIZE + 7], x[i * STATE_SIZE + 8], x[i * STATE_SIZE + 9]));
   const sorted = [...v].sort((a, b) => a - b);
@@ -77,7 +67,6 @@ const final = await state();
 destroy();
 const z = (x: Float64Array, i: number) => x[i * STATE_SIZE + 2];
 const topZ = topLayer.map(i => z(final, i));
-// A body that ends more than half a radius/half-box below where it started has fallen.
 const fallen = dynamic.filter(i => z(final, i) < z(initial, i) - 0.25).length;
 const peak = maxSpeed.reduce((best, v, i) => v > maxSpeed[best] ? i : best, 0);
 const summary = {

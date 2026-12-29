@@ -1,5 +1,3 @@
-// Matched current-source settling acceptance, never a performance benchmark.
-// Usage: nice -n 15 node --experimental-transform-types scripts/sdf-settling-ensemble.ts BASELINE_DIR OUT.json
 import {readFile,writeFile,mkdir} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {execFileSync,spawn} from 'node:child_process';
@@ -37,8 +35,6 @@ async function worker(root:string,out:string,seed:number){
     try{
      const samples:Sample[]=[];
      for(let frame=1;frame<=frames;frame++){
-      // Identical instrumentation for both sources: every-substep overflow, finite poses,
-      // independent geometric probes, post-step energy, and a drained queue before yielding.
       samples.push(await measuredFrame(scene,world,bodies,frame,frame%probeEvery===0));
       if(errors.length)throw new Error(errors.join('\n'));
       await device.queue.onSubmittedWorkDone();await new Promise(r=>setTimeout(r,5));

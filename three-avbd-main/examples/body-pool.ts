@@ -1,8 +1,6 @@
-// Installed projects import these same public entries from 'three-avbd' and 'three-avbd/pool'.
 import { World } from '../src/lib/index.ts';
 import { BodyPool } from '../src/lib/pool.ts';
 
-/** Call with an application-owned WebGPU device: a fixed-storage World, a pool, churn. */
 export async function bodyPool(device: GPUDevice) {
   const world = await World.create({ device, maxBodies: 33, storage: {
     growth: 'fixed', pairs: 4096, contacts: 8192, manifolds: 4096, joints: 256, hullVec4s: 4096 } });

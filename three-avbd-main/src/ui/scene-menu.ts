@@ -1,6 +1,3 @@
-// The scene menu shared by the 3D (index.html) and 2D (2d.html) demos: each demo's scenes
-// grouped by kind, plus the other demo's (choosing one opens that demo). Shown by controls.ts.
-
 import { allScenes2D } from '../avbd2d/sim.ts';
 import { allScenes3D } from '../avbd3d/sim.ts';
 
@@ -9,7 +6,6 @@ export type Dimension = '2d' | '3d';
 interface MenuItem {
   label: string;
   value: string;
-  /** A short remark shown beside it (e.g. that the scene will be slow on this device). */
   note?: string;
 }
 
@@ -20,11 +16,9 @@ export interface MenuGroup {
 
 export interface SceneMenu {
   own: MenuGroup[];
-  /** The other demo's scenes, under one heading. */
   other: { title: string; groups: MenuGroup[] };
 }
 
-/** Kinds of scene, by name; a scene not listed here goes under "More". */
 const KINDS: Record<Dimension, Record<string, string[]>> = {
   '3d': {
     'Paper scenes (GPU)': [
@@ -66,13 +60,11 @@ const KINDS: Record<Dimension, Record<string, string[]>> = {
   },
 };
 
-/** Scenes kept for the tests and URLs but not listed (the demos' empty sandboxes). */
 const UNLISTED = new Set(['Ground', 'Empty']);
 
 const PAGES: Record<Dimension, string> = { '3d': '/', '2d': '/2d.html' };
 const TITLES: Record<Dimension, string> = { '3d': '3D', '2d': '2D' };
 
-/** One demo's scenes among `names`, grouped and ordered by kind. */
 function groupsOf(dim: Dimension, names: string[], toValue: (name: string) => string, noteOf: (name: string) => string | undefined = () => undefined): MenuGroup[] {
   const kinds = KINDS[dim];
   const listed = new Set(Object.values(kinds).flat());
@@ -86,11 +78,6 @@ function groupsOf(dim: Dimension, names: string[], toValue: (name: string) => st
   return groups.filter((g) => g.items.length > 0);
 }
 
-/**
- * The menu for the demo `dim`: its own scenes (values are scene names; `available` lists the
- * ones this browser can run; `noteOf` remarks on them), and the other demo's (values
- * "2d:Name" / "3d:Name").
- */
 export function sceneMenu(dim: Dimension, available: string[], noteOf?: (name: string) => string | undefined): SceneMenu {
   const other: Dimension = dim === '3d' ? '2d' : '3d';
   const otherNames = (other === '3d' ? allScenes3D : allScenes2D).map((s) => s.name);
@@ -100,7 +87,6 @@ export function sceneMenu(dim: Dimension, available: string[], noteOf?: (name: s
   };
 }
 
-/** For a value from the other demo's groups, the URL that opens it; null for this demo's scenes. */
 export function otherDemoUrl(value: string): string | null {
   const m = /^(2d|3d):(.+)$/.exec(value);
   return m ? `${PAGES[m[1] as Dimension]}?scene=${encodeURIComponent(m[2])}` : null;

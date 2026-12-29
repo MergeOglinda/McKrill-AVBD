@@ -2,24 +2,16 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// A 6x6 matrix stored as four 3x3 blocks. Rows/columns 0-2 are the linear degrees of freedom of a
-    /// rigid body and 3-5 the angular ones. Used for the per-body Hessian of the AVBD primal update,
-    /// which is symmetric positive definite and solved with <see cref="TrySolveLDLT"/>.
-    /// Written for clarity and determinism (the CPU oracle), not for speed.
-    /// </summary>
     public struct Mat6
     {
-        public float3x3 ll; // rows 0-2, cols 0-2
-        public float3x3 la; // rows 0-2, cols 3-5
-        public float3x3 al; // rows 3-5, cols 0-2
-        public float3x3 aa; // rows 3-5, cols 3-5
+        public float3x3 ll;
+        public float3x3 la;
+        public float3x3 al;
+        public float3x3 aa;
 
         public static Mat6 Zero => default;
 
         public static Mat6 Identity => new Mat6 { ll = float3x3.identity, aa = float3x3.identity };
-
-        // ---- element access ------------------------------------------------------------------
 
         public float Get(int r, int c)
         {
@@ -48,29 +40,22 @@ namespace McKrill.Avbd.Reference
             m[c] = col;
         }
 
-        // ---- assembly helpers (keep the matrix symmetric) ---------------------------------------
-
-        /// <summary>Adds a 3x3 block to the linear-linear corner.</summary>
         public void AddLinear(float3x3 b) => ll += b;
 
-        /// <summary>Adds a 3x3 block to the angular-angular corner.</summary>
         public void AddAngular(float3x3 b) => aa += b;
 
-        /// <summary>Adds b to the linear-angular block and transpose(b) to the angular-linear block.</summary>
         public void AddCoupling(float3x3 b)
         {
             la += b;
             al += math.transpose(b);
         }
 
-        /// <summary>Adds lin * I to the linear diagonal and ang * I to the angular diagonal.</summary>
         public void AddScaledIdentity(float lin, float ang)
         {
             ll += lin * float3x3.identity;
             aa += ang * float3x3.identity;
         }
 
-        /// <summary>Adds k * j * j^T (a rank-one, stiffness-weighted Jacobian term).</summary>
         public void AddOuter(Vec6 j, float k)
         {
             ll += k * AvbdQuat.Outer(j.lin, j.lin);
@@ -78,7 +63,6 @@ namespace McKrill.Avbd.Reference
             AddCoupling(k * AvbdQuat.Outer(j.lin, j.ang));
         }
 
-        /// <summary>Adds another matrix element-wise.</summary>
         public void Add(Mat6 o)
         {
             ll += o.ll;
@@ -86,8 +70,6 @@ namespace McKrill.Avbd.Reference
             al += o.al;
             aa += o.aa;
         }
-
-        // ---- products ---------------------------------------------------------------------------
 
         public Vec6 Mul(Vec6 v)
         {
@@ -104,16 +86,9 @@ namespace McKrill.Avbd.Reference
             return true;
         }
 
-        // ---- LDL^T solve ------------------------------------------------------------------------
-
-        /// <summary>
-        /// Solves A x = b for a symmetric positive definite A using an LDL^T factorization (no pivoting).
-        /// Only the lower triangle of A is read. Returns false, with x = 0, if a pivot is not greater than
-        /// <paramref name="minPivot"/> or is NaN, i.e. when A is not numerically positive definite.
-        /// </summary>
         public bool TrySolveLDLT(Vec6 b, out Vec6 x, float minPivot = 1e-20f)
         {
-            Mat6 a = this; // factored in place: strict lower triangle = L (unit diagonal implied), diagonal = D
+            Mat6 a = this;
             Vec6 v = default;
 
             for (int j = 0; j < 6; j++)
@@ -123,7 +98,7 @@ namespace McKrill.Avbd.Reference
                 float dj = a.Get(j, j);
                 for (int k = 0; k < j; k++) dj -= a.Get(j, k) * v[k];
 
-                if (!(dj > minPivot)) // also rejects NaN
+                if (!(dj > minPivot))
                 {
                     x = default;
                     return false;
@@ -141,7 +116,6 @@ namespace McKrill.Avbd.Reference
 
             Vec6 y = b;
 
-            // Forward substitution: L y = b
             for (int i = 0; i < 6; i++)
             {
                 float s = y[i];
@@ -149,10 +123,8 @@ namespace McKrill.Avbd.Reference
                 y[i] = s;
             }
 
-            // Diagonal: D z = y
             for (int i = 0; i < 6; i++) y[i] /= a.Get(i, i);
 
-            // Backward substitution: L^T x = z
             for (int i = 5; i >= 0; i--)
             {
                 float s = y[i];

@@ -42,7 +42,6 @@ namespace ProfilerDataExporter
 
         public IList<FunctionData> CalculateStats(ProfilerColumn[] columnsToShow, ProfilerColumn sortColumn)
         {
-            //using (Profiler.AddSample(Profiler.SamplerType.CalculateStats))
             {
                 var firstFrameIndex = ProfilerDriver.firstFrameIndex;
                 var lastFrameIndex = ProfilerDriver.lastFrameIndex;

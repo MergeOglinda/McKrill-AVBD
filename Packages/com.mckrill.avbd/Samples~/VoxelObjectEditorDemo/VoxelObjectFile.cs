@@ -7,36 +7,11 @@ using UnityEngine;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>
-    /// Reads and writes the voxel JSON of <c>Tools/Voxelize/voxelize_stl.py</c> (format <c>mckrill-avbd-voxels</c>, version 1, described in <c>Tools/Voxelize/README.md</c>) for
-    /// <see cref="VoxelObjectModel"/>. A file saved here is read by the JSON Mesh Import Demo as any other voxel file.
-    ///
-    /// The optional chunk arrays of a file made with <c>--smooth</c> (the baked pieces of the smooth surface, one for each voxel on the surface) are kept for each voxel:
-    /// loading reads the chunk of a voxel, an edit leaves it alone, and saving writes the chunks of the voxels that are still there. A voxel that was removed loses its chunk, a
-    /// voxel that was added has none and is drawn as a box by the JSON Mesh Import Demo. The chunks of the voxels next to a removed one stay as they were baked, with their flat
-    /// face where the removed voxel touched them. If the chunk arrays of a file are inconsistent, they are left out and loading says so. A joint can join any two voxels of the file, also two that are far apart.
-    ///
-    /// Voxels that were moved off the grid are saved in the optional <c>voxelOffsets</c> array: three numbers for each voxel, how far it is from the middle of its cell, in cells (each within -0.5 to 0.5).
-    /// The array is there only when some voxel is off the grid. A reader that does not know it puts every voxel in the middle of its cell.
-    ///
-    /// The file can have an optional <c>labels</c> array (an addition to version 1 that readers that do not know it ignore): <c>[{"name": "arm", "voxels": [3, 4, 5]}, ...]</c>, a name and
-    /// the numbers of the voxels that have it. A voxel can be in any number of labels, and the order of the labels is kept.
-    ///
-    /// The file can also have an optional <c>hinges</c> array (another addition that other readers ignore), one entry for each hinge of the object, see <see cref="HingeData"/>: the editor reads
-    /// the name, the two labels and the axis and finds the hinge's joints again from the joints and the labels; the JSON Mesh Import Demo reads the points of the axis and the pairs of voxels
-    /// and makes a hinge (<c>AvbdConstraintBuffers.AddHinge</c>) of each pair instead of an ordinary joint. The pairs are written for the joints that cross the frontier of the piece
-    /// (<see cref="VoxelObjectModel.ResolveHinge"/>); a hinge whose labels are missing or whose center label does not hold exactly one voxel is not written (<see cref="HingeProblems"/>).
-    ///
-    /// The optional <c>voxelSets</c> and <c>jointSets</c> arrays hold the property sets (labels that carry properties, see the properties section of <see cref="VoxelObjectModel"/>): each entry has
-    /// the name of its label, its properties and the voxels (or the pairs of voxels of the joints) that take them, which are what the JSON Mesh Import Demo reads. A property that an entry does
-    /// not have is as the program has it. See <see cref="VoxelSetData"/> and <see cref="JointSetData"/>.
-    /// </summary>
     public static class VoxelObjectFile
     {
         public const string FormatName = "mckrill-avbd-voxels";
         public const int FormatVersion = 1;
 
-        /// <summary>The keys of the file that the editor reads, as <see cref="JsonUtility"/> fills them.</summary>
         [Serializable]
         public sealed class Data
         {
@@ -51,16 +26,13 @@ namespace McKrill.Avbd.Samples
             public int voxelCount;
             public int jointCount;
             public int[] voxels;
-            public float[] voxelOffsets; // optional
+            public float[] voxelOffsets;
             public int[] joints;
-            public LabelData[] labels; // optional
-            public HingeData[] hinges; // optional
-            public VoxelSetData[] voxelSets; // optional
-            public JointSetData[] jointSets; // optional
+            public LabelData[] labels;
+            public HingeData[] hinges;
+            public VoxelSetData[] voxelSets;
+            public JointSetData[] jointSets;
 
-            // Optional (the voxelizer's --smooth), as in VoxelMeshData: chunk c belongs to voxel chunkVoxels[c], has the vertices chunkVertexStart[c] to chunkVertexStart[c + 1] - 1
-            // (three floats each in chunkPositions and chunkNormals) and the triangles chunkTriangleStart[c] to chunkTriangleStart[c + 1] - 1 (three vertex numbers each in
-            // chunkTriangles, counted from the chunk's first vertex).
             public int chunkCount;
             public int[] chunkVoxels;
             public int[] chunkVertexStart;
@@ -70,11 +42,6 @@ namespace McKrill.Avbd.Samples
             public int[] chunkTriangles;
         }
 
-        /// <summary>
-        /// A hinge of the optional <c>hinges</c> array. <c>name</c>, <c>piece</c> (the label of the rotating piece), <c>center</c> (the label of the voxel the axis goes through) and <c>axis</c>
-        /// (three numbers, the direction, in the frame of the file) are what the editor needs. <c>axisPoints</c> (six numbers: two points of the axis in the frame of the file) and <c>pairs</c>
-        /// (voxel numbers, two for each joint that is a hinge joint, each pair also in <c>joints</c>) are what a reader that only plays the object needs.
-        /// </summary>
         [Serializable]
         public sealed class HingeData
         {
@@ -84,10 +51,9 @@ namespace McKrill.Avbd.Samples
             public float[] axis;
             public float[] axisPoints;
             public int[] pairs;
-            public PropertyData stiffness, linearFracture, linearYield, stretchLimit, friction; // optional: what the hinge joints get
+            public PropertyData stiffness, linearFracture, linearYield, stretchLimit, friction;
         }
 
-        /// <summary>A property: <c>mode</c> 0 as the program has it, 1 off (infinite), 2 the number in <c>value</c> (see <see cref="PropertyValue"/>). Left out of the file when it is mode 0.</summary>
         [Serializable]
         public sealed class PropertyData
         {
@@ -95,7 +61,6 @@ namespace McKrill.Avbd.Samples
             public float value;
         }
 
-        /// <summary>A voxel property set: the label's name, the density (a multiple of the program's) and the friction, and the numbers of the voxels that take them.</summary>
         [Serializable]
         public sealed class VoxelSetData
         {
@@ -105,10 +70,6 @@ namespace McKrill.Avbd.Samples
             public int[] voxels;
         }
 
-        /// <summary>
-        /// A joint property set: the label's name and the scope (<c>inside</c>, <c>touching</c> or <c>border</c>, for the editor), the properties and the pairs of voxel numbers (two for each joint,
-        /// each also in <c>joints</c>) that take them.
-        /// </summary>
         [Serializable]
         public sealed class JointSetData
         {
@@ -118,7 +79,6 @@ namespace McKrill.Avbd.Samples
             public int[] pairs;
         }
 
-        /// <summary>A label of the optional <c>labels</c> array: a name and the numbers of the voxels that have it.</summary>
         [Serializable]
         public sealed class LabelData
         {
@@ -126,9 +86,6 @@ namespace McKrill.Avbd.Samples
             public int[] voxels;
         }
 
-        /// <summary>
-        /// Parses and checks the text of a voxel file. On success <paramref name="message"/> is null or a warning (what was left out); on failure it says what is wrong.
-        /// </summary>
         public static bool TryParse(string json, string name, out VoxelObjectModel model, out string message)
         {
             model = null;
@@ -330,7 +287,7 @@ namespace McKrill.Avbd.Samples
                     }
                 }
                 if (left > 0 && warnings.Count > 3)
-                    warnings.RemoveRange(3, warnings.Count - 3); // the first few say enough
+                    warnings.RemoveRange(3, warnings.Count - 3);
             }
             ReadPropertySets(data, result, warnings);
             if (HasChunkArrays(data))
@@ -360,7 +317,6 @@ namespace McKrill.Avbd.Samples
 
         static bool NotEmpty(Array array) => array != null && array.Length > 0;
 
-        // The same checks as VoxelMeshData, for the chunk arrays of a file with data.voxelCount voxels; null if they are consistent, otherwise what is wrong.
         static string CheckChunks(Data d)
         {
             int count = d.chunkCount;
@@ -400,7 +356,6 @@ namespace McKrill.Avbd.Samples
             return null;
         }
 
-        // Gives each voxel with a chunk its piece of the arrays (checked by CheckChunks); cells[n] is voxel n.
         static void ReadChunks(Data d, VoxelCell[] cells, VoxelObjectModel into)
         {
             for (int c = 0; c < d.chunkCount; c++)
@@ -417,11 +372,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        /// <summary>
-        /// The text of a voxel file for the object. The grid is moved so that the lowest voxel has index 0 and the highest index is the grid size minus 1 (the origin moves with it, so
-        /// no voxel changes its place in the world), the voxels are in the order i, j, k, and each joint is a pair of voxel numbers, smaller first. Null (and an error) when the
-        /// object has no voxels, which the file format does not allow.
-        /// </summary>
         public static string ToJson(VoxelObjectModel model, out string error)
         {
             error = null;
@@ -453,7 +403,6 @@ namespace McKrill.Avbd.Samples
                 return null;
             }
 
-            // The voxel numbers are the positions in the sorted list.
             var cells = new List<VoxelCell>(model.VoxelCount);
             foreach (VoxelCell cell in model.Voxels)
                 cells.Add(cell);
@@ -465,11 +414,10 @@ namespace McKrill.Avbd.Samples
             var pairs = new List<long>(model.LinkCount);
             foreach (VoxelLink link in model.Links)
             {
-                // A joint that ends at a voxel that is not there cannot happen through the model's edits; it is left out rather than written wrong.
                 if (number.TryGetValue(link.a, out int a) && number.TryGetValue(link.b, out int b))
                     pairs.Add(((long)a << 32) | (uint)b);
             }
-            pairs.Sort(); // by the number of the first voxel, then of the second (a < b because link.a < link.b)
+            pairs.Sort();
 
             var text = new StringBuilder(64 + cells.Count * 16 + pairs.Count * 16);
             text.Append("{\n");
@@ -512,7 +460,6 @@ namespace McKrill.Avbd.Samples
             }
             text.Append(']');
 
-            // The labels, as the numbers of their voxels (the positions in the sorted list), increasing.
             if (model.LabelNames.Count > 0)
             {
                 text.Append(",\n  \"labels\": [");
@@ -546,7 +493,6 @@ namespace McKrill.Avbd.Samples
 
         static PropertyValue ReadProperty(PropertyData p) => p == null ? default : new PropertyValue { mode = p.mode, value = p.value };
 
-        // The property sets of the file: each goes to the label of its name (the label must be in the file). One that is not usable is left out, with a warning.
         static void ReadPropertySets(Data data, VoxelObjectModel model, List<string> warnings)
         {
             if (data.voxelSets != null)
@@ -592,10 +538,6 @@ namespace McKrill.Avbd.Samples
                 }
         }
 
-        /// <summary>
-        /// What is wrong with the hinges of the object, one text for each hinge that the file will not have (a label that is not there any more, a center label that does not hold exactly one
-        /// voxel). Empty when every hinge can be written.
-        /// </summary>
         public static List<string> HingeProblems(VoxelObjectModel model)
         {
             var problems = new List<string>();
@@ -610,7 +552,6 @@ namespace McKrill.Avbd.Samples
             text.Append(", \"").Append(key).Append("\": {\"mode\": ").Append(p.mode).Append(", \"value\": ").Append(Number(p.mode == PropertyValue.Number ? p.value : 0f)).Append('}');
         }
 
-        // The property sets that have voxels or joints, as resolved now (a voxel or a joint is in the first set that has it). `voxelSets` first, then `jointSets`.
         static void AppendPropertySets(StringBuilder text, VoxelObjectModel model, Dictionary<VoxelCell, int> number)
         {
             List<VoxelObjectModel.ResolvedVoxelSet> voxelSets = model.ResolveVoxelSets();
@@ -668,7 +609,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // The hinges that can be resolved, each with its axis, the two points of the axis and the pairs of voxels of its joints (smaller number first, increasing).
         static void AppendHinges(StringBuilder text, VoxelObjectModel model, Dictionary<VoxelCell, int> number)
         {
             if (model.HingeCount == 0)
@@ -709,7 +649,6 @@ namespace McKrill.Avbd.Samples
             text.Append("\n  ]");
         }
 
-        // The chunk arrays for the voxels that have a chunk (cells is in the order of the voxel numbers, so chunkVoxels increases); nothing for an object without chunks.
         static void AppendChunks(StringBuilder text, VoxelObjectModel model, List<VoxelCell> cells)
         {
             var numbers = new List<int>();
@@ -767,7 +706,6 @@ namespace McKrill.Avbd.Samples
                 }
         }
 
-        // A float as JSON text that reads back as the same float, whatever the language of the system.
         static string Number(float x) => x.ToString("R", CultureInfo.InvariantCulture);
 
         static string Quote(string s)
@@ -784,9 +722,6 @@ namespace McKrill.Avbd.Samples
             return quoted.ToString();
         }
 
-        /// <summary>
-        /// Writes the object to a file (through a temporary file next to it, so a failed write does not destroy an existing file). The folder is created when needed.
-        /// </summary>
         public static bool TrySave(string path, VoxelObjectModel model, out string error)
         {
             string json = ToJson(model, out error);

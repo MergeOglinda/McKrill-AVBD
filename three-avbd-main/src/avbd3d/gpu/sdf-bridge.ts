@@ -1,4 +1,3 @@
-// Internal collision replacement, with spatial automatic or explicit candidate pairs.
 import type { Field } from '../ref/sdf/shapes.ts';
 import { collisionParams, type CollisionParams } from '../ref/sdf/manifold.ts';
 import { packSdfPairs, packSdfParams, checkSdfPointCapacity, sdfResultWords, SDF_MAX_POINTS, type SdfPair } from './sdf-layout.ts';
@@ -13,14 +12,8 @@ import { sdfRaycastWGSL, sdfRayLipschitz } from './sdf-raycast.ts';
 
 
 export interface SdfBridgeBody { field: Field; scale?: number; rotation?: [number,number,number,number] }
-/** GPU slot indices, with a > b. Key changes invalidate both sampling and force caches. */
 export type SdfBridgePair = Omit<SdfPair, 'previous'>;
 
-/** Replaces ALL collision detection while installed. Automatic mode spatially indexes a
- * fixed topology; explicit mode accepts candidates. Both apply GPU bounds/mask/joint filters.
- * Fields are snapshotted at construction. Solver mass/inertia and poses remain authoritative.
- * Install with solver.setCollisionBackend(bridge); detach through the same setter.
- */
 export class SdfCollisionBridge implements GpuCollisionBackend3D {
   private pairs: SdfBridgePair[] = [];
   private prior: SdfBridgePair[] = [];
@@ -42,9 +35,7 @@ export class SdfCollisionBridge implements GpuCollisionBackend3D {
   private readonly preparePipeline: GPUComputePipeline;
   private readonly exportPipeline: GPUComputePipeline;
   private readonly filterPipeline: GPUComputePipeline;
-  /** The per-step groups (filter, export, events), by the buffers they bind: those ping-pong. */
   private readonly groups: BindGroupCache;
-  /** Generate spatial candidates and remap pair history entirely on the GPU. */
   static async createAutomatic(solver: GpuSolver3D, bodies: readonly SdfBridgeBody[], params: Partial<CollisionParams> = {}, options: SdfBroadphaseOptions = {}): Promise<SdfCollisionBridge> {
     if(solver.isDestroyed) throw new Error('SDF solver was destroyed');
     if(!bodies.length || bodies.length!==solver.bodyCount) throw new Error('SDF bridge requires a field for every GPU body slot');
@@ -52,7 +43,6 @@ export class SdfCollisionBridge implements GpuCollisionBackend3D {
     solver.reserveCollisionCapacity(size.maxPairs*size.maxPoints);
     return this.create(solver,bodies,[],params,size);
   }
-  /** `maxPoints` (points per pair result, default 5) applies to explicit pairs; spatial sizes carry their own. */
   static async create(solver: GpuSolver3D, bodies: readonly SdfBridgeBody[], pairs: readonly SdfBridgePair[], params: Partial<CollisionParams> = {}, spatialSize?: ReturnType<typeof sdfBroadphaseOptions>, maxPoints: number = SDF_MAX_POINTS): Promise<SdfCollisionBridge> {
     if(solver.isDestroyed) throw new Error('SDF solver was destroyed');
     if(bodies.length!==solver.bodyCount || !bodies.length) throw new Error('SDF bridge requires a field for every GPU body slot');
@@ -112,8 +102,6 @@ export class SdfCollisionBridge implements GpuCollisionBackend3D {
   private group(pipeline:GPUComputePipeline,buffers:GPUBuffer[]): GPUBindGroup {
     return this.groups.get(pipeline,()=>pipeline.getBindGroupLayout(0),buffers);
   }
-  /** Reorder/remove candidates without losing identities. New fields/slot occupants need new keys.
-   * Capacity is fixed at construction; recreate the bridge to grow it or replace fields. */
   setPairs(pairs: readonly SdfBridgePair[]): void {
     if(this.disposed) throw new Error('SDF bridge is disposed');
     if(this.spatial)throw new Error('Automatic SDF candidates are GPU generated');
@@ -163,7 +151,6 @@ export class SdfCollisionBridge implements GpuCollisionBackend3D {
     if(count) {pass.setPipeline(this.exportPipeline);pass.setBindGroup(0,group);pass.dispatchWorkgroups(Math.ceil(count/64));}
     this.prior=this.pairs.map(p=>({...p}));
   }
-  /** Aggregate only for reporting, after solving; no CPU pose or force readback. */
   contactEventStorage() {
     this.prepare(this.solver);
     const d=this.solver.device, encoder=d.createCommandEncoder(), pass=encoder.beginComputePass();
@@ -173,7 +160,6 @@ export class SdfCollisionBridge implements GpuCollisionBackend3D {
     pass.dispatchWorkgroups(Math.max(1,Math.ceil((this.spatial?this.sdf.options.maxPairs:this.prior.length)/64)));pass.end();d.queue.submit([encoder.finish()]);
     return {manifolds:this.eventManifolds,contacts:this.eventContacts,counters:this.eventCounters};
   }
-  /** Current GPU poses, including writes since the last step. Small batches bound query work. */
   raycasts(rays: Ray[], ignore: number[], mask: number) {
     this.prepare(this.solver);
     if(rays.length>256)throw new Error('SDF raycasts support at most 256 rays per call');
@@ -189,7 +175,6 @@ export class SdfCollisionBridge implements GpuCollisionBackend3D {
     return this.raycaster.cast(this.sdf.storage.bodies,this.sdf.storage.atlas,this.solver.filterStorage,this.sdf.options.maxBodies,rays,ignore,mask);
   }
   get capacity():number {return this.sdf.options.maxPairs;}
-  /** Caller installs this replacement synchronously, before another solver step. */
   grown(required:number):SdfCollisionBridge {
     if(this.disposed||!this.spatial)throw new Error('SDF growth requires an active spatial bridge');
     if(!Number.isSafeInteger(required)||required<=this.capacity)throw new Error('Invalid SDF requested capacity');
@@ -211,13 +196,11 @@ export class SdfCollisionBridge implements GpuCollisionBackend3D {
       return bridge;
     } catch(error) {if(bridge)bridge.destroy();else {sdf?.destroy();spatial.destroy();}throw error;}
   }
-  /** Preserve solved-contact indices only for unchanged body identities and fields. */
   inheritHistory(previous:SdfCollisionBridge,retained:readonly boolean[]):void {
     if(this.disposed||previous.disposed||this.solver!==previous.solver||!this.spatial||!previous.spatial)
       throw new Error('Invalid SDF bridge history transfer');
     this.sdf.inheritHistory(previous.sdf,retained);
   }
-  /** Explicit diagnostic readback only; stepping never reads bodies/contacts to CPU. */
   async readResults() {const results=await this.sdf.readResults();return this.spatial?results.filter(r=>r.a!==0xffffffff):results;}
   readBroadphaseStats() {if(!this.spatial)throw new Error('Explicit candidates have no spatial grid');return this.spatial.readStats();}
   destroy(): void {

@@ -125,7 +125,6 @@ namespace ProfilerDataExporter
 
             if (calulateStatistics || sortTypeChanged)
             {
-                //using (Profiler.AddSample(Profiler.SamplerType.CalculateStatsTotal))
                 {
                     var statsCalculator = StatsCalculatorProvider.GetStatsCalculator(statsType);
                     var sortColumn = SortTypeToProfilerColum[sortType];
@@ -156,7 +155,6 @@ namespace ProfilerDataExporter
 
         private void UpdateFunctionStats(IList<FunctionData> stats)
         {
-            //using (Profiler.AddSample(Profiler.SamplerType.UpdateFunctionStats))
             {
                 listPool.Free(functionStats);
                 functionStats.Clear();
@@ -187,7 +185,6 @@ namespace ProfilerDataExporter
             {
                 ExportProfilerData();
             }
-            // The frame selected in the Profiler window, or the last recorded one if there is no selection.
             var currentFrame = profilerWindow != null ? (int)profilerWindow.selectedFrameIndex : -1;
             if (currentFrame < 0)
                 currentFrame = ProfilerDriver.lastFrameIndex;
@@ -258,7 +255,6 @@ namespace ProfilerDataExporter
         {
             var profilerData = ProfilerData.GetProfilerData(firstFrameIndex, lastFrameIndex, selectedPropertyPath);
             File.WriteAllText(filePath, profilerData.ToString());
-            // Fully qualified: System.Diagnostics is imported for Process, so bare Debug is ambiguous.
             UnityEngine.Debug.Log($"[ProfilerDataExporter] Exported {profilerData.frames.Count} frame(s) to {Path.GetFullPath(filePath)}");
             profilerData.Clear();
         }

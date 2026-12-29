@@ -29,7 +29,6 @@ namespace ProfilerDataExporter
             return element;
         }
 
-        // IAllocator<T> implementation
         public T Allocate()
         {
             if (freeElements.Count > 0)
@@ -40,13 +39,11 @@ namespace ProfilerDataExporter
             return CreateElement();
         }
 
-        // IAllocator<T> implementation
         public virtual void Free(T element)
         {
             freeElements.Push(element);
         }
 
-        // IAllocator<T> implementation
         public void Free(IList<T> elements)
         {
             for (int i = 0; i < elements.Count; ++i)

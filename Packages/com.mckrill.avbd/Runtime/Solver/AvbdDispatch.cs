@@ -10,10 +10,6 @@ namespace McKrill.Avbd
         static readonly int BaseId = Shader.PropertyToID("_Base");
         static readonly int CountId = Shader.PropertyToID("_Count");
 
-        /// <summary>
-        /// Dispatches a 1D kernel over <paramref name="count"/> items. The kernel reads _Base and _Count and handles item
-        /// index _Base + SV_DispatchThreadID.x. Counts needing more than 65535 thread groups are split over several dispatches.
-        /// </summary>
         public static void Linear(Cs shader, int kernel, int count)
         {
             if (count <= 0)
@@ -28,10 +24,6 @@ namespace McKrill.Avbd
             }
         }
 
-        /// <summary>
-        /// Like <see cref="Linear(Cs, int, int)"/>, over the items [first, first + count). The kernel reads _Base and _Count and handles item
-        /// _Base + SV_DispatchThreadID.x when it is below _Count (so _Count is the end of the range, not its size).
-        /// </summary>
         public static void Range(Cs shader, int kernel, int first, int count)
         {
             if (count <= 0)

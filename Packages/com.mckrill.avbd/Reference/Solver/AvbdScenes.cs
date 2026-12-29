@@ -2,14 +2,8 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// Scenes copied number-for-number from upstream avbd-demo3d scenes.h, for parity tests and
-    /// benchmarks. They live in upstream's z-up frame and assume the default gravity (0, 0, -10).
-    /// Each builder clears the solver first, like upstream.
-    /// </summary>
     public static class AvbdScenes
     {
-        /// <summary>A big static ground slab and one box dropped from z = 4.</summary>
         public static void Ground(ReferenceSolver s)
         {
             s.Clear();
@@ -17,7 +11,6 @@ namespace McKrill.Avbd.Reference
             s.AddBody(new float3(1f, 1f, 1f), 1f, 0.5f, new float3(0f, 0f, 4f));
         }
 
-        /// <summary>Ten unit boxes in a column above a ground slab, each starting 0.5 above the one below.</summary>
         public static void Stack(ReferenceSolver s)
         {
             s.Clear();
@@ -26,7 +19,6 @@ namespace McKrill.Avbd.Reference
                 s.AddBody(new float3(1f, 1f, 1f), 1f, 0.5f, new float3(0f, 0f, i * 1.5f + 1f));
         }
 
-        /// <summary>A triangular pyramid of 1 x 0.5 x 0.5 boxes, <paramref name="size"/> boxes along the base (upstream: 16).</summary>
         public static void Pyramid(ReferenceSolver s, int size = 16)
         {
             s.Clear();
@@ -38,7 +30,6 @@ namespace McKrill.Avbd.Reference
                         new float3(x * 1.01f + y * 0.5f - size / 2f, 0f, y * 0.85f + 0.5f));
         }
 
-        /// <summary>A 20-link chain of hinged boxes hanging from a static first link, with a far-away ground.</summary>
         public static void Rope(ReferenceSolver s)
         {
             s.Clear();
@@ -54,7 +45,6 @@ namespace McKrill.Avbd.Reference
             }
         }
 
-        /// <summary>A 2x2x2 block hanging from a static anchor on a spring (stiffness 100, rest length 4).</summary>
         public static void Spring(ReferenceSolver s)
         {
             s.Clear();

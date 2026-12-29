@@ -1,17 +1,4 @@
-// Stage P: predict. For every dynamic body, computes the inertial target and the adaptively warm-started pose.
-// Mirrored by Reference/Stages/CpuPredict.cs, which the tests compare against.
-//
-// Four kernels, so that a step only runs the code it needs:
-//   Predict                  plain.
-//   PredictExplosions        first applies the explosions queued for this step (AvbdSolver.Explode) to the velocities.
-//   PredictForces            adds the acceleration of the force fields (AvbdSolver.AddForceField) to the inertial target.
-//   PredictForcesExplosions  both: the explosions first, and the force fields see the velocity they left.
-//   ResolveExplosions        before any of those, when an explosion is anchored to a body: turns its local center into a world one, from the pose at the start of the step.
-//   ForceFieldClear, ForceFieldAccumulate   before a predict with spring fields: the centroid of the group of each spring (see AvbdForceFields.hlsl).
-//   BuildSolveHeader         once per step, after the constraint init: the 32 B record per body that the primal sweep reads (BodySolveRecord).
-// The code and the buffers of the explosions and of the force fields only exist in the kernels that use them, so a step without either runs exactly
-// the code it ran before them.
-
+#pragma use_dxc d3d12
 #pragma kernel Predict
 #pragma kernel PredictExplosions AVBD_EXPLOSIONS
 #pragma kernel PredictForces AVBD_FORCES
@@ -26,29 +13,26 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdMath.hlsl"
 
 RWStructuredBuffer<BodyStateRecord>    _BodyState;
-RWStructuredBuffer<BodyPoseRecord>     _BodyPose;      // a copy of the pose in _BodyState (see BodyPoseRecord)
+RWStructuredBuffer<BodyPoseRecord>     _BodyPose;
 RWStructuredBuffer<BodyInertialRecord> _BodyInertial;
 StructuredBuffer<BodyMassRecord>       _BodyMass;
 StructuredBuffer<uint>                 _BodyFlags;
 StructuredBuffer<BodyRangeRecord>      _BodyRange;
-RWStructuredBuffer<BodySolveRecord>    _BodySolve;      // written by BuildSolveHeader only
-StructuredBuffer<BodyMetaRecord>       _BodyMeta;       // the group mask (ident.y), for the force fields
+RWStructuredBuffer<BodySolveRecord>    _BodySolve;
+StructuredBuffer<BodyMetaRecord>       _BodyMeta;
 
 #ifdef AVBD_EXPLOSIONS
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdExplosions.hlsl"
 
-RWStructuredBuffer<BodyMotionRecord>   _BodyMotion; // the explosions change the velocities
+RWStructuredBuffer<BodyMotionRecord>   _BodyMotion;
 StructuredBuffer<BodyShapeRecord>      _BodyShape;
 #ifdef AVBD_RESOLVE_EXPLOSIONS
-RWStructuredBuffer<ExplosionRecord>    _Explosions;     // the kernel that resolves the anchored centers writes them back
+RWStructuredBuffer<ExplosionRecord>    _Explosions;
 #else
 StructuredBuffer<ExplosionRecord>      _Explosions;
 #endif
-uint _ExplosionCount;                              // explosions in this step: [0, _ExplosionCount)
+uint _ExplosionCount;
 
-// Applies every explosion to the body: its velocity changes by the impulse divided by its mass, away from the center, and the impulse acting
-// a little off the center of mass spins it. prevLinearVel changes with the velocity, so that the adaptive warm start does not take the blast for an
-// acceleration. Static and kinematic bodies never get here.
 bool ApplyExplosions(uint slot, float mass, float4 rotation, float3 position, inout BodyMotionRecord v)
 {
     float3 linearVel = v.linearVel.xyz;
@@ -69,7 +53,6 @@ bool ApplyExplosions(uint slot, float mass, float4 rotation, float3 position, in
         float falloff = 1.0 - dist / radius;
         falloff *= falloff;
 
-        // Away from the center. A body exactly at the center has no direction: it gets a hashed one.
         float3 random = AvbdExplosionRandom(slot, e.seed);
         float3 direction;
         if (dist > 1e-4)
@@ -88,8 +71,6 @@ bool ApplyExplosions(uint slot, float mass, float4 rotation, float3 position, in
         linearVel += dv;
         prevLinearVel += dv;
 
-        // The impulse acts at a hashed point off the center of mass: the angular impulse is offset x impulse, and the angular velocity is
-        // inverse(I) times it in world space, with the principal moments of the body frame.
         float3 size = _BodyShape[slot].sizeFriction.xyz;
         float3 offset = random * (AVBD_EXPLOSION_KICK * 0.5 * length(size));
         float3 angularImpulse = cross(offset, impulse);
@@ -115,11 +96,9 @@ StructuredBuffer<BodyMotionRecord>     _BodyMotion;
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdForceFields.hlsl"
 
 StructuredBuffer<ForceFieldRecord>     _ForceFields;
-uint _ForceFieldCount;                             // slots of the table to look at: [0, _ForceFieldCount); empty ones have kind 0
-RWStructuredBuffer<uint> _ForceFieldAccum;         // 4 words per field: for a spring, the sum of the offsets of its group (x, y, z, as ints) and the number of bodies (w)
+uint _ForceFieldCount;
+RWStructuredBuffer<uint> _ForceFieldAccum;
 
-// The acceleration that the force fields give a body, in m/s^2: the sum over the fields whose mask shares a bit with the body's group mask.
-// linearVel is the velocity at the start of the step (explosions included), gravity the gravity of the solver, dt its time step.
 float3 ForceFieldAcceleration(uint slot, uint groupMask, float mass, float4 rotation, float3 linearVel, float3 gravity, float dt)
 {
     float3 acceleration = float3(0.0, 0.0, 0.0);
@@ -139,21 +118,16 @@ float3 ForceFieldAcceleration(uint slot, uint groupMask, float mass, float4 rota
         }
         else if (kind == AVBD_FORCE_GRAVITY_SCALE)
         {
-            // Gravity is already in the step: the field adds what makes it scale times as strong.
             acceleration += gravity * (f.coefficients.x - 1.0);
         }
         else if (kind == AVBD_FORCE_SPRING)
         {
-            // A damped spring that pulls the group, as a whole, toward the target: every body of the group gets the force k (target - centroid of the group),
-            // so the group moves as one and keeps its shape, instead of every body being drawn to the same point. The damping acts on the velocity of
-            // each body, with the damping ratio zeta: c = 2 zeta sqrt(k m).
             uint members = _ForceFieldAccum[i * 4u + 3u];
             if (members == 0u)
                 continue;
             float3 offsetSum = float3((float)asint(_ForceFieldAccum[i * 4u]), (float)asint(_ForceFieldAccum[i * 4u + 1u]), (float)asint(_ForceFieldAccum[i * 4u + 2u]));
             float3 toTarget = -offsetSum / ((float)AVBD_FORCE_FIXED_POINT * (float)members);
 
-            // A spring with a line (a grab: the line of sight through the target) is stiffer the farther the centroid is from the line: k (1 + gain d).
             float stiffness = f.coefficients.x;
             if (dot(f.axis.xyz, f.axis.xyz) > 0.0)
             {
@@ -162,7 +136,6 @@ float3 ForceFieldAcceleration(uint slot, uint groupMask, float mass, float4 rota
                 stiffness *= 1.0 + f.coefficients.z * length(across);
             }
 
-            // Explicit integration: the spring never carries the group farther than the target in one step, the damping never reverses a velocity.
             float3 springAcceleration = stiffness * toTarget / mass;
             float springLimit = length(toTarget) / (dt * dt);
             float springLength = length(springAcceleration);
@@ -179,7 +152,6 @@ float3 ForceFieldAcceleration(uint slot, uint groupMask, float mass, float4 rota
         }
         else
         {
-            // Drag and wing: forces on a body moving through air. They depend on the velocity relative to the air.
             float3 relative = linearVel - f.value.xyz;
             float speedSq = dot(relative, relative);
             float speed = sqrt(speedSq);
@@ -192,27 +164,20 @@ float3 ForceFieldAcceleration(uint slot, uint groupMask, float mass, float4 rota
             {
                 force = -(f.coefficients.x + f.coefficients.y * speed) * relative;
 
-                // Shielding (coefficients.z > 0): a voxel inside a chunk is out of the wind. The number of joints of the body stands for how buried it is: z joints
-                // (18 for the 18-neighborhood of a voxel) is fully shielded, w joints (13, a voxel on a flat face) or fewer is fully exposed, linear in between. The
-                // count is the joints and springs of the body's list (the entries after its contacts) as of the last build of the lists, so a joint that broke
-                // exposes its voxels from the next build on. One 16 B read, only for fields that shield.
                 if (f.coefficients.z > 0.0)
                 {
-                    uint2 counts = _BodyRange[slot].range.yz; // x = entries, y = contacts among them
+                    uint2 counts = _BodyRange[slot].range.yz;
                     float joints = (float)(counts.x > counts.y ? counts.x - counts.y : 0u);
                     force *= saturate((f.coefficients.z - joints) / max(f.coefficients.z - f.coefficients.w, 1e-3));
                 }
             }
             else
             {
-                // A flat plate: the force on it is normal to it, proportional to the part of the flow that hits it (the sine of the angle of attack),
-                // plus a friction drag along the flow. Lift is the part of the normal force across the flow, and its drag falls out of the same term.
                 float3 wingNormal = AvbdQuatRotate(rotation, f.axis.xyz);
                 float pressure = f.coefficients.z * speedSq;
                 force = -pressure * (f.coefficients.x * dot(direction, wingNormal) * wingNormal + f.coefficients.y * direction);
             }
 
-            // Explicit integration: never let one field change the relative velocity by more than all of it in one step.
             float3 fieldAcceleration = force / mass;
             float limit = speed / dt;
             float fieldLength = length(fieldAcceleration);
@@ -226,14 +191,13 @@ float3 ForceFieldAcceleration(uint slot, uint groupMask, float mass, float4 rota
 #endif
 
 uint _Base;
-uint _Count; // slots to process: [0, _Count)
+uint _Count;
 
 void PredictSlot(uint slot)
 {
     if (slot >= _Count)
         return;
 
-    // Free slots, kinematic bodies, sleeping bodies and static bodies (mass 0) are not predicted and keep their pose.
     uint flags = _BodyFlags[slot];
     float mass = _BodyMass[slot].momentMass.w;
     if (!AvbdIsSolved(flags, mass))
@@ -242,7 +206,6 @@ void PredictSlot(uint slot)
     float dt = AVBD_DT;
     float3 gravity = AVBD_GRAVITY;
 
-    // Only the current pose is read, from the 32 B pose record; the whole state record is written below (the start-of-step pose is this pose).
     BodyPoseRecord current = _BodyPose[slot];
     BodyStateRecord s = (BodyStateRecord)0;
     s.position = current.position;
@@ -256,9 +219,6 @@ void PredictSlot(uint slot)
     float3 linearVel = v.linearVel.xyz;
     float3 angularVel = v.angularVel.xyz;
 
-    // Inertial target (Eq. 2). The force fields add their acceleration to gravity. The warm start below does not include them: the body accelerates
-    // by what the fields give it, and the adaptive weight reads that from the last step's velocity change (a body that hangs in the air on lift
-    // has no acceleration, so no gravity in the warm start).
     float3 inertialPos = position + linearVel * dt;
     inertialPos += gravity * (dt * dt);
 #ifdef AVBD_FORCES
@@ -271,14 +231,12 @@ void PredictSlot(uint slot)
     inertial.rotation = predictedRot;
     _BodyInertial[slot] = inertial;
 
-    // Adaptive warm start: the fraction of gravity the body actually accelerated by last step.
     float3 accel = (linearVel - v.prevLinearVel.xyz) / dt;
     float gravityLength = length(gravity);
     float accelWeight = gravityLength > 0.0
         ? clamp(dot(accel, gravity) / (gravityLength * gravityLength), 0.0, 1.0)
         : 0.0;
 
-    // Save the pose at the start of the step (x-) and write the warm-started pose.
     s.startPosition = s.position;
     s.startRotation = s.rotation;
     s.position = float4(position + linearVel * dt + gravity * (accelWeight * dt * dt), 0.0);
@@ -315,7 +273,6 @@ void PredictForcesExplosions(uint3 id : SV_DispatchThreadID)
 }
 
 #ifdef AVBD_FORCES
-// Before the predict kernel, when a spring field exists: zero the sums...
 [numthreads(AVBD_MAX_FORCE_FIELDS, 1, 1)]
 void ForceFieldClear(uint3 id : SV_DispatchThreadID)
 {
@@ -325,8 +282,6 @@ void ForceFieldClear(uint3 id : SV_DispatchThreadID)
     _ForceFieldAccum[id.x * 4u + 3u] = 0u;
 }
 
-// ...and sum, for each spring field, the offsets from its target of the bodies of its group: the bodies the predict kernel moves, the same ones it
-// applies the field to.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void ForceFieldAccumulate(uint3 id : SV_DispatchThreadID)
 {
@@ -354,9 +309,6 @@ void ForceFieldAccumulate(uint3 id : SV_DispatchThreadID)
 }
 #endif
 
-// Once per step, after the edits, the lists and the colors: gathers what the primal sweep reads of a body (moments and mass, flags, range in the
-// constraint list) into one 32 B record, so that every sweep reads one sector per body and not three. Every slot below _Count, free ones too, so that
-// the record of a recycled slot is never stale.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void BuildSolveHeader(uint3 id : SV_DispatchThreadID)
 {
@@ -372,9 +324,6 @@ void BuildSolveHeader(uint3 id : SV_DispatchThreadID)
 }
 
 #ifdef AVBD_RESOLVE_EXPLOSIONS
-// Before the predict of a step with an explosion that is anchored to a body (AvbdSolver.Explode(body, ...)): the world center of the explosion is where the
-// point of the body is at the start of the step, from the pose the last step left (predict has not moved anything yet, so every explosion sees the
-// same poses, and the center is where the body is drawn). A body that was removed since the explosion was queued gives no explosion (radius 0).
 [numthreads(AVBD_MAX_EXPLOSIONS, 1, 1)]
 void ResolveExplosions(uint3 id : SV_DispatchThreadID)
 {

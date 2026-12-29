@@ -5,9 +5,7 @@
  * representations about the suitability of this software for any purpose.
  * It is provided "as is" without express or implied warranty.
  */
-// Field kernels ported from the pinned CPU reference. Native f32 WGSL evaluation
-// can differ from the explicitly rounded oracle; hardware parity remains a gate.
-export const SDF_FIELDS_WGSL = /* wgsl */ `
+export const SDF_FIELDS_WGSL = `
 struct Sample { phi: f32, gradient: vec3f }
 fn rot(q: vec4f, v: vec3f) -> vec3f { let t = 2.0 * cross(q.xyz, v); return v + q.w * t + cross(q.xyz, t); }
 fn invrot(q: vec4f, v: vec3f) -> vec3f { return rot(vec4f(-q.xyz, q.w), v); }

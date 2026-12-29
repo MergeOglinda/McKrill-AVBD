@@ -1,15 +1,8 @@
-// Human-readable names for the comparison cases, shared by compare-side.html and compare.html (and anything
-// else that must not print a raw case ID). DOM-free and engine-free: it imports only a type, so a page that
-// cannot load solvers (the demo gallery) may import it too. The case IDs themselves, URLs (?scene=) and the JSON
-// report identity are unchanged: a label is only ever shown next to or instead of an ID, never used as one.
 import type { CaseName } from './scenes.ts';
 
 export interface CaseInfo {
-  /** Short name, the same wording as the demo gallery's comparison chips. */
   readonly label: string;
-  /** Dynamic (non-fixed) bodies in the scene, excluding the ground and fixed walls; checked against `makeScene`. */
   readonly bodies: number;
-  /** One sentence on what is simulated. */
   readonly summary: string;
 }
 
@@ -43,23 +36,14 @@ export const CASE_INFO: Readonly<Record<CaseName, CaseInfo>> = {
   'ring-110k': { label: 'Brick ring · 110k', bodies: 110441, summary: 'A stepped ring wall of 110,440 bricks with one ball rolling in toward it.' },
 };
 
-/**
- * Names for the scene families of compare-side.html, which group cases that differ only in size (see
- * `sceneFamilies`). Single-case families are named by their case label.
- */
 export const FAMILY_LABELS: Readonly<Record<string, string>> = {
   'rest-grid-N': 'Resting grid', 'impact-N': 'Impact', 'pile-N': 'Box pile', 'pile-N-settled': 'Settled box pile', 'ring-N': 'Brick ring',
 };
 
 const known = (name: string): name is CaseName => Object.hasOwn(CASE_INFO, name);
-/** The label for a case ID; an unknown ID is returned as it came, so a typo is visible rather than blank. */
 export const caseLabel = (name: string): string => known(name) ? CASE_INFO[name].label : name;
-/** The one-sentence description of a case, or '' for an unknown ID. */
 export const caseSummary = (name: string): string => known(name) ? CASE_INFO[name].summary : '';
-/** The label for a scene family (a `Family.id`) or, for a single-case family, its case. */
 export const familyLabel = (id: string): string => FAMILY_LABELS[id] ?? caseLabel(id);
 
-/** Body count from which the demo gallery marks a comparison case heavy and opens it paused (`isHeavyCase` in src/gallery/catalog.ts). */
 export const HEAVY_BODIES = 9000;
-/** True for a case of `HEAVY_BODIES` dynamic bodies or more; an unknown ID is not heavy. The gallery decides from the ID so it needs no import: a test holds the two equal. */
 export const isHeavyCase = (name: string): boolean => known(name) && CASE_INFO[name].bodies >= HEAVY_BODIES;

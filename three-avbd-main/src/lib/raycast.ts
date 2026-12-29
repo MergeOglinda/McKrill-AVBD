@@ -1,18 +1,9 @@
-// Raycasts on the GPU: every ray against every body, where the solver has them now. The nearest
-// hit per ray is found in three passes: each (ray, body) pair's distance into an atomic minimum
-// (a non-negative float's bits order as an integer's), then the lowest body index at that
-// distance (ties), then per ray the hit's normal. The rays and hits are small buffers; the hits
-// come back with an async read.
-
 import { LIFECYCLE_FLAGS_WGSL, B_ANGVEL, B_POS, B_ROT, B_SIZE, BODY_FLOATS, SHAPE_HULL, SHAPE_SPHERE } from '../avbd3d/gpu/layout.ts';
 
-/** Bodies a cast can skip (the caster's own body, say). */
 export const MAX_IGNORED = 16;
-/** Rays a call (one dispatch row per ray). */
 export const MAX_RAYS = 65535;
 
-/** Shared nearest-hit reduction; trace returns backend-specific normals. */
-export const RAYCAST_DISPATCH_WGSL = /* wgsl */ `
+export const RAYCAST_DISPATCH_WGSL = `
 @compute @workgroup_size(64)
 fn nearest(@builtin(global_invocation_id) id: vec3u) {
   let b = id.x;
@@ -44,18 +35,18 @@ fn finish(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-const WGSL = /* wgsl */ `
-struct Ray { o: vec4f, d: vec4f }   // o.w: the most distance, d: unit direction
+const WGSL = `
+struct Ray { o: vec4f, d: vec4f }
 struct Params { bodies: u32, rays: u32, ignored: u32, mask: u32, ignore: array<vec4u, ${MAX_IGNORED / 4}> }
 struct Hit { t: f32, n: vec3f }
 
 @group(0) @binding(0) var<storage, read> bodies: array<vec4f>;
 @group(0) @binding(1) var<storage, read> hulls: array<vec4u>;
 @group(0) @binding(2) var<storage, read> rays: array<Ray>;
-@group(0) @binding(3) var<storage, read_write> best: array<atomic<u32>>;   // per ray: distance bits, body
-@group(0) @binding(4) var<storage, read_write> hits: array<vec4f>;         // per ray: normal + distance, body bits
+@group(0) @binding(3) var<storage, read_write> best: array<atomic<u32>>;
+@group(0) @binding(4) var<storage, read_write> hits: array<vec4f>;
 @group(0) @binding(5) var<uniform> params: Params;
-@group(0) @binding(6) var<storage, read> filters: array<vec2u>;          // per body: groups, collides with
+@group(0) @binding(6) var<storage, read> filters: array<vec2u>;
 
 const STRIDE = ${BODY_FLOATS / 4}u;
 const NONE = 0xffffffffu;
@@ -76,7 +67,6 @@ fn ignored(b: u32) -> bool {
   return false;
 }
 
-/** Ray r against body b: the distance to its surface (0 from inside) and the normal there, in the body's frame. */
 fn trace(b: u32, r: Ray) -> Hit {
   let base = b * STRIDE;
   let q = bodies[base + ${B_ROT / 4}u];
@@ -97,7 +87,6 @@ fn trace(b: u32, r: Ray) -> Hit {
     if (c <= 0.0) { t = 0.0; } else if (t < 0.0) { return MISS; }
     n = select(normalize(o + d * t), -d, c <= 0.0);
   } else {
-    // A convex shape as planes: entering through the last plane crossed inwards, out at the first crossed outwards
     var tin = -3.0e38;
     var tout = 3.0e38;
     let isHull = shape > ${SHAPE_HULL}.0 - 0.5;
@@ -112,7 +101,6 @@ fn trace(b: u32, r: Ray) -> Hit {
       var plane: vec4f;
       if (isHull) { plane = bitcast<vec4f>(hulls[fs + 2u * k]); }
       else {
-        // A box's faces: +x -x +y -y +z -z, half its size out
         let axis = k / 2u;
         var e = vec3f(0.0);
         e[axis] = select(-1.0, 1.0, k % 2u == 0u);
@@ -137,7 +125,6 @@ fn trace(b: u32, r: Ray) -> Hit {
     if (t <= 0.0) { t = 0.0; n = -d; }
   }
   if (t > r.o.w) { return MISS; }
-  // (Never -0: its bits would sort as a huge distance)
   return Hit(select(t, 0.0, t <= 0.0), n);
 }
 
@@ -149,13 +136,10 @@ ${RAYCAST_DISPATCH_WGSL}
 
 export interface Ray {
   origin: ArrayLike<number>;
-  /** Normalised here. */
   direction: ArrayLike<number>;
-  /** Default: as far as it goes. */
   maxDistance?: number;
 }
 
-/** A ray's nearest hit: the body's slot, how far along, and the surface normal there (world). */
 export interface RawHit {
   index: number;
   distance: number;
@@ -183,7 +167,6 @@ export class Raycaster {
     this.pipelines = { nearest: make('nearest'), owner: make('owner'), finish: make('finish') };
   }
 
-  /** The nearest hit of each ray among bodies 0 to `count`, skipping `ignore` (slots). */
   async cast(bodies: GPUBuffer, hulls: GPUBuffer, filters: GPUBuffer, count: number, rays: Ray[], ignore: number[] = [], mask = 0xffffffff): Promise<(RawHit | null)[]> {
     const n = rays.length;
     if (!n) return [];

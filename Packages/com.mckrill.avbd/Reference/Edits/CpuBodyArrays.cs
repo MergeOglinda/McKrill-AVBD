@@ -3,11 +3,6 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU oracle for stage E: the per-body arrays held in managed memory, with edit commands applied exactly as
-    /// Shaders/Compute/AvbdBodyEdits.compute applies them. Tests replay the commands the GPU received on this
-    /// class and require the GPU arrays to match it bit for bit. Any change to the kernel must be made here too.
-    /// </summary>
     internal sealed class CpuBodyArrays
     {
         public readonly BodyStateRecord[] State;
@@ -18,13 +13,10 @@ namespace McKrill.Avbd.Reference
         public readonly BodyMetaRecord[] Meta;
         public readonly BodyRangeRecord[] Range;
 
-        /// <summary>The flags word of every body (_BodyFlags): flags in the low 24 bits, the shape kind in the high 8.</summary>
         public readonly uint[] Flags;
 
-        /// <summary>The graph color of every body (_BodyColor).</summary>
         public readonly uint[] Color;
 
-        /// <summary>The terrain of the heightfield body, if the arrays hold one (the GPU keeps it in a texture of its own, <see cref="AvbdBodyBuffers.Heightfield"/>). Tests set it.</summary>
         public HeightfieldData Heightfield;
 
         public CpuBodyArrays(int capacity)
@@ -47,7 +39,6 @@ namespace McKrill.Avbd.Reference
 
         public bool IsFree(int slot) => (Flags[slot] & (uint)BodyFlags.Free) != 0u;
 
-        /// <summary>The ClearBodies kernel for one slot.</summary>
         public void WriteFreeSlot(int slot)
         {
             float4 identity = new float4(0f, 0f, 0f, 1f);
@@ -69,7 +60,6 @@ namespace McKrill.Avbd.Reference
                 Apply(c);
         }
 
-        /// <summary>The ApplyEdits kernel for one command.</summary>
         public void Apply(in EditCommand c)
         {
             int slot = c.Slot;
@@ -151,12 +141,10 @@ namespace McKrill.Avbd.Reference
                 Flags[slot] = (Flags[slot] & ~bit) | (c.meta.x & bit);
             }
 
-            // AvbdBodyEdits.compute: an edit of a sleeping body, other than of its appearance, asks it to wake.
             if (((uint)fields & ~(uint)EditFields.Appearance) != 0u && (Flags[slot] & (uint)BodyFlags.Asleep) != 0u)
                 Flags[slot] |= (uint)BodyFlags.Wake;
         }
 
-        // AvbdFreeFlagsWord in AvbdBodyRecords.hlsl.
         static uint FreeFlagsWord(uint kindBits)
         {
             return (kindBits & ~BodyFlagLayout.FlagsMask) | (uint)BodyFlags.Free;

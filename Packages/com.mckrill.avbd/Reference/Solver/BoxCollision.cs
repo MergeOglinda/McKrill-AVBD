@@ -2,12 +2,6 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// Box-box narrow phase, a port of upstream collide.cpp: separating-axis test over 15 axes, then
-    /// either face clipping (up to 8 contacts) or a single edge-edge contact. Produces the contact
-    /// basis and contacts with the same feature keys as upstream so warm starting matches.
-    /// Written for fidelity, not speed: it allocates small scratch arrays per call.
-    /// </summary>
     public static class BoxCollision
     {
         public const int MaxContacts = 8;
@@ -17,7 +11,6 @@ namespace McKrill.Avbd.Reference
         const float PlaneEpsilon = 1.0e-5f;
         const float ContactMergeDistSq = 1.0e-6f;
 
-        // Values are packed into the top byte of the feature key, so they must not change.
         enum AxisType
         {
             FaceA = 0,
@@ -154,7 +147,6 @@ namespace McKrill.Avbd.Reference
             outVerts[3] = faceCenter + u * extentU - v * extentV;
         }
 
-        // Sutherland-Hodgman clip of a polygon against the half-space dot(planeNormal, p) <= planeOffset.
         static int ClipPolygonAgainstPlane(float3[] inVerts, int inCount, float3 planeNormal, float planeOffset, float3[] outVerts)
         {
             if (inCount <= 0)
@@ -349,7 +341,6 @@ namespace McKrill.Avbd.Reference
             BuildIncidentFace(in incidentBox, incidentAxis, referenceFace.normal, clip0);
             int count = 4;
 
-            // Clip the incident face against the four side planes of the reference face.
             float3 n0 = referenceFace.u;
             float o0 = math.dot(n0, referenceFace.center) + referenceFace.extentU;
             count = ClipPolygonAgainstPlane(clip0, count, n0, o0, clip1);
@@ -428,13 +419,6 @@ namespace McKrill.Avbd.Reference
             return contactCount;
         }
 
-        /// <summary>
-        /// Collides two boxes. Writes up to <see cref="MaxContacts"/> contacts (feature key, rA, rB only;
-        /// the rest of each contact is left as it was) into <paramref name="contacts"/> and returns their
-        /// number. <paramref name="basis"/> is overwritten with the contact basis (row 0 = normal pointing
-        /// from B to A, rows 1 and 2 = tangents) whenever the boxes overlap on all axes, and left
-        /// unchanged when the separating-axis test finds a gap, matching upstream.
-        /// </summary>
         public static int Collide(AvbdBody bodyA, AvbdBody bodyB, AvbdManifold.Contact[] contacts, ref float3x3 basis)
         {
             Obb boxA = MakeObb(bodyA);
@@ -494,7 +478,6 @@ namespace McKrill.Avbd.Reference
             return BuildFaceManifold(bodyA, bodyB, in boxA, in boxB, false, best.indexB, best.normalAB, contacts);
         }
 
-        // Rows: the normal, then two tangents (upstream's orthonormal()).
         static float3x3 Orthonormal(float3 normal)
         {
             float3 t1 = math.abs(normal.x) > math.abs(normal.z)

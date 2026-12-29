@@ -1,7 +1,3 @@
-// Headless run of the Mona Lisa tower (src/avbd3d/tower.ts): knocks it down, reports timing and
-// the peak contact storage it used, and writes the rubble seen from above, coloured by the
-// picture, as raw RGB. Run from the repo root:
-//   node --experimental-transform-types tools/tower-preview.ts <image.rgb> <imgW> <imgH> [bricks] [out.rgb] [twice]
 import { readFileSync, writeFileSync } from 'node:fs';
 import { create, globals } from 'webgpu';
 
@@ -56,7 +52,6 @@ if (twice) {
   console.log(differ === 0 ? 'second run: IDENTICAL' : `second run: ${differ} words differ`);
 }
 
-// Rubble from above, coloured by the picture
 const index: number[] = [];
 for (let i = 0; i < a.count; i++) if (a.bodies[i * BODY_FLOATS + B_SIZE + 3] > 0) index.push(i);
 const p = new Float32Array(3 * index.length);
@@ -70,7 +65,6 @@ for (let k = 0; k < index.length; k++) {
   maxZ = Math.max(maxZ, p[3 * k + 2]);
 }
 console.log(`rubble spans x ${minX.toFixed(0)}..${maxX.toFixed(0)}, y ${minY.toFixed(0)}..${maxY.toFixed(0)}, heap ${maxZ.toFixed(1)} m high`);
-// Top-down: draw low to high so the top brick of each spot wins
 const order = [...index.keys()].sort((i, j) => p[3 * i + 2] - p[3 * j + 2]);
 const span = 140;
 const px = 560;

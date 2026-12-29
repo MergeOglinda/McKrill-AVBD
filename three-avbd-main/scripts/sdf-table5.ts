@@ -1,20 +1,12 @@
-// Paper Table 5 (Giles & Andrews 2026, p. 10): per-collision-call contacts, optimizer iterations
-// and SDF queries on the operator-distorted Falling Boxes scenes, for Nelder–Mead (0), Ellipsoid
-// (1) and gradient descent (2). Compares this GPU narrowphase (released parameters, optimizer
-// swapped) with the paper, and Nelder–Mead also with the upstream CPU captures, which were all
-// recorded with Nelder–Mead. Collision time is not measured. Bounded and sequential.
 import { readFile, writeFile } from 'node:fs/promises';
 import { create, globals } from 'webgpu';
 import { loadReleasedScene, instantiateReleased, type ReadAsset } from '../src/sdf-released/scenes.ts';
 import { measuredFrame } from '../src/sdf-released/metrics.ts';
 const output=process.argv[2],frames=Number(process.argv[3]??360),optimizers=(process.argv[4]??'0').split(',').map(Number);
-// 'gradient-stop' sets sgdGradientStopOnly (SGD stops only on the gradient norm or the limit).
 const sgdGradientStopOnly=process.argv[5]==='gradient-stop';
 if(!output||!Number.isInteger(frames)||frames<1||frames>360||optimizers.some(o=>![0,1,2].includes(o))||(process.argv[5]!==undefined&&!sgdGradientStopOnly))
   throw new Error('Usage: sdf-table5.ts output.json [frames 1..360] [optimizers e.g. 0,1,2] [gradient-stop]');
 const optimizerNames=['Nelder–Mead','Ellipsoid','gradient descent'];
-// Paper Table 5: contacts, iterations, SDF queries per time step. The paper lists queries equal to
-// iterations for Ellipsoid and SGD; upstream (and this pass) also count one final query per point.
 const nm:Record<string,[number,number,number]>={
   'Undistorted':[45.7,1066,2302],'BEND 0.15':[46.0,2389,5010],'BEND 0.55':[39.8,2346,4896],'BEND 0.95':[36.4,2842,5870],
   'DISPLACE 0.05':[42.0,1707,3600],'DISPLACE 0.10':[36.1,1861,3939],'DISPLACE 0.20':[36.1,2330,4982],
@@ -50,9 +42,7 @@ try{
         ours.push({contacts:s.stats.contacts,pairs:s.stats.pairs,iterations:s.stats.iterations/substeps,queries:s.stats.queries/substeps});
         await device.queue.onSubmittedWorkDone();await new Promise(resolve=>setTimeout(resolve,5));
       }
-      // Upstream captures sum iterations/queries over a frame's substeps; contacts are the last substep's.
       const ref=scene.capture.samples.slice(0,frames).map(s=>({contacts:s.stats.contacts,pairs:s.stats.pairs,iterations:s.stats.iterations/substeps,queries:s.stats.queries/substeps}));
-      // Iterations per pair separates per-pair optimizer cost from trajectory-dependent pair counts.
       const avg=(list:typeof ours)=>({contacts:mean(list.map(x=>x.contacts)),pairs:mean(list.map(x=>x.pairs)),iterations:mean(list.map(x=>x.iterations)),queries:mean(list.map(x=>x.queries)),
         iterationsPerPair:mean(list.map(x=>x.iterations))/Math.max(mean(list.map(x=>x.pairs)),1e-9)});
       const row={name,optimizer,optimizerName:optimizerNames[optimizer],scene:id,warpK:k??null,substeps,gpu:avg(ours),upstream:optimizer===0?avg(ref):null,paper:{contacts:paper[name][0],iterations:paper[name][1],queries:paper[name][2]}};

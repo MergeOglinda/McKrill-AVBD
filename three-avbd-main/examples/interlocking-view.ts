@@ -1,4 +1,3 @@
-// Common rendering/interaction shell. Engine-specific construction stays in the two public-API models.
 import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { INTERLOCKING, ringMassProperties, type RingPieces } from '../src/comparison/interlocking-scene.ts';
@@ -12,7 +11,6 @@ const element = <T extends HTMLElement>(id: string) => document.getElementById(i
 const status = element('status'), view = element('view'), progress = element('progress');
 const play = element<HTMLButtonElement>('play'), push = element<HTMLButtonElement>('push');
 const resetButton = element<HTMLButtonElement>('reset'), save = element<HTMLButtonElement>('export');
-// Only the Rapier page has a piece count to choose; the AVBD page describes its exact torus fields in text instead.
 const pieces = document.getElementById('pieces') as HTMLSelectElement | null;
 const buttons = (enabled: boolean) => {
   play.disabled = push.disabled = resetButton.disabled = save.disabled = !enabled;
@@ -40,7 +38,6 @@ const listeners = new AbortController();
 const scope = new DisposableScope(error => console.error('Late teardown step failed', error));
 let releasedByPageHide = false, paused = true, accumulator = 0, previous: number | null = null;
 let steps = 0, pushes = 0, droppedSeconds = 0, frameBusy = false;
-// The progress line: the study's own step count (from its pose readback), throttled while live
 let physicsStep = 0, pushQueued = false, progressText = '', progressAt = 0, lastFrameAt = 0;
 function showProgress(now?: number) {
   const text = progressLine({ step: physicsStep, dt: INTERLOCKING.dt, paused, pushes, pushQueued });

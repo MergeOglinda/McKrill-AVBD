@@ -1,18 +1,11 @@
-// A scene's own little panel (bottom right, as the flag's wind panel): the one or two things
-// worth trying in that scene, declared as choices (segmented buttons), actions and live
-// readouts. Styles in controls.css.
-
 import './controls.css';
 
 export type PanelItem =
   | { kind: 'choice'; label: string; options: { label: string; value: number }[]; get(): number; set(value: number): void }
   | { kind: 'select'; label: string; options: { label: string; value: number }[]; get(): number; set(value: number): void }
-  /** A slider (logarithmic from min to max with `log`); `format` shows the value beside it. */
   | { kind: 'range'; label: string; min: number; max: number; log?: boolean; get(): number; set(value: number): void; format(value: number): string }
-  /** A button: the accent colour, or outlined when `secondary`. */
   | { kind: 'action'; label: string; icon?: string; secondary?: boolean; run(): void }
   | { kind: 'readout'; label: string; value(): string }
-  /** A rule and a caption that folds the items after it away (folded at first on phones). */
   | { kind: 'heading'; label: string };
 
 export interface PanelSpec {
@@ -20,7 +13,6 @@ export interface PanelSpec {
   items: PanelItem[];
 }
 
-/** SVG markup (24 × 24, strokes) for actions. */
 export const PANEL_ICONS = {
   replay: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
   above: '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
@@ -29,9 +21,7 @@ export const PANEL_ICONS = {
 export class ScenePanel {
   readonly root = document.createElement('div');
   private refreshers: (() => void)[] = [];
-  /** Headings folded or unfolded by hand, by label (kept from scene to scene). */
   private readonly folded = new Map<string, boolean>();
-  /** The panel shows live readouts (so the app keeps their data fresh). */
   hasReadouts = false;
 
   constructor() {
@@ -40,7 +30,6 @@ export class ScenePanel {
     document.body.append(this.root);
   }
 
-  /** Show `spec`'s panel (null hides it). */
   show(spec: PanelSpec | null): void {
     this.root.replaceChildren();
     this.refreshers = [];
@@ -62,12 +51,10 @@ export class ScenePanel {
     this.refresh();
   }
 
-  /** Re-read choices and readouts. */
   refresh(): void {
     if (!this.root.hidden) for (const r of this.refreshers) r();
   }
 
-  /** A heading that shows or hides what follows it; returns the element to put that in. */
   private fold(label: string): HTMLElement {
     const head = document.createElement('button');
     head.type = 'button';

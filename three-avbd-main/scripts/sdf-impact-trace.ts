@@ -1,4 +1,3 @@
-// Bounded substep trace around a known body/floor impact; no solver settings changed.
 import { readFile, writeFile } from 'node:fs/promises';
 import * as THREE from 'three';
 import { create, globals } from 'webgpu';
@@ -9,7 +8,6 @@ const read:ReadAsset=async path=>{const b=await readFile(new URL(`../tests/fixtu
 Object.assign(globalThis,globals);
 const gpu=create([]),adapter=await gpu.requestAdapter();if(!adapter)throw new Error('No GPU adapter');
 const device=await adapter.requestDevice({requiredLimits:{maxStorageBuffersPerShaderStage:adapter.limits.maxStorageBuffersPerShaderStage}});
-// Keep Dawn wrappers alive until all asynchronous readbacks complete.
 (globalThis as typeof globalThis & {__sdfTraceGpu?:unknown}).__sdfTraceGpu=[gpu,adapter,device];
 const errors:string[]=[];device.onuncapturederror=e=>errors.push(e.error.message);
 const scene=await loadReleasedScene(sceneId,read),{world,bodies}=await instantiateReleased(scene,{device});

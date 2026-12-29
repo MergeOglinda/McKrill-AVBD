@@ -1,29 +1,18 @@
-// The demos' controls: a dock of icon buttons with a scene picker and a settings popover (styles
-// in controls.css). The scene picker lists the scenes in collapsible sections by kind, the
-// current one's open; settings are declarative rows, with the rest under a closed "Advanced".
-// One popover is open at a time (not modal: focus moves into it, and back to its button when
-// it closes from the keyboard or a choice); Esc or a click elsewhere closes it.
-
 import './controls.css';
 import type { SceneMenu } from './scene-menu.ts';
 
 export type Setting =
   | { kind: 'range'; label: string; min: number; max: number; step?: number; log?: boolean; get(): number; set(v: number): void; format?(v: number): string }
   | { kind: 'toggle'; label: string; get(): boolean; set(v: boolean): void }
-  /** `unavailable` gives why an option can't be chosen now (shown beside it, disabled), or null. */
   | { kind: 'select'; label: string; options: { label: string; value: string }[]; get(): string; set(v: string): void; unavailable?(value: string): string | null }
   | { kind: 'action'; label: string; run(): void }
   | { kind: 'section'; label: string; items: Setting[] };
 
 export interface DockButton {
-  /** The accessible name (stays the same as `pressed` changes, as a toggle's should). */
   label: string;
-  /** The tooltip when it differs from the label, such as "Play" for a pressed "Pause". */
   title?(): string;
-  /** SVG markup inside a 24 × 24 viewBox (strokes). */
   icon: string | (() => string);
   onClick(): void;
-  /** A toggle: its state, as aria-pressed. */
   pressed?(): boolean;
   disabled?(): boolean;
 }
@@ -44,12 +33,10 @@ export const ICONS = {
   focus: '<circle cx="12" cy="12" r="4"/><path d="M3 12h3M18 12h3M12 3v3M12 18v3"/>',
   settings: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
   step: '<polygon points="5 5 13 12 5 19 5 5"/><line x1="17" y1="5" x2="17" y2="19"/>',
-  /** GitHub's mark (filled, unlike the others). */
   github:
     '<g transform="translate(2 2) scale(1.25)"><path fill="currentColor" stroke="none" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></g>',
 };
 
-/** The project's source. */
 export const REPO_URL = 'https://github.com/sbobyn/three-avbd';
 export const openRepo = (): void => void window.open(REPO_URL, '_blank', 'noopener');
 const CHEVRON_DOWN = '<polyline points="6 9 12 15 18 9"/>';
@@ -65,7 +52,6 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTMLEl
   return e;
 }
 
-/** A section with a header button that shows and hides its body. */
 function section(label: string, count: string, open: boolean): { root: HTMLElement; head: HTMLButtonElement; body: HTMLElement } {
   const head = el('button', { class: 'section-head', type: 'button' });
   head.innerHTML = `${svg(CHEVRON_RIGHT)}<span></span><span class="count"></span>`;
@@ -134,7 +120,6 @@ export class Controls {
     this.refresh();
   }
 
-  /** Show `value` as the current scene (and its section as the open one next time). */
   setScene(value: string): void {
     const previous = this.sceneItems.get(this.current)?.item;
     previous?.classList.remove('current');
@@ -148,7 +133,6 @@ export class Controls {
     entry.open();
   }
 
-  /** Re-read every setting and button state (after keyboard shortcuts, scene changes...). */
   refresh(): void {
     for (const { spec, button } of this.dockButtons) {
       const icon = typeof spec.icon === 'function' ? spec.icon() : spec.icon;
@@ -163,7 +147,6 @@ export class Controls {
     if (!this.settingsPopover.hidden) for (const r of this.refreshers) r();
   }
 
-  /** Close the popovers; `restoreFocus` returns the focus from an open one to its button. */
   close(restoreFocus = false): void {
     for (const [popover, button] of [
       [this.scenePopover, this.sceneButton],
@@ -182,15 +165,12 @@ export class Controls {
     popover.hidden = false;
     button.setAttribute('aria-expanded', 'true');
     if (popover === this.settingsPopover) for (const r of this.refreshers) r();
-    // Focus into the popover: on the current scene, or on the popover itself (Tab goes on to
-    // its first control), not in a field, where the shortcuts and arrow keys would go
     const current = popover === this.scenePopover ? this.sceneItems.get(this.current)?.item : undefined;
     (current?.offsetParent ? current : popover).focus({ preventScroll: true });
   }
 
   private buildScenes(menu: SceneMenu, onScene: (value: string) => void): void {
     const heads: { head: HTMLButtonElement; body: HTMLElement }[] = [];
-    // Accordion: opening a section closes the others
     const exclusive = (s: { head: HTMLButtonElement; body: HTMLElement }) => {
       heads.push(s);
       s.head.addEventListener('click', () => {
@@ -279,7 +259,6 @@ export class Controls {
         return el('div', { class: 'row' }, el('label', {}, s.label), select);
       }
       case 'range': {
-        // Log sliders run over 0..1000 and map exponentially from min to max
         const input = el('input', { type: 'range' });
         input.setAttribute('aria-label', s.label);
         const log = s.log === true;

@@ -53,7 +53,6 @@ async function main() {
   const world = await World.create({ renderer, maxBodies: bodyLimit + 2, iterations: 12 });
   world.maxSubsteps = 2; world.readbackEvery = 0;
   const floor = world.addBox({ size: [24, .5, 24], position: [0, -.25, 0], fixed: true })!;
-  // A collision-disabled kinematic handle lets the public joint API drag a picked point.
   const handle = world.addSphere({ radius: .05, fixed: true, collidesWith: 0, group: 0 })!;
   const floorMesh = new BodyMesh(world, { bodies: [floor], material: new THREE.MeshStandardNodeMaterial({ color: 0x243744, roughness: .85 }) });
   floorMesh.receiveShadow = true; scene.add(floorMesh);
@@ -145,7 +144,6 @@ async function main() {
     pointer.set((event.clientX - bounds.left) / bounds.width * 2 - 1, 1 - (event.clientY - bounds.top) / bounds.height * 2);
     raycaster.setFromCamera(pointer, camera); return raycaster.ray;
   }
-  // Reserve left gestures for asynchronous SDF picking; right-drag always orbits.
   renderer.domElement.addEventListener('pointerdown', event => {
     if (event.button !== 0 || busy || pickPending) return;
     const r = ray(event).clone(); held = true; controls.enabled = false; pickPending = true;
@@ -177,7 +175,6 @@ async function main() {
   async function contacts() {
     inspecting = true; const revision = generation;
     try {
-      // No simulation steps while these two snapshots are being copied/read.
       const points = await world.solver.readContactList(); await world.read();
       if (revision !== generation || !contactToggle.checked) return;
       clearMarkers(); debugCount = points.length;
@@ -212,7 +209,6 @@ async function main() {
   });
   addEventListener('resize', () => { perf.reset('Viewport changed. Measure again when ready.'); camera.aspect = innerWidth / innerHeight; camera.setViewOffset(innerWidth, innerHeight, innerWidth > 650 ? -150 : 0, innerWidth > 650 ? 0 : innerHeight * .16, innerWidth, innerHeight); camera.updateProjectionMatrix(); renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5)); renderer.setSize(innerWidth, innerHeight); renderNeeded = true; });
   document.addEventListener('visibilitychange', () => { lastFrame = performance.now(); perf.idle(); if (document.hidden) { perf.cancel('Capture cancelled: tab was hidden.'); setPaused(true); } });
-  // Small, explicit inspection hook for runtime smoke checks; no automatic benchmark.
   Object.assign(window, { sdfShowcase: { world, get frame() { return frame; }, get busy() { return busy || inspecting; }, get performance() { return perf.report; }, pause: () => { perf.cancel('Capture cancelled.'); setPaused(true); } } });
 }
 void main().catch(fail);

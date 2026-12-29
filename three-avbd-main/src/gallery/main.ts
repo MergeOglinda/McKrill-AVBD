@@ -1,6 +1,3 @@
-// The examples gallery page (examples/index.html). Static: it renders ./catalog.ts and filters it;
-// it never imports the solver, Three.js or Rapier and never requests a GPU device.
-
 import { ENGINE_LABELS, type Engine, ENTRIES, type Entry, FEATURED, GROUPS, type GroupId, HEAVY_NOTE, type Kind, KIND_LABELS, REQUIREMENT_LABELS, sourceUrl } from './catalog.ts';
 import { filterEntries, type Filters, formatFilters, isFiltered, matchedItems, NO_FILTERS, parseFilters } from './filter.ts';
 import './gallery.css';
@@ -17,7 +14,6 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Record<string,
 
 function thumb(e: Entry, size: 'card' | 'feature') {
   return el('figure', { class: `thumb thumb-${size}` },
-    // Feature tiles are links named by their text; their picture is decorative there
     el('img', { src: THUMBS + e.thumb, alt: size === 'feature' ? '' : e.thumbAlt, width: '320', height: '180', loading: 'lazy', decoding: 'async' }),
     el('figcaption', { class: 'thumb-label' }, 'Illustration'));
 }
@@ -78,7 +74,6 @@ function featured() {
   return el('section', { class: 'start', 'aria-labelledby': 'start-h' }, el('h2', { id: 'start-h' }, 'Start here'), row);
 }
 
-/** A row of toggle buttons for one filter; pressing the active one turns it off. */
 function chipRow<K extends 'group' | 'kind' | 'engine'>(key: K, label: string, options: [NonNullable<Filters[K]>, string][]) {
   const row = el('div', { class: 'filter-row', role: 'group', 'aria-label': label }, el('span', { class: 'filter-label', 'aria-hidden': 'true' }, label));
   for (const [value, text] of [[null, 'All'], ...options] as [Filters[K], string][]) {

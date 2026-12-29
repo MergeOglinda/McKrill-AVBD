@@ -1,5 +1,3 @@
-// Table 2 full-size analogue: published sample budgets, reconstructed lattice, M4 Max.
-// Timestamp collision includes prepare/broadphase/search/export, not just Algorithm 1.
 import { readFile, writeFile } from 'node:fs/promises';
 import * as THREE from 'three';
 import { create, globals } from 'webgpu';

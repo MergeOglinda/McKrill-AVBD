@@ -1,7 +1,3 @@
-// The 3D viewer's Custom scene: any of the showcase scenes built at a chosen size. Each kind
-// scales the showcase scene's proportions to about `bodies` bodies (the exact count is what the
-// geometry allows) and frames a camera and iteration count to match.
-
 import { boxColumns, boxPile, brickGables, brickRing, type CameraView, chainMail, ragdollCloth } from './bench-scenes.ts';
 import type { GpuParams3D } from './gpu/solver.ts';
 import type { Solver } from './ref/solver.ts';
@@ -13,12 +9,10 @@ export interface CustomKind {
   params?: Partial<GpuParams3D>;
 }
 
-/** The largest Custom scene (the 506k brick field fits a 4 GB-class GPU's buffers). */
 export const CUSTOM_MAX_3D = 500_000;
 
 export const CUSTOM_3D: CustomKind[] = [
   {
-    // The 110k ring (radius 80, 40 courses) scaled in both directions: bricks ∝ radius × courses
     name: 'Brick Ring',
     build: (s, n) => {
       const k = Math.sqrt(n / 110_332);
@@ -31,7 +25,6 @@ export const CUSTOM_3D: CustomKind[] = [
     params: { iterations: 4 },
   },
   {
-    // Walls of 210 bricks (a 20-brick base) on a grid twice as deep as it is wide
     name: 'Brick Walls',
     build: (s, n) => {
       const walls = Math.max(2, n / 210);
@@ -57,7 +50,6 @@ export const CUSTOM_3D: CustomKind[] = [
     camera: (n) => ({ distance: Math.max(25, 1.9 * Math.sqrt(n / 10)), target: [0, 0, 5], elevation: 0.5 }),
   },
   {
-    // About 62% of the bodies in ragdolls (ten layers of side × side), the rest the cloth
     name: 'Ragdolls on Cloth',
     build: (s, n) => {
       const side = Math.max(2, Math.round(Math.sqrt((0.062 * n) / 10)));

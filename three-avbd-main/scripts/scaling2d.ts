@@ -1,14 +1,10 @@
-// Scaling study: box rain from 10k to 250k bodies (100 rows, width varied so every size lands
-// in the same ~5 s) at 4 and 10 iterations, wall time per step and GPU time per phase, after
-// the pile has settled into contact. Writes
-// docs/data/scaling2d-<adapter>.json. Usage: pnpm scaling2d
 import { writeFileSync } from 'node:fs';
 import { boxRainSoa } from '../src/avbd2d/bench-scenes.ts';
 import { GpuSolver2D, PHASES, type StepProfile } from '../src/avbd2d/gpu/solver.ts';
 import { compare } from '../src/avbd2d/gpu/timing.ts';
 import { parallelParams } from '../src/avbd2d/ref/solver.ts';
 import { SoaSolver2D } from '../src/avbd2d/soa/solver.ts';
-import { device, skip } from '../tests-gpu/device.ts';
+import { device, skip } from './gpu-device.ts';
 
 if (!device) {
   console.log(`skipped: ${skip}`);
@@ -23,7 +19,6 @@ for (const iterations of [4, 10]) {
     boxRainSoa(s, width, 100);
     Object.assign(s.params, parallelParams(), { iterations });
     const gpu = new GpuSolver2D(device, s);
-    // Let the rain land (~5 s) so the timing is of a settled, fully-contacting pile
     for (let i = 0; i < 480; i++) {
       gpu.step();
       if (i % 60 === 59) gpu.adapt(await gpu.readCounters());

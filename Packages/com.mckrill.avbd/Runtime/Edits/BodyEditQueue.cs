@@ -4,23 +4,14 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd
 {
-    /// <summary>
-    /// Collects body edits on the CPU and turns them into at most one GPU command per slot (stage E input).
-    /// Pure bookkeeping, no GPU access.
-    ///
-    /// Slots are allocated immediately, so Spawn returns a usable handle before the GPU sees anything.
-    /// Edits to the same slot inside one batch are merged by their final effect, compared with what the GPU holds:
-    /// a body spawned and removed in one batch costs nothing, a spawn followed by property changes is one
-    /// Spawn command, and a remove followed by a reuse of the slot is one Spawn command that overwrites everything.
-    /// </summary>
     internal sealed class BodyEditQueue
     {
         sealed class Pending
         {
             public int slot;
-            public bool startAlive;   // did the GPU slot hold a live body when this batch began
-            public bool finalAlive;   // does it after this batch
-            public bool respawned;    // was a Spawn issued for it in this batch (the payload then holds a full spawn)
+            public bool startAlive;
+            public bool finalAlive;
+            public bool respawned;
             public EditCommand command;
         }
 
@@ -41,10 +32,8 @@ namespace McKrill.Avbd
 
         public int HighWaterMark => allocator.HighWaterMark;
 
-        /// <summary>Spawns that failed because every slot was in use.</summary>
         public int OverflowCount { get; private set; }
 
-        /// <summary>Slots with an edit waiting for the next Drain.</summary>
         public int PendingSlotCount => order.Count;
 
         public bool IsAlive(BodyHandle handle) => allocator.IsAlive(handle);
@@ -53,12 +42,6 @@ namespace McKrill.Avbd
 
         public bool TryGetHandleSince(int slot, uint since, out BodyHandle handle) => allocator.TryGetHandleSince(slot, since, out handle);
 
-        // ---- edits ------------------------------------------------------------------------------------
-
-        /// <summary>
-        /// Allocates a slot and queues a Spawn. Returns the invalid handle (and counts an overflow) if no slot is free.
-        /// Throws ArgumentException for a descriptor with non-finite or out-of-range values; no slot is used in that case.
-        /// </summary>
         public BodyHandle Spawn(in BodyDescriptor d)
         {
             ValidateDescriptor(d);
@@ -76,13 +59,6 @@ namespace McKrill.Avbd
             return handle;
         }
 
-        /// <summary>
-        /// Spawns every descriptor of a list; <c>handles[i]</c> is the handle of <c>descriptors[i]</c>. With <paramref name="spatialOrder"/> the bodies are
-        /// allocated in Morton order of their positions (<see cref="SpatialOrder"/>), so that bodies that are close in space get slots that are close
-        /// together (when the slots are fresh; a free slot is reused first, see <see cref="BodySlotAllocator"/>); without it, in list order.
-        /// Every descriptor is checked before the first body is spawned: a bad one throws ArgumentException and uses no slot. Bodies that find no
-        /// free slot get the invalid handle and count as overflow, like <see cref="Spawn"/>.
-        /// </summary>
         public void SpawnBatch(IReadOnlyList<BodyDescriptor> descriptors, BodyHandle[] handles, bool spatialOrder)
         {
             if (descriptors == null) throw new ArgumentNullException(nameof(descriptors));
@@ -110,7 +86,6 @@ namespace McKrill.Avbd
             }
         }
 
-        /// <summary>Frees the body. Returns false for an invalid or stale handle.</summary>
         public bool Remove(BodyHandle handle)
         {
             if (!allocator.IsAlive(handle))
@@ -124,7 +99,6 @@ namespace McKrill.Avbd
             return true;
         }
 
-        /// <summary>Teleports the body. The rotation is normalized.</summary>
         public bool SetPose(BodyHandle handle, float3 position, quaternion rotation)
         {
             RequireFinite(position, nameof(position));
@@ -153,10 +127,6 @@ namespace McKrill.Avbd
             return true;
         }
 
-        /// <summary>
-        /// Changes the box size and recomputes mass and inertia from the density. Density 0 makes the body static. For a box body only: a sphere is resized
-        /// with <see cref="SetRadius"/> (the kind of a body is not known here, and a box formula on a sphere would give it the wrong inertia).
-        /// </summary>
         public bool SetShape(BodyHandle handle, float3 size, float density)
         {
             RequireSize(size);
@@ -171,7 +141,6 @@ namespace McKrill.Avbd
             return true;
         }
 
-        /// <summary>Changes the radius of a sphere body and recomputes mass and inertia from the density. Density 0 makes the body static. For a sphere body only.</summary>
         public bool SetRadius(BodyHandle handle, float radius, float density)
         {
             if (!(radius > 0f) || !math.isfinite(radius))
@@ -234,7 +203,6 @@ namespace McKrill.Avbd
             return true;
         }
 
-        /// <summary>Asks a sleeping body to wake up before the next step. Does nothing to a body that is awake.</summary>
         public bool Wake(BodyHandle handle)
         {
             if (!allocator.IsAlive(handle))
@@ -245,12 +213,6 @@ namespace McKrill.Avbd
             return true;
         }
 
-        // ---- draining ---------------------------------------------------------------------------------
-
-        /// <summary>
-        /// Appends the merged commands to <paramref name="output"/>, in the order slots were first touched, and
-        /// treats them as applied: from now on the GPU is assumed to hold the result. Returns the number appended.
-        /// </summary>
         public int Drain(List<EditCommand> output)
         {
             int before = output.Count;
@@ -260,7 +222,7 @@ namespace McKrill.Avbd
                 gpuAlive[p.slot] = p.finalAlive;
 
                 if (!p.startAlive && !p.finalAlive)
-                    continue; // spawned and removed inside this batch: the GPU never needs to know
+                    continue;
 
                 if (!p.finalAlive)
                     output.Add(EncodeRemove(p.slot));
@@ -274,8 +236,6 @@ namespace McKrill.Avbd
             return output.Count - before;
         }
 
-        // ---- helpers ----------------------------------------------------------------------------------
-
         Pending Touch(int slot)
         {
             if (!bySlot.TryGetValue(slot, out Pending p))
@@ -288,7 +248,6 @@ namespace McKrill.Avbd
             return p;
         }
 
-        // A spawn already writes every field, so only a Set needs to remember which fields to touch.
         static void Mark(Pending p, EditFields field)
         {
             if (!p.respawned)
@@ -299,12 +258,11 @@ namespace McKrill.Avbd
         {
             float4 q = NormalizeRotation(d.rotation);
             BodyFlags flags = d.kinematic ? BodyFlags.Kinematic : BodyFlags.None;
-            // A sphere keeps its diameter in all three components of the size.
             float3 size = d.sphere ? new float3(d.size.x) : d.size;
             if (d.heightfield != null)
             {
-                size = d.heightfield.BoundingSize; // a terrain: the box around the grid; static, so no mass
-                flags |= BodyFlags.NoBroadphase;   // its contacts come from the heightfield stage
+                size = d.heightfield.BoundingSize;
+                flags |= BodyFlags.NoBroadphase;
             }
             return new EditCommand
             {
@@ -324,8 +282,6 @@ namespace McKrill.Avbd
             return new EditCommand { header = new uint4((uint)EditKind.Remove, (uint)slot, 0u, 0u) };
         }
 
-        // ---- validation -------------------------------------------------------------------------------
-
         static void ValidateDescriptor(in BodyDescriptor d)
         {
             RequireFinite(d.position, nameof(d.position));
@@ -338,7 +294,7 @@ namespace McKrill.Avbd
                     throw new ArgumentException("A heightfield is not a sphere.", nameof(d.sphere));
             }
             else if (d.sphere)
-                RequireSize(new float3(d.size.x)); // the diameter
+                RequireSize(new float3(d.size.x));
             else
                 RequireSize(d.size);
             RequireNonNegative(d.density, nameof(d.density));

@@ -1,26 +1,5 @@
-// Draws the smooth surface pieces ("chunks") of blocks straight from the solver's body state buffer, in one draw call for all blocks.
-//
-// A chunk is a closed piece of the smooth surface of an object that belongs to one block (see Tools/Voxelize/smooth_chunks.py). All chunks are in one
-// mesh. Every vertex has its position and normal relative to the center of its block, and the number of its block (a 32-bit integer in TEXCOORD0). The
-// vertex shader reads _Instances[block] (the body slot and the color of the block, the same 32 B record as AvbdInstancedBoxes; the sizes are not used)
-// and then _Poses[slot] (the pose the solver wrote), and moves the vertex rigidly with the body: rotation, then translation. A block that breaks off an
-// object takes its chunk with it. Draw it with Graphics.RenderMeshPrimitives(params, mesh, 0) and bind the two buffers on the material.
-//
-// The lighting is the one of AvbdInstancedBoxes (one fixed directional light plus ambient), so chunks and plain boxes match, and as there the Universal
-// Render Pipeline SubShader casts and receives the shadows of the main light (the other SubShader, for the built-in pipeline, does neither; see
-// AvbdInstancedBoxes for what the draw has to ask for). The colors in _Instances are the final colors: convert them to linear first when the project
-// uses the linear color space.
-//
-// With the keyword AVBD_VOXEL_SURFACE (set by AvbdVoxelSurface.Bind) the chunk of a voxel of a surface is deformed to the corners that the voxel shares with
-// its neighbors (Include/AvbdVoxelSurface.hlsl), so the chunks of joined voxels stay one surface when the voxels move against each other, and the cut faces
-// against voxels that are joined to it are left out.
-//
-// TEXCOORD0 has the block number in its low 29 bits. A vertex of a cut face (a triangle that lies on a face of the block's cell) also has 1 + the face in the
-// top 3 bits (AvbdVoxelSurface.ChunkBlock); the other vertices have 0 there.
 Shader "McKrill/AVBD Block Chunks"
 {
-    // The Universal Render Pipeline: the same drawing, with shadows from the main light (see Include/AvbdUrpShadows.hlsl). The names carry the prefix Avbd so
-    // that they cannot clash with URP's own.
     SubShader
     {
         Tags { "RenderType" = "Opaque" "Queue" = "Geometry" "RenderPipeline" = "UniversalPipeline" }
@@ -29,7 +8,7 @@ Shader "McKrill/AVBD Block Chunks"
             struct AvbdPose
             {
                 float4 position;
-                float4 rotation; // x, y, z, w
+                float4 rotation;
                 float4 startPosition;
                 float4 startRotation;
             };
@@ -55,12 +34,9 @@ Shader "McKrill/AVBD Block Chunks"
             #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdVoxelSurface.hlsl"
         #endif
 
-            // The world position and normal and the color of vertex vertexId, of the chunk of the block with the number block. For a voxel of a surface the position
-            // and the normal were computed once for the frame (AvbdVoxelSurface). Returns false for a vertex of a cut
-            // face that is left out: the caller puts it at one point.
             bool AvbdPlaceChunkVertex(uint tagged, uint vertexId, float3 vertex, float3 normal, out float3 positionWS, out float3 normalWS, out float4 color)
             {
-                uint cutFace = tagged >> 29; // 0, or 1 + the face
+                uint cutFace = tagged >> 29;
                 AvbdInstance instance = _Instances[tagged & 0x1FFFFFFFu];
                 color = instance.color;
 
@@ -81,7 +57,7 @@ Shader "McKrill/AVBD Block Chunks"
 
                 AvbdPose pose = _Poses[instance.slot];
                 positionWS = AvbdRotate(pose.rotation, vertex) + pose.position.xyz;
-                normalWS = AvbdRotate(pose.rotation, normal); // a rigid motion: the normal needs only the rotation
+                normalWS = AvbdRotate(pose.rotation, normal);
                 return true;
             }
         ENDHLSL
@@ -96,6 +72,7 @@ Shader "McKrill/AVBD Block Chunks"
             ZTest LEqual
 
             HLSLPROGRAM
+            #pragma use_dxc d3d12
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
@@ -107,7 +84,7 @@ Shader "McKrill/AVBD Block Chunks"
             #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Lighting.hlsl"
             #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdUrpShadows.hlsl"
 
-            float4 _LightDirection; // xyz: unit vector towards the light
+            float4 _LightDirection;
             float4 _LightColor;
             float4 _AmbientColor;
 
@@ -157,6 +134,7 @@ Shader "McKrill/AVBD Block Chunks"
             ColorMask 0
 
             HLSLPROGRAM
+            #pragma use_dxc d3d12
             #pragma target 4.5
             #pragma vertex Vert
             #pragma fragment Frag
@@ -207,16 +185,14 @@ Shader "McKrill/AVBD Block Chunks"
             #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdVoxelSurface.hlsl"
         #endif
 
-            // The first two float4 of the 64 B body state record (the other two are not read here).
             struct Pose
             {
                 float4 position;
-                float4 rotation; // x, y, z, w
+                float4 rotation;
                 float4 startPosition;
                 float4 startRotation;
             };
 
-            // 32 B, as in AvbdInstancedBoxes.
             struct Instance
             {
                 uint slot;
@@ -229,7 +205,7 @@ Shader "McKrill/AVBD Block Chunks"
             StructuredBuffer<Pose> _Poses;
             StructuredBuffer<Instance> _Instances;
 
-            float4 _LightDirection; // xyz: unit vector towards the light
+            float4 _LightDirection;
             float4 _LightColor;
             float4 _AmbientColor;
 
@@ -247,12 +223,12 @@ Shader "McKrill/AVBD Block Chunks"
 
             Varyings Vert(float3 vertex : POSITION, float3 normal : NORMAL, uint block : TEXCOORD0, uint vertexId : SV_VertexID)
             {
-                uint cutFace = block >> 29; // see the top of the file
+                uint cutFace = block >> 29;
                 Instance instance = _Instances[block & 0x1FFFFFFFu];
                 Pose pose = _Poses[instance.slot];
 
                 float3 world = Rotate(pose.rotation, vertex) + pose.position.xyz;
-                float3 worldNormal = Rotate(pose.rotation, normal); // a rigid motion: the normal needs only the rotation
+                float3 worldNormal = Rotate(pose.rotation, normal);
                 bool visible = true;
         #if defined(AVBD_VOXEL_SURFACE)
                 uint voxel = _AvbdVoxelOfSlot[instance.slot];

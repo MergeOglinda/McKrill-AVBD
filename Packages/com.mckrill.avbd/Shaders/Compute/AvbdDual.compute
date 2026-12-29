@@ -1,31 +1,8 @@
-// Stage D: the constraints' own variables (multiplier, penalty, constraint value C0, broken flag).
-//
-// ConstraintInit  Once per step, after stage P. Evaluates each joint at the start-of-step pose (C0) and warm-starts the multipliers
-//                 and penalties (Eq. 19). The reference solver's Joint.Initialize.
-// Dual            After every primal sweep (with AVBD_FUSED_DUAL in the primal kernel: once, after the last one; the sweeps do the others). Updates the multiplier of hard constraints, ramps the penalty (Eqs. 11 and 16) and breaks
-//                 joints whose angular multiplier exceeds the fracture threshold. The reference solver's Joint.UpdateDual.
-//                 A joint with FRACTURABLE_LIN breaks in the same way when its linear multiplier exceeds the linear threshold (anchorA.w of the record).
-//                 With AVBD_PLASTIC_JOINTS, a plastic joint (PLASTIC flag) whose angular multiplier exceeds its yield value yields instead: the
-//                 multiplier is clamped to the yield value and the rest rotation of the joint moves to the current relative rotation, so the bend
-//                 stays; a joint that has yielded past its bend limit breaks. The linear row does the same (PLASTIC_LIN flag): the multiplier is clamped
-//                 to the linear yield value and the anchor on body A (in the constraint record, which the primal stage reads as it is) moves to where
-//                 the anchor on body B is, so the stretch stays; a joint whose anchor has moved past its stretch limit breaks. Both need hard rows,
-//                 because only a hard row stores a multiplier.
-//
-// One thread per constraint. A thread writes only its own record and reads body poses, which no stage writes meanwhile, so no
-// ordering, coloring or atomics are needed. Springs have no state and are skipped. Dual stores only the words of the record that it changed.
-// DualContact is the dual update of the contacts (after every primal sweep, or with AVBD_FUSED_DUAL once, after the last one), one thread per slot of the manifold pool that has ever been used (below the pool's high-water
-// mark; see ContactLayout), which updates the points of its pair: a free slot skips. It is dispatched indirectly with arguments the narrow phase
-// wrote, so the host never needs the number of manifolds. A contact's warm start is part of the narrow phase (AvbdNarrowphase.compute).
-// The update of one joint is in Include/AvbdJointDual.hlsl, which the primal kernel uses too.
-// Mirrored by Reference/Stages/CpuConstraintInit.cs and CpuDual.cs, which the tests compare against.
-
+#pragma use_dxc d3d12
 #pragma kernel ConstraintInit
 #pragma kernel Dual
 #pragma kernel DualContact
 
-// Compiled in only when the constraint buffers have a plastic array (AvbdSolver switches the keyword). Without it the joint kernels are exactly the ones
-// of a solver with no plastic joints: no extra buffer, no extra code.
 #pragma multi_compile_local _ AVBD_PLASTIC_JOINTS
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdBodyRecords.hlsl"
@@ -38,31 +15,28 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdIndirect.hlsl"
 
 StructuredBuffer<BodyStateRecord>      _BodyState;
-StructuredBuffer<BodyPoseRecord>       _BodyPose;      // the current pose of every body, 32 B per body (a copy of the pose in _BodyState)
-StructuredBuffer<uint>                 _BodyFlags;     // only read with sleeping on, to find the constraints that are frozen (see ConstraintFrozen)
+StructuredBuffer<BodyPoseRecord>       _BodyPose;
+StructuredBuffer<uint>                 _BodyFlags;
 StructuredBuffer<BodyMassRecord>       _BodyMass;
 RWStructuredBuffer<ConstraintRecord>   _Constraints;
 #if defined(AVBD_PLASTIC_JOINTS)
-RWStructuredBuffer<PlasticHotRecord>   _PlasticHot;    // rest rotation and limits of every joint, by the joint's index (read with its record; the rest rotation is written by the dual update)
-StructuredBuffer<PlasticColdRecord>    _PlasticCold;   // restStart and the stretch origin of the joints with a PLASTIC flag, by ident.w (read only when a joint yields)
+RWStructuredBuffer<PlasticHotRecord>   _PlasticHot;
+StructuredBuffer<PlasticColdRecord>    _PlasticCold;
 #endif
 
-RWStructuredBuffer<ContactPairRecord>  _ContactPairs;  // manifold slots (DualContact): the pair of bodies, the contact count, the stick bits, the normal and the friction
-RWStructuredBuffer<ContactPointRecord> _ContactPoints; // their contact points, AVBD_MAX_CONTACTS per slot
-StructuredBuffer<uint>                 _NpControl;     // the manifold pool's control words (DualContact): the high-water marks
-uint _GroundSlotStart; // DualContact: first manifold slot of the ground's region of the pool
+RWStructuredBuffer<ContactPairRecord>  _ContactPairs;
+RWStructuredBuffer<ContactPointRecord> _ContactPoints;
+StructuredBuffer<uint>                 _NpControl;
+uint _GroundSlotStart;
 
-uint _Base;        // first constraint to process
-uint _Count;       // end of the range: constraints [_Base, _Count)
-uint _ClearMarks;  // Dual: nonzero after a step whose sweeps ran the dual update themselves (AVBD_FUSED_DUAL in AvbdPrimal.compute): the update also clears the marks they left
-uint _LastSweep;   // Dual, with _ClearMarks: the id of the last sweep that ran a dual update (0 if none did)
-uint _FinalUpdates; // Dual, with _ClearMarks: the number of iterations of the step: the updates that a joint no sweep touched has missed
+uint _Base;
+uint _Count;
+uint _ClearMarks;
+uint _LastSweep;
+uint _FinalUpdates;
 
-// The dual update of one joint, shared with the primal kernel. Needs _Constraints, _PlasticHot and _PlasticCold, declared above.
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdJointDual.hlsl"
 
-// Pose of body slot `id`: the start-of-step pose or the current pose. A body of AVBD_INVALID is the world. The current pose comes from the compact pose array
-// (32 B per body, twice as many bodies per cache line as the 64 B state record); only the start-of-step pose needs the state record.
 void LoadPose(uint id, bool atStart, out float3 pos, out float4 rot)
 {
     if (id == AVBD_INVALID)
@@ -87,9 +61,6 @@ void LoadPose(uint id, bool atStart, out float3 pos, out float4 rot)
     }
 }
 
-// A constraint is frozen while it has no solved body and a sleeping one: nothing moves its bodies, so its start-of-step values, its multipliers and its penalties
-// stay as they are (a warm start decay or a dual update would bleed the multiplier that holds the sleeper up). Without sleeping, and for any constraint with
-// a solved body or with no sleeping one, it is false, so such a scene is updated as before. A body of AVBD_INVALID is the world.
 bool ConstraintFrozen(uint bodyA, uint bodyB)
 {
     if (!AVBD_SLEEP_ENABLED)
@@ -112,7 +83,7 @@ void ConstraintInit(uint3 id : SV_DispatchThreadID)
 
     ConstraintRecord c = _Constraints[index];
 #if defined(AVBD_PLASTIC_JOINTS)
-    float4 plasticRest = _PlasticHot[index].rest; // requested with the record: it depends on the joint's index, not on the record (a joint without the flag ignores it)
+    float4 plasticRest = _PlasticHot[index].rest;
 #endif
     uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
@@ -126,10 +97,9 @@ void ConstraintInit(uint3 id : SV_DispatchThreadID)
     LoadPose(c.ident.x, true, posA, rotA);
     LoadPose(c.ident.y, true, posB, rotB);
 
-    float3 anchorA = hasA ? AvbdQuatRotate(rotA, c.anchorA.xyz) + posA : c.anchorA.xyz; // world joint: a fixed world point
+    float3 anchorA = hasA ? AvbdQuatRotate(rotA, c.anchorA.xyz) + posA : c.anchorA.xyz;
     float3 anchorB = AvbdQuatRotate(rotB, c.anchorB.xyz) + posB;
 
-    // Constraint function at the start of the step, C(x-). The w lanes (torque arm, mark of the fused dual update) stay.
     float4 rest = float4(0.0, 0.0, 0.0, 1.0);
 #if defined(AVBD_PLASTIC_JOINTS)
     if (flags & AVBD_CONSTRAINT_FLAG_PLASTIC)
@@ -139,13 +109,11 @@ void ConstraintInit(uint3 id : SV_DispatchThreadID)
     c.c0Lin.xyz = anchorA - anchorB;
     c.c0Ang.xyz = AvbdJointAngularError(rotA, rotB, rest) * torqueArm;
 
-    // Warm start the multipliers and penalties (Eq. 19); penalties are clamped to a safe range.
     float3 lambdaLin = AvbdLambdaLin(c) * AVBD_ALPHA * AVBD_GAMMA;
     float3 lambdaAng = AvbdLambdaAng(c) * AVBD_ALPHA * AVBD_GAMMA;
     float3 penaltyLin = clamp(AvbdPenaltyLin(c) * AVBD_GAMMA, AVBD_PENALTY_MIN, AVBD_PENALTY_MAX);
     float3 penaltyAng = clamp(AvbdPenaltyAng(c) * AVBD_GAMMA, AVBD_PENALTY_MIN, AVBD_PENALTY_MAX);
 
-    // Clamp to the material stiffness. A hard constraint has no cap here: its penalty is already limited by the maximum.
     if (!(flags & AVBD_CONSTRAINT_FLAG_HARD_LIN))
         penaltyLin = min(penaltyLin, c.anchorA.www);
     if (!(flags & AVBD_CONSTRAINT_FLAG_HARD_ANG))
@@ -153,8 +121,6 @@ void ConstraintInit(uint3 id : SV_DispatchThreadID)
 
     AvbdSetConstraintState(c, penaltyLin, penaltyAng, lambdaLin, lambdaAng);
 
-    // Only five of the eight words change (the constraint values at the start of the step, with their w lanes as they were, and the three state words):
-    // the identity and the two anchors, 48 B of the 128 B, are not written back.
     _Constraints[index].c0Lin = c.c0Lin;
     _Constraints[index].c0Ang = c.c0Ang;
     _Constraints[index].state0 = c.state0;
@@ -170,21 +136,14 @@ void Dual(uint3 id : SV_DispatchThreadID)
         return;
 
     ConstraintRecord c = _Constraints[index];
-    // What the update needs besides the record and the poses is requested with the record, not after it: it depends on the joint's index only (see
-    // AvbdJointPlasticLoad). A spring, a broken joint and a joint without the flags read it for nothing, in parallel with the record.
     JointPlasticRead plasticRead = AvbdJointPlasticLoad(index);
 
-    // The last update of a step whose sweeps ran the dual update themselves (AVBD_FUSED_DUAL in AvbdPrimal.compute). The sweeps marked every joint they
-    // updated with the id of the sweep in c0Ang.w, and the records leave the step without a mark: cleared before the test below, because a joint that
-    // broke is marked too. A joint that the last sweep did not mark was not touched by any sweep (no solved body is on it, so its poses did not change
-    // and no sweep updated it): it gets the updates of all the iterations now, one after the other, which is what separate dispatches would have given it.
     uint updates = 1u;
     if (_ClearMarks != 0u)
     {
         uint mark = asuint(c.c0Ang.w);
         if (mark != 0u)
         {
-            // The local copy too: the update below stores the whole c0Ang (with its w) back when a joint yields in its angle.
             c.c0Ang.w = 0.0;
             _Constraints[index].c0Ang.w = 0.0;
         }
@@ -195,7 +154,7 @@ void Dual(uint3 id : SV_DispatchThreadID)
     uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
     uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
     if (kind != AVBD_CONSTRAINT_KIND_JOINT || (flags & AVBD_CONSTRAINT_FLAG_BROKEN) || ConstraintFrozen(c.ident.x, c.ident.y))
-        return; // (a frozen joint has no mark to clear: no sweep touched it)
+        return;
 
     float3 posA, posB;
     float4 rotA, rotB;
@@ -207,27 +166,18 @@ void Dual(uint3 id : SV_DispatchThreadID)
     {
         flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
         if (flags & AVBD_CONSTRAINT_FLAG_BROKEN)
-            break; // it broke in an earlier one of the updates
+            break;
         if (k > 0u)
-            plasticRead = AvbdJointPlasticLoad(index); // an earlier update may have moved the rest rotation (the record is written back each time)
+            plasticRead = AvbdJointPlasticLoad(index);
         float4 rest;
         JointDualResult result = AvbdJointDual(c, flags, posA, rotA, posB, rotB, plasticRead, rest);
         AvbdJointDualStore(index, c, result, rest);
     }
 }
 
-// Dual update of a manifold (the reference solver's Manifold.UpdateDual): one thread per manifold slot, which walks the points of its pair. It
-// loads the two bodies and makes the contact basis once, then for every point stores the clamped force as the multiplier, ramps the penalties and
-// updates the stick bit. The displacements are measured from the start-of-step poses, which every body has, static ones included.
-// The constraint value is made the way the primal stamp makes it (AvbdContactValue), because with AVBD_FUSED_DUAL the sweeps run this update themselves
-// (StampManifold) and the two must agree.
-// After a step that fused the update (_ClearMarks, as for the joints) this runs once, after the last sweep: for the update of that sweep, to clear the
-// marks the sweeps left in the pairs, and for a pair that no sweep touched (no solved body is on it: its bodies did not move, so no sweep updated it) to
-// give it the updates of all the iterations, one after the other, which is what separate dispatches would have given it.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void DualContact(uint3 id : SV_DispatchThreadID)
 {
-    // The items of the dispatch are the slots in use of both regions of the pool (AvbdSlotOfItem). The last group can overshoot them.
     uint item = AvbdIndirectItem(id);
     uint pairSlots = _NpControl[AVBD_NP_HIGH_WATER];
     if (item >= pairSlots + _NpControl[AVBD_NP_GROUND_HIGH_WATER])
@@ -246,7 +196,7 @@ void DualContact(uint3 id : SV_DispatchThreadID)
     {
         if (_LastSweep != 0u && mark != _LastSweep)
             updates = max(_FinalUpdates, 1u);
-        mark = 0u; // the pairs leave the step without a mark
+        mark = 0u;
     }
 
     BodyStateRecord stateA = _BodyState[pair.ident.x];
@@ -259,7 +209,6 @@ void DualContact(uint3 id : SV_DispatchThreadID)
 
     uint first = slot * AVBD_MAX_CONTACTS;
 
-    // Lever arms of a sphere contact at the rotation of the start of the step, as in the primal stage, decided once per manifold (see StampManifold).
     float4 leverRotA = stateA.rotation;
     float4 leverRotB = stateB.rotation;
     if (ContactPointKey(_ContactPoints[first]) == AVBD_SPHERE_FEATURE)
@@ -279,7 +228,6 @@ void DualContact(uint3 id : SV_DispatchThreadID)
         float3 rBWorld = AvbdQuatRotate(leverRotB, p.anchorB.xyz);
         float3 C = AvbdContactValue(basis[0], basis[1], basis[2], dLin, dqAAng, dqBAng, rAWorld, rBWorld, ContactPointC0(p), AVBD_ALPHA);
 
-        // The poses do not change between the updates of a pair that no sweep touched, so C stays and the force follows the penalty and the multiplier.
         [loop]
         for (uint u = 0u; u < updates; u++)
         {
@@ -295,7 +243,6 @@ void DualContact(uint3 id : SV_DispatchThreadID)
         else
             stick &= ~(1u << k);
 
-        // Only the penalty and the multiplier change: write those two words, not the whole 64-byte point.
         _ContactPoints[first + k].c0Penalty = float4(p.c0Penalty.xy, penalty.xy);
         _ContactPoints[first + k].penaltyLambda = float4(penalty.z, lambda);
     }

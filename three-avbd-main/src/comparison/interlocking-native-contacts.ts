@@ -1,13 +1,4 @@
-// Native-collider contact observations for the Rapier interlocking study (STE-3282). A bounded
-// diagnostic of actual attached component (convex sector) pairs at the colliders' current stored
-// poses, queried with Rapier's public Collider.contactCollider. It is NOT a global compound minimum
-// translation distance, a physical-correctness proof or a continuous no-pass-through guarantee: no
-// returned contact only means no queried component pair was within the prediction distance at this
-// instant, never a physical pass. Structural types only; no engine or solver import.
-
-/** Rapier returns null beyond `prediction`; at 0 it returns touching/penetrating pairs (observed: occasionally a tiny positive distance, recorded as is). */
 export const NATIVE_CONTACT_PREDICTION = 0;
-/** Authored study sizes: sectors per ring, one floor cuboid, one peg cylinder. */
 const RING_PIECES = [16, 32, 64] as const;
 export const NATIVE_CONTACT_MAX_QUERIES_PER_SNAPSHOT = 64 * 64 + 4 * 64;
 
@@ -19,20 +10,13 @@ export interface NativeStudyBodies { rings: readonly [NativeBody, NativeBody]; p
 export type NativePairName = 'ring-ring' | 'upper-peg' | 'lower-peg' | 'upper-floor' | 'lower-floor' | 'peg-floor';
 export interface NativePairObservation {
   pair: NativePairName;
-  /** observed: every enumerated component query ran with finite output; excluded: never queried by rule;
-   * invalid: a query returned a non-finite distance; error: enumeration or a query threw. */
   status: 'observed' | 'excluded' | 'invalid' | 'error';
   exclusion: 'same-body' | 'fixed-fixed' | null;
   collidersA: number | null; collidersB: number | null;
-  /** Component pairs enumerated (collidersA × collidersB) and queries actually completed. */
   expectedQueries: number; queries: number;
-  /** Queries that returned a contact within the prediction distance (finite or not). */
   returnedContacts: number; penetratingContacts: number; nonFiniteDistances: number;
-  /** Minimum finite returned signed distance (negative = penetration); null when no finite distance was returned. */
   minReturnedDistance: number | null;
-  /** Positive depth of the deepest returned penetration; null when no penetrating contact was returned. */
   deepestPenetration: number | null;
-  /** contact-returned / no-returned-contact only for status observed; otherwise unknown. Not a pass/fail. */
   result: 'contact-returned' | 'no-returned-contact' | 'unknown';
   error: string | null;
 }
@@ -43,7 +27,6 @@ export interface NativeContactObservation {
   pieces: number | null;
   totalQueries: number;
   pairs: NativePairObservation[];
-  /** Rapier's narrowphase is not consulted; nothing is stepped or mutated by the query. */
   note: string;
 }
 export interface NativeContactsUnavailable { available: false; reason: string }
@@ -88,9 +71,6 @@ export function observeNativePair(pair: NativePairName, a: NativeBody, b: Native
   return o;
 }
 
-/** Query every attached sector pair of ring-ring and each ring vs peg and floor at the current stored
- * collider poses. Never steps or mutates; an enumeration or query failure makes only its pair `error`
- * (a non-finite or negative prediction is a caller error and is refused). */
 export function observeNativeContacts(study: NativeStudyBodies, options: { prediction?: number; describeError?: (e: unknown) => string } = {}): NativeContactObservation {
   const prediction = options.prediction ?? NATIVE_CONTACT_PREDICTION, describe = options.describeError ?? firstLine;
   if (!Number.isFinite(prediction) || prediction < 0) throw new Error('prediction must be a finite non-negative distance');

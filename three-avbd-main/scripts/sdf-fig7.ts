@@ -1,6 +1,3 @@
-// Figure 7 analogue: five jittered released piles, uniform/curvature Algorithm 1 vs dense surface-to-SDF.
-// Released Bunny Pile is NOT the unpublished Bunny Iron Maiden layout. Dense samples are fixed surface
-// points, not 1000 optimized seeds: contact multiplicity and sampling differ from the paper baseline.
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import * as THREE from 'three';

@@ -20,7 +20,6 @@ export interface Gear {
   massProperties: { mass: number; moments: Vec3 };
 }
 
-/** Shared module and pressure angle; backlash leaves space for the voxel interpolation. */
 export function gearProfile(teeth: number): [number, number][] {
   const pitch = MODULE * teeth / 2, base = pitch * Math.cos(pressure);
   const root = pitch - 1.25 * MODULE, tip = pitch + MODULE;
@@ -46,7 +45,6 @@ export function gearProfile(teeth: number): [number, number][] {
   return points;
 }
 
-/** Integrals of the extruded polygon, density 1, about its symmetry/principal axes. */
 export function gearMass(points: [number, number][]) {
   let area = 0, xx = 0, yy = 0;
   for (let i = 0; i < points.length; i++) {
@@ -94,7 +92,6 @@ export async function createGearTrain(world: World, gears: Gear[], engaged = tru
   const bodies = gears.map((gear, i) => world.addBox({ size: [1, 1, 1], position: CENTERS[i],
     rotation: rotationZ(angles[i]), fixed: i === 0, massProperties: gear.massProperties,
     friction: .05, collidesWith: engaged ? 1 : 0, group: 1 })!);
-  // Two ball joints separated on z define a spindle, leaving rotation around z free.
   for (let i = 1; i < bodies.length; i++) for (const z of [-.65, .65]) {
     world.addJoint(support, bodies[i], { type: 'ball', anchorA: [CENTERS[i][0], CENTERS[i][1], z], anchorB: [0, 0, z] });
   }
@@ -106,7 +103,6 @@ export async function createGearTrain(world: World, gears: Gear[], engaged = tru
   return { bodies, support };
 }
 
-/** Drives only the input. moveTo keeps its contacts warm while changing speed/direction. */
 export class GearDrive {
   angle = 0;
   velocity = 0;

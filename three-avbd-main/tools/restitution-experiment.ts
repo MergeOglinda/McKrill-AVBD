@@ -1,4 +1,3 @@
-// Bounded CPU-only report host for docs/RESTITUTION_DESIGN.md §7. No tuning or rendering.
 import { pathToFileURL } from 'node:url';
 import { COLLISION_MARGIN, Rigid } from '../src/avbd2d/ref/body.ts';
 import { Manifold } from '../src/avbd2d/ref/manifold.ts';
@@ -26,7 +25,6 @@ function solverFor(set: ParameterSet, dt: number): Solver {
 
 function buildDrop(s: Solver, h: number): Rigid {
   new Rigid(s, [100, 1], 0, 0.5, [0, 0, 0]);
-  // h is the declared geometric gap above the ground; margin height starts h + margin.
   return new Rigid(s, [1, 1], 1, 0.5, [0, 1 + h, 0]);
 }
 
@@ -47,9 +45,6 @@ function equalTrajectory(a: Solver, b: Solver): boolean {
     row.every((value, j) => Number.isFinite(value) && Object.is(value, other[i][j])));
 }
 
-/** First contact solve with an approaching row and an actual compressive normal force.
- * An outgoing sign reversal is deliberately not required: under-convergence is evidence.
- */
 export function impactRows(samples: NormalSample[]): NormalSample[] {
   return samples.filter((sample) => sample.before < -THRESHOLD && sample.normalLambda < 0);
 }
@@ -77,7 +72,6 @@ function plainStep(s: Solver): NormalSample[] {
 interface Impact {
   step: number;
   rows: NormalSample[];
-  /** Conservative gate evaluation uses every normal row, not only an average. */
   ratios: number[];
 }
 
@@ -118,7 +112,6 @@ function sampleFlight(state: Flight, body: Rigid, samples: NormalSample[], step:
   if (!samples.length) state.leftContact = true;
   const height = marginHeight(body);
   if (height > state.maxHeight) { state.maxHeight = height; state.maxHeightStep = step; }
-  // In-contact round-off jitter is not an observed ballistic apex.
   if (state.leftContact && height > 0 && body.velocity[1] > 0) state.hasRisen = true;
   else if (state.hasRisen) {
     state.apex = { status: 'measured', height: state.maxHeight, step: state.maxHeightStep, reason: null };
@@ -135,7 +128,6 @@ export function heightGate(apex: Apex, e: number, h: number): Gate {
   return Math.abs(apex.height - e * e * h) <= 0.05 * e * e * h ? 'pass' : 'fail';
 }
 
-/** Normal-speed magnitude only, not total mechanical energy or a multi-contact conservation proof. */
 export function normalSpeedNoGain(impact: Impact | null): Gate {
   if (!impact || !impact.ratios.length || !impact.ratios.every(Number.isFinite)) return 'unknown';
   return impact.ratios.every(rho => Math.abs(rho) <= 1) ? 'pass' : 'fail';
@@ -159,8 +151,6 @@ export function measureDrop(set: ParameterSet, variant: Variant, h: number, dt: 
     sampleFlight(actual, body, result.contacts, step);
     sampleFlight(baseline, controlBody, controlRows, step);
     steps = step;
-    // Preserve 600 matched steps. A missing baseline flight stays unknown rather than
-    // chasing tiny in-contact velocity reversals for thousands of frames.
     if (step >= REST_STEPS && actual.impact && baseline.impact &&
         (e === 0 || actual.apex.status === 'measured' || actual.ended)) break;
   }
@@ -246,7 +236,6 @@ export function runRestitutionReport() {
   };
 }
 
-/** Fixed diagnostic witness for the already falsified case, not another search or tuning arm. */
 export function traceFirstFailure(variant: Variant) {
   return traceMemoryArm(variant, false, false);
 }
@@ -277,14 +266,12 @@ function traceMemoryArm(variant: Variant, releaseImpactLambda: boolean, stiffnes
   return {variant,steps:45,impactStep,trace,scope:'Owned Solver, unchanged failing case. Ballistic counterfactual starts at the observed impact endpoint; netVerticalResponse includes all departures from a free gravity step, not an independently measured contact impulse or energy.'};
 }
 
-/** Fixed §15 factorial controls. No free-form sweep or replacement eligibility gate. */
 export function runMemoryControlReport() {
   const arms = VARIANTS.flatMap((variant) => [false, true].flatMap((stiffnessRescale) =>
     [false, true].map((releaseImpactLambda) => {
       const observation = traceMemoryArm(variant, releaseImpactLambda, stiffnessRescale);
       const baseline = traceFirstFailure(variant);
       const state = flight();
-      // Replay only observations through the unchanged apex/impact measurement rules.
       const observer = solverFor('P-3d', 1 / 60), body = buildDrop(observer, 1);
       for (const row of observation.trace) {
         body.position.set(row.position);

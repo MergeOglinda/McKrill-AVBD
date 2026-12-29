@@ -1,7 +1,6 @@
 import type { World } from '../lib/world.ts';
 import type { FrameReport } from './performance.ts';
 
-/** Only explicit qualification URLs alter the capture duration or scene capacity. */
 export function qualificationOptions(query: URLSearchParams) {
   if (query.get('qualify') !== '1') return null;
   const count = Number(query.get('count') ?? 12);
@@ -17,7 +16,6 @@ export function distribution(values: readonly number[]) {
 }
 export function qualificationSampleDelay(attempt: number) { return 113 + (attempt % 7) * 13; }
 
-/** Timestamp quantization can legitimately round a short render segment to zero. */
 export function validWorkingGpuSample(sample: { physicsMs: number; renderMs: number; totalMs: number }) {
   const { physicsMs, renderMs, totalMs } = sample;
   return [physicsMs, renderMs, totalMs].every(Number.isFinite) && physicsMs > 0 && renderMs >= 0
@@ -36,9 +34,6 @@ export function pacingAcceptance(sample: FrameReport, drainMs: number) {
     && sample.simulationRate <= 1.02 && drainMs <= 33;
 }
 
-/** Sparse diagnostic timestamps surround ALL physics substeps and rendering in the same
- * frame. Queue-envelope durations include intervening CPU submission gaps, not just active
- * GPU execution. No timestamp is inferred from rAF or multiplied from one substep. */
 export class QualificationProbe {
   private query: GPUQuerySet | null = null;
   private marker: GPUComputePipeline | null = null;
@@ -137,12 +132,10 @@ export class QualificationProbe {
   }
 }
 
-/** Outside the timed playback interval; ordinary playback adds no diagnostic pose readback. */
 export async function inspectQualificationWorld(world: World): Promise<Record<string, unknown>> {
   const counters = await world.solver.readCounters(); await world.read();
   const bodies = world.bodies.filter(body => !body.fixed);
   const finite = bodies.every(body => [...body.position, ...body.rotation, ...body.velocity, ...body.angularVelocity].every(Number.isFinite));
-  // Reachable GPU buffers are a useful allocation lower bound, not browser/driver memory.
   const visited = new WeakSet<object>(); let bytes = 0, buffers = 0;
   function visit(value: unknown, depth: number) {
     if (!value || typeof value !== 'object' || visited.has(value)) return;

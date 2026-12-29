@@ -2,13 +2,8 @@ using System;
 
 namespace McKrill.Avbd
 {
-    /// <summary>
-    /// Identifies a force field of an <see cref="AvbdSolver"/> (<see cref="AvbdSolver.AddForceField"/>). A handle goes stale when its field is
-    /// removed, so an old handle can never change a newer field that took the same slot. The default value is the invalid handle.
-    /// </summary>
     public readonly struct ForceFieldHandle : IEquatable<ForceFieldHandle>
     {
-        // Slot + 1, so that default(ForceFieldHandle) is invalid.
         readonly uint id;
         readonly uint generation;
 

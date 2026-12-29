@@ -1,6 +1,5 @@
 import { qualificationOptions, QualificationProbe } from './qualification.ts';
 
-/** Browser render cadence, separate from GPU duration and simulation throughput. */
 export interface FrameReport {
   intervalsMs: number[];
   durationMs: number;
@@ -22,7 +21,6 @@ export function frameReport(intervalsMs: readonly number[], simulationSeconds: n
     simulationSeconds, simulationRate: simulationSeconds * 1000 / durationMs };
 }
 
-/** A finite capture includes one second of warmup, then four seconds of actual render intervals. */
 export class FrameCapture {
   readonly warmupMs: number;
   readonly sampleMs: number;
@@ -41,8 +39,6 @@ export class FrameCapture {
     if (this.done) throw new Error('Browser capture already finished');
     if (!Number.isFinite(time) || time < 0 || !Number.isFinite(simulatedSeconds) || simulatedSeconds < 0)
       throw new Error('Invalid browser capture frame');
-    // A queued rAF can predate the click's performance.now() even though it runs after it.
-    // Ignore it before the capture baseline, while keeping later backwards timestamps invalid.
     if (time < this.startedAt) {
       if (this.previous !== null) throw new Error('Browser capture timestamps must increase');
       return null;
@@ -75,7 +71,6 @@ export interface BrowserFrameReport extends FrameReport {
   qualification?: unknown;
 }
 
-/** A stalled device must not leave an explicit capture disabled indefinitely. */
 export async function waitForGpuDrain(queue: Pick<GPUQueue, 'onSubmittedWorkDone'>, timeoutMs = 5000): Promise<void> {
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -85,7 +80,6 @@ export async function waitForGpuDrain(queue: Pick<GPUQueue, 'onSubmittedWorkDone
   } finally { clearTimeout(timeout); }
 }
 
-/** Bound the entire finalization, including asynchronous maps and inspection. */
 export async function captureDeadline<T>(operation: Promise<T>, timeoutMs = 5000): Promise<T> {
   let timeout: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -95,7 +89,6 @@ export async function captureDeadline<T>(operation: Promise<T>, timeoutMs = 5000
   } finally { clearTimeout(timeout); }
 }
 
-/** Explicit opt-in capture; no background benchmark, automatic download or pose readback. */
 export function browserPerformance(options: {
   canvas: HTMLCanvasElement;
   device: GPUDevice;

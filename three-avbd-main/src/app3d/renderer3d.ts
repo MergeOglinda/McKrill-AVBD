@@ -1,8 +1,3 @@
-// Three.js (WebGPU) renderer for the 3D solvers: instanced lit boxes with shadow mapping under
-// a hazy sky, joint/spring lines, contact points and the mouse-drag line. Z is up, as in
-// avbd-demo3d. Instances are rewritten from solver state each frame, fine for the CPU
-// reference; the GPU solver's bodies are drawn straight from its buffer (gpu-bodies3d.ts).
-
 import { fxaa } from 'three/addons/tsl/display/FXAANode.js';
 import { ao } from 'three/addons/tsl/display/GTAONode.js';
 import { float, instancedBufferAttribute, mrt, normalize, normalView, output, pass, positionGeometry, positionLocal, reflector, renderOutput, vec3, vec4 } from 'three/tsl';
@@ -13,7 +8,6 @@ import { coilGeometry, coilMaterial } from './coils.ts';
 import { GpuBodies3D, Shape } from './gpu-bodies3d.ts';
 import { BLOCK_PALETTE, edgeShade, FLOOR_EXTENT, glossyFloor, isFloorSize, LOOK, shadowTexel, SPHERE_PALETTE, skyColor, studioEnvironment } from './look.ts';
 
-/** Integer hash (lowbias32) for picking a body's palette colour on the CPU path. */
 function hashIndex(i: number): number {
   let x = i >>> 0;
   x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
@@ -21,7 +15,6 @@ function hashIndex(i: number): number {
   return (x ^ (x >>> 16)) >>> 0;
 }
 
-/** Instanced mesh that grows (by replacement) when more instances are needed. */
 class Instances {
   mesh: THREE.InstancedMesh;
   private capacity = 0;
@@ -58,7 +51,6 @@ class Instances {
   }
 }
 
-/** Coil springs for the CPU path: end points written from the solver each frame. */
 class CpuCoils {
   readonly mesh: THREE.Mesh;
   private readonly p0: THREE.InstancedBufferAttribute;
@@ -96,16 +88,12 @@ export class Renderer3D {
   readonly scene = new THREE.Scene();
   showContacts = true;
   showJoints = true;
-  /** Cast shadows (the shadow pass draws every body a second time). */
   shadows = true;
   selected = -1;
-  /** The body under the pointer, tinted (-1 = none). */
   hovered = -1;
-  /** World-space drag line (anchor on the body, then the target), or null. */
   dragLine: [ArrayLike<number>, ArrayLike<number>] | null = null;
 
   private gpuBodies: GpuBodies3D | null = null;
-  /** Body count the GPU meshes' index lists were built for. */
   private gpuBodiesShown = -1;
   private readonly boxes: Instances;
   private readonly floors: Instances;
@@ -113,7 +101,6 @@ export class Renderer3D {
   private readonly coils = new CpuCoils(64);
   private readonly sky: THREE.Mesh;
   private readonly fog: THREE.Fog;
-  /** Camera distance the fog, shadows and far plane are set for (setViewScale). */
   private viewScale = 50;
   private readonly lines: THREE.LineSegments;
   private linePositions = new Float32Array(0);
@@ -124,29 +111,13 @@ export class Renderer3D {
   private readonly scale = new THREE.Vector3();
   private readonly color = new THREE.Color();
   private readonly hoverColor = new THREE.Color(LOOK.hoverTint);
-  /**
-   * The frame goes through post-processing: the scene (with normals for the AO), ground truth
-   * ambient occlusion (GTAO, at half resolution) darkening creases and contacts, tone mapping,
-   * then FXAA (the AO reads the scene's depth, which a multisampled pass can't give it).
-   */
   private readonly post: THREE.RenderPipeline;
-  /** The pipeline's outputs with and without the occlusion (off, the GTAO pass never runs). */
   private readonly outputs: { withAO: THREE.Node; plain: THREE.Node };
-  /** The GTAO pass (its radius and thickness are tunable uniforms). */
   readonly occlusion: ReturnType<typeof ao>;
-  /** Darken with ambient occlusion (contacts and creases). */
   ambientOcclusion = true;
-  /**
-   * The floor's planar reflection: the scene rendered mirrored in the floor's plane (at half
-   * resolution, mipmapped so the floor can take a blurred copy), shown with Fresnel.
-   */
   private readonly mirror = reflector({ resolutionScale: 0.5, generateMipmaps: true, bounces: false });
-  /** Show the floor's reflections (renders the scene a second time). */
   reflections = true;
-  /** The body whose top face is the floor, if any (the mirror's plane follows it), and the sim
-   * it was found in. */
   private floorBody = -1;
-  /** Boxes drawn but not simulated (setDecor). */
   private readonly decor = new THREE.Group();
   private floorSim: Sim3D | null = null;
   private readonly floorMaterials: { mirror: THREE.Material; plain: THREE.Material };
@@ -161,8 +132,6 @@ export class Renderer3D {
     this.scene.background = new THREE.Color(LOOK.skyHorizon);
     this.camera.up.set(0, 0, 1);
 
-    // Sky: a dome following the camera, pale blue overhead fading to a warm white haze at the
-    // horizon, which the fog matches so the floor dissolves into it
     const skyMaterial = new THREE.MeshBasicNodeMaterial({ side: THREE.BackSide, depthWrite: false, fog: false });
     skyMaterial.colorNode = skyColor(normalize(positionLocal).z);
     this.sky = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16), skyMaterial);
@@ -179,7 +148,6 @@ export class Renderer3D {
     this.scene.add(light, light.target);
     this.setViewScale(50);
 
-    // CPU path: instance colours carry the palette; the edge shading multiplies them
     const blockMaterial = new THREE.MeshStandardNodeMaterial({ roughness: 0.72, metalness: 0 });
     blockMaterial.colorNode = vec3(edgeShade(positionGeometry, vec3(1)));
     this.boxes = new Instances(this.scene, new THREE.BoxGeometry(1, 1, 1), blockMaterial, true);
@@ -227,15 +195,10 @@ export class Renderer3D {
     return (this.renderer.backend as { isWebGPUBackend?: boolean }).isWebGPUBackend === true;
   }
 
-  /** The renderer's GPUDevice (WebGPU backend only), shared with the GPU solver. */
   get device(): GPUDevice | null {
     return this.isWebGPU ? (this.renderer.backend as unknown as { device: GPUDevice }).device : null;
   }
 
-  /**
-   * Switch to drawing `count` bodies straight from a GPU body buffer; returns that buffer for
-   * the solver to write into.
-   */
   attachGpuBodies(count: number): GPUBuffer {
     this.detachGpuBodies();
     this.gpuBodies = new GpuBodies3D(count, this.mirror);
@@ -245,7 +208,6 @@ export class Renderer3D {
     return this.gpuBodies.gpuBuffer(this.renderer);
   }
 
-  /** Draw `boxes` (not simulated: a picture's frame), replacing the last ones. */
   setDecor(boxes: Decor3D[]): void {
     for (const mesh of this.decor.children as THREE.Mesh[]) {
       mesh.geometry.dispose();
@@ -267,10 +229,6 @@ export class Renderer3D {
     this.gpuBodies = null;
   }
 
-  /**
-   * Size the fog, shadow frustum and far plane for a view at `distance` from its target, so a
-   * 40 m wall and a 160 m ring both fade into the haze and keep crisp shadows up close.
-   */
   setViewScale(distance: number): void {
     this.viewScale = distance;
     this.fog.near = distance * 0.9;
@@ -284,9 +242,6 @@ export class Renderer3D {
     cam.near = 1;
     cam.far = distance * 6;
     cam.updateProjectionMatrix();
-    // Offset lookups by about two shadow-map texels, in depth: less and curved surfaces shadow
-    // themselves in fine stripes. (Not along the normal: Three offsets along the mesh's vertex
-    // normals, which for bodies turned in the vertex shader point the wrong way.)
     const texel = (2 * extent) / this.light.shadow.mapSize.x;
     shadowTexel.value = texel;
     this.light.shadow.normalBias = 0;
@@ -299,14 +254,9 @@ export class Renderer3D {
     this.camera.updateProjectionMatrix();
   }
 
-  /**
-   * Keep the shadow frustum centred under the camera target, with the key light high and
-   * over the camera's left shoulder, so the faces in view are lit and shadows fall away.
-   */
   private placeLight(target: THREE.Vector3): void {
     const view = Math.atan2(this.camera.position.y - target.y, this.camera.position.x - target.x);
     const a = view + 0.9;
-    // A warm, fairly low sun (about 40° up) for long soft shadows, as in the project's renders
     const d = this.viewScale * 1.5;
     this.light.target.position.set(target.x, target.y, 0);
     this.light.position.set(target.x + d * Math.cos(a), target.y + d * Math.sin(a), d * 0.85);
@@ -314,15 +264,12 @@ export class Renderer3D {
     this.sky.scale.setScalar(this.camera.far * 0.9);
   }
 
-  /** Keep the mirror's plane on the floor's top face; the floor shows it only when on. */
   private placeMirror(sim: Sim3D): void {
     if (sim !== this.floorSim) {
       this.floorSim = sim;
       this.floorBody = -1;
       for (let i = 0; i < sim.bodyCount && this.floorBody < 0; i++) if (this.shapeOf(sim, i) === Shape.Floor) this.floorBody = i;
     }
-    // Only the floor in use may sample the mirror: the reflector hides just the material it is
-    // drawing for, and another floor sampling it in the mirror's own render is invalid
     const on = this.reflections && this.floorBody >= 0;
     this.gpuBodies?.setReflections(on);
     this.floors.mesh.material = on && !this.gpuBodies ? this.floorMaterials.mirror : this.floorMaterials.plain;
@@ -372,7 +319,6 @@ export class Renderer3D {
 
   private readonly ends: number[] = [];
 
-  /** CPU path: each spring's two anchors in world space. */
   private drawSprings(sim: Sim3D): void {
     const ends = this.ends;
     ends.length = 0;
@@ -403,12 +349,9 @@ export class Renderer3D {
       this.quaternion.set(q[0], q[1], q[2], q[3]);
       this.scale.set(s[0], s[1], s[2]);
       this.matrix.compose(this.position, this.quaternion, this.scale);
-      // The CPU path draws no rope or cloth meshes: hidden moving links show as their boxes,
-      // hidden static parts (a rope's eye) not at all
       const shape = this.shapeOf(sim, i);
       if (shape === Shape.Hidden && !sim.isDynamic(i)) continue;
       if (shape === Shape.Floor) {
-        // Drawn on to the horizon, as the GPU path does
         this.scale.set(FLOOR_EXTENT, FLOOR_EXTENT, s[2]);
         floors.setMatrixAt(f++, this.matrix.compose(this.position, this.quaternion, this.scale));
         continue;
@@ -443,7 +386,6 @@ export class Renderer3D {
     const jointVerts = segments.length / 3;
     if (this.dragLine) segments.push(...Array.from(this.dragLine[0]), ...Array.from(this.dragLine[1]));
 
-    // Lines: positions then colours, interleaved into two attributes
     const verts = segments.length / 3;
     if (this.linePositions.length < segments.length) {
       const size = Math.max(segments.length, this.linePositions.length * 2, 96);

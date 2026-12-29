@@ -5,31 +5,10 @@ using UnityEngine;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>
-    /// The brick ring of three-avbd (paper Fig. 1) on the GPU solver, the scene of the performance test <c>Scenario5_BrickRing110k</c> (see
-    /// <c>Tests/Performance/BrickRingScene.cs</c>): 40 courses of bricks laid tangentially in running bond on rings from a radius of 80 m outwards, 10 bricks
-    /// deep at the bottom and one fewer every 4 courses, so the outside is stepped and the inside sheer; 110 440 bricks with the defaults. The bricks rest exactly on
-    /// each other, so it stands from the first step. A cube with the volume and density of an 8 m ball starts just outside the stepped face, on its way in at
-    /// 30 m/s. You can shoot boxes from the camera as well.
-    ///
-    /// The scene is the performance test's, so what you see is what it times: the same bodies, the same capacities (the contact pool is the largest the package
-    /// allows with the defaults, which needs a lot of GPU memory) and the same 4 solver iterations. The panel's ring settings take effect on Reset.
-    /// The bodies can be spawned in the order the ring is built (course by course) or in Z-curve order of their positions (<see cref="AvbdBodyBuffers.SpawnBatch"/>),
-    /// to compare the two.
-    ///
-    /// The simulation runs entirely through the package's public API; drawing never leaves the GPU: one instanced draw call draws every box, and the vertex
-    /// shader (<c>AvbdInstancedBoxes</c>) reads each box's pose from the solver's own body state buffer, as in the GPU Brick Ring Demo, which this demo
-    /// follows. In URP the boxes cast and receive the shadows of the scene's main light (<c>shadows</c>).
-    ///
-    /// The scene is y-up (the package default), so solver positions and rotations are used as Unity world positions and rotations.
-    /// Input is read through IMGUI events, so it works with the Input Manager and with the Input System package.
-    /// </summary>
     [AddComponentMenu("McKrill AVBD/GPU Brick Ring Demo")]
     [DisallowMultipleComponent]
     public sealed class GpuBrickRingDemo : MonoBehaviour
     {
-        // Mirror of the package's state record (design doc, section 3): position, rotation, start-of-step position and rotation.
-        // The package keeps its own struct internal; the demo only checks the stride of the public buffer against this copy (the draw shader reads the buffer).
         struct BodyStateRecord
         {
             public float4 position;
@@ -38,7 +17,6 @@ namespace McKrill.Avbd.Samples
             public float4 startRotation;
         }
 
-        // What the shader reads for each box (32 B, mirrors Instance in AvbdInstancedBoxes.shader): the body slot, the size and the color.
         struct InstanceData
         {
             public uint slot;
@@ -103,7 +81,6 @@ namespace McKrill.Avbd.Samples
         AvbdBodyBuffers bodies;
         AvbdConstraintBuffers constraints;
         AvbdSolver solver;
-        // Drawing: one instance per body. The first staticCount instances (the ground, the bricks, the ball) are written once per Reset, the shots follow.
         InstanceData[] instances;
         GraphicsBuffer instanceBuffer;
         int staticCount;
@@ -111,8 +88,8 @@ namespace McKrill.Avbd.Samples
         bool shotsChanged;
         float buildMs;
 
-        readonly List<InstanceData> staticInstances = new List<InstanceData>(); // ground, bricks, ball
-        readonly List<Shot> shots = new List<Shot>();                            // oldest first
+        readonly List<InstanceData> staticInstances = new List<InstanceData>();
+        readonly List<Shot> shots = new List<Shot>();
         Material boxMaterial;
         Mesh cubeMesh;
         GameObject meshSource;
@@ -130,11 +107,10 @@ namespace McKrill.Avbd.Samples
         float accumulator;
         bool paused;
         bool behindRealTime;
-        bool tunnelRisk; // set in Update, not in OnGUI: a control that appears or disappears between Layout and Repaint is an IMGUI error
+        bool tunnelRisk;
         float stepMs;
         float frameMs;
 
-        // Requests made from OnGUI, applied in Update so the IMGUI control count never changes between Layout and Repaint.
         bool requestShoot;
         bool requestReset;
         bool requestClearShots;
@@ -142,8 +118,6 @@ namespace McKrill.Avbd.Samples
 
         Rect panelScreenRect;
         GUIStyle boldLabel;
-
-        // ---- lifecycle ---------------------------------------------------------------------------------
 
         void OnEnable()
         {
@@ -156,7 +130,6 @@ namespace McKrill.Avbd.Samples
             }
             boxMaterial = new Material(boxShader) { hideFlags = HideFlags.HideAndDontSave };
 
-            // The cube mesh comes from a primitive that is destroyed again: it keeps the demo free of mesh assets.
             meshSource = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cubeMesh = meshSource.GetComponent<MeshFilter>().sharedMesh;
             meshSource.SetActive(false);
@@ -164,7 +137,6 @@ namespace McKrill.Avbd.Samples
             SetUpCameraAndLight();
             BuildSimulation();
 
-            // Camera: outside the stepped face, a little to the side and above, looking at the middle of the face the ball will hit. Reset leaves it where it is.
             float outside = ringRadius + 0.52f * depth;
             camPosition = new Vector3(-0.9f * outside, 0.9f * courses * BrickHeight + 6f, 1.35f * outside);
             Vector3 target = new Vector3(0f, 0.4f * courses * BrickHeight, outside - 30f);
@@ -197,7 +169,7 @@ namespace McKrill.Avbd.Samples
         void OnApplicationFocus(bool focus)
         {
             if (!focus)
-                held.Clear(); // a key released while the window had no focus never sends its KeyUp
+                held.Clear();
         }
 
         void Update()
@@ -228,7 +200,6 @@ namespace McKrill.Avbd.Samples
             MoveCamera();
             tunnelRisk = shotSpeed * solver.Settings.dt > shotSize;
 
-            // The settings take effect at the next step.
             AvbdSolverSettings settings = solver.Settings;
             if (settings.iterations != iterations)
             {
@@ -236,7 +207,6 @@ namespace McKrill.Avbd.Samples
                 solver.Settings = settings;
             }
 
-            // Make spawns and removals visible to the readback below, also while paused.
             bodies.ApplyEdits();
 
             if (requestStep)
@@ -270,12 +240,8 @@ namespace McKrill.Avbd.Samples
             cam.transform.SetPositionAndRotation(camPosition, Quaternion.Euler(pitch, yaw, 0f));
         }
 
-        // ---- simulation --------------------------------------------------------------------------------
-
-        /// <summary>Bricks on a ring of radius r: as many as fit on its inner edge with 2% gaps.</summary>
         static int RingCount(float r) => Mathf.FloorToInt(2f * Mathf.PI * (r - 0.25f) / 1.02f);
 
-        /// <summary>Number of bricks of a ring (110 440 for 40 courses, 10 rows and radius 80).</summary>
         public static int BrickCount(int courses, int depth, float radius)
         {
             int total = 0;
@@ -297,7 +263,6 @@ namespace McKrill.Avbd.Samples
             depth = Mathf.Clamp(depth, 1, MaxDepth);
             ringRadius = Mathf.Clamp(ringRadius, MinRadius, MaxRadius);
             int bricks = BrickCount(courses, depth, ringRadius);
-            // Bodies: the ground, the bricks, the ball and the shots.
             maxShots = Mathf.Max(maxShots, 1);
             int capacity = 1 + bricks + 1 + maxShots + 8;
             bodies = new AvbdBodyBuffers(capacity);
@@ -305,21 +270,18 @@ namespace McKrill.Avbd.Samples
                 throw new System.InvalidOperationException("The package's body state record changed; update BodyStateRecord in GpuBrickRingDemo.");
             staticInstances.Clear();
 
-            AvbdSolverSettings settings = AvbdSolverSettings.Default; // 60 Hz, gravity (0, -10, 0): Unity's y-up
+            AvbdSolverSettings settings = AvbdSolverSettings.Default;
             settings.iterations = iterations;
-            // The contact pool is the largest the package allows when the ring is large, like the performance test: a ring this size has more touching
-            // pairs than it can hold, and a pair that finds no slot gets no contacts. Smaller rings get less.
             int manifoldSlots = Mathf.Min(bricks * 8 + maxShots * 16 + 256, AvbdConstraintBuffers.MaxContactManifolds);
-            constraints = new AvbdConstraintBuffers(bodies, 1, null, manifoldSlots); // no joints
+            constraints = new AvbdConstraintBuffers(bodies, 1, null, manifoldSlots);
             solver = new AvbdSolver(bodies, settings, null, constraints);
 
-            // All the bodies in one batch: the ground, the bricks course by course and ring by ring, the ball. The colors go with them.
             var descriptors = new List<BodyDescriptor>(capacity);
             var sizes = new List<float3>(capacity);
             var colors = new List<Color>(capacity);
 
             float extent = ringRadius + depth;
-            float groundSize = Mathf.Max(200f, 4f * extent); // room for the debris to scatter
+            float groundSize = Mathf.Max(200f, 4f * extent);
             var ground = new float3(groundSize, 1f, groundSize);
             descriptors.Add(BodyDescriptor.Box(ground, 0f, new float3(0f, -0.5f, 0f)));
             sizes.Add(ground);
@@ -331,12 +293,12 @@ namespace McKrill.Avbd.Samples
                 int rowsInCourse = Mathf.Max(1, depth - c / Tier);
                 for (int j = 0; j < rowsInCourse; j++)
                 {
-                    float r = ringRadius + 0.25f + 0.52f * j; // rings 2 cm apart: a straight brick's corners reach past its ring's outer radius
+                    float r = ringRadius + 0.25f + 0.52f * j;
                     int n = RingCount(r);
                     Color color = Color.HSVToRGB(0.02f + 0.10f * (c % 2) + 0.004f * j, 0.55f + 0.1f * (c % 3) / 2f, 0.80f + 0.015f * (j % 3));
                     for (int i = 0; i < n; i++)
                     {
-                        float a = (i + (c % 2) * 0.5f) / n * 2f * Mathf.PI; // odd courses are offset by half a brick
+                        float a = (i + (c % 2) * 0.5f) / n * 2f * Mathf.PI;
                         BodyDescriptor brick = BodyDescriptor.Box(brickSize, BrickDensity,
                             new float3(r * Mathf.Cos(a), BrickHeight * 0.5f + BrickHeight * c, -r * Mathf.Sin(a)));
                         brick.rotation = quaternion.AxisAngle(new float3(0f, 1f, 0f), a + Mathf.PI * 0.5f);
@@ -347,7 +309,6 @@ namespace McKrill.Avbd.Samples
                 }
             }
 
-            // The ball: a cube of the volume of a sphere of radius courses / 5 (8 m for 40 courses), just outside the stepped face, moving in.
             if (ball)
             {
                 float ballRadius = courses / 5f;
@@ -390,13 +351,11 @@ namespace McKrill.Avbd.Samples
 
         static InstanceData MakeInstance(BodyHandle handle, float3 size, Color color)
         {
-            // The shader outputs the color as it is, so a project in the linear color space needs the linear value.
             if (QualitySettings.activeColorSpace == ColorSpace.Linear)
                 color = color.linear;
             return new InstanceData { slot = (uint)handle.Slot, sizeX = size.x, sizeY = size.y, sizeZ = size.z, color = new float4(color.r, color.g, color.b, 1f) };
         }
 
-        // The buffer holds the static instances (written now) and room for the most shots that can exist; the shots are written when they change.
         void CreateInstanceBuffer()
         {
             staticCount = staticInstances.Count;
@@ -430,7 +389,7 @@ namespace McKrill.Avbd.Samples
         {
             if (cam == null)
                 return;
-            int shotLimit = Mathf.Min(maxShots, instances.Length - staticCount); // what the instance buffer was made for
+            int shotLimit = Mathf.Min(maxShots, instances.Length - staticCount);
             while (shots.Count >= shotLimit)
                 RemoveShot(0);
 
@@ -438,7 +397,6 @@ namespace McKrill.Avbd.Samples
             float3 direction = t.forward;
             float size = shotSize;
 
-            // Start just in front of the camera, clear of the near plane, and fly the way the camera looks.
             BodyDescriptor descriptor = BodyDescriptor.Box(new float3(size), shotMass / (size * size * size), (float3)t.position + direction * (size + 0.6f));
             descriptor.rotation = t.rotation;
             descriptor.linearVelocity = direction * shotSpeed;
@@ -467,15 +425,13 @@ namespace McKrill.Avbd.Samples
         void StepOnce()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            solver.OverlapTailWithRendering = shadows; // the tail of the step overlaps the shadow pass
+            solver.OverlapTailWithRendering = shadows;
             solver.Step();
             watch.Stop();
             float ms = (float)watch.Elapsed.TotalMilliseconds;
             stepMs = stepMs <= 0f ? ms : Mathf.Lerp(stepMs, ms, 0.1f);
         }
 
-        // One instanced draw of every body. The poses stay in the solver's buffer; the only data that goes to the GPU is the list of shots, and only
-        // when a shot was fired or removed.
         void DrawBodies()
         {
             if (shotsChanged)
@@ -487,7 +443,6 @@ namespace McKrill.Avbd.Samples
                 shotsChanged = false;
             }
 
-            // The light is the scene's sun if there is one (the direction towards it), else a fixed direction.
             Vector3 toLight = new Vector3(0.45f, 0.75f, -0.45f).normalized;
             Color lightColor = new Color(0.85f, 0.85f, 0.85f);
             Light sun = RenderSettings.sun != null ? RenderSettings.sun : createdLight != null ? createdLight.GetComponent<Light>() : null;
@@ -502,7 +457,6 @@ namespace McKrill.Avbd.Samples
 
             var renderParams = new RenderParams(boxMaterial)
             {
-                // The bodies move on the GPU, so the CPU does not know where they are: a bounds that contains the scene keeps them from being culled.
                 worldBounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f)),
                 shadowCastingMode = shadows ? UnityEngine.Rendering.ShadowCastingMode.On : UnityEngine.Rendering.ShadowCastingMode.Off,
                 receiveShadows = shadows,
@@ -510,8 +464,6 @@ namespace McKrill.Avbd.Samples
             };
             Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, staticCount + shots.Count);
         }
-
-        // ---- camera and light --------------------------------------------------------------------------
 
         void SetUpCameraAndLight()
         {
@@ -563,8 +515,6 @@ namespace McKrill.Avbd.Samples
             camPosition += move * (speed * Time.unscaledDeltaTime);
         }
 
-        // ---- IMGUI -------------------------------------------------------------------------------------
-
         void OnGUI()
         {
             if (bodies == null)
@@ -611,7 +561,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Size: " + shotSize.ToString("0.00") + " m");
             shotSize = GUILayout.HorizontalSlider(shotSize, 0.2f, 4f);
 
-            // Mass on a log scale: 0.1 to 2000.
             GUILayout.Label("Mass: " + shotMass.ToString(shotMass < 10f ? "0.0" : "0") + " kg   (density " + (shotMass / (shotSize * shotSize * shotSize)).ToString("0.#") + ")");
             float logMass = GUILayout.HorizontalSlider(Mathf.Log10(shotMass), -1f, Mathf.Log10(2000f));
             shotMass = Mathf.Clamp(Mathf.Pow(10f, logMass), 0.1f, 2000f);
@@ -684,7 +633,6 @@ namespace McKrill.Avbd.Samples
                     return;
             }
 
-            // Mouse events a panel control already used have the type Used and do not get here; the rest outside the panel are the scene's.
             if (panelScreenRect.Contains(e.mousePosition))
                 return;
 
@@ -701,14 +649,11 @@ namespace McKrill.Avbd.Samples
             }
             else if (controlCamera && e.type == EventType.ScrollWheel)
             {
-                // The wheel sets the speed of the camera: up is faster. IMGUI gives it as a delta of a few units per notch, negative when scrolled up.
                 if (e.delta.y != 0f)
                     moveSpeed = Mathf.Clamp(moveSpeed * (e.delta.y < 0f ? 1.2f : 1f / 1.2f), 0.1f, 1000f);
                 e.Use();
             }
         }
-
-        // ---- helpers -----------------------------------------------------------------------------------
 
         static readonly Color ShotColor = new Color(1f, 0.25f, 0.15f);
     }

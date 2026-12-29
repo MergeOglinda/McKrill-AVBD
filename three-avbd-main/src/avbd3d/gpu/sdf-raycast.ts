@@ -1,10 +1,7 @@
-// Bounded GPU sphere tracing against the same immutable field atlas as collisions.
 import { RAYCAST_DISPATCH_WGSL } from '../../lib/raycast.ts';
 import { SDF_FIELDS_WGSL } from './wgsl-sdf-fields.ts';
 import type { SdfAtlas } from './sdf-layout.ts';
 
-/** Conservative global bound on |gradient(phi)|, including trilinear voxel interpolation.
- * Computed once from the packed snapshot, never from mutable user fields during queries. */
 export function sdfRayLipschitz(atlas: SdfAtlas, header: number): number {
   const u=atlas.data, f=new Float32Array(u.buffer), h=header*4;
   let bound=1;
@@ -17,7 +14,6 @@ export function sdfRayLipschitz(atlas: SdfAtlas, header: number): number {
       if(y+1<ny)slopes[1]=Math.max(slopes[1],Math.abs(f[at+4*nx]-f[at])/cell);
       if(z+1<nz)slopes[2]=Math.max(slopes[2],Math.abs(f[at+4*nx*ny]-f[at])/cell);
     }
-    // Outside the grid the field adds distance to its clamped sample.
     bound=Math.hypot(...slopes)+1;
   } else if(u[h]===6) {
     const k=Math.abs(f[h+23]);
@@ -29,7 +25,7 @@ export function sdfRayLipschitz(atlas: SdfAtlas, header: number): number {
   return result;
 }
 
-export const sdfRaycastWGSL = /* wgsl */ `
+export const sdfRaycastWGSL = `
 struct Body { position: vec4f, rotation: vec4f, velocity: vec4f, omega: vec4f, lo: vec4f, hi: vec4f, anchorRotation: vec4f }
 struct Ray { o: vec4f, d: vec4f }
 struct Params { bodies: u32, rays: u32, ignored: u32, mask: u32, ignore: array<vec4u,4> }
@@ -53,14 +49,11 @@ fn worldNormal(b: u32, n: vec3f) -> vec3f { return n; }
 fn trace(b: u32, r: Ray) -> Hit {
   let body=bodies[b]; var enter=0.0; var leave=r.o.w;
   if(leave<0.0 || dot(r.d.xyz,r.d.xyz)<0.5) { return MISS; }
-  // Clip in field space: a rotated world AABB includes points beyond the domain
-  // used for the warped-field slope bound. Parameter t remains in world units.
   let h=bodyHeader(body);
   let lo=bitcast<vec4f>(atlas[h+2u]).xyz; let hi=bitcast<vec4f>(atlas[h+3u]).xyz;
   let origin=localPoint(body,r.o.xyz); let direction=invrot(body.rotation,r.d.xyz)/body.position.w;
   for(var axis=0u;axis<3u;axis++) {
     let d=direction[axis]; let o=origin[axis];
-    // Uniform scale can make a valid local direction arbitrarily small.
     if(d==0.0) {
       if(o<lo[axis] || o>hi[axis]) { return MISS; }
     } else {
@@ -83,7 +76,6 @@ fn trace(b: u32, r: Ray) -> Hit {
     if(next<=t || next>leave) { return MISS; }
     t=next;
   }
-  // A bounded query that failed to converge is a miss, never a fabricated hit.
   return MISS;
 }
 ${RAYCAST_DISPATCH_WGSL}

@@ -1,11 +1,3 @@
-// Pure, device-free core of the S1 qualification harness v0 (STE-3354). The protocol is docs/QUALIFICATION_MATRIX.md §§1-7,
-// accepted before any trial; this file freezes its rows and criteria, instruments the existing comparison adapters,
-// judges each criterion as pass / fail / unknown, and builds the report. It runs rows through the existing `runOne`
-// (timed pass + validation replay) and reuses its metrics; it adds no scene, solver setting or threshold.
-//
-// Everything that touches a real device lives in tools/qualification.ts. Tests drive `runQualification` with fakes.
-// A row pass is a short-window engineering observation on sampled states: not full S1, not World integration,
-// not physical, performance or human acceptance. There is no ratio, ranking, FPS or winner anywhere in the schema.
 import { assessAdapter, sanitizeMessage, type AdapterRecord } from '../src/comparison/interlocking-trial.ts';
 import { DEFAULTS, runOne, validateOptions, type Options, type Result } from '../src/comparison/run.ts';
 import type { Adapter, createAdapter, Engine } from '../src/comparison/adapters.ts';
@@ -17,15 +9,9 @@ import type { GitProvenance } from '../scripts/git-provenance.ts';
 export const QUALIFICATION_SCHEMA = 'three-avbd.qualification-matrix/0';
 export const USAGE = 'Usage: qualification [--rows Q1,Q2,Q3] [--engines avbd|rapier|avbd,rapier (default avbd)] [--configs A,B (default A,B)] [--json <new file>.json]';
 
-// ---- declared constants (QUALIFICATION_MATRIX §3) ------------------------------------------------
-
-/** Hard bounds of this slice (§7). No flag changes any of them. */
 export const BOUNDS = Object.freeze({ rows: 3, bodies: 1000, steps: 120, repeats: 1 });
-/** `quality()` rejects a quaternion whose norm is off by more than this (src/comparison/quality.ts; the literal is not exported). */
 export const QUATERNION_NORM_TOLERANCE = 1e-4;
-/** Lead-adopted coarse regression guard for chain-20 (§3 J1); not a mature constraint-quality target. */
 export const JOINT_ANCHOR_MAX = 0.05;
-/** `runOne` defines the resting criterion only over at least this many measured seconds. */
 export const RESTING_MIN_SECONDS = 10;
 export const THRESHOLDS = Object.freeze({ floorTarget: FLOOR_TARGET, settledMaxSpeed: SETTLED_MAX_SPEED, restSpeed: REST_SPEED,
   quaternionNorm: QUATERNION_NORM_TOLERANCE, jointAnchorMax: JOINT_ANCHOR_MAX, restingMinSeconds: RESTING_MIN_SECONDS });
@@ -35,11 +21,9 @@ export type RowId = typeof ROW_IDS[number];
 export const ENGINES = ['avbd', 'rapier'] as const;
 export const CONFIG_IDS = ['A', 'B'] as const;
 export type ConfigId = typeof CONFIG_IDS[number];
-/** Rapier has one configuration: A and B differ only in AVBD's contact margin, so a Rapier run applies to every selected A/B. */
 export type RunConfigId = ConfigId | 'R';
 
 export interface RowDef { id: RowId; title: string; scene: string; hash: string; bodies: number; dynamicBodies: number; joints: number }
-/** Counts and hashes were read from `makeScene` when the protocol was accepted; V4 re-derives them on every run. */
 export const ROWS: Readonly<Record<RowId, RowDef>> = Object.freeze({
   Q1: { id: 'Q1', title: 'uniform rest', scene: 'rest-grid-100', hash: 'a978ed4e', bodies: 101, dynamicBodies: 100, joints: 0 },
   Q2: { id: 'Q2', title: 'sphere pile, mixed box/sphere contact', scene: 'sphere-pile-hcp-100', hash: '232dff17', bodies: 104, dynamicBodies: 100, joints: 0 },
@@ -51,7 +35,6 @@ export const AVBD_CONFIGS: Readonly<Record<ConfigId, { margin: number; label: st
   B: { margin: 0.001, label: 'documented resting setting: 10 iterations, contactMargin 0.001' },
 });
 
-/** Fixed options of every run. Rapier ignores `avbdMargin` (reported as such); AVBD ignores the Rapier fields. */
 export function declaredOptions(engine: Engine, config: RunConfigId): Options {
   if (engine === 'avbd' && config === 'R') throw new Error('AVBD has configurations A and B');
   if (engine === 'rapier' && config !== 'R') throw new Error('Rapier has the single configuration R');
@@ -60,12 +43,9 @@ export function declaredOptions(engine: Engine, config: RunConfigId): Options {
     rapierPgsIterations: 1, avbdMargin: margin, jitter: 0, impactPhase: 0, finalWindow: FINAL_WINDOW };
 }
 
-// ---- criteria (QUALIFICATION_MATRIX §3) ------------------------------------------------------------
-
 export const CRITERIA_IDS = ['V1', 'V2', 'V3', 'V4', 'C1', 'C2', 'C3', 'R1', 'R2', 'R3', 'J1', 'E1'] as const;
 export type CriterionId = typeof CRITERIA_IDS[number];
 type Role = 'required' | 'recorded' | 'notObservable' | 'notDefined';
-/** A criterion absent from a row's map is not part of that row (the matrix has "—"). */
 export const ROW_CRITERIA: Readonly<Record<RowId, Partial<Record<CriterionId, Role>>>> = Object.freeze({
   Q1: { V1: 'required', V2: 'required', V3: 'required', V4: 'required', C1: 'required', C2: 'required', C3: 'required', R1: 'required', R2: 'recorded', R3: 'required', E1: 'recorded' },
   Q2: { V1: 'required', V2: 'required', V3: 'required', V4: 'required', C1: 'required', C2: 'required', C3: 'required', R1: 'required', R2: 'recorded', R3: 'notDefined', E1: 'recorded' },
@@ -87,7 +67,6 @@ const CRITERION_INFO: Readonly<Record<CriterionId, { title: string; unit: string
 });
 
 export type CriterionState = 'measured' | 'notObservable' | 'unknown' | 'notRun';
-/** `null` means the criterion is recorded or not decidable by design and carries no verdict. */
 export type Verdict = 'pass' | 'fail' | 'unknown';
 export type CriterionValue = number | boolean | string | null;
 export interface Criterion {
@@ -99,13 +78,10 @@ export interface Criterion {
 }
 export type RowVerdict = Verdict | 'notRun';
 
-// The exported protocol must stay fixed even through nested references held by report consumers.
 for (const row of Object.values(ROWS)) Object.freeze(row);
 for (const config of Object.values(AVBD_CONFIGS)) Object.freeze(config);
 for (const roles of Object.values(ROW_CRITERIA)) Object.freeze(roles);
 Object.freeze(ROW_IDS); Object.freeze(ENGINES); Object.freeze(CONFIG_IDS);
-
-// ---- configuration and refusals ---------------------------------------------------------------------
 
 export class QualificationRefusal extends Error {
   readonly code: 'input' | 'gpu';
@@ -126,11 +102,9 @@ function pick<T extends string>(raw: unknown, allowed: readonly T[], name: strin
     if (seen.has(item)) throw new QualificationRefusal('input', `${name}: "${String(item)}" given twice`);
     seen.add(item);
   }
-  // canonical order, so the record never depends on how the flags were spelled
   return allowed.filter(a => seen.has(a));
 }
 
-/** Apply defaults and refuse anything out of range. Used by the argument parser and again by the runner, before anything is acquired. */
 export function resolveQualificationConfig(raw: unknown): QualificationConfig {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) throw new QualificationRefusal('input', 'The qualification configuration must be an object');
   const given = raw as Record<string, unknown>;
@@ -140,7 +114,6 @@ export function resolveQualificationConfig(raw: unknown): QualificationConfig {
 }
 
 const list = (text: string) => text.split(',');
-/** Strict: unknown or repeated flags, missing values, empty list items and anything outside the declared rows are refused. No flag can change a workload or threshold. */
 export function parseQualificationArgs(argv: readonly string[]): { help: true } | { help: false; config: QualificationConfig; json?: string } {
   if (argv.includes('--help') || argv.includes('-h')) return { help: true };
   const values = new Map<string, string>();
@@ -162,7 +135,6 @@ export function parseQualificationArgs(argv: readonly string[]): { help: true } 
 }
 
 export interface RunSpec { row: RowId; engine: Engine; config: RunConfigId; appliesToConfigs: ConfigId[]; runId: string }
-/** Serial plan: per row, AVBD A then B, then the single Rapier run. Mapping A/B -> Rapier R is explicit on every spec. */
 export function planRuns(config: QualificationConfig): RunSpec[] {
   const specs: RunSpec[] = [];
   for (const row of config.rows) {
@@ -174,7 +146,6 @@ export function planRuns(config: QualificationConfig): RunSpec[] {
   return specs;
 }
 
-/** Defence in depth for the hard bounds: they hold for the frozen table and are re-checked before any device is requested. */
 export function assertWithinBounds(specs: readonly RunSpec[], scenes: ReadonlyMap<RowId, Scene>): void {
   if (new Set(specs.map(s => s.row)).size > BOUNDS.rows) throw new QualificationRefusal('input', `at most ${BOUNDS.rows} rows per invocation`);
   for (const spec of specs) {
@@ -186,50 +157,36 @@ export function assertWithinBounds(specs: readonly RunSpec[], scenes: ReadonlyMa
   }
 }
 
-/** The adapter gate. Fallback, software and unidentified adapters are refused: there is no override. */
 export function assessGpuAdapter(info: unknown, legacyFallback?: unknown): AdapterRecord {
   const assessment = assessAdapter(info, legacyFallback);
   if (!assessment.ok) throw new QualificationRefusal('gpu', assessment.reason, assessment.record);
   return assessment.record;
 }
 
-// ---- host interface -----------------------------------------------------------------------------------
-
-/** An owned GPU session. Everything past `acquireGpu` is the host's to clean up through `close`, which never throws. */
 export interface GpuSession {
   device: GPUDevice;
   adapter: AdapterRecord;
   requiredLimits: Record<string, number>;
-  /** Throws when an uncaptured GPU error or a device loss was seen. Passed to `runOne` as its guard. */
   guard(): void;
-  /** Every uncaptured error and unexpected loss seen so far. */
   gpuErrors(): readonly string[];
-  /** Wait for submitted work so late errors surface. */
   settle(): Promise<void>;
-  /** Drain, destroy the owned device, await its loss. Returns teardown failures instead of throwing. */
   close(): Promise<string[]>;
 }
 export interface QualificationHost {
   now(): Date;
-  /** Monotonic milliseconds for the instrumentation. */
   clock(): number;
   makeScene(name: string): Scene;
   createAdapter: typeof createAdapter;
-  /** Called at most once, and only when AVBD is selected. Refusals throw `QualificationRefusal('gpu', ...)`. */
   acquireGpu(): Promise<GpuSession>;
 }
-
-// ---- instrumentation ---------------------------------------------------------------------------------------
 
 export interface InspectObservation { call: number; ms: number; overflow: number | null; clashes: number | null; error: string | null }
 export interface SnapshotObservation { call: number; ms: number; length: number | null; nonFiniteValues: number | null; error: string | null }
 type Method = 'step' | 'complete' | 'snapshot' | 'inspect' | 'destroy';
 
-/** Everything seen on one adapter. Wall milliseconds per call, in call order; nothing here is summed across kinds. */
 export class PassRecord {
   readonly index: number;
   readonly engine: Engine;
-  /** The first adapter of a runOne call is the timed pass, the second the validation replay. */
   readonly phase: 'timed' | 'replay' | 'unexpected';
   creationStartedMs: number | null = null;
   creationMs: number | null = null;
@@ -246,13 +203,11 @@ export class PassRecord {
   destroyed = false;
   redundantDestroyCalls = 0;
   destroyError: string | null = null;
-  /** The adapter this record owns: kept only so a run can be swept clean. */
   owned: Adapter | null = null;
   constructor(index: number, engine: Engine) { this.index = index; this.engine = engine; this.phase = index === 0 ? 'timed' : index === 1 ? 'replay' : 'unexpected'; }
   get setupMs(): number | null {
     return this.creationStartedMs === null || this.setupCompletedMs === null ? null : this.setupCompletedMs - this.creationStartedMs;
   }
-  /** Destroy once. A second request (for example runOne's `finally` after a failed explicit destroy) is counted, not forwarded. */
   destroyOnce(): void {
     this.calls.destroy++;
     if (this.destroyAttempted) { this.redundantDestroyCalls++; return; }
@@ -269,9 +224,6 @@ function numberOrNull(v: unknown): number | null { return typeof v === 'number' 
 function countNonFinite(values: ArrayLike<number>): number { let n = 0; for (let i = 0; i < values.length; i++) if (!Number.isFinite(values[i])) n++; return n; }
 function cloneSettings(settings: unknown): unknown { try { return JSON.parse(JSON.stringify(settings) ?? 'null'); } catch { return null; } }
 
-/** Wrap an owned adapter to time and record its calls. The original method runs with the original `this`, receives the same
- * arguments, and its value, error and lifetime reach the caller unchanged; only `destroy` is forwarded once (see `destroyOnce`).
- * Nothing is patched or restored: the original object, and any shared device, are not touched. */
 export function instrumentAdapter(adapter: Adapter, record: PassRecord, clock: () => number): Adapter {
   const fail = (method: Method, call: number, e: unknown) => record.errors.push({ method, call, message: sanitizeMessage(e) });
   const instrumented: Record<string, unknown> = {
@@ -295,7 +247,6 @@ export function instrumentAdapter(adapter: Adapter, record: PassRecord, clock: (
         record.snapshots.push({ call, ms: clock() - t, length: null, nonFiniteValues: null, error: sanitizeMessage(e) }); fail('snapshot', call, e); throw e;
       }
       const ms = clock() - t;
-      // The scan is outside the interval, and the very same array object goes back to the caller.
       record.snapshots.push({ call, ms, length: value.length, nonFiniteValues: countNonFinite(value), error: null });
       return value;
     },
@@ -323,12 +274,10 @@ export function instrumentAdapter(adapter: Adapter, record: PassRecord, clock: (
   });
 }
 
-/** Records for one `runOne` call, in adapter-creation order. */
 export class RunObserver {
   readonly passes: PassRecord[] = [];
   readonly clock: () => number;
   constructor(clock: () => number) { this.clock = clock; }
-  /** Destroy anything runOne did not (or could not) destroy. Never throws; failures are returned. */
   sweep(): string[] {
     const errors: string[] = [];
     for (const pass of this.passes) {
@@ -339,7 +288,6 @@ export class RunObserver {
   }
 }
 
-/** A `runOne` factory around the real or fake `createAdapter`. If instrumenting fails after the adapter was acquired, it is destroyed. */
 export function observedFactory(base: typeof createAdapter, observer: RunObserver): typeof createAdapter {
   return async (engine, scene, config, device, bodyBuffer) => {
     const record = new PassRecord(observer.passes.length, engine);
@@ -354,13 +302,11 @@ export function observedFactory(base: typeof createAdapter, observer: RunObserve
       return instrumentAdapter(adapter, record, observer.clock);
     } catch (e) {
       if (!record.owned) record.creationError = sanitizeMessage(e);
-      if (adapter) { record.owned = adapter; try { record.destroyOnce(); } catch { /* the original failure is the one to report */ } }
+      if (adapter) { record.owned = adapter; try { record.destroyOnce(); } catch { } }
       throw e;
     }
   };
 }
-
-// ---- timing record -------------------------------------------------------------------------------------------
 
 const TIMING_REASONS = Object.freeze({
   gpuActiveMs: 'not measured: no timestamp query in harness v0',
@@ -392,8 +338,6 @@ export function buildTiming(observer: RunObserver) {
     gpuActiveMs: null, renderMs: null, droppedSimulationTimeS: null, nullReasons: { ...TIMING_REASONS } };
 }
 
-// ---- judging ---------------------------------------------------------------------------------------------------
-
 export interface SceneFacts { hash: string; bodies: number; dynamicBodies: number; joints: number }
 export function sceneFacts(scene: Scene): SceneFacts {
   return { hash: sceneHash(scene), bodies: scene.bodies.length, dynamicBodies: scene.bodies.filter(b => b.mass > 0).length, joints: (scene.joints ?? []).length };
@@ -403,11 +347,8 @@ export interface ExecutionFailure { kind: FailureKind; phase: 'setup' | 'timed' 
 
 export interface JudgeInput {
   row: RowDef; engine: Engine; options: Options; facts: SceneFacts;
-  /** `null` when runOne rejected (it throws only from cleanup) or never ran. */
   result: Result | null;
-  /** The replay pass, when one was created. */
   replay: PassRecord | null;
-  /** Non-finite values seen in any snapshot of any pass. */
   nonFiniteSnapshotValues: number;
   failure: ExecutionFailure | null;
 }
@@ -422,8 +363,6 @@ function sampleCoverage(input: JudgeInput): { complete: boolean; expected: numbe
   return { complete: input.result?.status === 'completed' && observed === expected && samples.length === expected, expected, observed };
 }
 
-/** A maximum over samples against `<= limit`. Over the limit is a failure even when coverage is partial (the run only got worse);
- * a pass needs every sample present, finite and at or under it; anything else cannot be decided. */
 function judgeMax(values: readonly unknown[], covered: { complete: boolean; expected: number; observed: number }, limit: number, what: string): Pending {
   const finite = values.filter(isNum);
   const peak = finite.length ? Math.max(...finite) : null;
@@ -518,7 +457,6 @@ function evaluate(id: CriterionId, input: JudgeInput): Pending {
     }
     case 'J1': {
       const joint = result?.physical?.maxJointError;
-      // maxJointError is already a maximum over every replay step, so it is decided only for a finished run
       return judgeMax([joint], cover, JOINT_ANCHOR_MAX, 'joint anchor separation');
     }
     case 'E1': {
@@ -535,7 +473,6 @@ const THRESHOLD_OF: Readonly<Partial<Record<CriterionId, Criterion['threshold']>
   R3: { op: '<=', value: FLOOR_TARGET }, J1: { op: '<=', value: JOINT_ANCHOR_MAX },
 });
 
-/** Judge every criterion of a row. Missing or non-finite aggregates are unknown, never a numeric zero or a pass. */
 export function judgeRow(input: JudgeInput): { criteria: Criterion[]; rowVerdict: RowVerdict } {
   const roles = ROW_CRITERIA[input.row.id];
   const criteria: Criterion[] = [];
@@ -545,7 +482,6 @@ export function judgeRow(input: JudgeInput): { criteria: Criterion[]; rowVerdict
     const info = CRITERION_INFO[id];
     const required = role === 'required' && !(id === 'V2' && input.engine === 'rapier');
     let pending = evaluate(id, input);
-    // Recorded criteria carry a value but no verdict; failed runs may still have decided a failure above.
     if (role === 'recorded') pending = { ...pending, verdict: null };
     const threshold = role === 'recorded' || role === 'notObservable' || role === 'notDefined' ? null : THRESHOLD_OF[id] ?? null;
     criteria.push({ id, title: info.title, required, state: pending.state, value: pending.value, unit: info.unit, threshold: pending.state === 'notObservable' ? null : threshold,
@@ -555,14 +491,11 @@ export function judgeRow(input: JudgeInput): { criteria: Criterion[]; rowVerdict
   return { criteria, rowVerdict: rowVerdictOf(criteria, input.failure) };
 }
 
-/** `fail` if the run failed or any required criterion fails; else `unknown` if any required one is unknown; else `pass`. */
 export function rowVerdictOf(criteria: readonly Criterion[], failure: ExecutionFailure | null): Verdict {
   const required = criteria.filter(c => c.required);
   if (failure || required.some(c => c.verdict === 'fail')) return 'fail';
   return required.every(c => c.verdict === 'pass') ? 'pass' : 'unknown';
 }
-
-// ---- failure classification --------------------------------------------------------------------------------------
 
 export function classifyFailure(message: string, status: Result['status'] | 'rejected', passes: number, gpuErrors: boolean): ExecutionFailure {
   const phase: ExecutionFailure['phase'] = status === 'rejected' ? 'cleanup' : passes >= 2 ? 'replay' : passes === 1 ? 'timed' : 'setup';
@@ -571,8 +504,6 @@ export function classifyFailure(message: string, status: Result['status'] | 'rej
     : /replay did not reproduce/i.test(message) ? 'replay-mismatch' : status === 'rejected' ? 'adapter-cleanup' : 'execution-error';
   return { kind, phase, message: sanitizeMessage(message) };
 }
-
-// ---- running rows ---------------------------------------------------------------------------------------------------
 
 export interface RowRecord {
   id: RowId; runId: string; title: string; scene: string; declared: { hash: string; bodies: number; dynamicBodies: number; joints: number };
@@ -616,7 +547,6 @@ function baseRow(spec: RunSpec, row: RowDef): Pick<RowRecord, 'id' | 'runId' | '
   return { id: row.id, runId: spec.runId, title: row.title, scene: row.scene, declared: { hash: row.hash, bodies: row.bodies, dynamicBodies: row.dynamicBodies, joints: row.joints },
     engine: spec.engine, timingReportable: false, timingReportableReason: TIMING_NOT_REPORTABLE, limits: [...ROW_LIMITS] };
 }
-/** A declared row that was not executed. It is `notRun`, never a pass; `verdict` is `fail` only when V4 already refuted the scene. */
 export function notRunRow(spec: RunSpec, reason: string, verdict: RowVerdict = 'notRun', criteria: Criterion[] = [], observed: SceneFacts | null = null, failure: ExecutionFailure | null = null): RowRecord {
   const row = ROWS[spec.row];
   return { ...baseRow(spec, row), observed, config: resolvedConfig(spec, declaredOptions(spec.engine, spec.config), null, null),
@@ -636,7 +566,6 @@ async function executeRun(spec: RunSpec, ctx: RunContext): Promise<RowRecord> {
   const facts = sceneFacts(scene);
   const declaredFacts = facts.hash === row.hash && facts.bodies === row.bodies && facts.dynamicBodies === row.dynamicBodies && facts.joints === row.joints;
   if (!declaredFacts) {
-    // V4 refutes the declaration before any compute: running another scene would not be this row.
     const { criteria } = judgeRow({ row, engine: spec.engine, options, facts, result: null, replay: null, nonFiniteSnapshotValues: 0, failure: null });
     const failure: ExecutionFailure = { kind: 'scene-mismatch', phase: 'preflight', message: 'The scene does not match the declared hash and counts (V4); nothing ran' };
     return notRunRow(spec, failure.message, 'fail', criteria.map(c => c.id === 'V4' ? c : { ...c, state: 'notRun', value: null, verdict: null, reason: 'not run' }), facts, failure);
@@ -649,8 +578,6 @@ async function executeRun(spec: RunSpec, ctx: RunContext): Promise<RowRecord> {
     result = await runOne(spec.engine, scene, 0, options, ctx.session?.device ?? (null as unknown as GPUDevice), gpu && ctx.session ? () => ctx.session!.guard() : noop, observedFactory(ctx.host.createAdapter, observer));
   } catch (e) { rejected = true; rejection = e; }
   const cleanupErrors = observer.sweep();
-  // runOne catches a failure in its explicit timed-pass destroy, so it does not reject.
-  // The attempted destroy is not retried by sweep; still retain it and poison this session.
   for (const pass of observer.passes) if (pass.destroyError !== null) {
     const message = `Adapter cleanup failed (${pass.phase}): ${pass.destroyError}`;
     if (!cleanupErrors.includes(message)) cleanupErrors.push(message);
@@ -665,7 +592,6 @@ async function executeRun(spec: RunSpec, ctx: RunContext): Promise<RowRecord> {
   else if (cleanupErrors.length) failure = { kind: 'adapter-cleanup', phase: 'cleanup', message: cleanupErrors[0] };
   else if (result && result.status !== 'completed') failure = classifyFailure(result.error ?? result.status, result.status, observer.passes.length, late.length > 0);
   else if (late.length) failure = { kind: 'gpu-error', phase: 'late', message: late[0] };
-  // A shared GPU failure, a timeout or a leaked solver leaves the device untrustworthy for the next row.
   if (gpu && ctx.session && !ctx.poison.reason && (late.length > 0 || (failure && ['gpu-error', 'timeout', 'adapter-cleanup'].includes(failure.kind))))
     ctx.poison.reason = `shared GPU failure in ${spec.runId}${failure ? ` (${failure.kind})` : ''}; remaining GPU rows are not attempted on a poisoned device`;
   const replay = observer.passes.find(p => p.phase === 'replay') ?? null;
@@ -675,8 +601,6 @@ async function executeRun(spec: RunSpec, ctx: RunContext): Promise<RowRecord> {
     execution: { status: failure ? 'failed' : 'completed', failure, notRunReason: null, cleanupErrors, gpuErrors: late },
     run: result ? sanitizedResult(result) : null, criteria, rowVerdict, timing: buildTiming(observer), observations: { passes: observer.passes.map(observationOf) } };
 }
-
-// ---- report ------------------------------------------------------------------------------------------------------------
 
 export type ReportStatus = 'completed' | 'failed' | 'refused';
 export interface QualificationReport {
@@ -711,7 +635,6 @@ function summarize(rows: readonly RowRecord[]): ReportStatus {
   return rows.every(r => r.execution.status === 'completed') ? 'completed' : 'failed';
 }
 
-/** A report for a run that never started (usage is refused earlier; this is the host-level refusal such as no qualified GPU). */
 export function refusedReport(reason: string, parts: { source: unknown; environment: unknown; config: QualificationConfig | null; now: Date }): QualificationReport {
   const specs = parts.config ? planRuns(parts.config) : [];
   return { schema: QUALIFICATION_SCHEMA, status: 'refused', proposal: true, benchmark: false, generatedAt: parts.now.toISOString(), verdict: `${VERDICTS.refused} ${reason}`, protocol: PROTOCOL,
@@ -719,7 +642,6 @@ export function refusedReport(reason: string, parts: { source: unknown; environm
     rows: specs.map(s => notRunRow(s, `Refused: ${reason}`)), error: { message: reason }, declaredNotRun: DECLARED_NOT_RUN };
 }
 
-/** Publish only after host cleanup: a pass cannot conceal a late device or teardown failure. A refusal stays a refusal. */
 export function finalizeQualificationReport(report: QualificationReport, gpuErrors: readonly string[], teardownErrors: readonly string[]): QualificationReport {
   if (gpuErrors.length === 0 && teardownErrors.length === 0) return report;
   const gpu = gpuErrors.map(sanitizeMessage), teardown = teardownErrors.map(sanitizeMessage);
@@ -727,14 +649,12 @@ export function finalizeQualificationReport(report: QualificationReport, gpuErro
     error: report.error ?? { message: teardown[0] ?? gpu[0] }, ...(gpu.length ? { gpuErrors: gpu } : {}), ...(teardown.length ? { teardownErrors: teardown } : {}) };
 }
 
-/** Build provenance. Git head, dirty flag and change counts are copied exactly; unknown provenance stays null with its reason. */
 export function buildSource(pkg: { name: string; version: string; devDependencies?: Record<string, string>; dependencies?: Record<string, string> }, git: GitProvenance) {
   const deps = { ...pkg.dependencies, ...pkg.devDependencies };
   return { package: { name: pkg.name, version: pkg.version }, git,
     declaredDependencies: Object.fromEntries(['three', 'typescript', 'webgpu', '@dimforge/rapier3d-compat'].map(k => [k, deps[k] ?? null])) };
 }
 
-/** Non-finite numbers are not JSON: write them as explicit strings rather than letting them become `null`. */
 export function toJsonSafe(value: unknown): unknown {
   if (typeof value === 'number') return Number.isFinite(value) ? value : String(value);
   if (value === undefined || typeof value === 'function' || typeof value === 'symbol') return null;
@@ -745,14 +665,11 @@ export function toJsonSafe(value: unknown): unknown {
   return value;
 }
 
-/** Run the selected rows serially and return the finalized report. Row failures keep their partial record and permit the next row;
- * a shared GPU failure stops GPU execution and marks the rest `notRun`. The report is finalized only after the owned device is closed. */
 export async function runQualification(rawConfig: unknown, host: QualificationHost, context: { source: unknown; environment: Record<string, unknown> }): Promise<QualificationReport> {
   const config = resolveQualificationConfig(rawConfig);
   const specs = planRuns(config);
   const scenes = new Map<RowId, Scene>(config.rows.map(id => [id, host.makeScene(ROWS[id].scene)]));
   assertWithinBounds(specs, scenes);
-  // Everything above refuses before a device is requested.
   let session: GpuSession | null = null;
   let environment: Record<string, unknown> = { ...context.environment };
   const rows: RowRecord[] = [];
@@ -773,7 +690,6 @@ export async function runQualification(rawConfig: unknown, host: QualificationHo
     const ctx: RunContext = { host, session, poison: { reason: null } };
     for (const spec of specs) {
       try { rows.push(await executeRun(spec, ctx)); } catch (e) {
-        // A bug in the harness itself must not lose the rows already run.
         rows.push(notRunRow(spec, 'The harness failed before this row finished', 'fail', [], null, { kind: 'harness-error', phase: 'late', message: sanitizeMessage(e) }));
         rows[rows.length - 1].execution.status = 'failed';
       }
@@ -787,6 +703,5 @@ export async function runQualification(rawConfig: unknown, host: QualificationHo
   }
   if (fatal !== undefined) throw fatal;
   const gpuErrors = session ? [...session.gpuErrors()] : [];
-  // stamped and finalized only now, after the owned device is closed
   return finalizeQualificationReport({ ...report!, generatedAt: host.now().toISOString() }, gpuErrors, teardownErrors);
 }

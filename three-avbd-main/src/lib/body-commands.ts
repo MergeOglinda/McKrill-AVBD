@@ -1,4 +1,3 @@
-// Pure field validation and observation ordering shared by body commands and CPU tests.
 export const bodyFields = ['position', 'rotation', 'velocity', 'angularVelocity'] as const;
 export type BodyField = typeof bodyFields[number];
 export type BodyPatch = Partial<Record<BodyField, number[]>>;
@@ -25,7 +24,6 @@ export function observedField(assigned: number[], revision: number, observed: Ar
   return readRevision >= revision ? Array.from(observed) : [...assigned];
 }
 
-/** Merge assigned fields without giving omitted fields a newer observation revision. */
 export function assignBodyPatch(state: Record<BodyField, number[]>, revisions: Record<BodyField, number>, patch: BodyPatch, revision: number): void {
   for (const field of bodyFields) if (patch[field]) {
     state[field] = [...patch[field]!];

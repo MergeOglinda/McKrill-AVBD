@@ -1,34 +1,19 @@
-// Fixed retained-storage plans: exact capacities for every buffer the standard solver and the
-// World's helpers keep, worked out (and checked against the device's negotiated limits) before
-// anything is allocated. A fixed World never grows them; work past a capacity is refused with a
-// StorageCapacityError (topology) or dropped and counted (contacts, pairs, events) instead.
-// Pure: no GPU calls, so the arithmetic is tested on the CPU. Fixed means bounded retained
-// physics storage, not zero allocation: reads, rays, JS handles and renderer resources still
-// allocate per call, and driver overhead is not included.
-
 import { ARGS_WORDS, COLOR_WG, COUNTER_WORDS, MAX_COLORS, PASS_STRIDE, WORKGROUP_SIZE } from '../avbd2d/gpu/layout.ts';
 import { BODY_AUX_FLOATS, BODY_FLOATS, CONTACT_WORDS, JOINT_FLOATS, MANIFOLD_WORDS, PARAM_WORDS } from '../avbd3d/gpu/layout.ts';
 
-/** How a World's solver storage behaves: grows on demand (the default), or fixed at creation. */
 export type WorldStorageOptions =
   | { growth: 'adaptive' }
   | {
       growth: 'fixed';
-      /** Broadphase pairs per step (at least max(4096, 4 × maxBodies)). */
       pairs: number;
-      /** Contact points per step (at least max(8192, 4 × maxBodies)). */
       contacts: number;
-      /** Touching pairs per step (at least max(4096, maxBodies), at most `pairs`). */
       manifolds: number;
-      /** Joint and spring slots, placed and pending together (at least 256). */
       joints: number;
-      /** Hull geometry storage in vec4s (at least 4096). */
       hullVec4s: number;
     };
 
 export type StorageResource = 'bodies' | 'pairs' | 'contacts' | 'manifolds' | 'joints' | 'hullVec4s' | 'statics' | 'watchPairs' | 'watchEvents' | 'buffer' | 'binding' | 'dispatch' | 'alignment' | 'hullOffset';
 
-/** A fixed World was asked to hold more than its plan (it is left as it was). */
 export class StorageCapacityError extends Error {
   readonly resource: StorageResource;
   readonly requested: number;
@@ -40,7 +25,6 @@ export class StorageCapacityError extends Error {
   }
 }
 
-/** A fixed plan is invalid, below a policy floor, or past what the device's limits allow. */
 export class StorageLimitError extends Error {
   readonly resource: StorageResource;
   readonly requested: number;
@@ -52,18 +36,13 @@ export class StorageLimitError extends Error {
   }
 }
 
-/** P1 policy floors: the adaptive solver's own startup minimums, not numerical necessities. */
 export const STORAGE_FLOORS = Object.freeze({ pairs: 4096, contacts: 8192, manifolds: 4096, joints: 256, hullVec4s: 4096, perBody: { pairs: 4, contacts: 4, manifolds: 1 } });
-/** Retired identities kept per body slot for late contact events (identity.ts RetiredBodies). */
 export const RETIRED_PER_SLOT = 8;
 const SCAN_BLOCK = 512;
-/** Hull header offsets travel in an f32 (SHAPE_HULL + offset), exact below 2^24. */
 const HULL_OFFSET_LIMIT = 2 ** 24 - 8;
 
-/** The limits a plan is checked against: the device's negotiated ones (never the adapter's). */
 export type StorageLimits = Pick<GPUSupportedLimits, 'maxBufferSize' | 'maxStorageBufferBindingSize' | 'maxComputeWorkgroupsPerDimension' | 'minUniformBufferOffsetAlignment' | 'maxUniformBufferBindingSize'>;
 
-/** A resolved fixed plan: exactly what was asked, plus every derived capacity and byte size. */
 export interface FixedStoragePlan {
   readonly growth: 'fixed';
   readonly bodies: number;
@@ -72,30 +51,21 @@ export interface FixedStoragePlan {
   readonly manifolds: number;
   readonly joints: number;
   readonly hullVec4s: number;
-  /** Contact-event pair sets (maxContactPairs) and events between reads (maxContactEvents). */
   readonly watchPairs: number;
   readonly watchEvents: number;
-  /** Derived: hash slots per contact set, pow2ceil(max(64, 2 × watchPairs)). */
   readonly watchSlots: number;
   readonly retiredPerSlot: number;
-  /** Colours allocated (the scheduling cap adapts within these). */
   readonly colors: number;
-  /** Pass-constant entries (one per colour, plus one). */
   readonly passEntries: number;
-  /** Statics/no-collide words: up to every body as a large body, plus one triple per joint. */
   readonly staticWords: number;
-  /** Derived spatial-hash and manifold-hash sizes. */
   readonly gridTable: number;
   readonly manifoldHash: number;
-  /** Bytes per retained buffer (scan buffers summed per scan). */
   readonly buffers: Readonly<Record<string, number>>;
-  /** Their sum: retained GPU buffer bytes, excluding driver overhead, renderer meshes and staging. */
   readonly totalBytes: number;
 }
 
 const pow2AtLeast = (n: number) => 2 ** Math.ceil(Math.log2(Math.max(n, 1)));
 
-/** Bytes of a PrefixScan's sums and params over n elements (avbd2d/gpu/scan.ts). */
 export function scanBytes(n: number): number {
   let bytes = 0;
   for (let len = n; ; ) {
@@ -106,7 +76,6 @@ export function scanBytes(n: number): number {
   }
 }
 
-/** Contact-watch hash slots for `pairs` (contacts.ts). */
 export const watchSlots = (pairs: number) => 2 ** Math.ceil(Math.log2(Math.max(64, 2 * pairs)));
 
 function count(name: StorageResource, value: unknown, floor: number): number {
@@ -115,10 +84,6 @@ function count(name: StorageResource, value: unknown, floor: number): number {
   return value;
 }
 
-/**
- * Resolve and check a fixed plan, before any attribute or buffer is made. Requested counts are
- * kept exactly (never rounded up); derived sizes are reported. Throws StorageLimitError.
- */
 export function resolveFixedStorage(
   world: { maxBodies: number; maxContactPairs?: number; maxContactEvents?: number },
   storage: Extract<WorldStorageOptions, { growth: 'fixed' }>,
@@ -173,7 +138,6 @@ export function resolveFixedStorage(
   delete buffers.lifecycle;
   const totalBytes = Object.values(buffers).reduce((a, b) => a + b, 0);
   if (!Number.isSafeInteger(totalBytes)) throw new StorageLimitError('buffer', totalBytes, Number.MAX_SAFE_INTEGER, 'byte total is not a safe integer');
-  // Each storage binding (the watch's are separate buffers: check its largest, the sets)
   const bound: Record<string, number> = { ...buffers, contacts: K * CONTACT_WORDS * 4, manifolds: M * MANIFOLD_WORDS * 4, watch: (4 + 4 * S) * 4, watchEvents: 48 * E };
   delete bound.gridScan; delete bound.adjacencyScan; delete bound.colorScan; delete bound.pass;
   const binding = Math.min(limits.maxStorageBufferBindingSize, limits.maxBufferSize);
@@ -183,7 +147,6 @@ export function resolveFixedStorage(
   if (buffers.pass > limits.maxBufferSize) throw new StorageLimitError('buffer', buffers.pass, limits.maxBufferSize, 'pass constants');
   if (PASS_STRIDE % limits.minUniformBufferOffsetAlignment !== 0) throw new StorageLimitError('alignment', PASS_STRIDE, limits.minUniformBufferOffsetAlignment, 'pass-constant stride');
   if (PARAM_WORDS * 4 > limits.maxUniformBufferBindingSize) throw new StorageLimitError('binding', PARAM_WORDS * 4, limits.maxUniformBufferBindingSize, 'params');
-  // Direct and indirect dispatch widths in their worst case
   const maxGroups = limits.maxComputeWorkgroupsPerDimension;
   const widths: Record<string, number> = {
     bodies: Math.ceil(N / WORKGROUP_SIZE), grid: Math.ceil((T + 1) / WORKGROUP_SIZE), pairs: Math.ceil(P / WORKGROUP_SIZE),
@@ -202,7 +165,6 @@ export function resolveFixedStorage(
   });
 }
 
-/** Hull storage (vec4s) a cooked shape takes in the hull buffer (solver.ts packHull). */
 export function hullVec4s(shape: { vertices: ArrayLike<number>; faces: readonly { verts: ArrayLike<number> }[]; edges: ArrayLike<unknown> }): number {
   let refs = 0;
   for (const face of shape.faces) refs += face.verts.length;

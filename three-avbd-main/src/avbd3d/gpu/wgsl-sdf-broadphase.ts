@@ -1,18 +1,11 @@
-// GPU-generated SDF candidates. Each regular body occupies one hashed centre cell;
-// exact cell checks prevent hash aliases producing duplicate pairs. Oversized bodies
-// have an unbounded (body-count-limited) list, rather than the old 64-body ceiling.
 import { PRELUDE_3D } from './layout.ts';
 import { IGNORE_PAIRS_WGSL } from './wgsl-collision.ts';
 import { SDF_MAX_POINTS } from './sdf-layout.ts';
-/** sdfBroadphaseWGSL for a pass whose pair results hold `maxPoints` points. */
-export const sdfBroadphaseSource = (maxPoints: number = SDF_MAX_POINTS) => /* wgsl */ `
+export const sdfBroadphaseSource = (maxPoints: number = SDF_MAX_POINTS) => `
 ${PRELUDE_3D}
 struct SdfBody { position: vec4f, rotation: vec4f, velocity: vec4f, omega: vec4f, lo: vec4f, hi: vec4f, anchorRotation: vec4f }
 struct Point { x: vec4f, normal: vec4f, anchorA: vec4f, anchorB: vec4f, flags: vec4u, ellipsoidA: vec4f, ellipsoidB: vec4f }
 struct Result { identity: vec4u, stats: vec4u, points: array<Point,${maxPoints}> }
-// counts: bodies, pair capacity, cell table size, cache table size.
-// offsets: next links, large head, pair counter, cache table. The next two words
-// after the pair counter hold tested pairs and large-body count.
 struct BroadParams { counts: vec4u, offsets: vec4u, distances: vec4f }
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<uniform> broad: BroadParams;
@@ -32,8 +25,6 @@ fn mixHash(value: u32) -> u32 {
 fn pairHash(a:u32,b:u32) -> u32 { return mixHash(a^mixHash(b)); }
 fn cell(i:u32) -> vec3i {
   let p=(bodies[i].lo.xyz*0.5+bodies[i].hi.xyz*0.5)/broad.distances.x;
-  // Saturation preserves correctness (aliases are AABB-tested), avoids int overflow
-  // in neighbour offsets, but remote saturated regions can lose spatial efficiency.
   return vec3i(clamp(floor(p),vec3f(-1e9),vec3f(1e9)));
 }
 fn bucket(c:vec3i) -> u32 { return mixHash((bitcast<u32>(c.x)*0x8da6b343u)^(bitcast<u32>(c.y)*0xd8163841u)^(bitcast<u32>(c.z)*0xcb1ab31fu))&(broad.counts.z-1u); }
@@ -42,7 +33,6 @@ fn large(i:u32) -> bool { return any(bodies[i].hi.xyz-bodies[i].lo.xyz+vec3f(bro
   let i=id.x;
   if(i<arrayLength(&grid)) { atomicStore(&grid[i],EMPTY); }
   if(i<broad.counts.y) { pairs[i]=vec4u(EMPTY); }
-  // These words are assigned only by their own invocation, never by a racing clear.
   if(i>=broad.offsets.z && i<=broad.offsets.z+2u) { atomicStore(&grid[i],0u); }
 }
 @compute @workgroup_size(64) fn buildGrid(@builtin(global_invocation_id) id:vec3u) {
@@ -81,7 +71,6 @@ fn candidate(i:u32,j:u32) {
   if(slot>=broad.counts.y) {
     atomicOr(&counters[C_OVERFLOW],1u); atomicAdd(&counters[C_PAIRS],1u); return;
   }
-  // The hash is a sampling key; exact (a,b) is the identity, even on hash collision.
   pairs[slot]=vec4u(a,b,pairHash(a,b),previousSlot(a,b));
 }
 @compute @workgroup_size(64) fn findPairs(@builtin(global_invocation_id) id:vec3u) {

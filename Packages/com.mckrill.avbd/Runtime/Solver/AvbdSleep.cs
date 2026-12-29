@@ -3,14 +3,6 @@ using UnityEngine;
 
 namespace McKrill.Avbd
 {
-    /// <summary>
-    /// Stage Z: sleeping, per island (<c>AvbdSleep.compute</c>; the rules are in its header). Owns what the stage needs besides the body arrays: the residual of the last primal
-    /// sweep (the measure of the unbalanced force on a driven body, written by <c>AvbdPrimal.compute</c> and read by the velocity update, which counts the steps a body is quiet), the
-    /// words of the islands (one per body slot, indexed by the label that <see cref="AvbdIslands"/> gives the contact island) and the reference positions (anchors) of the distance test. The islands
-    /// themselves are not made here: <see cref="AvbdIslands"/> finds them every step, and the labels are only read. They only exist with
-    /// <see cref="AvbdSolverSettings.enableSleeping"/>; without it the residual and the anchors are small buffers that the kernels need bound and never touch. Every dispatch is recordable
-    /// (<see cref="Cs"/>) and needs no readback.
-    /// </summary>
     internal sealed class AvbdSleep : IDisposable
     {
         static readonly int BodyResidualId = Shader.PropertyToID("_BodyResidual");
@@ -22,7 +14,7 @@ namespace McKrill.Avbd
         static readonly int ForceFieldsId = Shader.PropertyToID("_ForceFields");
         static readonly int ForceFieldCountId = Shader.PropertyToID("_ForceFieldCount");
 
-        readonly ComputeShader shader; // null if the shader set has none: sleeping cannot be turned on then
+        readonly ComputeShader shader;
         readonly int islandClearKernel = -1;
         readonly int islandReadyKernel = -1;
         readonly int wakeIslandsKernel = -1;
@@ -33,10 +25,10 @@ namespace McKrill.Avbd
         readonly int wakeJointsKernel = -1;
         readonly int wakeApplyKernel = -1;
 
-        GraphicsBuffer residual;      // float2 per body: x = linear (m/s), y = angular (rad/s)
-        GraphicsBuffer islands;       // uint per body slot, indexed by island label (the AVBD_ISLAND_* bits of AvbdSleep.compute)
-        AvbdIslands labelSource;      // where the labels and their state come from, for the dispatch that is being recorded
-        GraphicsBuffer anchor;        // one float4 per body: the position that the sleep test compares the body with, w = 1 once written (zeros until the body is first seen)
+        GraphicsBuffer residual;
+        GraphicsBuffer islands;
+        AvbdIslands labelSource;
+        GraphicsBuffer anchor;
         readonly GraphicsBuffer dummyResidual;
         readonly GraphicsBuffer dummyAnchor;
         int capacity;
@@ -62,16 +54,10 @@ namespace McKrill.Avbd
             wakeApplyKernel = shader.FindKernel("WakeApply");
         }
 
-        /// <summary>The buffer the primal sweep writes and the velocity update reads: the real one with sleeping on, a dummy otherwise.</summary>
         public GraphicsBuffer Residual => residual ?? dummyResidual;
 
-        /// <summary>The buffer of reference positions that the velocity update writes (see <c>AvbdVelocity.compute</c>): the real one with sleeping on, a dummy otherwise.</summary>
         public GraphicsBuffer Anchor => anchor ?? dummyAnchor;
 
-        /// <summary>
-        /// Makes the buffers for the bodies when sleeping is on (zeroed: a new buffer is never assumed to be). Does nothing once they exist. The words of the islands are one per body slot (a
-        /// label is a slot); their contents are rebuilt by every use.
-        /// </summary>
         public void Prepare(bool enabled, AvbdBodyBuffers bodies)
         {
             if (disposed)
@@ -97,7 +83,6 @@ namespace McKrill.Avbd
             }
         }
 
-        // Everything a kernel of this shader reads: the solver constants (with the thresholds of the sleep test) and the body arrays.
         void Bind(AvbdBodyBuffers bodies, in AvbdSolverSettings settings, int kernel)
         {
             bodies.BindTo(shader, kernel);
@@ -105,11 +90,6 @@ namespace McKrill.Avbd
             shader.SetBuffer(kernel, IslandLabelId, labelSource.ContactLabels);
         }
 
-        /// <summary>
-        /// Before the predict of a step: applies the requests to wake bodies (made by the broadphase and the edits since the last application), adds the bodies that an
-        /// explosion or a force field of this step reaches, and spreads the wake over the joints, <see cref="AvbdSolverSettings.sleepWakeRounds"/> times. The explosion
-        /// centers must be resolved (an anchored explosion has its world center).
-        /// </summary>
         public void DispatchWake(AvbdBodyBuffers bodies, AvbdConstraintBuffers constraints, in AvbdSolverSettings settings,
                                  AvbdIslands islandSet, GraphicsBuffer explosions, int explosionCount, GraphicsBuffer forceFields, int forceFieldSlots)
         {
@@ -152,7 +132,6 @@ namespace McKrill.Avbd
             }
         }
 
-        // The requests become wakes: first the islands that have a body with a request (their words zeroed, then marked), then the bodies.
         void DispatchWakeApply(AvbdBodyBuffers bodies, in AvbdSolverSettings settings, int count)
         {
             Cs cs = shader;
@@ -164,11 +143,6 @@ namespace McKrill.Avbd
             AvbdDispatch.Linear(cs, wakeApplyKernel, count);
         }
 
-        /// <summary>
-        /// After the velocity update: the sleep test. Marks the islands that have a body that is not a candidate, taints the islands that have a spring to an awake body of another island that is
-        /// not ready, and puts the others to sleep. Contacts and joints between solved bodies are inside an island, so they need no look of their own. No kernel waits for another one to be read
-        /// back: the dispatches are in order.
-        /// </summary>
         public void DispatchSleep(AvbdBodyBuffers bodies, AvbdConstraintBuffers constraints, in AvbdSolverSettings settings, AvbdIslands islandSet)
         {
             Prepare(true, bodies);

@@ -1,4 +1,3 @@
-// Diagnostic dense surface-to-SDF backend for small released piles. No optimizer/manifold reduction.
 import * as THREE from 'three';
 import { PRELUDE_3D } from '../src/avbd3d/gpu/layout.ts';
 import { SDF_FIELDS_WGSL } from '../src/avbd3d/gpu/wgsl-sdf-fields.ts';
@@ -6,7 +5,7 @@ import { packSdfAtlas } from '../src/avbd3d/gpu/sdf-layout.ts';
 import type { GpuSolver3D, GpuCollisionBackend3D, GpuCollisionContext3D } from '../src/avbd3d/gpu/solver.ts';
 import type { ReleasedScene } from '../src/sdf-released/scenes.ts';
 import { denseSurfacePoints } from './sdf-dense-plane.ts';
-const shader=/* wgsl */ `
+const shader= `
 ${PRELUDE_3D}
 struct FieldBody {position:vec4f,rotation:vec4f,velocity:vec4f,omega:vec4f}
 ${SDF_FIELDS_WGSL.replaceAll(/\bBody\b/g,'FieldBody')}

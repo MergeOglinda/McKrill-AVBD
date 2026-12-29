@@ -11,12 +11,10 @@ export async function showcaseShapes(): Promise<Record<Kind, Shape>> {
   const warpField = new AnalyticField({ kind: 'warp', type: 1, halfExtents: [.65, .65, .65], k: .9 });
   const warp = new THREE.BoxGeometry(1.3, 1.3, 1.3, 18, 18, 18);
   const p = warp.getAttribute('position');
-  // Inverse of the field's y-dependent rotation and axis permutation.
   for (let i = 0; i < p.count; i++) {
     const x = p.getX(i), y = p.getY(i), z = p.getZ(i), c = Math.cos(.9 * z), s = Math.sin(.9 * z);
     p.setXYZ(i, c * x + s * y, z, -s * x + c * y);
   }
-  // The field's axis permutation reverses handedness; keep outward winding.
   const index = warp.index!;
   for (let i = 0; i < index.count; i += 3) {
     const b = index.getX(i + 1); index.setX(i + 1, index.getX(i + 2)); index.setX(i + 2, b);

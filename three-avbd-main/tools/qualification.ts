@@ -1,13 +1,3 @@
-// Opt-in S1 qualification harness v0 (STE-3354): rows Q1-Q3 of docs/QUALIFICATION_MATRIX.md through the existing comparison
-// `runOne`, judged pass / fail / unknown per criterion. Node + Dawn for AVBD, plain CPU for Rapier. No browser, no rendering.
-//
-//   node --experimental-transform-types --no-warnings tools/qualification.ts [--rows Q1,Q2,Q3] [--engines avbd|rapier|avbd,rapier] [--configs A,B] [--json <new file>.json]
-//
-// No flag changes a scene, step count, iteration, capacity or threshold. AVBD needs a real hardware adapter: fallback, software
-// and unidentified adapters are refused before any device is requested, with no override. The report goes to stdout or to the
-// --json file (a new file only, never overwritten) and holds no local path. Verdicts are evidence: nothing here retunes anything.
-// Exit codes: 0 completed (verdicts, in any mix, are in the report) · 1 execution failure (report emitted when possible)
-//             2 usage/input refusal (before any GPU module is requested) · 3 GPU refusal/unavailable (report emitted).
 import { lstatSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { arch, cpus, platform, release } from 'node:os';
 import { dirname } from 'node:path';
@@ -21,8 +11,6 @@ import { assessGpuAdapter, buildSource, parseQualificationArgs, QualificationRef
 
 export { USAGE };
 
-/** The output target must be a new file in an existing directory. `lstat` does not follow links, so a dangling symlink counts as existing.
- * Nothing is created here; the write itself uses `wx`, which also refuses an existing link. */
 export function checkOutputTarget(out: string): void {
   let existing = false;
   try { lstatSync(out); existing = true; } catch (e) { if ((e as { code?: string }).code !== 'ENOENT') throw new QualificationRefusal('input', '--json cannot be inspected'); }
@@ -32,8 +20,6 @@ export function checkOutputTarget(out: string): void {
 
 const LOST_WAIT_MS = 10_000;
 
-/** Acquire the one device this process owns. The `webgpu` module is imported here and nowhere else, so a Rapier-only run never loads it.
- * Instance, adapter and device stay reachable through cleanup (see tests-gpu/device.ts): a collected instance leaves pending native callbacks polling freed memory. */
 async function acquireOwnedGpu(keep: unknown[]): Promise<GpuSession> {
   let create: (typeof import('webgpu'))['create'], globals: (typeof import('webgpu'))['globals'];
   try { ({ create, globals } = await import('webgpu')); } catch { throw new QualificationRefusal('gpu', 'The webgpu (Dawn) package could not be loaded: nothing ran'); }
@@ -43,7 +29,6 @@ async function acquireOwnedGpu(keep: unknown[]): Promise<GpuSession> {
     const adapter = await gpu.requestAdapter();
     if (!adapter) throw new QualificationRefusal('gpu', 'No WebGPU adapter available: nothing ran');
     keep.push(adapter);
-    // assessAdapter reads vendor/architecture/device/description by name: GPUAdapterInfo accessors are not enumerable
     const record = assessGpuAdapter((adapter as { info?: unknown }).info, (adapter as { isFallbackAdapter?: unknown }).isFallbackAdapter);
     const requiredLimits = { maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize, maxBufferSize: adapter.limits.maxBufferSize,
       maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage };
@@ -78,7 +63,6 @@ async function acquireOwnedGpu(keep: unknown[]): Promise<GpuSession> {
 
 async function main() {
   const root = fileURLToPath(new URL('..', import.meta.url));
-  // Dawn's native runner can keep Node alive after release
   const exit = (code: number): never => process.exit(code);
   let parsed: ReturnType<typeof parseQualificationArgs>;
   try { parsed = parseQualificationArgs(process.argv.slice(2)); } catch (e) { console.error(sanitizeMessage(e)); return exit(e instanceof QualificationRefusal ? 2 : 1); }
@@ -87,11 +71,10 @@ async function main() {
   if (json !== undefined) {
     try { checkOutputTarget(json); } catch (e) { console.error(sanitizeMessage(e)); return exit(e instanceof QualificationRefusal ? 2 : 1); }
   }
-  // Everything above refuses before the GPU module is requested.
 
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as Parameters<typeof buildSource>[0];
   let installedWebgpu: string | null = null;
-  try { installedWebgpu = (JSON.parse(readFileSync(new URL('../node_modules/webgpu/package.json', import.meta.url), 'utf8')) as { version?: string }).version ?? null; } catch { /* not installed */ }
+  try { installedWebgpu = (JSON.parse(readFileSync(new URL('../node_modules/webgpu/package.json', import.meta.url), 'utf8')) as { version?: string }).version ?? null; } catch { }
   const source = buildSource(pkg, gitProvenance(root));
   const environment: Record<string, unknown> = { runtime: process.version, platform: platform(), osRelease: release(), arch: arch(), cpu: cpus()[0]?.model ?? null,
     backend: config.engines.includes('avbd') ? 'Node + Dawn (webgpu binding) for AVBD; no browser, no rendering' : 'Node, CPU only (Rapier); no GPU module loaded', webgpu: installedWebgpu };
@@ -119,5 +102,4 @@ async function main() {
   return exit(report.status === 'completed' ? 0 : report.status === 'refused' ? 3 : 1);
 }
 
-// Importable for tests; runs only when this file is the entry point
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) await main();

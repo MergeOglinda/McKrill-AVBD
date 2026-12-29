@@ -15,7 +15,6 @@ export interface Settings {
   rapierSleeping: boolean;
   rapierCcd: boolean;
   rapierCcdSubsteps: number;
-  /** AVBD's contact margin (m); 0.01 is its default. */
   avbdMargin: number;
 }
 export interface Adapter {
@@ -53,7 +52,6 @@ export async function createAdapter(engine: Engine, scene: Scene, config: Settin
           .setLinvel(...b.velocity as [number, number, number]).setAngvel(vector(b.angularVelocity))
           .setCanSleep(config.rapierSleeping).setCcdEnabled(config.rapierCcd);
         const body = world.createRigidBody(desc);
-        // sqrt(mu) with Multiply gives sqrt(muA * muB), as in the AVBD shader.
         const collider = (b.shape === 'sphere' ? RAPIER.ColliderDesc.ball(b.size[0] / 2)
           : RAPIER.ColliderDesc.cuboid(b.size[0] / 2, b.size[1] / 2, b.size[2] / 2))
           .setMassProperties(b.mass, { x: 0, y: 0, z: 0 }, vector(b.inertia), { x: 0, y: 0, z: 0, w: 1 })
@@ -116,7 +114,6 @@ export async function createAdapter(engine: Engine, scene: Scene, config: Settin
   return {
     watchContacts: () => {
       contactWatch ??= new ContactWatch(device, solver.bodyBuffer, n, capacity.manifolds, n * 8);
-      // IDs are nonzero; the harness only counts events, so manifest order + 1 will do
       contactWatch.setWatched(scene.bodies.map((_, i) => solver.gpuIndex(i)), scene.bodies.map((_, i) => i + 1), scene.bodies.map(() => true));
     },
     readContactEvents: async () => {

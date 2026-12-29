@@ -1,11 +1,5 @@
 namespace McKrill.Avbd
 {
-    /// <summary>
-    /// Hands out body slots (rows of the GPU arrays) on the CPU. Pure bookkeeping, no GPU access.
-    /// A freed slot is reused before a never-used one (most recently freed first), so live bodies stay
-    /// packed near the start of the arrays. Each free bumps the slot's generation, which makes every
-    /// older handle to that slot stale.
-    /// </summary>
     internal sealed class BodySlotAllocator
     {
         readonly uint[] generations;
@@ -30,7 +24,6 @@ namespace McKrill.Avbd
 
         public int AliveCount => aliveCount;
 
-        /// <summary>One past the highest slot ever handed out. Kernels that scan all slots need not go beyond it.</summary>
         public int HighWaterMark => nextFresh;
 
         public bool TryAllocate(out BodyHandle handle)
@@ -52,7 +45,6 @@ namespace McKrill.Avbd
             return true;
         }
 
-        /// <summary>Frees the slot of a live handle. Returns false for an invalid or stale handle.</summary>
         public bool Free(BodyHandle handle)
         {
             if (!IsAlive(handle))
@@ -75,14 +67,8 @@ namespace McKrill.Avbd
             return slot < generations.Length && alive[slot] && generations[slot] == handle.Generation;
         }
 
-        /// <summary>Number of frees so far. A free gets the next number, so "was this slot freed after I looked?" is a comparison with the number from then.</summary>
         public uint FreeSerial => freeSerial;
 
-        /// <summary>
-        /// The handle of the body in a slot, if it is alive and was not freed after the <paramref name="since"/> (a <see cref="FreeSerial"/> taken earlier).
-        /// For an answer that names a slot and was computed when the serial was <paramref name="since"/> (a GPU ray cast): the body it meant is the one that
-        /// held the slot then, so a slot freed since, and maybe given to another body, has no answer. Wraps after 2^32 frees, which the callers cannot tell apart from none.
-        /// </summary>
         public bool TryGetHandleSince(int slot, uint since, out BodyHandle handle)
         {
             handle = default;

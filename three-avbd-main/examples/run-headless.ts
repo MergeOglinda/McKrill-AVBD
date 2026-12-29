@@ -1,5 +1,3 @@
-// Runs a headless example (one that takes a GPUDevice and returns plain data) in the browser and
-// prints its result. The examples themselves do not touch the DOM or a renderer.
 import { recommendedLimits } from '../src/lib/index.ts';
 
 export async function runHeadless(example: (device: GPUDevice) => Promise<unknown>) {
@@ -7,7 +5,6 @@ export async function runHeadless(example: (device: GPUDevice) => Promise<unknow
   try {
     const adapter = await navigator.gpu?.requestAdapter();
     if (!adapter) throw new Error('WebGPU is unavailable in this browser.');
-    // The application owns the device: World.create({ device }) uses it and never destroys it.
     const device = await adapter.requestDevice({ requiredLimits: await recommendedLimits() });
     try {
       const started = performance.now();

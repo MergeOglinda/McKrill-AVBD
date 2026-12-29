@@ -18,7 +18,6 @@ Rigid *Solver::pick(float3 origin, float3 dir, float3 &local)
     Rigid *bestBody = 0;
     float3 bestLocal = {0, 0, 0};
 
-    // Ray-cast against each OBB by transforming the ray into body local space.
     for (Rigid *body = bodies; body != 0; body = body->next)
     {
         if (body->mass <= 0.0f)
@@ -101,29 +100,16 @@ void Solver::defaultParams()
     gravity = -10.0f;
     iterations = 10;
 
-    // Note: in the paper, beta is suggested to be [1, 1000]. Technically, the best choice will
-    // depend on the length, mass, and constraint function scales (ie units) of your simulation,
-    // along with your strategy for incrementing the penalty parameters.
-    // If the value is not in the right range, you may see slower convergance for complex scenes.
-    // A minor upgrade from the paper is using separate betas for constraints of different units (eg linear vs angular).
     betaLin = 10000.0f;
     betaAng = 100.0f;
 
-    // Alpha controls how much stabilization is applied. Higher values give slower and smoother
-    // error correction, and lower values are more responsive and energetic. Tune this depending
-    // on your desired constraint error response.
     alpha = 0.99f;
 
-    // Gamma controls how much the penalty and lambda values are decayed each step during warmstarting.
-    // This should always be < 1 so that the penalty values can decrease (unless you use a different
-    // penalty parameter strategy which does not require decay).
     gamma = 0.999f;
 }
 
 void Solver::step()
 {
-    // Perform broadphase collision detection
-    // This is a naive O(n^2) approach, but it is sufficient for small numbers of bodies in this sample.
     for (Rigid *bodyA = bodies; bodyA != 0; bodyA = bodyA->next)
     {
         for (Rigid *bodyB = bodyA->next; bodyB != 0; bodyB = bodyB->next)
@@ -135,13 +121,10 @@ void Solver::step()
         }
     }
 
-    // Initialize and warmstart forces
     for (Force *force = forces; force != 0;)
     {
-        // Initialization can including caching anything that is constant over the step
         if (!force->initialize())
         {
-            // Force has returned false meaning it is inactive, so remove it from the solver
             Force *next = force->next;
             delete force;
             force = next;
@@ -150,23 +133,19 @@ void Solver::step()
             force = force->next;
     }
 
-    // Initialize and warmstart bodies (ie primal variables)
     for (Rigid *body = bodies; body != 0; body = body->next)
     {
-        // Compute inertial position (Eq 2)
         body->inertialLin = body->positionLin + body->velocityLin * dt;
         if (body->mass > 0)
             body->inertialLin += float3{0, 0, gravity} * (dt * dt);
         body->inertialAng = body->positionAng + body->velocityAng * dt;
 
-        // Adaptive warmstart (See original VBD paper)
         float3 accel = (body->velocityLin - body->prevVelocityLin) / dt;
         float accelExt = accel.z * sign(gravity);
         float accelWeight = clamp(accelExt / abs(gravity), 0.0f, 1.0f);
         if (!isfinite(accelWeight))
             accelWeight = 0.0f;
 
-        // Save initial position (x-) and compute warmstarted position (See original VBD paper)
         body->initialLin = body->positionLin;
         body->initialAng = body->positionAng;
         if (body->mass > 0)
@@ -176,17 +155,13 @@ void Solver::step()
         }
     }
 
-    // Main solver loop
     for (int it = 0; it < iterations; it++)
     {
-        // Primal update
         for (Rigid *body = bodies; body != 0; body = body->next)
         {
-            // Skip static / kinematic bodies
             if (body->mass <= 0)
                 continue;
 
-            // Initialize left and right hand sides of the linear system (Eqs. 5, 6)
             float3x3 MLin = diagonal(body->mass, body->mass, body->mass);
             float3x3 MAng = diagonal(body->moment.x, body->moment.y, body->moment.z);
 
@@ -197,28 +172,23 @@ void Solver::step()
             float3 rhsLin = MLin / (dt * dt) * (body->positionLin - body->inertialLin);
             float3 rhsAng = MAng / (dt * dt) * (body->positionAng - body->inertialAng);
 
-            // Iterate over all forces acting on the body
             for (Force *force = body->forces; force != 0; force = (force->bodyA == body) ? force->nextA : force->nextB)
             {
-                // Stamp the force and hessian into the linear system
                 force->updatePrimal(body, alpha, lhsLin, lhsAng, lhsCross, rhsLin, rhsAng);
             }
 
-            // Solve the SPD linear system using LDL and apply the update (Eq. 4)
             float3 dxLin, dxAng;
             solve(lhsLin, lhsAng, lhsCross, -rhsLin, -rhsAng, dxLin, dxAng);
             body->positionLin = body->positionLin + dxLin;
             body->positionAng = body->positionAng + dxAng;
         }
 
-        // Dual update
         for (Force *force = forces; force != 0; force = force->next)
         {
             force->updateDual(alpha);
         }
     }
 
-    // Compute velocities (BDF1) after the final iteration
     for (Rigid* body = bodies; body != 0; body = body->next)
     {
         body->prevVelocityLin = body->velocityLin;

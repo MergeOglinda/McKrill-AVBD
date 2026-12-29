@@ -1,7 +1,3 @@
-// Physics-free playback of a pose track written by examples/pose-capture.ts: plain Three.js InstancedMesh, no World,
-// no solver, no Rapier. You choose the JSON file; it is read in the browser, validated (examples/pose-track.ts) and drawn.
-// Transforms only: there is nothing to simulate or restore here.
-
 import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { advancePlayhead, checkTrackBytes, describeCapture, parsePoseTrack, POSE_FLOATS, samplePoses, trackDuration, type PoseTrack } from './pose-track.ts';
@@ -15,11 +11,9 @@ const playButton = document.getElementById('play') as HTMLButtonElement;
 const scrub = document.getElementById('scrub') as HTMLInputElement;
 const startup = startExample(status);
 
-/** One InstancedMesh and the track bodies (by index) it draws. */
 interface Group { mesh: THREE.InstancedMesh; bodies: number[] }
 interface Loaded { track: PoseTrack; groups: Group[]; poses: Float64Array; duration: number }
 
-/** File names and file content reach the page as text only, clipped and ASCII, never as markup. */
 const printable = (value: string, n = 60) => value.replace(/[^\x20-\x7e]/g, '?').slice(0, n);
 
 try {
@@ -28,7 +22,6 @@ try {
   renderer.setPixelRatio(Number.isFinite(devicePixelRatio) && devicePixelRatio > 0 ? Math.min(devicePixelRatio, 2) : 1);
   renderer.setSize(innerWidth, innerHeight);
   await renderer.init();
-  // Three.js falls back to WebGL2 when WebGPU is missing; this player says so instead of drawing on the fallback
   if ((renderer.backend as { isWebGPUBackend?: boolean }).isWebGPUBackend !== true) throw new Error('Three.js WebGL2 fallback refused: this player requires WebGPU rendering.');
   document.body.append(renderer.domElement);
 
@@ -43,7 +36,6 @@ try {
   sun.position.set(10, 20, 8);
   scene.add(sun);
 
-  // Geometry and materials are made once and shared by every track you load; only the instanced meshes come and go
   const geometries = { box: startup.own(new THREE.BoxGeometry(1, 1, 1), g => g.dispose()), sphere: startup.own(new THREE.SphereGeometry(0.5, 24, 16), g => g.dispose()) };
   const materials = { fixed: 0x59636e, box: 0xd9c9a8, sphere: 0xc8553d };
   const material = Object.fromEntries(Object.entries(materials).map(([name, color]) =>
@@ -88,7 +80,7 @@ try {
       for (const [key, bodies] of Object.entries(wanted)) {
         const [kind, shape] = key.split(':') as [keyof typeof materials, 'box' | 'sphere'];
         const mesh = new THREE.InstancedMesh(geometries[shape], material[kind], bodies.length);
-        mesh.frustumCulled = false; // the bodies move: a bounding sphere computed once would go stale
+        mesh.frustumCulled = false;
         scene.add(mesh);
         groups.push({ mesh, bodies });
       }
@@ -100,7 +92,6 @@ try {
     playButton.disabled = scrub.disabled = duration <= 0;
     playButton.textContent = playing ? 'Pause' : 'Play';
 
-    // Frame the moving bodies (or everything, when none move) over the whole track
     const box = new THREE.Box3(), moving = track.bodies.some(b => !b.fixed);
     for (let f = 0; f < track.steps.length; f++) track.bodies.forEach((b, i) => {
       if (moving && b.fixed) return;
@@ -130,11 +121,11 @@ try {
     const previous = loaded;
     trackStatus.textContent = `Reading ${printable(file.name)}…`;
     try {
-      checkTrackBytes(file.size); // before the file is read
+      checkTrackBytes(file.size);
       const text = await file.text();
       if (mine !== token || startup.stopped) return;
       const track = parsePoseTrack(text);
-      unload(); // keep the previous track until the replacement has passed validation
+      unload();
       show(track, file.name);
     } catch (error) {
       if (mine !== token || startup.stopped) return;
@@ -149,7 +140,7 @@ try {
   };
   listen(fileInput, 'change', () => {
     const file = fileInput.files?.[0];
-    fileInput.value = ''; // choosing the same path again, after regenerating it, must load again
+    fileInput.value = '';
     if (file) void load(file);
   });
   listen(playButton, 'click', () => {

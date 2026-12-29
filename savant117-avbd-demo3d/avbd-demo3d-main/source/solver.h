@@ -14,18 +14,17 @@
 
 #include "maths.h"
 
-#define PENALTY_MIN 1.0f           // Minimum penalty parameter
-#define PENALTY_MAX 10000000000.0f // Maximum penalty parameter
-#define COLLISION_MARGIN 0.01f     // Margin for collision detection to avoid flickering contacts
-#define STICK_THRESH 0.00001f      // Position threshold for sticking contacts (ie static friction)
-#define SHOW_CONTACTS true         // Whether to show contacts in the debug draw
+#define PENALTY_MIN 1.0f
+#define PENALTY_MAX 10000000000.0f
+#define COLLISION_MARGIN 0.01f
+#define STICK_THRESH 0.00001f
+#define SHOW_CONTACTS true
 
 struct Rigid;
 struct Force;
 struct Manifold;
 struct Solver;
 
-// Holds all the state for a single rigid body that is needed by AVBD
 struct Rigid
 {
     Solver *solver;
@@ -40,7 +39,7 @@ struct Rigid
     float3 velocityLin;
     float3 velocityAng;
     float3 prevVelocityLin;
-    float3 size; // Full widths in each dimension
+    float3 size;
     float mass;
     float3 moment;
     float friction;
@@ -52,7 +51,6 @@ struct Rigid
     bool constrainedTo(Rigid *other) const;
 };
 
-// Holds all user defined and derived constraint parameters, and provides a common interface for all forces.
 struct Force
 {
     Solver *solver;
@@ -70,7 +68,6 @@ struct Force
     virtual void updateDual(float alpha) = 0;
 };
 
-// Revolute joint + angle constraint between two rigid bodies, with optional fracture
 struct Joint : Force
 {
     float3 rA, rB;
@@ -88,7 +85,6 @@ struct Joint : Force
     void updateDual(float alpha) override;
 };
 
-// Standard spring force
 struct Spring : Force
 {
     float3 rA, rB;
@@ -102,7 +98,6 @@ struct Spring : Force
     void updateDual(float alpha) override;
 };
 
-// Force which has no physical effect, but is used to ignore collisions between two bodies
 struct IgnoreCollision : Force
 {
     IgnoreCollision(Solver *solver, Rigid *bodyA, Rigid *bodyB)
@@ -113,10 +108,8 @@ struct IgnoreCollision : Force
     void updateDual(float alpha) override {}
 };
 
-// Collision manifold between two rigid bodies, which contains up to eight frictional contact points
 struct Manifold : Force
 {
-    // Used to track contact features between frames
     union FeaturePair
     {
         struct
@@ -130,12 +123,11 @@ struct Manifold : Force
         int key;
     };
 
-    // Contact point information for a single contact
     struct Contact
     {
         FeaturePair feature;
-        float3 rA; // contact offset in A's local space (relative to center)
-        float3 rB; // contact offset in B's local space (relative to center)
+        float3 rA;
+        float3 rB;
         float3 C0;
         float3 penalty;
         float3 lambda;
@@ -143,7 +135,7 @@ struct Manifold : Force
     };
 
     Contact contacts[8];
-    float3x3 basis; // Normal in the first row (pointing from B to A), and tangents in the second and third rows
+    float3x3 basis;
     int numContacts;
     float friction;
 
@@ -156,17 +148,16 @@ struct Manifold : Force
     static int collide(Rigid *bodyA, Rigid *bodyB, Contact *contacts, float3x3 &basis);
 };
 
-// Core solver class which holds all the rigid bodies and forces, and has logic to step the simulation forward in time
 struct Solver
 {
-    float dt;       // Timestep
-    float gravity;  // Gravity
-    int iterations; // Solver iterations
+    float dt;
+    float gravity;
+    int iterations;
 
-    float alpha; // Stabilization parameter
-    float betaLin;  // Penalty ramping parameter for linear constraints
-    float betaAng;  // Penalty ramping parameter for angular constraints
-    float gamma; // Warmstarting decay parameter
+    float alpha;
+    float betaLin;
+    float betaAng;
+    float gamma;
 
     Rigid *bodies;
     Force *forces;

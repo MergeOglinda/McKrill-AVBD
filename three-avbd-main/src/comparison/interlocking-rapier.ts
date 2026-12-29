@@ -1,10 +1,8 @@
-// Rapier-first application code. The AVBD counterpart must reuse this authored specification.
 import RAPIER from '@dimforge/rapier3d-compat';
 
 import { INTERLOCKING, ringMassProperties, torusSectors, type RingPieces } from './interlocking-scene.ts';
 
 let initialized: Promise<void> | undefined;
-// Concurrent callers share one pending init; a rejected attempt is evicted so a later model can retry.
 function initialize() {
   const attempt: Promise<void> = initialized ??= RAPIER.init().catch(error => {
     if (initialized === attempt) initialized = undefined;

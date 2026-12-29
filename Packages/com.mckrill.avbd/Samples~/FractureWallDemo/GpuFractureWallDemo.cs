@@ -5,38 +5,10 @@ using UnityEngine;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>
-    /// A brick wall (75 x 75 blocks by default) with an immobile bottom row, on the GPU solver, held together by joints that fracture, and a camera you can shoot boxes from.
-    /// The panel can set up several walls, one behind the other, 4 m apart (ten by default).
-    ///
-    /// Every block is joined to its neighbors (the one beside it and the two under it in a running bond) by a ball-socket joint at the
-    /// middle of the shared face, with a hard angle lock. A joint breaks when its angular multiplier exceeds the fracture threshold
-    /// (stage D). The panel sets the properties of the joints and the blocks; they take effect on Reset, because the package cannot change a
-    /// joint after it was added. A fractured joint leaves the solver, and its two blocks collide again like any other pair.
-    ///
-    /// The joints can also be plastic (off by default). A plastic joint yields when its angular multiplier is above the yield threshold: the angle
-    /// lock gives way and the joint keeps the bend it ends up with, instead of springing back. A bend limit breaks a joint that has bent too far.
-    /// The yield threshold should be below the fracture threshold, which then only catches the loads that jump past it within one step.
-    /// The linear part of a joint can fracture, yield and break at a stretch limit in the same way (the joint keeps the stretch it ends up with).
-    /// Those three need rigid joints: only a rigid linear row has a multiplier to test, so they are ignored while "Rigid joints" is off.
-    ///
-    /// The simulation runs entirely through the package's public API: <see cref="AvbdBodyBuffers"/> holds the bodies,
-    /// <see cref="AvbdSolver.Step"/> advances them. Collisions are part of that step: the broadphase finds the touching pairs, the narrow
-    /// phase keeps a manifold for each, and the solver solves the contacts, so this demo contains no collision code.
-    ///
-    /// Drawing never leaves the GPU: one instanced draw call (<c>Graphics.RenderMeshPrimitives</c>) draws every box, and the vertex shader
-    /// (<c>AvbdInstancedBoxes</c>) reads each box's pose from the solver's own body state buffer. There is no readback and no object per body,
-    /// so the cost of drawing does not grow with the number of bodies the way a GameObject per body does. In URP the boxes cast and receive the shadows of the scene's main light (<c>shadows</c>).
-    ///
-    /// The scene is y-up (the package default), so solver positions and rotations are used as Unity world positions and rotations.
-    /// Input is read through IMGUI events, so it works with the Input Manager and with the Input System package.
-    /// </summary>
     [AddComponentMenu("McKrill AVBD/GPU Fracture Wall Demo")]
     [DisallowMultipleComponent]
     public sealed class GpuFractureWallDemo : MonoBehaviour
     {
-        // Mirror of the package's state record (design doc, section 3): position, rotation, start-of-step position and rotation.
-        // The package keeps its own struct internal; the demo only checks the stride of the public buffer against this copy (the draw shader reads the buffer).
         struct BodyStateRecord
         {
             public float4 position;
@@ -45,7 +17,6 @@ namespace McKrill.Avbd.Samples
             public float4 startRotation;
         }
 
-        // What the shader reads for each box (32 B, mirrors Instance in AvbdInstancedBoxes.shader): the body slot, the size and the color.
         struct InstanceData
         {
             public uint slot;
@@ -143,20 +114,17 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
-        // The wall sizes: 15 x 15 blocks at least, 75 x 75 at most, in 1 to 10 walls. The limit is what was tried: the constraint lists are built on
-        // the GPU (stage G), but the graph coloring still reads two small things back every step.
         const int MinColumns = 15;
         const int MaxColumns = 75;
         const int MinRows = 15;
         const int MaxRows = 75;
         const int MinWalls = 1;
         const int MaxWalls = 10;
-        const float WallSpacing = 4f; // meters between the walls (from the middle of one to the middle of the next, along z)
+        const float WallSpacing = 4f;
         const float GroundHalfExtent = 100f;
-        const float BlockGap = 0.01f; // between neighbors; the wall starts almost at rest
+        const float BlockGap = 0.01f;
         const bool zCurveOrder = true;
 
-        // What a left click does.
         enum ClickMode
         {
             Explode,
@@ -165,23 +133,20 @@ namespace McKrill.Avbd.Samples
             Throw,
         }
 
-        // Every body the demo spawns is in DemoGroup. The group mask of a new body has all bits set, which would put it in every group, so the bodies get
-        // this one bit and the grab (a spring force field, see Grab below) labels the bodies it holds with GrabGroup and nothing else.
         const uint DemoGroup = 1u;
         const uint GrabGroup = 2u;
 
         AvbdBodyBuffers bodies;
         AvbdConstraintBuffers constraints;
         AvbdSolver solver;
-        // Drawing: one instance per body. The first staticCount instances (the ground and the walls) are written once per Reset, the shots follow.
         InstanceData[] instances;
         GraphicsBuffer instanceBuffer;
         int staticCount;
         bool shotsChanged;
         int jointCount;
 
-        readonly List<InstanceData> staticInstances = new List<InstanceData>(); // ground and walls
-        readonly List<Shot> shots = new List<Shot>();                            // oldest first
+        readonly List<InstanceData> staticInstances = new List<InstanceData>();
+        readonly List<Shot> shots = new List<Shot>();
         Material boxMaterial;
         Mesh cubeMesh;
         GameObject meshSource;
@@ -199,14 +164,13 @@ namespace McKrill.Avbd.Samples
         float accumulator;
         bool paused;
         bool behindRealTime;
-        bool tunnelRisk; // set in Update, not in OnGUI: a control that appears or disappears between Layout and Repaint is an IMGUI error
+        bool tunnelRisk;
         float stepMs;
         float frameMs;
 
-        // Requests made from OnGUI, applied in Update so the IMGUI control count never changes between Layout and Repaint.
         bool requestShoot;
         bool requestExplode;
-        int requestMode = -1; // a ClickMode to switch to, or -1
+        int requestMode = -1;
         bool requestGrabStart;
         bool requestThrowClick;
         bool requestVolley;
@@ -216,47 +180,33 @@ namespace McKrill.Avbd.Samples
 
         ClickMode clickMode = ClickMode.Shoot;
         string explosionStatus = "";
-        AvbdRaycaster raycaster;       // the ray of an explosion, cast on the GPU
-        int simulationVersion;         // counts the simulations built, so that the answer of a ray cast of an old one is dropped
+        AvbdRaycaster raycaster;
+        int simulationVersion;
         const float RayMaxDistance = 10000f;
 
-        // Grab: hold the left mouse button in Grab mode. The ray of the click is cast on the GPU like the one of an explosion; when the hit is back, the
-        // bodies within the radius of the hit get the group mask bit GrabGroup (AvbdGroupLabeler, on the GPU) and a spring force field for GrabGroup pulls their
-        // centroid to a point in front of the camera, at the distance the ray hit. The blocks move together and keep their arrangement; the joints between
-        // them and the rest of the wall stretch and break. Letting go removes the field and the labels.
-        // With grabDirect no force field is made: once a frame, before the steps, every labelled body is placed on its own (AvbdGroupMover.Hold, on the GPU) at its offset from
-        // the held point (remembered when the grab began) plus the held point, and gets the velocity of the held point. The place is absolute, so what the steps did to a body
-        // (gravity, contacts, the joints to the rest of the wall) is undone every frame: the group does not sink and keeps its arrangement, and it follows the camera whatever
-        // the number of steps in a frame. Let go, the blocks keep the velocity of the point and fly on. Their mass and moments of inertia are not touched.
         AvbdGroupLabeler labeler;
         AvbdGroupMover mover;
-        int requestGrabDirect = -1;    // 1 or 0 to switch the grab style, or -1 (applied in Update, like the mode)
-        bool grabIsDirect;             // the style of the grab that is active (the setting can change while it is held: it ends the grab)
-        float3 grabLastTarget;         // direct grab: where the held point was at the last frame
-        bool grabFirstMove;            // direct grab: the next UpdateGrab only begins the hold (remembers where each block is relative to the held point)
-        bool grabHeld;                 // the button is down (set in OnGUI)
-        bool grabActive;               // the bodies are labelled and the field exists
-        int grabToken;                 // changes at every start and end, so that the answer of a ray cast of a grab that is over is dropped
-        float grabDistance;            // meters from the camera to the point that is held
+        int requestGrabDirect = -1;
+        bool grabIsDirect;
+        float3 grabLastTarget;
+        bool grabFirstMove;
+        bool grabHeld;
+        bool grabActive;
+        int grabToken;
+        float grabDistance;
         ForceFieldHandle grabField;
         string grabStatus = "";
 
-        // Throw: in Throw mode the first left click casts a ray on the GPU (like an explosion) and selects the block it hits and every block that is joined to
-        // it by a joint that has not fractured; the selection is drawn in SelectedColor. The next click puts the selection in front of the camera, the way a
-        // shot is placed, with the velocity of the Throw speed. Which joints are intact is read back once, at the first click (AvbdConstraintBuffers.ReadIntactJointLinks).
-        // A group that is still joined to an immobile block (the bottom row, the ground) cannot be thrown: it would be pulled back by those joints.
         static readonly Color SelectedColor = new Color(0.2f, 0.95f, 0.35f);
-        int[] staticIndexOfSlot = new int[0];            // body slot -> index into the static instances, or -1
-        readonly List<int> selectedStatic = new List<int>(); // indices of the selected blocks
-        BodyHandle selectedShot;                         // a selected shot (shots have no joints: it is selected alone)
-        bool selectionAnchored;                          // the selection is joined to an immobile block
-        bool castingSelection;                           // the ray of a selection is on its way
+        int[] staticIndexOfSlot = new int[0];
+        readonly List<int> selectedStatic = new List<int>();
+        BodyHandle selectedShot;
+        bool selectionAnchored;
+        bool castingSelection;
         string throwStatus = "";
 
         Rect panelScreenRect;
         GUIStyle boldLabel;
-
-        // ---- lifecycle ---------------------------------------------------------------------------------
 
         void OnEnable()
         {
@@ -269,7 +219,6 @@ namespace McKrill.Avbd.Samples
             }
             boxMaterial = new Material(boxShader) { hideFlags = HideFlags.HideAndDontSave };
 
-            // The cube mesh comes from a primitive that is destroyed again: it keeps the demo free of mesh assets.
             meshSource = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cubeMesh = meshSource.GetComponent<MeshFilter>().sharedMesh;
             meshSource.SetActive(false);
@@ -277,7 +226,6 @@ namespace McKrill.Avbd.Samples
             SetUpCameraAndLight();
             BuildSimulation();
 
-            // Camera: in front of the wall, at about half its height, looking at it. Reset leaves the camera where it is.
             camPosition = new Vector3(0f, 1.5f + 0.4f * rows * (blockSize.y + BlockGap), -(columns * (blockSize.x + BlockGap) * 0.9f + 4f));
             yaw = 0f;
             pitch = 5f;
@@ -308,8 +256,8 @@ namespace McKrill.Avbd.Samples
         {
             if (!focus)
             {
-                held.Clear(); // a key released while the window had no focus never sends its KeyUp
-                grabHeld = false; // nor does the button
+                held.Clear();
+                grabHeld = false;
             }
         }
 
@@ -346,8 +294,8 @@ namespace McKrill.Avbd.Samples
             }
             if (requestGrabDirect >= 0)
             {
-                EndGrab(); // a grab keeps the style it started with; the next click uses the new one
-                grabToken++; // and the answer of a ray cast that is on its way, made for the old style, is dropped
+                EndGrab();
+                grabToken++;
                 grabDirect = requestGrabDirect == 1;
                 requestGrabDirect = -1;
             }
@@ -365,7 +313,7 @@ namespace McKrill.Avbd.Samples
                 requestClearShots = false;
             }
             if (selectedShot.IsValid && !bodies.IsAlive(selectedShot))
-                ClearSelection(); // the shot was removed
+                ClearSelection();
             if (requestThrowClick)
             {
                 if (clickMode == ClickMode.Throw)
@@ -392,7 +340,6 @@ namespace McKrill.Avbd.Samples
             UpdateGrab();
             tunnelRisk = shotSpeed * solver.Settings.dt > shotSize;
 
-            // The settings take effect at the next step.
             AvbdSolverSettings settings = solver.Settings;
             if (settings.iterations != iterations)
             {
@@ -400,7 +347,6 @@ namespace McKrill.Avbd.Samples
                 solver.Settings = settings;
             }
 
-            // Make spawns and removals visible to the readback below, also while paused.
             bodies.ApplyEdits();
 
             if (requestStep)
@@ -434,12 +380,8 @@ namespace McKrill.Avbd.Samples
             cam.transform.SetPositionAndRotation(camPosition, Quaternion.Euler(pitch, yaw, 0f));
         }
 
-        // ---- simulation --------------------------------------------------------------------------------
-
-        /// <summary>Number of blocks of a wall.</summary>
         public static int BlockCount(int columns, int rows) => columns * rows;
 
-        /// <summary>Number of blocks of <paramref name="walls"/> walls.</summary>
         public static int BlockCount(int columns, int rows, int walls) => columns * rows * walls;
 
         void BuildSimulation()
@@ -449,8 +391,7 @@ namespace McKrill.Avbd.Samples
             columns = Mathf.Clamp(columns, MinColumns, MaxColumns);
             rows = Mathf.Clamp(rows, MinRows, MaxRows);
             walls = Mathf.Clamp(walls, MinWalls, MaxWalls);
-            int blocks = BlockCount(columns, rows, walls); // of all the walls
-            // Bodies: the ground, the blocks and the shots.
+            int blocks = BlockCount(columns, rows, walls);
             maxShots = Mathf.Max(maxShots, 1);
             int capacity = 1 + blocks + maxShots + 8;
             bodies = new AvbdBodyBuffers(capacity);
@@ -458,13 +399,9 @@ namespace McKrill.Avbd.Samples
                 throw new System.InvalidOperationException("The package's body state record changed; update BodyStateRecord in GpuFractureWallDemo.");
             staticInstances.Clear();
 
-            AvbdSolverSettings settings = AvbdSolverSettings.Default; // 60 Hz, gravity (0, -10, 0): Unity's y-up
+            AvbdSolverSettings settings = AvbdSolverSettings.Default;
             settings.iterations = iterations;
-            // Up to three joints per block (the one beside it, two under it). Manifold slots: a block touches about six others and a shot can
-            // lie on or inside a dozen, so this has room to spare (pairs a joint joins make no manifold); a pair that finds no slot just gets
-            // no contacts until one is free.
             int manifoldSlots = Mathf.Min(blocks * 8 + maxShots * 16 + 256, AvbdConstraintBuffers.MaxContactManifolds);
-            // The plastic array only exists if the joints can be plastic: without it the solver runs the joint kernels with no plastic code at all.
             int jointCapacity = blocks * 3 + 8;
             constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, (plasticJoints || (linearYield && rigidJoints)) ? jointCapacity : 0);
             solver = new AvbdSolver(bodies, settings, null, constraints);
@@ -473,10 +410,6 @@ namespace McKrill.Avbd.Samples
             mover = new AvbdGroupMover(bodies);
             simulationVersion++;
 
-            // The ground and every block go in one batch (the ground is element 0, then the blocks wall by wall, row by row, column by column), so that
-            // the bodies can be placed in Z-curve order. The handles come back in the order of the list; the joints and the instances use them.
-            // Walls: wall w stands at z = w * WallSpacing, the first one in front. Row r is shifted by half a block when r is odd (a running bond),
-            // so every block rests on two blocks of the row under it.
             int perWall = rows * columns;
             var descriptors = new List<BodyDescriptor>(1 + blocks);
             var instanceSizes = new List<float3>(1 + blocks);
@@ -485,7 +418,6 @@ namespace McKrill.Avbd.Samples
             staticHandleList.Clear();
             var positions = new float3[walls * perWall];
 
-            // Ground: a static slab whose top face is the plane y = 0.
             var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);
             descriptors.Add(DemoBox(ground, 0f, new float3(0f, -0.5f, 0f)));
             instanceSizes.Add(ground);
@@ -507,7 +439,6 @@ namespace McKrill.Avbd.Samples
                     {
                         var position = new float3((c + 0.5f * (r & 1) - centerColumn) * stepX, y, z);
                         positions[w * perWall + r * columns + c] = position;
-                        // The bottom row is immobile: a body without mass is static.
                         descriptors.Add(DemoBox(size, r == 0 ? 0f : blockDensity, position));
                         instanceSizes.Add(size);
                         instanceColors.Add(color);
@@ -521,13 +452,11 @@ namespace McKrill.Avbd.Samples
             for (int i = 0; i < spawned.Length; i++)
                 AddStaticInstance(spawned[i], instanceSizes[i], instanceColors[i], instanceImmobile[i]);
 
-            // Joints. The bottom row is not joined to itself, only to the row above it. A block is joined to the block on its left, and to the two blocks under it: with a shift of half a block, those are
-            // (c, c + 1) in an odd row and (c - 1, c) in an even one.
             jointCount = 0;
             for (int w = 0; w < walls; w++)
             {
                 int first = w * perWall;
-                for (int r = 1; r < rows; r++)   // the bottom row is static: its blocks need no joints to each other
+                for (int r = 1; r < rows; r++)
                     for (int c = 0; c < columns; c++)
                     {
                         BodyHandle self = spawned[1 + first + r * columns + c];
@@ -551,8 +480,6 @@ namespace McKrill.Avbd.Samples
             stepMs = 0f;
         }
 
-        // A ball-socket joint at the middle between the two blocks (the middle of the face or of the part of it they share), with a rigid
-        // angle lock. Both anchors are that point, so the joint starts satisfied.
         void Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB)
         {
             if (!a.IsValid || !b.IsValid)
@@ -561,7 +488,6 @@ namespace McKrill.Avbd.Samples
             float linear = rigidJoints ? float.PositiveInfinity : jointStiffness;
             float yield = plasticJoints ? yieldThreshold : float.PositiveInfinity;
             float bendLimit = plasticJoints && bendBreak ? Mathf.Min(bendBreakDegrees * Mathf.Deg2Rad, Mathf.PI) : float.PositiveInfinity;
-            // The linear options need a hard linear row (AddJoint throws otherwise), so they apply to rigid joints only.
             float fractureLinear = rigidJoints && linearFracture ? linearFractureThreshold : float.PositiveInfinity;
             float yieldLinear = rigidJoints && linearYield ? linearYieldThreshold : float.PositiveInfinity;
             float stretchLimit = rigidJoints && linearYield && stretchBreak ? stretchBreakMeters : float.PositiveInfinity;
@@ -570,8 +496,8 @@ namespace McKrill.Avbd.Samples
                 jointCount++;
         }
 
-        readonly List<BodyHandle> staticHandleList = new List<BodyHandle>(); // the body of every static instance (the ground, the blocks)
-        readonly List<bool> staticImmobileList = new List<bool>();           // true for a static instance without mass
+        readonly List<BodyHandle> staticHandleList = new List<BodyHandle>();
+        readonly List<bool> staticImmobileList = new List<bool>();
 
         void AddStaticInstance(BodyHandle handle, float3 size, Color color, bool immobile = false)
         {
@@ -587,7 +513,6 @@ namespace McKrill.Avbd.Samples
             return new InstanceData { slot = (uint)handle.Slot, sizeX = size.x, sizeY = size.y, sizeZ = size.z, color = ShaderColor(color) };
         }
 
-        // The shader outputs the color as it is, so a project in the linear color space needs the linear value.
         static float4 ShaderColor(Color color)
         {
             if (QualitySettings.activeColorSpace == ColorSpace.Linear)
@@ -595,7 +520,6 @@ namespace McKrill.Avbd.Samples
             return new float4(color.r, color.g, color.b, 1f);
         }
 
-        // The buffer holds the static instances (written now) and room for the most shots that can exist; the shots are written when they change.
         void CreateInstanceBuffer()
         {
             staticCount = staticInstances.Count;
@@ -614,7 +538,6 @@ namespace McKrill.Avbd.Samples
             boxMaterial.SetBuffer("_Instances", instanceBuffer);
         }
 
-        // A box of the demo: in DemoGroup only.
         static BodyDescriptor DemoBox(float3 size, float density, float3 position)
         {
             BodyDescriptor d = BodyDescriptor.Box(size, density, position);
@@ -624,7 +547,6 @@ namespace McKrill.Avbd.Samples
 
         void DestroySimulation()
         {
-            // The solver and the buffers go with their fields and labels: nothing to remove one by one.
             grabActive = false;
             grabHeld = false;
             grabToken++;
@@ -658,9 +580,6 @@ namespace McKrill.Avbd.Samples
             bodies = null;
         }
 
-        // ---- Throw -------------------------------------------------------------------------------------
-
-        // The click of Throw mode: select what the ray meets, or, with a selection, throw it.
         void ThrowClick()
         {
             if (castingSelection || cam == null)
@@ -675,7 +594,7 @@ namespace McKrill.Avbd.Samples
         {
             GetCameraRay(out float3 origin, out float3 direction);
             direction = math.normalizesafe(direction);
-            int version = simulationVersion; // a Reset before the answer arrives makes it stale
+            int version = simulationVersion;
 
             castingSelection = true;
             throwStatus = "Casting the ray...";
@@ -702,12 +621,10 @@ namespace McKrill.Avbd.Samples
             return math.length(math.max(math.abs(local) - size * 0.5f, 0f));
         }
 
-        // Selects the body whose box contains the point where the ray met the scene (the point is on its surface, so the nearest box within a small distance),
-        // and, for a block, every block that can be reached from it through intact joints without passing through an immobile block.
         void SelectAt(float3 point)
         {
             var state = new BodyStateRecord[bodies.Capacity];
-            bodies.State.GetData(state); // the poses of the last step; waits for the GPU once
+            bodies.State.GetData(state);
 
             const float tolerance = 0.1f;
             float best = tolerance;
@@ -738,7 +655,7 @@ namespace McKrill.Avbd.Samples
             if (bestShot.IsValid)
             {
                 selectedShot = bestShot;
-                shotsChanged = true; // the shot is drawn in the color of the selection
+                shotsChanged = true;
                 selectionAnchored = false;
                 throwStatus = "Selected a shot.";
                 return;
@@ -754,7 +671,6 @@ namespace McKrill.Avbd.Samples
                 return;
             }
 
-            // The joints that are intact now (read back from the GPU), as a graph over the body slots.
             var links = new List<int2>();
             constraints.ReadIntactJointLinks(links);
             int capacity = bodies.Capacity;
@@ -779,7 +695,7 @@ namespace McKrill.Avbd.Samples
             int seed = staticHandleList[bestStatic].Slot;
             visited[seed] = true;
             pending.Push(seed);
-            int heldByImmobile = 0; // joints from the selection to immobile blocks
+            int heldByImmobile = 0;
             while (pending.Count > 0)
             {
                 int slot = pending.Pop();
@@ -830,8 +746,6 @@ namespace McKrill.Avbd.Samples
             selectionAnchored = false;
         }
 
-        // Puts the selection in front of the camera, the way a shot is placed (clear of the near plane: its farthest block is 0.6 m ahead), keeping the arrangement
-        // and the rotation of every block, and gives each block the velocity of the throw. The bodies are set from the CPU: the poses were read just now.
         void ThrowSelection()
         {
             if (selectionAnchored)
@@ -841,7 +755,7 @@ namespace McKrill.Avbd.Samples
             }
 
             var handles = new List<BodyHandle>();
-            var sizes = new List<float>(); // the radius of the sphere around each box
+            var sizes = new List<float>();
             if (selectedShot.IsValid)
             {
                 for (int i = 0; i < shots.Count; i++)
@@ -896,7 +810,7 @@ namespace McKrill.Avbd.Samples
         {
             if (cam == null)
                 return;
-            int shotLimit = Mathf.Min(maxShots, instances.Length - staticCount); // what the instance buffer was made for
+            int shotLimit = Mathf.Min(maxShots, instances.Length - staticCount);
             while (shots.Count >= shotLimit)
                 RemoveShot(0);
 
@@ -904,7 +818,6 @@ namespace McKrill.Avbd.Samples
             float3 direction = t.forward;
             float size = shotSize;
 
-            // Start just in front of the camera, clear of the near plane, and fly the way the camera looks.
             BodyDescriptor descriptor = DemoBox(new float3(size), shotMass / (size * size * size), (float3)t.position + direction * (size + 0.6f));
             descriptor.rotation = t.rotation;
             descriptor.linearVelocity = direction * shotSpeed;
@@ -917,9 +830,6 @@ namespace McKrill.Avbd.Samples
             shotsChanged = true;
         }
 
-        // The volley of the performance tests (FractureWallScene.ShootVolley): 15 shots from a grid of 5 columns by 3 rows in front of the first wall, 10 m
-        // away, all fired at once along +z with the panel's speed, size and mass. At the default wall (75 x 75 blocks) the grid is the test's (x = -30 to 30 m,
-        // y = 6, 19 and 32 m); a smaller wall gets a proportionally smaller grid.
         static readonly float[] VolleyX = { -30f, -15f, 0f, 15f, 30f };
         static readonly float[] VolleyY = { 6f, 19f, 32f };
         const float VolleyZ = -10f;
@@ -947,10 +857,6 @@ namespace McKrill.Avbd.Samples
             shotsChanged = true;
         }
 
-        // An explosion where the ray from the center of the camera meets a body, pushed explosionDepth meters further along the ray. The ray is cast on the GPU
-        // (AvbdRaycaster) against the poses where they are, so the CPU never reads them: only the distance of the nearest hit comes back, a few frames later, and
-        // then the explosion is queued (AvbdSolver.Explode). The package applies it in the predict stage of the next step, so while the simulation is paused
-        // it waits for the next Step. The radius, force and depth of the click are the ones in the panel when it is clicked.
         void Explode()
         {
             if (cam == null)
@@ -962,7 +868,7 @@ namespace McKrill.Avbd.Samples
             float radius = explosionRadius;
             float force = explosionForce;
             float depth = explosionDepth;
-            int version = simulationVersion; // a Reset before the answer arrives makes it stale
+            int version = simulationVersion;
 
             explosionStatus = "Casting the ray...";
             raycaster.Cast(origin, direction, RayMaxDistance, (hit, distance) =>
@@ -983,7 +889,6 @@ namespace McKrill.Avbd.Samples
             });
         }
 
-        // Where the camera is and which way it looks: the pose of this frame (the camera object gets it in LateUpdate).
         void GetCameraRay(out float3 origin, out float3 direction)
         {
             if (controlCamera || cam == null)
@@ -998,8 +903,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // The spring of the grab: the held point is on the line of sight at grabDistance, and the stiffness grows with how far the grabbed blocks are from that line,
-        // that is, from the center of the screen (the field does it on the GPU, from the centroid of the blocks).
         ForceFieldDescriptor GrabSpring(float3 origin, float3 direction)
         {
             float3 forward = math.normalizesafe(direction);
@@ -1021,7 +924,7 @@ namespace McKrill.Avbd.Samples
             raycaster.Cast(origin, direction, RayMaxDistance, (hit, distance) =>
             {
                 if (token != grabToken || version != simulationVersion || solver == null || !grabHeld || clickMode != ClickMode.Grab)
-                    return; // the button was released, the mode changed or the simulation was rebuilt while the ray was on its way
+                    return;
                 if (!hit)
                 {
                     grabStatus = "Nothing to grab: the ray from the camera hit nothing.";
@@ -1034,8 +937,6 @@ namespace McKrill.Avbd.Samples
                 grabDistance = distance;
                 if (direct)
                 {
-                    // No field: the next UpdateGrab begins the hold and takes the point the camera holds then as the start, so the blocks do not jump by the way the
-                    // camera moved while the ray was on its way.
                     grabIsDirect = true;
                     grabFirstMove = true;
                     grabActive = true;
@@ -1056,7 +957,6 @@ namespace McKrill.Avbd.Samples
             });
         }
 
-        // Every frame while a grab is held: the target is the point the camera looks at, at the distance of the grab, and the sliders of the panel apply.
         void UpdateGrab()
         {
             if (!grabActive || solver == null)
@@ -1069,11 +969,6 @@ namespace McKrill.Avbd.Samples
                 return;
             }
 
-            // Direct: the held point is where the camera looks, at the distance of the grab. The first frame remembers where every block is relative to it (the point of
-            // the first frame, so the blocks do not jump by the way the camera moved while the ray was on its way). Every later frame puts every block at the point plus its own
-            // offset, with the velocity of the point (its move over the time of the frame, the time the solver advances in a frame on average): the blocks follow the camera
-            // exactly, and a block that is let go keeps that velocity. Paused, they follow the camera at rest. The velocity uses the real frame time, so a very short frame
-            // is taken as 4 ms.
             float3 target = origin + math.normalizesafe(direction) * grabDistance;
             if (grabFirstMove)
             {
@@ -1117,15 +1012,13 @@ namespace McKrill.Avbd.Samples
         void StepOnce()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            solver.OverlapTailWithRendering = shadows; // the tail of the step overlaps the shadow pass
+            solver.OverlapTailWithRendering = shadows;
             solver.Step();
             watch.Stop();
             float ms = (float)watch.Elapsed.TotalMilliseconds;
             stepMs = stepMs <= 0f ? ms : Mathf.Lerp(stepMs, ms, 0.1f);
         }
 
-        // One instanced draw of every body. The poses stay in the solver's buffer; the only data that goes to the GPU is the list of shots, and only
-        // when a shot was fired or removed.
         void DrawBodies()
         {
             if (shotsChanged)
@@ -1137,7 +1030,6 @@ namespace McKrill.Avbd.Samples
                 shotsChanged = false;
             }
 
-            // The light is the scene's sun if there is one (the direction towards it), else a fixed direction.
             Vector3 toLight = new Vector3(0.45f, 0.75f, -0.45f).normalized;
             Color lightColor = new Color(0.85f, 0.85f, 0.85f);
             Light sun = RenderSettings.sun != null ? RenderSettings.sun : createdLight != null ? createdLight.GetComponent<Light>() : null;
@@ -1152,7 +1044,6 @@ namespace McKrill.Avbd.Samples
 
             var renderParams = new RenderParams(boxMaterial)
             {
-                // The bodies move on the GPU, so the CPU does not know where they are: a bounds that contains the scene keeps them from being culled.
                 worldBounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f)),
                 shadowCastingMode = shadows ? UnityEngine.Rendering.ShadowCastingMode.On : UnityEngine.Rendering.ShadowCastingMode.Off,
                 receiveShadows = shadows,
@@ -1160,8 +1051,6 @@ namespace McKrill.Avbd.Samples
             };
             Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, staticCount + shots.Count);
         }
-
-        // ---- camera and light --------------------------------------------------------------------------
 
         void SetUpCameraAndLight()
         {
@@ -1213,8 +1102,6 @@ namespace McKrill.Avbd.Samples
             camPosition += move * (speed * Time.unscaledDeltaTime);
         }
 
-        // ---- IMGUI -------------------------------------------------------------------------------------
-
         void OnGUI()
         {
             if (bodies == null)
@@ -1226,7 +1113,6 @@ namespace McKrill.Avbd.Samples
             Event e = Event.current;
             if (e.type == EventType.Repaint)
                 DrawCrosshair();
-            // The release of the button ends a grab wherever it happens, also over the panel, where a control may use the event (rawType is the original).
             if (e.rawType == EventType.MouseUp && e.button == 0)
                 grabHeld = false;
 
@@ -1258,7 +1144,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.BeginArea(new Rect(margin, margin, width, Screen.height / scale - 2f * margin));
             GUILayout.BeginVertical(GUI.skin.box);
 
-            // What a left click does. The buttons only ask: the mode changes in Update, so the controls below never change in the middle of an event.
             GUILayout.Label("Left click:", boldLabel);
             GUILayout.BeginHorizontal();
             for (int i = 0; i < ClickModeNames.Length; i++)
@@ -1276,7 +1161,6 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("Size: " + shotSize.ToString("0.00") + " m");
                 shotSize = GUILayout.HorizontalSlider(shotSize, 0.2f, 2f);
 
-                // Mass on a log scale: 0.1 to 200.
                 GUILayout.Label("Mass: " + shotMass.ToString(shotMass < 10f ? "0.0" : "0") + " kg   (density " + (shotMass / (shotSize * shotSize * shotSize)).ToString("0.#") + ")");
                 float logMass = GUILayout.HorizontalSlider(Mathf.Log10(shotMass), -1f, Mathf.Log10(200f));
                 shotMass = Mathf.Clamp(Mathf.Pow(10f, logMass), 0.1f, 200f);
@@ -1298,7 +1182,6 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("Radius: " + explosionRadius.ToString("0.0") + " m");
                 explosionRadius = GUILayout.HorizontalSlider(explosionRadius, 1f, 50f);
 
-                // Force on a log scale: 0.1 to 1000 N s. A block (0.25 kg by default) at the center gets force / mass.
                 float blockMass = blockDensity * blockSize.x * blockSize.y * blockSize.z;
                 GUILayout.Label("Force: " + explosionForce.ToString(explosionForce < 10f ? "0.0" : "0") + " N s   (" + (explosionForce / blockMass).ToString("0") + " m/s for a block at the center)");
                 explosionForce = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(explosionForce), -1f, 3f)), 0.1f, 1000f);
@@ -1313,14 +1196,11 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("Radius: " + grabRadius.ToString("0.0") + " m   (blocks around the point the ray hits)");
                 grabRadius = GUILayout.HorizontalSlider(grabRadius, 0.1f, 10f);
 
-                // How the blocks are grabbed. The toggle only asks (the style changes in Update). The sliders of the force are always drawn and greyed out in the
-                // direct style: a control that comes and goes while the panel is drawn is an IMGUI error.
                 if (GUILayout.Toggle(grabDirect, "Direct: move the blocks, no force (mass and inertia unchanged)") != grabDirect)
                     requestGrabDirect = grabDirect ? 0 : 1;
 
                 GUI.enabled = wasEnabled && !grabDirect;
 
-                // Stiffness on a log scale: 10 to 2000 N/m. Each block gets this times the distance of the group from the held point, in newtons.
                 GUILayout.Label("Force: " + grabForce.ToString("0") + " N/m   (a pull of this many N per meter the blocks are from the held point)");
                 grabForce = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(grabForce), 1f, Mathf.Log10(2000f))), 10f, 2000f);
 
@@ -1356,7 +1236,6 @@ namespace McKrill.Avbd.Samples
             if (GUILayout.Button("Reset")) requestReset = true;
             GUILayout.EndHorizontal();
 
-            // Density, stiffness and the threshold on log scales.
             GUILayout.Label("Block density: " + blockDensity.ToString("0.00") + "   (" + (blockDensity * blockSize.x * blockSize.y * blockSize.z).ToString("0.00") + " kg per block)");
             blockDensity = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(blockDensity), -1f, 1f)), 0.1f, 10f);
 
@@ -1367,8 +1246,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Fracture threshold: " + fractureThreshold.ToString(fractureThreshold < 10f ? "0.0" : "0"));
             fractureThreshold = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(fractureThreshold), 0f, 4f)), 1f, 1e4f);
 
-            // Plastic joints. The controls are always drawn (greyed out when plastic joints are off): a control that comes and goes while the panel
-            // is being laid out is an IMGUI error, and a click on the toggle changes the state in the middle of an event.
             GUILayout.Space(4f);
             plasticJoints = GUILayout.Toggle(plasticJoints, "Plastic yield: joints give way and keep the bend");
             GUI.enabled = wasEnabled && plasticJoints;
@@ -1381,7 +1258,6 @@ namespace McKrill.Avbd.Samples
             bendBreakDegrees = Mathf.Round(GUILayout.HorizontalSlider(bendBreakDegrees, 1f, 180f));
             GUI.enabled = wasEnabled;
 
-            // Linear fracture and plasticity: only for rigid joints (greyed out otherwise).
             GUILayout.Space(4f);
             bool linearEnabled = wasEnabled && rigidJoints;
             GUI.enabled = linearEnabled;
@@ -1438,7 +1314,6 @@ namespace McKrill.Avbd.Samples
                     return;
             }
 
-            // Mouse events a panel control already used have the type Used and do not get here; the rest outside the panel are the scene's.
             if (panelScreenRect.Contains(e.mousePosition))
                 return;
 
@@ -1471,14 +1346,11 @@ namespace McKrill.Avbd.Samples
             }
             else if (controlCamera && e.type == EventType.ScrollWheel)
             {
-                // The wheel sets the speed of the camera: up is faster. IMGUI gives it as a delta of a few units per notch, negative when scrolled up.
                 if (e.delta.y != 0f)
                     moveSpeed = Mathf.Clamp(moveSpeed * (e.delta.y < 0f ? 1.2f : 1f / 1.2f), 0.1f, 1000f);
                 e.Use();
             }
         }
-
-        // ---- helpers -----------------------------------------------------------------------------------
 
         static readonly string[] ClickModeNames = { "Explosion", "Shot", "Grab", "Throw" };
 

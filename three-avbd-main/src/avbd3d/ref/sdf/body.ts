@@ -7,7 +7,6 @@
  */
 import { f, add, mul, sqrt, div, vec, plus, minus, scale, divide, rotate, inverse, cross, bounds, corners, type Vec, type Rotation, type Aabb } from './math.ts';
 import type { Field, FieldSample } from './shapes.ts';
-/** Position is center of mass; shape samples and seeds remain in the shape's local frame. */
 export class SdfBody {
   field: Field;
   position: Vec;

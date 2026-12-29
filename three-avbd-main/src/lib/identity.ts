@@ -1,4 +1,3 @@
-// CPU lifetime bookkeeping; the watch word reserves bit 31 for reporting.
 export const MAX_BODY_ID = 0x7fffffff;
 
 export class BodyIds {
@@ -18,8 +17,6 @@ export function sameReadStep(submitted: number, reading: number): boolean {
   return submitted === reading;
 }
 
-/** Keep removed identities through the next step's end pass, not merely the next read.
- * Eviction forgets an identity; loss is counted per unverifiable event, not per eviction. */
 export class RetiredBodies<T extends { id: number; index: number }> {
   private readonly slots = new Map<number, { body: T; step: number }[]>();
   private readonly capacity: number;
@@ -44,7 +41,6 @@ export class RetiredBodies<T extends { id: number; index: number }> {
   }
 }
 
-/** End before begin within a step; stable otherwise. Resolve before invoking listeners. */
 export function orderedEvents<T extends { step: number; kind: number }>(events: readonly T[]): T[] {
   return [...events].sort((a, b) => a.step - b.step || b.kind - a.kind);
 }

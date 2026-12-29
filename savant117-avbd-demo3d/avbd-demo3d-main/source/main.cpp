@@ -207,17 +207,17 @@ void drawBody(const Rigid *body)
         {-0.5f, +0.5f, +0.5f}};
 
     static const unsigned T[12][3] = {
-        {0, 1, 2}, {0, 2, 3}, // -Z
+        {0, 1, 2}, {0, 2, 3},
         {4, 6, 5},
-        {4, 7, 6}, // +Z
+        {4, 7, 6},
         {1, 5, 6},
-        {1, 6, 2}, // +X
+        {1, 6, 2},
         {4, 0, 3},
-        {4, 3, 7}, // -X
+        {4, 3, 7},
         {3, 2, 6},
-        {3, 6, 7}, // +Y
+        {3, 6, 7},
         {4, 5, 1},
-        {4, 1, 0} // -Y
+        {4, 1, 0}
     };
 
     static const unsigned E[12][2] = {
@@ -225,7 +225,6 @@ void drawBody(const Rigid *body)
 
     glColor4f(0.80f, 0.84f, 0.90f, 1.0f);
 
-    // Push filled faces slightly behind wireframe edges to avoid z-fighting.
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(1.0f, 1.0f);
 
@@ -298,14 +297,12 @@ void drawManifold(const Manifold *manifold)
 
 void drawSolver(const Solver *state)
 {
-    // Draw static receivers first so shadows depth-test against them.
     for (const Rigid *body = state->bodies; body != 0; body = body->next)
         if (body->mass <= 0.0f)
             drawBody(body);
 
     drawProjectedShadows();
 
-    // Draw dynamic bodies after shadows so they appear cleanly on top.
     for (const Rigid *body = state->bodies; body != 0; body = body->next)
         if (body->mass > 0.0f)
             drawBody(body);
@@ -335,7 +332,6 @@ void drawProjectedShadows()
     GLfloat plane[4];
     makePlaneFromPointNormal(planePoint, planeNormal, plane);
 
-    // Directional light (w=0). Normalized to keep stable projection scale.
     float3 l = normalize(float3{0.45f, 0.95f, 1.0f});
     GLfloat light[4] = {l.x, l.y, l.z, 0.0f};
 
@@ -374,14 +370,12 @@ void drawProjectedShadows()
         glEnable(GL_STENCIL_TEST);
         glClear(GL_STENCIL_BUFFER_BIT);
 
-        // Pass 1: mark all shadowed pixels in stencil.
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         glStencilMask(0xFF);
         glStencilFunc(GL_ALWAYS, 1, 0xFF);
         glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
         drawProjectedCasters();
 
-        // Pass 2: draw shadow once per pixel (no overlap darkening).
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glColor3f(0.72f, 0.72f, 0.72f);
         glStencilMask(0xFF);
@@ -391,7 +385,6 @@ void drawProjectedShadows()
     }
     else
     {
-        // No stencil available: draw a flat shadow color directly.
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         glColor3f(0.72f, 0.72f, 0.72f);
         drawProjectedCasters();
@@ -427,7 +420,6 @@ float3 orbitEye()
 {
     float ce = cosf(camElevation), se = sinf(camElevation);
     float ca = cosf(camAzimuth), sa = sinf(camAzimuth);
-    // Spherical with +Z up
     float3 off = {camDistance * ce * ca, camDistance * ce * sa, camDistance * se};
     return camTarget + off;
 }
@@ -520,14 +512,14 @@ void setPerspective(float fovY_deg, float aspect, float zNear, float zFar)
 {
     float top = zNear * tanf(0.5f * rad(fovY_deg));
     float right = top * aspect;
-    glFrustum(-right, right, -top, top, zNear, zFar); // fixed-function perspective
+    glFrustum(-right, right, -top, top, zNear, zFar);
 }
 
 void setLookAt(const float3 &eye, const float3 &center, const float3 &upW)
 {
     float3 f = normalize(center - eye);
-    float3 s = normalize(cross(f, upW)); // right
-    float3 u = cross(s, f);              // corrected up
+    float3 s = normalize(cross(f, upW));
+    float3 u = cross(s, f);
 
     GLfloat m[16] = {
         s.x, u.x, -f.x, 0,
@@ -540,7 +532,6 @@ void setLookAt(const float3 &eye, const float3 &center, const float3 &upW)
 
 void makePlaneFromPointNormal(const float3 &p, const float3 &n, GLfloat plane[4])
 {
-    // Plane in form Ax + By + Cz + D = 0
     float3 nn = normalize(n);
     plane[0] = nn.x;
     plane[1] = nn.y;
@@ -550,7 +541,6 @@ void makePlaneFromPointNormal(const float3 &p, const float3 &n, GLfloat plane[4]
 
 void makeShadowMatrix(GLfloat out[16], const GLfloat light[4], const GLfloat plane[4])
 {
-    // M = (plane dot light) * I - light * plane^T  (column-major for OpenGL)
     const float dot = plane[0] * light[0] + plane[1] * light[1] + plane[2] * light[2] + plane[3] * light[3];
 #define M(r, c) out[(c) * 4 + (r)]
     M(0, 0) = dot - light[0] * plane[0];
@@ -574,7 +564,6 @@ void makeShadowMatrix(GLfloat out[16], const GLfloat light[4], const GLfloat pla
 
 void ui()
 {
-    // Draw the ImGui UI
     ImGui::Begin("Controls");
     if (touchOnly)
     {
@@ -650,13 +639,12 @@ void input()
 {
     auto &io = ImGui::GetIO();
 
-    // --- Orbit controls ---
     const float orbitSpeedMouse = 0.005f;
     const float orbitSpeedKeys = rad(120.0f);
     if (ImGui::IsMouseDown(ImGuiMouseButton_Right))
     {
-        camAzimuth -= io.MouseDelta.x * orbitSpeedMouse;   // right drag -> yaw
-        camElevation += io.MouseDelta.y * orbitSpeedMouse; // up drag   -> pitch
+        camAzimuth -= io.MouseDelta.x * orbitSpeedMouse;
+        camElevation += io.MouseDelta.y * orbitSpeedMouse;
         camElevation = clamp(camElevation, rad(-89.0f), rad(89.0f));
     }
 
@@ -679,7 +667,6 @@ void input()
             camDistance /= 1.025f;
     }
 
-    // Mouse wheel zoom (scroll up = closer)
     if (io.MouseWheel != 0.0f)
     {
         camDistance /= powf(1.1f, io.MouseWheel);
@@ -750,7 +737,6 @@ void input()
 
 void mainLoop()
 {
-    // Event loop
     SDL_Event event;
     while (SDL_PollEvent(&event))
     {
@@ -858,7 +844,6 @@ void mainLoop()
                 SDL_GetWindowSize(Window, &w, &h);
                 float2 center = {event.mgesture.x * w, event.mgesture.y * h};
 
-                // Two-finger drag -> orbit
                 if (hasPrevGestureCenter)
                 {
                     float2 d = center - prevGestureCenter;
@@ -869,11 +854,10 @@ void mainLoop()
                 prevGestureCenter = center;
                 hasPrevGestureCenter = true;
 
-                // Pinch -> zoom
-                float dDist = event.mgesture.dDist; // positive = fingers move apart
+                float dDist = event.mgesture.dDist;
                 if (dDist != 0.0f)
                 {
-                    float zoomFactor = 1.0f + dDist * 2.0f; // gentle
+                    float zoomFactor = 1.0f + dDist * 2.0f;
                     if (zoomFactor > 0.01f)
                         camDistance = clamp(camDistance / zoomFactor, 0.2f, 1000.0f);
                 }
@@ -881,7 +865,6 @@ void mainLoop()
         }
     }
 
-    // Setup GL
     int w, h;
     SDL_GetWindowSize(Window, &w, &h);
 
@@ -897,7 +880,6 @@ void mainLoop()
     glEnable(GL_NORMALIZE);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    // Camera matrices
     camEye = orbitEye();
 
     glMatrixMode(GL_PROJECTION);
@@ -908,7 +890,6 @@ void mainLoop()
     glLoadIdentity();
     setLookAt(camEye, camTarget, float3{0, 0, 1});
 
-    // ImGUI setup
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
@@ -916,12 +897,10 @@ void mainLoop()
     input();
     ui();
 
-    // Step solver and draw it
     if (!paused)
         solver->step();
     drawSolver(solver);
 
-    // ImGUI rendering
     ImGui::Render();
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 
@@ -930,7 +909,6 @@ void mainLoop()
 
 int main(int argc, char *argv[])
 {
-    // Initialize SDL
     if (SDL_Init(SDL_INIT_VIDEO) < 0)
     {
         printf("Failed to initialize SDL: %s\n", SDL_GetError());
@@ -941,21 +919,20 @@ int main(int argc, char *argv[])
     touchOnly = (bool)emscripten_run_script_int("window.matchMedia('(pointer:coarse)').matches ? 1 : 0");
 #endif
 
-    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1); // Enable multisampling
+    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
     SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 4);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
 
 #ifdef __EMSCRIPTEN__
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3); // OpenGL ES 3.0 (WebGL2)
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
     SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, 8);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0); // No forward-compatible flag
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
 #endif
 
-    // Create the SDL window
     Window = SDL_CreateWindow("AVBD 3D", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, WinWidth, WinHeight, WindowFlags);
     if (!Window)
     {
@@ -963,7 +940,6 @@ int main(int argc, char *argv[])
         return -1;
     }
 
-    // Create the OpenGL context
     Context = SDL_GL_CreateContext(Window);
     if (!Context)
     {
@@ -974,15 +950,13 @@ int main(int argc, char *argv[])
     }
 
     SDL_GL_MakeCurrent(Window, Context);
-    SDL_GL_SetSwapInterval(1); // Enable vsync
+    SDL_GL_SetSwapInterval(1);
 
-    // Setup Dear ImGui context
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     (void)io;
 
-// Scale UI higher for mobile devices
 #ifdef __EMSCRIPTEN__
     const float uiScale = touchOnly ? 2.0f : 1.0f;
 #else
@@ -993,36 +967,29 @@ int main(int argc, char *argv[])
     font_config.SizePixels = 13.0f * uiScale;
     io.Fonts->AddFontDefault(&font_config);
 
-    // Setup Dear ImGui style
     ImGui::StyleColorsDark();
 
-    // Scale all style elements
     ImGuiStyle &style = ImGui::GetStyle();
     style.ScaleAllSizes(uiScale);
 
-    // Setup Platform/Renderer bindings
     ImGui_ImplSDL2_InitForOpenGL(Window, Context);
 #ifdef __EMSCRIPTEN__
-    ImGui_ImplOpenGL3_Init("#version 300 es"); // WebAssembly
+    ImGui_ImplOpenGL3_Init("#version 300 es");
 #else
-    ImGui_ImplOpenGL3_Init("#version 150"); // Desktop OpenGL
+    ImGui_ImplOpenGL3_Init("#version 150");
 #endif
 
-    // Load scene
     scenes[currScene](solver);
 
 #ifdef __EMSCRIPTEN__
-    // Use Emscripten's main loop for the web
     emscripten_set_main_loop(mainLoop, 0, 1);
 #else
-    // For native builds, use a while loop
     while (Running)
     {
         mainLoop();
     }
 #endif
 
-    // Cleanup
     SDL_GL_DeleteContext(Context);
     SDL_DestroyWindow(Window);
     SDL_Quit();

@@ -1,6 +1,3 @@
-// Trailer recording rig, imported into the running 3D demo (see README.md). Composites the
-// WebGPU canvas, the page's UI (rasterised from the DOM each few frames) and a cursor onto one
-// canvas, which it records; scripts camera moves, grabs and UI interaction.
 const W = 1920, H = 1080;
 if (innerWidth !== W || innerHeight !== H) {
   throw new Error(`The page is ${innerWidth}×${innerHeight}: set it to 1920×1080 (DevTools → device toolbar → Responsive → 1920 × 1080, DPR 1), reload, and import again`);
@@ -18,15 +15,10 @@ const raf = () => new Promise((r) => requestAnimationFrame(r));
 const D = Math.PI / 180;
 T.sleep = sleep;
 
-// --- Easing ------------------------------------------------------------------------------
-/** Quintic smootherstep: zero velocity and acceleration at both ends. */
 T.smooth = (t) => t * t * t * (t * (t * 6 - 15) + 10);
-/** Sine in-out: gentle, for long drifts. */
 T.sine = (t) => 0.5 - 0.5 * Math.cos(Math.PI * t);
-/** Starts moving, eases to a stop (for moves already under way at the cut). */
 T.out = (t) => 1 - Math.pow(1 - t, 3);
 
-// --- Camera ------------------------------------------------------------------------------
 T.view = (v) => {
   const [tx, ty, tz] = v.target;
   controls.target.set(tx, ty, tz);
@@ -48,7 +40,6 @@ T.tween = async (a, b, ms, e = T.smooth) => {
   }
 };
 
-// --- Scenes and balls --------------------------------------------------------------------
 T.load = async (scene, opts) => {
   if (opts) state.sceneOptions[scene] = { ...state.sceneOptions[scene], ...opts };
   setScene(scene);
@@ -63,22 +54,15 @@ T.screen = (p) => {
   return [((v.x + 1) / 2) * W, ((1 - v.y) / 2) * H];
 };
 
-// --- Cursor and pointer ------------------------------------------------------------------
 const cursor = (T.cursor = { x: W * 0.62, y: H * 0.6, shown: false, down: false, pulse: 0, fadeAt: null });
 const pointer = (target, type, x, y, down) =>
   target.dispatchEvent(new PointerEvent(type, { pointerId: 1, pointerType: 'mouse', clientX: x, clientY: y, button: 0, buttons: down ? 1 : 0, bubbles: true }));
-/**
- * The pointer is over the canvas, as a real mouse's would be: the app then reads body poses
- * back (picking tests them; without, it picks against stale poses and misses) and the body
- * under it glows.
- */
 let entered = false;
 const enter = () => {
   if (entered) return;
   entered = true;
   canvas.dispatchEvent(new PointerEvent('pointerenter', { pointerId: 1, pointerType: 'mouse', clientX: cursor.x, clientY: cursor.y }));
 };
-/** Glide the cursor to (x, y), hovering (or dragging, while pressed). */
 T.glide = async (x, y, ms = 450) => {
   cursor.shown = true;
   enter();
@@ -104,13 +88,8 @@ T.lift = () => {
   pointer(cursor.target ?? canvas, 'pointerup', cursor.x, cursor.y, false);
   cursor.down = false;
   cursor.target = null;
-  // Let go: the cursor fades away shortly after
   cursor.fadeAt = performance.now() + 350;
 };
-/**
- * Grab whatever is under world point p and drag it by (dx, dy) pixels. A miss lets go at once
- * (dragging empty canvas would orbit the camera) and returns -1.
- */
 T.grab = async (p, dx, dy, ms = 800, glideMs = 350) => {
   const [x, y] = T.screen(p);
   await T.glide(x, y, glideMs);
@@ -123,7 +102,6 @@ T.grab = async (p, dx, dy, ms = 800, glideMs = 350) => {
   await T.glide(x + dx, y + dy, ms);
   return body;
 };
-/** Glide onto a moving body (tracking it), grab it, and drag it by (dx, dy) pixels. */
 T.grabBody = async (body, dx, dy, ms = 700, glideMs = 450) => {
   cursor.shown = true;
   cursor.fadeAt = null;
@@ -145,10 +123,6 @@ T.grabBody = async (body, dx, dy, ms = 700, glideMs = 450) => {
   await T.glide(cursor.x + dx, cursor.y + dy, ms);
   return grabbed;
 };
-/**
- * Grab and let go of `body` off camera (before a take): the first grab after a page load
- * compiles the drag line's shader, a visible stall mid-take.
- */
 T.warmGrab = async (body) => {
   const [x, y] = T.screen(sim().position(body));
   pointer(canvas, 'pointerdown', x, y, true);
@@ -156,16 +130,11 @@ T.warmGrab = async (body) => {
   pointer(canvas, 'pointerup', x, y, false);
   await raf();
 };
-/** No body under screen point (x, y): pressing there orbits or pans the camera, not grabs. */
 T.empty = (x, y) => {
   const V = camera.position.constructor;
   const dir = new V((x / W) * 2 - 1, 1 - (y / H) * 2, 0.5).unproject(camera).sub(camera.position).normalize();
   return !sim().pick(camera.position.toArray(), dir.toArray());
 };
-/**
- * Drag the camera as a person would: press at points[0] (button 0 orbits, 2 pans), sweep on an
- * eased curve through the rest, and let go (the controls' damping carries it on a little).
- */
 T.drag = async (points, ms, button = 0, e = T.smooth) => {
   const buttons = button === 2 ? 2 : 1;
   const send = (type, down) => canvas.dispatchEvent(new PointerEvent(type, { pointerId: 1, pointerType: 'mouse', clientX: cursor.x, clientY: cursor.y, button, buttons: down ? buttons : 0, bubbles: true }));
@@ -187,7 +156,6 @@ T.drag = async (points, ms, button = 0, e = T.smooth) => {
   send('pointerup', false);
   cursor.down = false;
 };
-/** Scroll the wheel by `total` (negative zooms in) over `ms`, eased, as a trackpad's stream of small steps. */
 T.scroll = async (total, ms, e = T.smooth) => {
   const t0 = performance.now();
   let done = 0;
@@ -203,7 +171,6 @@ const center = (el) => {
   const r = el.getBoundingClientRect();
   return [r.left + r.width / 2, r.top + r.height / 2];
 };
-/** Move to a button and click it. */
 T.click = async (el, glideMs = 450) => {
   await T.glide(...center(el), glideMs);
   cursor.pulse = performance.now();
@@ -211,7 +178,6 @@ T.click = async (el, glideMs = 450) => {
   el.click();
   await sleep(120);
 };
-/** Drag a range input's thumb to value `to` (in the input's own units). */
 T.slide = async (input, to, ms = 700) => {
   const r = input.getBoundingClientRect(), min = +input.min, max = +input.max;
   const xOf = (v) => r.left + 8 + ((v - min) / (max - min)) * (r.width - 16);
@@ -230,7 +196,6 @@ T.slide = async (input, to, ms = 700) => {
   }
   cursor.down = false;
 };
-/** Steer the wind dial through the given points (fractions of its radius, x right, y up). */
 T.steer = async (points, ms) => {
   const svg = document.querySelector('.avbd-wind svg');
   svg.setPointerCapture = () => {};
@@ -239,7 +204,6 @@ T.steer = async (points, ms) => {
   const at = ([u, v]) => [cx + u * R, cy - v * R];
   await T.glide(...at(points[0]), 450);
   T.press(svg);
-  // One eased pass along a Catmull-Rom curve through the points: no stops at each one
   const P = points.map(at);
   const n = P.length - 1;
   const cr = (a, b, c, d, t) => 0.5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t * t + (3 * b - a - 3 * c + d) * t * t * t);
@@ -256,15 +220,12 @@ T.steer = async (points, ms) => {
   T.lift();
 };
 
-// --- Compositor ----------------------------------------------------------------------------
 const comp = document.createElement('canvas');
 comp.width = W;
 comp.height = H;
 const ctx = comp.getContext('2d');
-/** Selectors of the page UI drawn into the video (per shot). */
 T.ui = [];
 T.labelScale = 1.7;
-// Panels drawn larger for video (layout and clicks follow: zoom is real CSS)
 document.querySelector('#trailer-zoom')?.remove();
 const zoom = document.createElement('style');
 zoom.id = 'trailer-zoom';
@@ -301,7 +262,6 @@ const drawCursor = () => {
   if (alpha <= 0) return;
   ctx.globalAlpha = alpha;
   const since = performance.now() - cursor.pulse;
-  // A click: a ring that grows and fades (sized to read in a phone's feed)
   if (since < 500) {
     ctx.beginPath();
     ctx.arc(cursor.x, cursor.y, 16 + (since / 500) * 44, 0, Math.PI * 2);
@@ -330,8 +290,6 @@ const compose = () => {
   for (const el of els) {
     const snap = snaps.get(el);
     if (!snap) continue;
-    // Labels follow their bodies: draw at the element's current place (labels enlarged about
-    // their left edge, which sits beside the body)
     const r = el.getBoundingClientRect();
     const s = el.classList.contains('avbd-label') ? T.labelScale : 1;
     ctx.drawImage(snap.img, r.left, r.top + r.height / 2 - (snap.r.height * s) / 2, snap.r.width * s, snap.r.height * s);
@@ -347,7 +305,6 @@ let composing = true;
 })();
 T.stop = () => (composing = false);
 
-// --- Recording -----------------------------------------------------------------------------
 T.record = async (name, ms, script) => {
   const stream = comp.captureStream(60);
   const rec = new MediaRecorder(stream, { mimeType: 'video/mp4;codecs=avc1.640033', videoBitsPerSecond: 40e6 });

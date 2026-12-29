@@ -1,4 +1,3 @@
-// Diagnostic ensembles: deterministic per-body initial offsets (uniform ±10 µm) expose trajectory sensitivity.
 import type { ReleasedScene } from '../src/sdf-released/scenes.ts';
 export function jitterReleased(scene:ReleasedScene,seed:number):ReleasedScene{
   if(!seed)return scene;

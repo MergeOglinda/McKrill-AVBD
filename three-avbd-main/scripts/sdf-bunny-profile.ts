@@ -1,4 +1,3 @@
-// Bounded phase attribution for STE-3016; no renderer, not a browser FPS benchmark.
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { create, globals } from 'webgpu';

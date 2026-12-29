@@ -1,4 +1,3 @@
-// Analytic checks do not use either engine's contact or constraint outputs.
 import type { Scene } from './scenes.ts';
 import { STATE_SIZE } from './quality.ts';
 import { rotate, vec3 } from '../avbd3d/ref/math.ts';
@@ -45,7 +44,6 @@ export function physicalQuality(scene: Scene, initial: Float64Array, state: Floa
     trajectoryError = Math.abs(state[o] - initial[o] - (initial[o + 7] * t - 0.5 * acceleration * t * t));
     velocityError = Math.abs(state[o + 7] - Math.max(0, initial[o + 7] - acceleration * time));
   } else if (scene.name === 'spin') {
-    // Isotropic inertia and a principal-axis spin: exact angle is omega * t.
     const half = initial[o + 12] * time / 2;
     const dot = state[o + 5] * Math.sin(half) + state[o + 6] * Math.cos(half);
     angularError = 2 * Math.acos(Math.min(1, Math.abs(dot) / Math.hypot(...state.subarray(o + 3, o + 7))));

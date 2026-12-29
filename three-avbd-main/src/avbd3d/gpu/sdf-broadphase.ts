@@ -6,15 +6,9 @@ import { sdfBroadphaseSource } from './wgsl-sdf-broadphase.ts';
 import { BindGroupCache } from './bind-group-cache.ts';
 
 export interface SdfBroadphaseOptions {
-  /** Grid cell width in world units; default is median field bounding diagonal. */
   cellSize?: number;
-  /** Candidate-pair capacity, not contact count. Overflow sets solver overflow bit 1.
-   * Default: up to eight pairs per body, bounded by possible pairs/device limits. */
   maxPairs?: number;
-  /** World periodically grows capacity after overflow (default true). */
   autoGrow?: boolean;
-  /** Points per pair result (default 5, at most 20): the cache-size and sample budget
-   * ceiling (cache ≤ points−1). Larger values cost memory and solver contact capacity. */
   maxPointsPerPair?: number;
 }
 const powerOfTwo=(n:number)=>2**Math.ceil(Math.log2(Math.max(2,n)));
@@ -41,7 +35,6 @@ export class SdfSpatialBroadphase {
   private readonly size:ReturnType<typeof sdfBroadphaseOptions>;
   private readonly bodyCount:number;
   private disposed=false;
-  /** The step's group, by the buffers it binds (the narrowphase output ping-pongs). */
   private readonly groups:BindGroupCache;
   static async create(device:GPUDevice,bodyCount:number,size:ReturnType<typeof sdfBroadphaseOptions>) {
     const module=device.createShaderModule({label:'sdf spatial broadphase',code:sdfBroadphaseSource(size.maxPoints)});
@@ -77,7 +70,6 @@ export class SdfSpatialBroadphase {
     pass.setBindGroup(0,this.groups.get(this.layout,()=>this.layout,buffers));
     [Math.max(s.words,s.maxPairs),n,s.maxPairs,n].forEach((count,i)=>{pass.setPipeline(this.pipelines[i]);pass.dispatchWorkgroups(Math.ceil(count/64));});
   }
-  /** Explicit diagnostic readback; never needed for stepping. */
   async readStats() {
     if(this.disposed)throw new Error('SDF spatial broadphase disposed');
     const read=this.device.createBuffer({size:12,usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});

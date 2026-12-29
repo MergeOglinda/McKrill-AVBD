@@ -1,5 +1,3 @@
-// The avbd-demo3d scenes (scenes.h), ported one to one. Z is up.
-
 import { Rigid } from './body.ts';
 import { IgnoreCollision, Joint, Spring } from './forces.ts';
 import { addScaled3, normalize3, rad, rotate, vec3 } from './math.ts';
@@ -46,7 +44,6 @@ function sceneStaticFriction(solver: Solver): void {
   }
 }
 
-/** Brick pyramid `size` rows high (the demo uses 16). */
 export function scenePyramid(solver: Solver, size = 16): void {
   solver.clear();
   ground(solver, -0.5);
@@ -165,7 +162,6 @@ function sceneSoftBody(solver: Solver): void {
       for (let y = 0; y < D; y++)
         for (let z = 1; z < H; z++) new Joint(solver, grid[x][y][z - 1], grid[x][y][z], [0, 0, half], [0, 0, -half], Klin, Kang);
 
-    // Diagonal neighbours overlap their bounding spheres; don't let them collide
     for (let x = 1; x < W; x++)
       for (let y = 0; y < D; y++)
         for (let z = 1; z < H; z++) {
@@ -239,7 +235,6 @@ export interface Scene {
   build: (solver: Solver) => void;
 }
 
-/** In the demo's order, so an index here is the C++ oracle's scene index. */
 export const scenes: Scene[] = [
   { name: 'Empty', build: sceneEmpty },
   { name: 'Ground', build: sceneGround },

@@ -1,6 +1,3 @@
-// Determinism probe: build a scene twice, step both identically on the GPU, and compare the
-// body buffers bit for bit at checkpoints. Run from the repo root:
-//   node --experimental-transform-types <this file> [scene] [steps] [every]
 import { create, globals } from 'webgpu';
 
 Object.assign(globalThis, globals);
@@ -22,7 +19,6 @@ const device = await adapter!.requestDevice({
 const make = () => {
   const ref = buildScene3D(scene);
   const n = ref.bodies.length;
-  // Worst case for a pile: about 13 neighbours a body, 4 points a box pair
   return new GpuSolver3D(device, ref, { bodyCapacity: n + 16, capacity: { pairs: 16 * n, manifolds: 8 * n, contacts: 32 * n, colors: 16 } });
 };
 const a = make();

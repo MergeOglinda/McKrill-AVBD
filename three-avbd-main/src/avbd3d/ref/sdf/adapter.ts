@@ -1,4 +1,3 @@
-// Opt-in SDF contacts for the AVBD CPU reference. The default box oracle is unchanged.
 import { Rigid, PENALTY_MIN, PENALTY_MAX } from '../body.ts';
 import { Manifold } from '../manifold.ts';
 import { vec3, mulv, transform, sub3, transpose, mat3 } from '../math.ts';
@@ -9,14 +8,12 @@ import { SdfManifold, collisionParams, type CollisionParams, type SdfContact } f
 import { counters, type Counters } from './optimize.ts';
 import { f, vec, minus, scale, dot, normalize, cross, inverse, rotate, Random, intersection, expand, valid, type Rotation } from './math.ts';
 
-/** One AVBD force per SDF contact: nonconvex manifolds need independent normals. */
 class PointForce extends Manifold {
   point: SdfContact;
   params: CollisionParams;
   constructor(solver: Solver, a: Rigid, b: Rigid, point: SdfContact, params: CollisionParams) {
     super(solver, a, b); this.point = point; this.params = params;
   }
-  // Anchors are refreshed by the detector; initialize only warms their dual variables.
   override initialize(): boolean {
     const c = this.contacts[0];
     this.friction = Math.sqrt(this.bodyA!.friction * this.bodyB.friction);
@@ -44,13 +41,11 @@ class PointForce extends Manifold {
       const moved = Math.max(Math.hypot(...minus(ra, vec(c.rA))), Math.hypot(...minus(rb, vec(c.rB))));
       if (moved > 3 * this.params.tolerance && p.separation < retained - this.params.tolerance) c.stick = false;
     }
-    // Retain sticking anchors only for this cached contact identity, never by sorted rank.
     if (!old || !old.stick) { c.rA.set(ra); c.rB.set(rb); }
     mulv(c.lambda, this.basis, previousWorldForce);
     const worldA = transform(vec3(), this.bodyA!.positionLin, this.bodyA!.positionAng, c.rA);
     const worldB = transform(vec3(), this.bodyB.positionLin, this.bodyB.positionAng, c.rB);
     mulv(c.C0, this.basis, sub3(vec3(), worldA, worldB));
-    // Constraint is negative for overlap. Match the SDF skin and allowed penetration.
     if (!old || !old.stick) { c.C0[1] = 0; c.C0[2] = 0; }
     c.C0[0] = (old?.stick ? c.C0[0] : p.separation) - this.params.margin + this.params.allowedPenetration;
     this.contacts = [c];
@@ -58,11 +53,6 @@ class PointForce extends Manifold {
 }
 interface Pair { a: Rigid; b: Rigid; manifold: SdfManifold; forces: Map<number, PointForce> }
 
-/**
- * CPU reference collision bridge, not the public World API. Attach geometry to an existing
- * Rigid; its mass and diagonal inertia remain caller-owned AVBD properties. Imported fields
- * use their centerOfMass and supplied seeds. Solver gravity remains the existing z-up axis.
- */
 export class SdfCollisionAdapter {
   readonly solver: Solver;
   readonly params: CollisionParams;
@@ -81,7 +71,6 @@ export class SdfCollisionAdapter {
   }
   attach(body: Rigid, field: Field): void {
     if (!this.solver.bodies.includes(body)) throw new Error('Body belongs to another solver');
-    // Any old box manifold for this body must be replaced by SDF contacts.
     for (const force of [...body.forces]) if (force instanceof Manifold) force.destroy();
     this.dropPairs(body);
     this.fields.set(body, new SdfBody(field)); this.explicit.add(body);

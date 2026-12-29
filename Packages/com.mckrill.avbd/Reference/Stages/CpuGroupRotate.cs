@@ -3,19 +3,13 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU oracle of Shaders/Compute/AvbdGroupRotate.compute (<see cref="AvbdGroupRotator"/>). Any change to the kernels must be made here too. The group is a <see cref="BodySelection"/>
-    /// directly: the scratch group mask bit the GPU uses to carry it from <c>Select</c> to the other kernels is not simulated (it is cleared again, so it changes nothing that stays).
-    /// </summary>
     internal static class CpuGroupRotate
     {
-        /// <summary>The bodies the rotation moves: not free, in the group, with mass (kinematic bodies are in).</summary>
         public static bool IsMember(CpuBodyArrays bodies, BodySelection group, int slot)
         {
             return !bodies.IsFree(slot) && group.Contains(slot) && bodies.Mass[slot].momentMass.w > 0f;
         }
 
-        /// <summary>Oracle of <c>ResolvePivot</c>: the center of rotation in world space, or false if the pivot body is not in use.</summary>
         public static bool ResolvePivot(CpuBodyArrays bodies, int pivotSlot, float3 pivotLocal, out float3 pivot)
         {
             pivot = float3.zero;
@@ -26,16 +20,12 @@ namespace McKrill.Avbd.Reference
             return true;
         }
 
-        /// <summary>The pose of a body after the rotation (<c>MovedPose</c>).</summary>
         public static void MovedPose(float3 position, quaternion rotation, float3 pivot, quaternion r, out float3 position2, out quaternion rotation2)
         {
             position2 = pivot + AvbdQuat.Rotate(r, position - pivot);
             rotation2 = new quaternion(math.normalize(AvbdQuat.Mul(r, rotation).value));
         }
 
-        /// <summary>The whole call: the pivot, the joints (from the poses before the move), then the bodies.</summary>
-        /// <param name="records">The joints in the CPU form, by constraint index.</param>
-        /// <param name="plastic">The plastic joints' state in the CPU form, by plastic slot (<c>ident.w</c> of the joint); null if there is none.</param>
         public static void Run(CpuBodyArrays bodies, int count, BodySelection group, int pivotSlot, float3 pivotLocal, quaternion rotation, GroupRotateOptions options,
             ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> joints)
         {
@@ -44,7 +34,6 @@ namespace McKrill.Avbd.Reference
             Apply(bodies, count, group, pivot, new quaternion(math.normalize(rotation.value)), options, records, plastic, joints);
         }
 
-        /// <summary>The call with the axis fixed to the pivot body (<c>AVBD_ROTATE_AXIS_LOCAL</c>): the world axis is the local one turned by the pose the pivot body has before the move.</summary>
         public static void RunAboutLocalAxis(CpuBodyArrays bodies, int count, BodySelection group, int pivotSlot, float3 pivotLocal, float3 axisLocal, float angle, GroupRotateOptions options,
             ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> joints)
         {
@@ -55,11 +44,6 @@ namespace McKrill.Avbd.Reference
             Apply(bodies, count, group, pivot, new quaternion(math.normalize(new float4(axis * math.sin(half), math.cos(half)))), options, records, plastic, joints);
         }
 
-        /// <summary>
-        /// Oracle of the marks (<see cref="AvbdConnectivity.Refresh()"/>, kernel IslandMarks): the master body and every body joined to it through intact joints of <paramref name="links"/> (the island of the master, if the list holds every joint of the object). A link is intact if it is a joint that is not broken, between two
-        /// dynamic bodies (see <see cref="CpuIslands.IsEdge"/>). Nothing is marked if the master is not alive (not below the capacity, or free).
-        /// </summary>
-        /// <param name="records">The joints in the CPU form, by constraint index.</param>
         public static BodySelection MarkConnected(CpuBodyArrays bodies, int masterSlot, ConstraintRecord[] records, IReadOnlyList<int> links)
         {
             int capacity = bodies.Capacity;
@@ -77,7 +61,7 @@ namespace McKrill.Avbd.Reference
                     if ((uint)j >= (uint)records.Length)
                         continue;
                     ConstraintRecord c = records[j];
-                    if (!CpuIslands.IsEdge(bodies, c)) // an intact joint between two dynamic bodies: the edges of AvbdIslands
+                    if (!CpuIslands.IsEdge(bodies, c))
                         continue;
                     bool a = marked.Contains((int)c.ident.x);
                     bool b = marked.Contains((int)c.ident.y);
@@ -90,10 +74,6 @@ namespace McKrill.Avbd.Reference
             return marked;
         }
 
-        /// <summary>
-        /// The call that rotates the marked bodies of the candidates (<see cref="AvbdGroupRotator.RotateConnectedAboutLocalAxis"/>): the group is the candidates that are in <paramref name="marks"/>, and
-        /// nothing happens (false) if the pivot body is not marked.
-        /// </summary>
         public static bool RunMarkedAboutLocalAxis(CpuBodyArrays bodies, int count, BodySelection candidates, BodySelection marks, int pivotSlot, float3 pivotLocal, float3 axisLocal, float angle,
             GroupRotateOptions options, ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> joints)
         {
@@ -117,7 +97,6 @@ namespace McKrill.Avbd.Reference
             RotateBodies(bodies, count, group, pivot, r, options);
         }
 
-        /// <summary>Oracle of <c>RotateBodies</c>.</summary>
         public static void RotateBodies(CpuBodyArrays bodies, int count, BodySelection group, float3 pivot, quaternion r, GroupRotateOptions options)
         {
             for (int slot = 0; slot < count; slot++)
@@ -129,7 +108,6 @@ namespace McKrill.Avbd.Reference
                 MovedPose(s.position.xyz, new quaternion(s.rotation), pivot, r, out float3 position2, out quaternion rotation2);
                 if ((options & GroupRotateOptions.ShiftStart) != 0)
                 {
-                    // The start pose moves with the body: position - startPosition and rotation * inverse(startRotation) are what they were.
                     quaternion shifted = math.mul(math.mul(new quaternion(s.startRotation), math.conjugate(new quaternion(s.rotation))), rotation2);
                     s.startPosition = new float4(s.startPosition.xyz + (position2 - s.position.xyz), s.startPosition.w);
                     s.startRotation = math.normalize(shifted).value;
@@ -143,15 +121,11 @@ namespace McKrill.Avbd.Reference
                 }
                 bodies.State[slot] = s;
                 BodyMetaRecord meta = bodies.Meta[slot];
-                meta.state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
+                meta.state.w = 1u;
                 bodies.Meta[slot] = meta;
             }
         }
 
-        /// <summary>
-        /// Oracle of <c>PatchJoints</c>. Reads the poses before the move, so call it before <see cref="RotateBodies"/>. Changes <paramref name="records"/> (the anchors) and
-        /// <paramref name="plastic"/> (the rest rotation, the rest rotation at creation, and the anchor on A at creation).
-        /// </summary>
         public static void PatchJoints(CpuBodyArrays bodies, BodySelection group, float3 pivot, quaternion r, ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> joints)
         {
             for (int n = 0; n < joints.Count; n++)
@@ -171,14 +145,13 @@ namespace McKrill.Avbd.Reference
                 bool inA = a != AvbdConst.Invalid && a < (uint)bodies.Capacity && IsMember(bodies, group, (int)a);
                 bool inB = b < (uint)bodies.Capacity && IsMember(bodies, group, (int)b);
                 if (inA == inB)
-                    continue; // the joint moves as a whole, or does not move
+                    continue;
 
                 int mover = (int)(inA ? a : b);
                 BodyStateRecord before = bodies.State[mover];
                 MovedPose(before.position.xyz, new quaternion(before.rotation), pivot, r, out float3 position2, out quaternion rotation2);
                 quaternion inverse2 = AvbdQuat.Conjugate(rotation2);
 
-                // The world point a body-space point of the mover is at now, in the frame the mover will have.
                 float3 Reexpress(float3 point)
                 {
                     float3 world = before.position.xyz + AvbdQuat.Rotate(new quaternion(before.rotation), point);

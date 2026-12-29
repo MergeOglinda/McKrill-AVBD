@@ -1,4 +1,3 @@
-// Authored shared inputs and explicit Rapier approximation preparation; no engine/runtime imports.
 export const INTERLOCKING = {
   dt: 1 / 120, iterations: 10, majorRadius: .9, minorRadius: .16, density: 1,
   friction: .5, gravity: [0, -9.81, 0], push: [1.5, 0, 0],
@@ -14,7 +13,6 @@ export function ringMassProperties() {
     y: mass * (.5 * R ** 2 + .625 * r ** 2), z: mass * (R ** 2 + .75 * r ** 2) } };
 }
 
-/** Each convex sector approximates a torus tube; the central opening is never filled. */
 export function torusSectors(pieces: RingPieces): Float32Array[] {
   if (![16, 32, 64].includes(pieces)) throw new Error('Ring pieces must be 16, 32 or 64');
   const { majorRadius: R, minorRadius: r } = INTERLOCKING;

@@ -1,58 +1,4 @@
-// Stage C: graph coloring of the solved bodies, and bucketing of the bodies by color.
-//
-// The graph has one node per solved body (not free, not kinematic, mass above zero) and one edge per constraint between two solved
-// bodies. Fixed bodies and world pins create no edge. The adjacency comes from the per-body constraint lists (stage G).
-//
-// Algorithm: Jones-Plassmann. Every body has a priority (a total order). A body colors itself once every neighbor of higher priority
-// has a color, taking the lowest color none of its neighbors has. Bodies that are ready color in the same round; a round is one
-// dispatch. The result does not depend on the order in which the threads of a round run: a body only ever sees final colors of
-// its higher-priority neighbors, and its lower-priority neighbors cannot have a color before it has one. With the slot order as the
-// priority this is exactly the sequential greedy first-fit coloring of the reference solver.
-//
-// The color is stored in the array _BodyColor (one uint per body). A solved body without a color holds AVBD_COLOR_PENDING, a body that is not solved holds
-// AVBD_INVALID.
-//
-// Two ways to run it. Both end in the same kernels (ColorCount, ColorPlan, ColorBucket) and give a proper coloring.
-//   From scratch (the host's Run): every solved body starts PENDING (ColorInit), and the host reads back after batches of rounds whether bodies are
-//     still waiting. Used when the constraints change (Rebuild) and for the reference order. A stall: the host waits for the GPU.
-//   Persistent (the host's RunPersistent, every step with contacts, because the graph changes every step): the colors of the step before stay.
-//     ColorKeep keeps them, ColorMark finds the bodies that now have the same color as a neighbor that colors before them, ColorRelease makes
-//     those PENDING, and a fixed number of rounds colors the PENDING bodies exactly as a from-scratch coloring would color them, with the kept
-//     colors as fixed neighbors. If bodies are still waiting after those rounds, a few more rounds follow, each dispatched indirectly (ColorRoundPlan
-//     gives it its groups only if bodies are left), and ColorForce colors what is still left. Nothing is read back, so the result does not depend on
-//     how many rounds the host chose, unless a chain of priorities is longer than all of them (then ColorForce may give two neighbors one color, and
-//     the next step that keeps colors repairs it): the host tunes the number of rounds and the number of colors it dispatches from a statistics
-//     readback that arrives some frames late.
-//     The colors are not the from-scratch ones (a body keeps its color while it can), and drift upward over time, so every so often the host runs
-//     a step from scratch (ColorInit) in this same pipeline.
-//
-// Kernels, in the order the host runs them:
-//   ColorReset       zeroes the work buffer
-//   ColorInit        marks the bodies: PENDING (solved) or INVALID
-//   ColorKeep        persistent: like ColorInit, but a solved body keeps a color below the cap
-//   ColorMark        persistent: flags the bodies that have the color of a neighbor that colors before them
-//   ColorRelease     persistent: flagged bodies become PENDING
-//   ColorBegin       zeroes the counter of bodies left (one thread, before the last round of a batch)
-//   ColorRound       one coloring round, AVBD_COLOR_LANES threads per body; counts the bodies that are still without a color
-//   ColorRoundPlan   persistent: one thread; the indirect arguments of the next extra round (groups if bodies are left, none otherwise)
-//   ColorForce       persistent: colors the bodies that are still without a color after all rounds, without waiting
-//   ColorReduceBegin, ColorReduceRound, ColorReduceApply   optional, after the coloring: fewer colors (see below)
-//   ColorCount       counts the bodies of each color
-//   ColorPlan        one thread; the start of each color (also the bucket cursors), the number of colors and the indirect dispatch arguments
-//   ColorBucket      writes the body slots into the color buckets, at the cursors ColorPlan set; slot order inside a chunk of AVBD_BUCKET_CHUNK slots
-// Color reduction (optional, the host's ReductionPasses). Every color is one dispatch of the primal sweep and a sweep over a few thousand bodies is one
-// partial wave, so its time is the latency of one body and not its work: fewer colors are fewer such latencies. A first-fit coloring of a lattice
-// uses more colors than the lattice needs (12 to 17 against 8 to 10 for a Z-ordered voxel ball of 15k bodies with the hashed order). One pass of iterated
-// greedy (Culberson) recolors the bodies class by class, the classes in falling color order: the bodies of a class have no constraint between them,
-// so a whole class takes its new colors in one parallel round (the lowest color that none of the neighbors already recolored has). The result is a proper
-// coloring with never more colors than before (a body of the k-th class sees at most k - 1 new colors), and the passes after the first
-// shrink it further, a little each. ColorReduceBegin clears the new colors (in _ColorScratch), one ColorReduceRound per class (_Round = the class, the
-// host dispatches the highest class first), ColorReduceApply copies the new colors into _BodyColor. Mirrored by CpuGraphColoring.Reduce.
-// The cap (_ColorCap) is the number of colors the host will dispatch; a body that would need a color at or above it takes the last color below
-// it instead, and is counted in control word 1 (the host raises the cap; until then that body is solved with the bodies of that color, in
-// parallel, which is less accurate but not wrong in the sense of a crash). From scratch the cap is AVBD_COLOR_MAX.
-// Mirrored by Reference/Stages/CpuGraphColoring.cs, which the tests compare against.
-
+#pragma use_dxc d3d12
 #pragma kernel ColorReset
 #pragma kernel ColorBegin
 #pragma kernel ColorInit
@@ -73,27 +19,25 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdColoringParams.hlsl"
 
-RWStructuredBuffer<uint>             _BodyColor;  // the graph color of every body, one uint per body (not in the meta record)
-StructuredBuffer<uint>               _BodyFlags;  // flags | kind << 24 of every body
+RWStructuredBuffer<uint>             _BodyColor;
+StructuredBuffer<uint>               _BodyFlags;
 StructuredBuffer<BodyMassRecord>    _BodyMass;
 StructuredBuffer<BodyRangeRecord>   _BodyRange;
 StructuredBuffer<ConstraintRecord>  _Constraints;
 StructuredBuffer<uint>              _ConstraintList;
-StructuredBuffer<uint>              _ConstraintOther; // per list entry: the body on the other side, AVBD_INVALID for a world pin (stage G writes it next to the list, so a round reads a
-                                                                // contiguous array and not a constraint record per entry; the contacts of a pair are consecutive entries with
-                                                                // the same body, and the loops skip the repeats of the entry before)
+StructuredBuffer<uint>              _ConstraintOther;
 RWStructuredBuffer<uint>            _ColorBodies;
 RWStructuredBuffer<uint>            _ColorWork;
-RWByteAddressBuffer                 _ColorArgs;  // AVBD_COLOR_MAX x (groups x, groups y, 1): an indirect arguments buffer
-RWStructuredBuffer<uint>            _ColorScratch; // persistent coloring: one flag word per body (ColorMark, ColorRelease)
-RWByteAddressBuffer                 _ColorFinishArgs; // groups x, y, z of an extra round (ColorRoundPlan)
+RWByteAddressBuffer                 _ColorArgs;
+RWStructuredBuffer<uint>            _ColorScratch;
+RWByteAddressBuffer                 _ColorFinishArgs;
 
 uint _Base;
-uint _Count; // end of the range: items [_Base, _Count)
-uint _Order; // AVBD_COLOR_ORDER_*
-uint _ColorCap; // colors the host dispatches, at most AVBD_COLOR_MAX
-uint _Round;    // the round being dispatched, counted from 0 (statistics only)
-uint _BucketEnd; // ColorBucket: end of the slot range (its threads handle AVBD_BUCKET_SPAN slots each, so _Count is not the slot count there)
+uint _Count;
+uint _Order;
+uint _ColorCap;
+uint _Round;
+uint _BucketEnd;
 
 uint HashSlot(uint x)
 {
@@ -105,7 +49,6 @@ uint HashSlot(uint x)
     return x;
 }
 
-// True if body `other` colors before body `self`. A strict total order: equal hashes are broken by the slot.
 bool ColorsBefore(uint other, uint self)
 {
     if (_Order == AVBD_COLOR_ORDER_SLOT)
@@ -141,7 +84,6 @@ void ColorInit(uint3 id : SV_DispatchThreadID)
     _BodyColor[slot] = solved ? AVBD_COLOR_PENDING : AVBD_INVALID;
 }
 
-// Persistent coloring: a solved body keeps its color if it is below the cap, and otherwise waits for one.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void ColorKeep(uint3 id : SV_DispatchThreadID)
 {
@@ -154,9 +96,6 @@ void ColorKeep(uint3 id : SV_DispatchThreadID)
     _BodyColor[slot] = !solved ? AVBD_INVALID : (color < _ColorCap ? color : AVBD_COLOR_PENDING);
 }
 
-// Persistent coloring: flags a colored body that has the color of a neighbor that colors before it. Only reads the colors, so the flags do not
-// depend on the order of the threads; ColorRelease applies them. Of two neighbors with the same color the one that colors later is released, so
-// the bodies that keep their color are a proper coloring.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void ColorMark(uint3 id : SV_DispatchThreadID)
 {
@@ -201,22 +140,16 @@ void ColorRelease(uint3 id : SV_DispatchThreadID)
     }
 }
 
-// Partial results of the lanes of a body, see ColorRound.
 groupshared uint g_waiting[AVBD_GROUP_SIZE];
 groupshared uint g_used[AVBD_GROUP_SIZE];
 
-// AVBD_COLOR_LANES adjacent threads per body (item i of the dispatch is lane i % lanes of body i / lanes): lane l looks at the l-th chunk of the
-// neighbor entries of its body and reports two things from a single read of each neighbor's color: whether a neighbor that colors before the
-// body is still waiting, and which of the colors 0..31 the neighbors have. The reports are or-ed in groupshared memory and lane 0 decides. Before,
-// one thread walked the entries twice (the wait check, then the colors), which made a round as slow as the body with the longest list.
-// Every thread reaches the barrier, so nothing returns before it.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void ColorRound(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
 {
     uint item = _Base + id.x;
     uint slot = item / AVBD_COLOR_LANES;
     uint lane = item % AVBD_COLOR_LANES;
-    uint first = tid - lane; // the thread of lane 0 of this body
+    uint first = tid - lane;
 
     bool pending = false;
     if (item < _Count)
@@ -232,7 +165,6 @@ void ColorRound(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         uint begin = min(lane * chunk, range.y);
         uint end = min(begin + chunk, range.y);
 
-        // A neighbor that is not solved holds AVBD_INVALID and does not count. A neighbor without a color holds AVBD_COLOR_PENDING, above the last color.
         uint previous = AVBD_INVALID;
         for (uint e = begin; e < end; e++)
         {
@@ -270,7 +202,6 @@ void ColorRound(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         usedLow |= g_used[first + l];
     }
 
-    // Wait for every neighbor that colors before this body.
     if (anyWaiting != 0u)
     {
         uint ignored;
@@ -278,7 +209,6 @@ void ColorRound(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
         return;
     }
 
-    // Lowest color that no neighbor has. Almost always among the first 32; a body whose neighbors have all of those looks at the next 32 at a time.
     uint color = AVBD_COLOR_MAX;
     if (usedLow != 0xFFFFFFFFu)
         color = firstbitlow(~usedLow);
@@ -303,7 +233,6 @@ void ColorRound(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
             color = low + firstbitlow(~usedWindow);
     }
 
-    // No color below the cap: the last one below it, and the host is told (control word 1).
     if (color >= _ColorCap)
     {
         uint previous;
@@ -316,9 +245,6 @@ void ColorRound(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     _BodyColor[slot] = color;
 }
 
-// One thread, between the rounds of the persistent coloring: the next round gets its groups if bodies are still waiting (control word 0, which the round
-// before counted) and none otherwise, and the counter is cleared for the round to count again. The first call sees the bodies that were still waiting
-// after the rounds the host dispatched; it records them (statistics word AVBD_COLOR_STAT_FINISHED) for the tuner. _Count is the number of items of a round.
 [numthreads(1, 1, 1)]
 void ColorRoundPlan(uint3 id : SV_DispatchThreadID)
 {
@@ -330,7 +256,6 @@ void ColorRoundPlan(uint3 id : SV_DispatchThreadID)
     _ColorWork[0] = 0u;
 }
 
-// Lowest color below AVBD_COLOR_MAX that none of the (already colored) neighbors of a body has, or AVBD_COLOR_MAX if they have all of them.
 uint FirstFreeColor(uint2 range)
 {
     uint low = 0u;
@@ -357,10 +282,6 @@ uint FirstFreeColor(uint2 range)
     return AVBD_COLOR_MAX;
 }
 
-// After the rounds (and the extra rounds the host dispatched while bodies were waiting): a body that is still without a color takes the lowest color its
-// colored neighbors do not have, without waiting for anybody. Two neighbors that were both still waiting can take the same color: the chain of
-// priorities was longer than the rounds the host dispatched, which a hash of the slot makes very unlikely, and the tuner doubles the rounds when it
-// hears of it. The next step that keeps colors releases the lower one of such a pair.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void ColorForce(uint3 id : SV_DispatchThreadID)
 {
@@ -381,7 +302,6 @@ void ColorForce(uint3 id : SV_DispatchThreadID)
     _BodyColor[slot] = color;
 }
 
-// Like FirstFreeColor, over the new colors of the reduction (_ColorScratch; a body not recolored yet holds AVBD_COLOR_PENDING, which no color mask takes).
 uint FirstFreeNewColor(uint2 range)
 {
     uint low = 0u;
@@ -416,8 +336,6 @@ void ColorReduceBegin(uint3 id : SV_DispatchThreadID)
         _ColorScratch[slot] = AVBD_COLOR_PENDING;
 }
 
-// The bodies of the class _Round take their new color. A neighbor is never in the class (a proper coloring), so the threads of the round do not read what
-// they write; the neighbors of earlier rounds have their new colors, the ones of later rounds are still PENDING.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void ColorReduceRound(uint3 id : SV_DispatchThreadID)
 {
@@ -428,7 +346,7 @@ void ColorReduceRound(uint3 id : SV_DispatchThreadID)
         return;
 
     uint color = FirstFreeNewColor(_BodyRange[slot].range.xy);
-    _ColorScratch[slot] = min(color, _ColorCap - 1u); // below the cap by construction: at most as many colors as before
+    _ColorScratch[slot] = min(color, _ColorCap - 1u);
 }
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -457,8 +375,6 @@ void ColorCount(uint3 id : SV_DispatchThreadID)
     }
 }
 
-// Runs after ColorCount. Colors are numbered from 0 and AVBD_COLOR_MAX entries are always written: a color without bodies gets an empty dispatch.
-// Also writes the number of colors (the highest color with a body, plus 1): the persistent coloring keeps colors, so the rounds alone do not know it.
 [numthreads(1, 1, 1)]
 void ColorPlan(uint3 id : SV_DispatchThreadID)
 {
@@ -473,21 +389,13 @@ void ColorPlan(uint3 id : SV_DispatchThreadID)
         _ColorWork[AVBD_COLOR_STARTS_OFFSET + c] = start;
         start += count;
 
-        uint groups = (count * AvbdPrimalLanes(count) + AVBD_GROUP_SIZE - 1u) / AVBD_GROUP_SIZE; // AvbdPrimalLanes threads per body
+        uint groups = (count * AvbdPrimalLanes(count) + AVBD_GROUP_SIZE - 1u) / AVBD_GROUP_SIZE;
         uint rows = max(1u, (groups + AVBD_COLOR_ROW_GROUPS - 1u) / AVBD_COLOR_ROW_GROUPS);
         _ColorArgs.Store3(c * AVBD_COLOR_ARGS_STRIDE, uint3(min(groups, AVBD_COLOR_ROW_GROUPS), rows, 1u));
     }
     _ColorWork[AVBD_COLOR_COUNT_WORD] = colors;
 }
 
-// The bodies of a color are written in slot order inside a chunk of AVBD_BUCKET_CHUNK consecutive slots, and a chunk reserves its entries of a
-// color with one atomic add (the cursor), so the order of the chunks inside a color is the only thing that depends on timing. The sweep reads the
-// body state, the neighbor poses and the constraint lists of the bodies of a color; with slots that follow a spatial order (the demos spawn them
-// along a Z-curve) the lanes of a warp then touch memory that is close together instead of scattered over the whole object.
-// A thread group owns one chunk: AVBD_BUCKET_SPAN slots per thread, loaded as AVBD_BUCKET_SPAN coalesced rows. Then thread c (and c + group size,
-// ...) owns the colors c: it counts its color in the chunk, reserves that many entries and writes the slots in order. The colors are read from
-// shared memory (one broadcast read per thread and slot).
-// The host dispatches ceil(solved range / AVBD_BUCKET_SPAN) threads and sets _BucketEnd to the end of the slot range.
 groupshared uint gsBucketColor[AVBD_BUCKET_CHUNK];
 
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
@@ -499,7 +407,6 @@ void ColorBucket(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
     for (uint k = 0u; k < AVBD_BUCKET_SPAN; k++)
     {
         uint slot = chunkStart + k * AVBD_GROUP_SIZE + tid;
-        // A slot past the range, a body that is not solved (AVBD_INVALID) and one that is still waiting (AVBD_COLOR_PENDING) have no bucket.
         gsBucketColor[k * AVBD_GROUP_SIZE + tid] = slot < _BucketEnd ? _BodyColor[slot] : AVBD_COLOR_PENDING;
     }
     GroupMemoryBarrierWithGroupSync();

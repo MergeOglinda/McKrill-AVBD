@@ -2,10 +2,6 @@ using UnityEngine;
 
 namespace McKrill.Avbd
 {
-    /// <summary>
-    /// Sets the solver constants of a compute shader. The HLSL side is Shaders/Include/AvbdSolverParams.hlsl;
-    /// the packing here must match it.
-    /// </summary>
     internal static class SolverUniforms
     {
         static readonly int Params0Id = Shader.PropertyToID("_SolverParams0");

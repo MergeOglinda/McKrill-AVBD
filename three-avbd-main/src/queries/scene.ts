@@ -6,7 +6,6 @@ export interface MeshInput {
   positions: ArrayLike<number>;
   indices?: ArrayLike<number>;
   position?: ArrayLike<number>;
-  /** Quaternion xyzw; normalized on entry. */
   rotation?: ArrayLike<number>;
   group?: number;
   collidesWith?: number;
@@ -24,7 +23,6 @@ export interface OverlapHit { meshId: number; triangle: number; point: Vec3; nor
 export interface SphereSweep { center: ArrayLike<number>; radius: number; translation: ArrayLike<number> }
 export interface SweepHit { meshId: number; triangle: number; fraction: number; point: Vec3; normal: Vec3; startedOverlapping: boolean }
 export type SweepResult = { status: 'hit'; hit: SweepHit } | { status: 'miss' };
-/** Endpoints are cap centers; full height = segment length + twice radius. */
 export interface Capsule { start: ArrayLike<number>; end: ArrayLike<number>; radius: number }
 export interface CapsuleSweep extends Capsule { translation: ArrayLike<number> }
 export interface CapsuleSweepOptions extends QueryOptions { maxIterations?: number }
@@ -170,7 +168,6 @@ export class StaticQueryScene {
       const hit = { meshId: m.handle.id, triangle: m.indices[i], ...contact };
       if (!best || hit.fraction < best.fraction || (hit.fraction === best.fraction && order(hit, best) < 0)) best = hit;
     }, options.stats);
-    // An unresolved earlier candidate prevents a claim that a known hit is nearest.
     if (unresolved <= ((best as SweepHit | null)?.fraction ?? 1)) return { status: 'indeterminate', fraction: unresolved };
     return best ? { status: 'hit', hit: best } : { status: 'miss' };
   }
@@ -188,7 +185,6 @@ export class StaticQueryScene {
   }
 }
 
-/** Full side lengths; centered at the origin. */
 export function boxMesh(size: ArrayLike<number>): { positions: Float64Array; indices: Uint32Array } {
   const s = vector(size, 'size'); if (!s.every(v => v > 0)) throw new Error('size must be positive');
   const positions = new Float64Array(24);

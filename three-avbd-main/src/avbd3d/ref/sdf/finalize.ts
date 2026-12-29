@@ -5,18 +5,15 @@
  * representations about the suitability of this software for any purpose.
  * It is provided "as is" without express or implied warranty.
  */
-// Unit-density integration and projected curvature seeds from Shape::finalize.
 import { f, add, mul, div, sub, size, expand, Random, plus, minus, scale, dot, type Vec } from './math.ts';
 import { meshSurfaceSampler } from './surface.ts';
 import type { Field } from './shapes.ts';
 export interface MassProperties {
   volume: number;
   centerOfMass: Vec;
-  /** Row-major full inertia tensor about COM, at unit density. */
   inertia: number[];
 }
 export interface FinalizeOptions { resolution?: number; candidateCount?: number; signal?: AbortSignal }
-/** Mutates COM/seeds only after successful completion. CPU/offline operation. */
 export function finalizeSdf(field: Field, options: FinalizeOptions = {}): MassProperties {
   const resolution = options.resolution ?? 48;
   if (!Number.isInteger(resolution) || resolution < 4 || resolution > 128) throw new Error('Mass resolution must be 4–128');
@@ -49,7 +46,6 @@ export function finalizeSdf(field: Field, options: FinalizeOptions = {}): MassPr
 }
 
 export type CurvatureSeedOptions = Pick<FinalizeOptions, 'candidateCount' | 'signal'>;
-/** Returns ordered Eq. 7 seeds without modifying the field or computing mass. */
 export function curvatureSeeds(field: Field, options: CurvatureSeedOptions = {}): Vec[] {
   const count = options.candidateCount ?? 8000;
   if (!Number.isInteger(count) || count < 0 || count > 100000) throw new Error('candidateCount must be 0–100000');

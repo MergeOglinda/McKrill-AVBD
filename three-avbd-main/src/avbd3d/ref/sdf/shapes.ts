@@ -5,11 +5,9 @@
  * representations about the suitability of this software for any purpose.
  * It is provided "as is" without express or implied warranty.
  */
-// sdf-dcd-demo shapes.cpp; Sec. 3.6 and warped-field chain rule in Sec. 4.5.
 import { f, add, sub, mul, div, sqrt, sin, cos, sign, clamp, vec, plus, minus, scale, divide, dot, length, expand, type Vec, type Aabb } from './math.ts';
 export interface FieldSample { phi: number; gradient: Vec }
 export interface Field {
-  /** Optional source surface for area-weighted voxel seeds, packed xyz corners. */
   readonly surfaceTriangles?: Float32Array;
   bounds: Aabb;
   convex: boolean;
@@ -104,7 +102,6 @@ export class AnalyticField implements Field {
     if (spec.kind === 'warp' && (![0, 1, 2].includes(spec.type) || !Number.isFinite(f(spec.k)))) throw new Error('Invalid SDF warp');
     if (spec.kind === 'spike-plate' && (!Number.isSafeInteger(spec.count) || spec.count < 1 || spec.maxHeight < spec.minHeight)) throw new Error('Invalid SDF spike count/heights');
     if (spec.kind === 'spiky-wheel' && (!Number.isSafeInteger(spec.spikes) || spec.spikes < 1)) throw new Error('Invalid SDF spike count');
-    // Float32 constructor parameters, matching upstream's float arguments.
     this.spec = Object.fromEntries(Object.entries(spec).map(([key, value]) => [key, typeof value === 'number' ? f(value) : Array.isArray(value) ? vec(value) : value])) as AnalyticSpec;
     const s = this.spec; let h: Vec;
     this.convex = ['box', 'sphere', 'capsule', 'cylinder', 'cone'].includes(s.kind);

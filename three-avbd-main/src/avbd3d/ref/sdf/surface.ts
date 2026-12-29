@@ -5,9 +5,7 @@
  * representations about the suitability of this software for any purpose.
  * It is provided "as is" without express or implied warranty.
  */
-// VoxelSdf::surfaceCandidates: preserve triangle/corner order and f32 PCG draws.
 import { add, mul, sub, sqrt, cross, length, minus, plus, scale, Random, type Vec } from './math.ts';
-/** Packed triangle corners (nine floats/triangle), in field-local coordinates. */
 export function meshSurfaceSampler(triangles: Float32Array): () => Vec {
   if (!triangles.length || triangles.length % 9 || !triangles.every(Number.isFinite)) throw new Error('Invalid SDF surface triangles');
   const vertex = (t: number, corner: number): Vec => {

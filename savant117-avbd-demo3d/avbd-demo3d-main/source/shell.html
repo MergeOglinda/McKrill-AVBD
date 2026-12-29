@@ -15,7 +15,7 @@
             print: (function() {
                 return function(text) { console.log(text); };
             })(),
-            canvas: document.createElement("canvas"), // Create the canvas element early
+            canvas: document.createElement("canvas"),
             onRuntimeInitialized: function() {
                 console.log("WASM Ready!");
 				
@@ -28,8 +28,8 @@
         document.addEventListener("DOMContentLoaded", function() {
 		
             let body = document.body;
-            body.appendChild(Module.canvas);  // Ensure canvas is in the DOM
-            Module.canvas.id = "canvas";     // Set the correct ID
+            body.appendChild(Module.canvas);
+            Module.canvas.id = "canvas";
             console.log("Canvas added to DOM, initializing WebGL...");
 
             let gl = Module.canvas.getContext("webgl2");

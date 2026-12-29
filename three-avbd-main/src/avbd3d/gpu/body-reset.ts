@@ -1,4 +1,3 @@
-// Reset only requested records, using their actual GPU pose. No readback or whole-world pass.
 import { PRELUDE_3D } from './layout.ts';
 
 const WGSL = `${PRELUDE_3D}
@@ -42,7 +41,6 @@ export class BodyReset {
   }
   apply(indices: number[]): void {
     if (!indices.length) return;
-    // Past the buffer, or a slot past the bodies (which the GPU would clamp onto another body)
     if (indices.length > this.capacity) throw new Error('Body reset capacity exceeded');
     for (const i of indices) if (!(Number.isInteger(i) && i >= 0 && i < this.capacity)) throw new Error(`Body reset: no body slot ${i}`);
     this.device.queue.writeBuffer(this.indices, 0, new Uint32Array(indices));

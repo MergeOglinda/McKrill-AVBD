@@ -5,37 +5,10 @@ using UnityEngine;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>
-    /// The sphere version of the GPU Fracture Wall Demo: a wall of spheres (75 x 75 by default) with an immobile bottom row, on the GPU solver, held together
-    /// by joints that fracture, and a camera you can shoot cubes from. The panel can set up several walls, one behind the other, 4 m apart (ten by default).
-    ///
-    /// The spheres of a row touch, and the odd rows are shifted by half a sphere, so every sphere rests in the gap of two spheres of the row under it (a
-    /// hexagonal packing: the rows are sqrt(3) / 2 of a sphere apart, so the wall is taller than the brick wall of the same size). Every sphere is joined to its
-    /// neighbors (the one beside it and the two under it) by a ball-socket joint at the middle between them, with a hard angle lock. A joint breaks when its
-    /// angular multiplier exceeds the fracture threshold (stage D). The panel sets the properties of the joints and the spheres; they take effect on Reset,
-    /// because the package cannot change a joint after it was added. A fractured joint leaves the solver, and its two spheres collide again like any other pair.
-    ///
-    /// The joints can also be plastic (off by default). A plastic joint yields when its angular multiplier is above the yield threshold: the angle
-    /// lock gives way and the joint keeps the bend it ends up with, instead of springing back. A bend limit breaks a joint that has bent too far.
-    /// The yield threshold should be below the fracture threshold, which then only catches the loads that jump past it within one step.
-    ///
-    /// The simulation runs entirely through the package's public API: <see cref="AvbdBodyBuffers"/> holds the bodies (<see cref="BodyDescriptor.Sphere"/>
-    /// for the spheres, <see cref="BodyDescriptor.Box"/> for the ground and the shots), <see cref="AvbdSolver.Step"/> advances them. Collisions are part of that
-    /// step (sphere-sphere in the wall, sphere-box for the shots and the ground), so this demo contains no collision code.
-    ///
-    /// Drawing never leaves the GPU: two instanced draw calls (<c>Graphics.RenderMeshPrimitives</c>), one for the spheres with a sphere mesh and one for the
-    /// ground and the shots with a cube mesh. The vertex shader (<c>AvbdInstancedBoxes</c>) reads each body's pose from the solver's own body state buffer;
-    /// for a sphere the instance size is its diameter, which scales the unit sphere uniformly. There is no readback and no object per body. In URP the boxes and spheres cast and receive the shadows of the scene's main light (<c>shadows</c>).
-    ///
-    /// The scene is y-up (the package default), so solver positions and rotations are used as Unity world positions and rotations.
-    /// Input is read through IMGUI events, so it works with the Input Manager and with the Input System package.
-    /// </summary>
     [AddComponentMenu("McKrill AVBD/GPU Fracture Wall Sphere Demo")]
     [DisallowMultipleComponent]
     public sealed class GpuFractureWallSphereDemo : MonoBehaviour
     {
-        // Mirror of the package's state record (design doc, section 3): position, rotation, start-of-step position and rotation.
-        // The package keeps its own struct internal; the demo only checks the stride of the public buffer against this copy (the draw shader reads the buffer).
         struct BodyStateRecord
         {
             public float4 position;
@@ -44,7 +17,6 @@ namespace McKrill.Avbd.Samples
             public float4 startRotation;
         }
 
-        // What the shader reads for each box (32 B, mirrors Instance in AvbdInstancedBoxes.shader): the body slot, the size and the color.
         struct InstanceData
         {
             public uint slot;
@@ -117,21 +89,18 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
-        // The wall sizes: 15 x 15 spheres at least, 75 x 75 at most, in 1 to 10 walls. The limit is what was tried: the constraint lists are built on
-        // the GPU (stage G), but the graph coloring still reads two small things back every step.
         const int MinColumns = 15;
         const int MaxColumns = 75;
         const int MinRows = 15;
         const int MaxRows = 75;
         const int MinWalls = 1;
         const int MaxWalls = 10;
-        const float WallSpacing = 4f; // meters between the walls (from the middle of one to the middle of the next, along z)
+        const float WallSpacing = 4f;
         const float GroundHalfExtent = 100f;
-        const float Gap = 0.01f; // between neighbors; the wall starts almost at rest
-        const float RowFactor = 0.8660254f; // sqrt(3) / 2: the distance of two rows of the hexagonal packing, in spheres
+        const float Gap = 0.01f;
+        const float RowFactor = 0.8660254f;
         const bool zCurveOrder = true;
 
-        // What a left click does.
         enum ClickMode
         {
             Shoot,
@@ -141,21 +110,19 @@ namespace McKrill.Avbd.Samples
         AvbdBodyBuffers bodies;
         AvbdConstraintBuffers constraints;
         AvbdSolver solver;
-        // Drawing, boxes: the ground (written once per Reset) and then the shots, one instance each. Drawn with the cube mesh.
         InstanceData[] instances;
         GraphicsBuffer instanceBuffer;
         int staticCount;
-        // Drawing, spheres: one instance per wall sphere, written once per Reset. Drawn with the sphere mesh.
         GraphicsBuffer sphereBuffer;
         int sphereCount;
         bool shotsChanged;
         int jointCount;
 
-        readonly List<InstanceData> staticInstances = new List<InstanceData>(); // the ground
-        readonly List<InstanceData> sphereInstances = new List<InstanceData>(); // the wall
-        readonly List<Shot> shots = new List<Shot>();                            // oldest first
+        readonly List<InstanceData> staticInstances = new List<InstanceData>();
+        readonly List<InstanceData> sphereInstances = new List<InstanceData>();
+        readonly List<Shot> shots = new List<Shot>();
         Material boxMaterial;
-        Material sphereMaterial; // the same shader as the boxes, its own instance buffer
+        Material sphereMaterial;
         Mesh cubeMesh;
         Mesh sphereMesh;
         GameObject meshSource;
@@ -173,11 +140,10 @@ namespace McKrill.Avbd.Samples
         float accumulator;
         bool paused;
         bool behindRealTime;
-        bool tunnelRisk; // set in Update, not in OnGUI: a control that appears or disappears between Layout and Repaint is an IMGUI error
+        bool tunnelRisk;
         float stepMs;
         float frameMs;
 
-        // Requests made from OnGUI, applied in Update so the IMGUI control count never changes between Layout and Repaint.
         bool requestShoot;
         bool requestExplode;
         bool requestToggleMode;
@@ -188,14 +154,12 @@ namespace McKrill.Avbd.Samples
 
         ClickMode clickMode = ClickMode.Shoot;
         string explosionStatus = "";
-        AvbdRaycaster raycaster;       // the ray of an explosion, cast on the GPU
-        int simulationVersion;         // counts the simulations built, so that the answer of a ray cast of an old one is dropped
+        AvbdRaycaster raycaster;
+        int simulationVersion;
         const float RayMaxDistance = 10000f;
 
         Rect panelScreenRect;
         GUIStyle boldLabel;
-
-        // ---- lifecycle ---------------------------------------------------------------------------------
 
         void OnEnable()
         {
@@ -209,9 +173,6 @@ namespace McKrill.Avbd.Samples
             boxMaterial = new Material(boxShader) { hideFlags = HideFlags.HideAndDontSave };
             sphereMaterial = new Material(boxShader) { hideFlags = HideFlags.HideAndDontSave };
 
-            // The cube mesh comes from a primitive that is destroyed again: it keeps the demo free of mesh assets. The sphere mesh is built here: a unit
-            // sphere (diameter 1, so that the instance size is the diameter) with few triangles, because the wall has up to 56 250 of them (Unity's own
-            // sphere has 768 triangles, which would be 43 million per frame).
             meshSource = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cubeMesh = meshSource.GetComponent<MeshFilter>().sharedMesh;
             meshSource.SetActive(false);
@@ -220,7 +181,6 @@ namespace McKrill.Avbd.Samples
             SetUpCameraAndLight();
             BuildSimulation();
 
-            // Camera: in front of the wall, at about half its height, looking at it. Reset leaves the camera where it is.
             float stepX = 2f * sphereRadius + Gap;
             camPosition = new Vector3(0f, 1.5f + 0.4f * rows * stepX * RowFactor, -(columns * stepX * 0.9f + 4f));
             yaw = 0f;
@@ -255,7 +215,7 @@ namespace McKrill.Avbd.Samples
         void OnApplicationFocus(bool focus)
         {
             if (!focus)
-                held.Clear(); // a key released while the window had no focus never sends its KeyUp
+                held.Clear();
         }
 
         void Update()
@@ -303,7 +263,6 @@ namespace McKrill.Avbd.Samples
             MoveCamera();
             tunnelRisk = shotSpeed * solver.Settings.dt > shotSize;
 
-            // The settings take effect at the next step.
             AvbdSolverSettings settings = solver.Settings;
             if (settings.iterations != iterations)
             {
@@ -311,7 +270,6 @@ namespace McKrill.Avbd.Samples
                 solver.Settings = settings;
             }
 
-            // Make spawns and removals visible to the readback below, also while paused.
             bodies.ApplyEdits();
 
             if (requestStep)
@@ -345,12 +303,8 @@ namespace McKrill.Avbd.Samples
             cam.transform.SetPositionAndRotation(camPosition, Quaternion.Euler(pitch, yaw, 0f));
         }
 
-        // ---- simulation --------------------------------------------------------------------------------
-
-        /// <summary>Number of spheres of a wall.</summary>
         public static int SphereCountOfWall(int columns, int rows) => columns * rows;
 
-        /// <summary>Number of spheres of <paramref name="walls"/> walls.</summary>
         public static int SphereCountOfWalls(int columns, int rows, int walls) => columns * rows * walls;
 
         void BuildSimulation()
@@ -360,8 +314,7 @@ namespace McKrill.Avbd.Samples
             columns = Mathf.Clamp(columns, MinColumns, MaxColumns);
             rows = Mathf.Clamp(rows, MinRows, MaxRows);
             walls = Mathf.Clamp(walls, MinWalls, MaxWalls);
-            int blocks = SphereCountOfWalls(columns, rows, walls); // of all the walls
-            // Bodies: the ground, the spheres and the shots.
+            int blocks = SphereCountOfWalls(columns, rows, walls);
             maxShots = Mathf.Max(maxShots, 1);
             int capacity = 1 + blocks + maxShots + 8;
             bodies = new AvbdBodyBuffers(capacity);
@@ -370,36 +323,27 @@ namespace McKrill.Avbd.Samples
             staticInstances.Clear();
             sphereInstances.Clear();
 
-            AvbdSolverSettings settings = AvbdSolverSettings.Default; // 60 Hz, gravity (0, -10, 0): Unity's y-up
+            AvbdSolverSettings settings = AvbdSolverSettings.Default;
             settings.iterations = iterations;
-            // Up to three joints per sphere (the one beside it, two under it). Manifold slots: a sphere touches six others, all of them joined to it
-            // (pairs a joint joins make no manifold), and a shot can lie on or inside a dozen, so this has room to spare; a pair that finds no slot
-            // just gets no contacts until one is free.
             int manifoldSlots = Mathf.Min(blocks * 8 + maxShots * 16 + 256, AvbdConstraintBuffers.MaxContactManifolds);
-            // The plastic array only exists if the joints can be plastic: without it the solver runs the joint kernels with no plastic code at all.
             int jointCapacity = blocks * 3 + 8;
             constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, plasticJoints ? jointCapacity : 0);
             solver = new AvbdSolver(bodies, settings, null, constraints);
             raycaster = new AvbdRaycaster(bodies);
             simulationVersion++;
 
-            // The ground and every sphere go in one batch (the ground is element 0, then the spheres wall by wall, row by row, column by column), so that
-            // the bodies can be placed in Z-curve order. The handles come back in the order of the list; the joints and the instances use them.
-            // Walls: wall w stands at z = w * WallSpacing, the first one in front. Row r is shifted by half a sphere when r is odd and the rows are
-            // sqrt(3) / 2 of a sphere apart (a hexagonal packing), so every sphere rests in the gap of two spheres of the row under it.
             int perWall = rows * columns;
             var descriptors = new List<BodyDescriptor>(1 + blocks);
             var instanceSizes = new List<float3>(1 + blocks);
             var instanceColors = new List<Color>(1 + blocks);
             var positions = new float3[walls * perWall];
 
-            // Ground: a static slab whose top face is the plane y = 0.
             var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);
             descriptors.Add(BodyDescriptor.Box(ground, 0f, new float3(0f, -0.5f, 0f)));
             instanceSizes.Add(ground);
             instanceColors.Add(new Color(0.30f, 0.33f, 0.36f));
 
-            float3 size = new float3(2f * sphereRadius); // the instance size of a sphere is its diameter
+            float3 size = new float3(2f * sphereRadius);
             float stepX = size.x + Gap;
             float stepY = stepX * RowFactor;
             float centerColumn = (columns - 1) * 0.5f + 0.25f;
@@ -414,7 +358,6 @@ namespace McKrill.Avbd.Samples
                     {
                         var position = new float3((c + 0.5f * (r & 1) - centerColumn) * stepX, y, z);
                         positions[w * perWall + r * columns + c] = position;
-                        // The bottom row is immobile: a body without mass is static.
                         descriptors.Add(BodyDescriptor.Sphere(sphereRadius, r == 0 ? 0f : sphereDensity, position));
                         instanceSizes.Add(size);
                         instanceColors.Add(color);
@@ -426,18 +369,16 @@ namespace McKrill.Avbd.Samples
             for (int i = 0; i < spawned.Length; i++)
             {
                 if (i == 0)
-                    AddStaticInstance(spawned[i], instanceSizes[i], instanceColors[i]); // the ground, drawn as a box
+                    AddStaticInstance(spawned[i], instanceSizes[i], instanceColors[i]);
                 else
                     AddSphereInstance(spawned[i], instanceSizes[i], instanceColors[i]);
             }
 
-            // Joints. The bottom row is not joined to itself, only to the row above it. A sphere is joined to the sphere on its left, and to the two spheres under it: with a shift of half a sphere, those are
-            // (c, c + 1) in an odd row and (c - 1, c) in an even one.
             jointCount = 0;
             for (int w = 0; w < walls; w++)
             {
                 int first = w * perWall;
-                for (int r = 1; r < rows; r++)   // the bottom row is static: its spheres need no joints to each other
+                for (int r = 1; r < rows; r++)
                     for (int c = 0; c < columns; c++)
                     {
                         BodyHandle self = spawned[1 + first + r * columns + c];
@@ -461,8 +402,6 @@ namespace McKrill.Avbd.Samples
             stepMs = 0f;
         }
 
-        // A ball-socket joint at the middle between the two spheres (where they touch), with a rigid angle lock. Both anchors are that point, so the
-        // joint starts satisfied.
         void Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB)
         {
             if (!a.IsValid || !b.IsValid)
@@ -491,14 +430,11 @@ namespace McKrill.Avbd.Samples
 
         static InstanceData MakeInstance(BodyHandle handle, float3 size, Color color)
         {
-            // The shader outputs the color as it is, so a project in the linear color space needs the linear value.
             if (QualitySettings.activeColorSpace == ColorSpace.Linear)
                 color = color.linear;
             return new InstanceData { slot = (uint)handle.Slot, sizeX = size.x, sizeY = size.y, sizeZ = size.z, color = new float4(color.r, color.g, color.b, 1f) };
         }
 
-        // The box buffer holds the static instances (the ground, written now) and room for the most shots that can exist; the shots are written when
-        // they change. The sphere buffer holds the wall, written now.
         void CreateInstanceBuffer()
         {
             sphereCount = sphereInstances.Count;
@@ -545,7 +481,7 @@ namespace McKrill.Avbd.Samples
         {
             if (cam == null)
                 return;
-            int shotLimit = Mathf.Min(maxShots, instances.Length - staticCount); // what the instance buffer was made for
+            int shotLimit = Mathf.Min(maxShots, instances.Length - staticCount);
             while (shots.Count >= shotLimit)
                 RemoveShot(0);
 
@@ -553,7 +489,6 @@ namespace McKrill.Avbd.Samples
             float3 direction = t.forward;
             float size = shotSize;
 
-            // Start just in front of the camera, clear of the near plane, and fly the way the camera looks.
             BodyDescriptor descriptor = BodyDescriptor.Box(new float3(size), shotMass / (size * size * size), (float3)t.position + direction * (size + 0.6f));
             descriptor.rotation = t.rotation;
             descriptor.linearVelocity = direction * shotSpeed;
@@ -566,9 +501,6 @@ namespace McKrill.Avbd.Samples
             shotsChanged = true;
         }
 
-        // The volley of the performance tests (SphereWallScene.ShootVolley, the same grid as the box wall's): 15 shots (cubes) from a grid of 5 columns by 3
-        // rows in front of the first wall, 10 m away, all fired at once along +z with the panel's speed, size and mass. At the default wall (75 x 75 spheres) the grid is the test's (x = -30 to 30 m,
-        // y = 6, 19 and 32 m); a smaller wall gets a proportionally smaller grid.
         static readonly float[] VolleyX = { -30f, -15f, 0f, 15f, 30f };
         static readonly float[] VolleyY = { 6f, 19f, 32f };
         const float VolleyZ = -10f;
@@ -596,10 +528,6 @@ namespace McKrill.Avbd.Samples
             shotsChanged = true;
         }
 
-        // An explosion where the ray from the center of the camera meets a body, pushed explosionDepth meters further along the ray. The ray is cast on the GPU
-        // (AvbdRaycaster) against the poses where they are, so the CPU never reads them: only the distance of the nearest hit comes back, a few frames later, and
-        // then the explosion is queued (AvbdSolver.Explode). The package applies it in the predict stage of the next step, so while the simulation is paused
-        // it waits for the next Step. The radius, force and depth of the click are the ones in the panel when it is clicked.
         void Explode()
         {
             if (cam == null)
@@ -611,7 +539,7 @@ namespace McKrill.Avbd.Samples
             float radius = explosionRadius;
             float force = explosionForce;
             float depth = explosionDepth;
-            int version = simulationVersion; // a Reset before the answer arrives makes it stale
+            int version = simulationVersion;
 
             explosionStatus = "Casting the ray...";
             raycaster.Cast(origin, direction, RayMaxDistance, (hit, distance) =>
@@ -648,15 +576,13 @@ namespace McKrill.Avbd.Samples
         void StepOnce()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            solver.OverlapTailWithRendering = shadows; // the tail of the step overlaps the shadow pass
+            solver.OverlapTailWithRendering = shadows;
             solver.Step();
             watch.Stop();
             float ms = (float)watch.Elapsed.TotalMilliseconds;
             stepMs = stepMs <= 0f ? ms : Mathf.Lerp(stepMs, ms, 0.1f);
         }
 
-        // One instanced draw of every body. The poses stay in the solver's buffer; the only data that goes to the GPU is the list of shots, and only
-        // when a shot was fired or removed.
         void DrawBodies()
         {
             if (shotsChanged)
@@ -668,7 +594,6 @@ namespace McKrill.Avbd.Samples
                 shotsChanged = false;
             }
 
-            // The light is the scene's sun if there is one (the direction towards it), else a fixed direction.
             Vector3 toLight = new Vector3(0.45f, 0.75f, -0.45f).normalized;
             Color lightColor = new Color(0.85f, 0.85f, 0.85f);
             Light sun = RenderSettings.sun != null ? RenderSettings.sun : createdLight != null ? createdLight.GetComponent<Light>() : null;
@@ -681,7 +606,6 @@ namespace McKrill.Avbd.Samples
             SetLight(boxMaterial, toLight, lightColor, ambient);
             SetLight(sphereMaterial, toLight, lightColor, ambient);
 
-            // The bodies move on the GPU, so the CPU does not know where they are: a bounds that contains the scene keeps them from being culled.
             var bounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f));
             var boxParams = new RenderParams(boxMaterial)
             {
@@ -704,12 +628,9 @@ namespace McKrill.Avbd.Samples
             material.SetColor("_AmbientColor", ambient);
         }
 
-        // ---- sphere mesh -------------------------------------------------------------------------------
+        const int SphereSegments = 12;
+        const int SphereRings = 8;
 
-        const int SphereSegments = 12; // around the vertical axis
-        const int SphereRings = 8;     // from pole to pole: 2 * 12 * 7 + 2 * 12 = 192 triangles
-
-        // A sphere of diameter 1 (radius 0.5) with smooth normals: the shader scales it by the instance size, which is the diameter.
         static Mesh CreateSphereMesh(int segments, int rings)
         {
             var vertices = new Vector3[(rings + 1) * (segments + 1)];
@@ -733,12 +654,10 @@ namespace McKrill.Avbd.Samples
             for (int ring = 0; ring < rings; ring++)
                 for (int seg = 0; seg < segments; seg++)
                 {
-                    int a = ring * (segments + 1) + seg; // this ring, this segment
-                    int b = a + segments + 1;            // the next ring, this segment
-                    int c = a + 1;                       // this ring, the next segment
+                    int a = ring * (segments + 1) + seg;
+                    int b = a + segments + 1;
+                    int c = a + 1;
                     int d = b + 1;
-                    // Unity draws the triangles that are clockwise seen from outside. The two triangles at a pole are degenerate (the vertices of a pole
-                    // coincide) and draw nothing.
                     triangles.Add(a); triangles.Add(c); triangles.Add(b);
                     triangles.Add(c); triangles.Add(d); triangles.Add(b);
                 }
@@ -750,8 +669,6 @@ namespace McKrill.Avbd.Samples
             mesh.bounds = new Bounds(Vector3.zero, Vector3.one);
             return mesh;
         }
-
-        // ---- camera and light --------------------------------------------------------------------------
 
         void SetUpCameraAndLight()
         {
@@ -803,9 +720,6 @@ namespace McKrill.Avbd.Samples
             camPosition += move * (speed * Time.unscaledDeltaTime);
         }
 
-        // ---- IMGUI -------------------------------------------------------------------------------------
-
-        // The mass of a wall sphere: its volume times the density.
         float SphereMass() => 4f / 3f * Mathf.PI * sphereRadius * sphereRadius * sphereRadius * sphereDensity;
 
         void OnGUI()
@@ -847,7 +761,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.BeginArea(new Rect(margin, margin, width, Screen.height / scale - 2f * margin));
             GUILayout.BeginVertical(GUI.skin.box);
 
-            // What a left click does. The button only asks: the mode changes in Update, so the controls below never change in the middle of an event.
             if (GUILayout.Button(clickMode == ClickMode.Shoot ? "Left click: shoot boxes   (switch to explosions)" : "Left click: explosions   (switch to shooting boxes)"))
                 requestToggleMode = true;
 
@@ -859,7 +772,6 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("Size: " + shotSize.ToString("0.00") + " m");
                 shotSize = GUILayout.HorizontalSlider(shotSize, 0.2f, 2f);
 
-                // Mass on a log scale: 0.1 to 200.
                 GUILayout.Label("Mass: " + shotMass.ToString(shotMass < 10f ? "0.0" : "0") + " kg   (density " + (shotMass / (shotSize * shotSize * shotSize)).ToString("0.#") + ")");
                 float logMass = GUILayout.HorizontalSlider(Mathf.Log10(shotMass), -1f, Mathf.Log10(200f));
                 shotMass = Mathf.Clamp(Mathf.Pow(10f, logMass), 0.1f, 200f);
@@ -872,7 +784,6 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("Radius: " + explosionRadius.ToString("0.0") + " m");
                 explosionRadius = GUILayout.HorizontalSlider(explosionRadius, 1f, 50f);
 
-                // Force on a log scale: 0.1 to 1000 N s. A sphere (0.26 kg by default) at the center gets force / mass.
                 GUILayout.Label("Force: " + explosionForce.ToString(explosionForce < 10f ? "0.0" : "0") + " N s   (" + (explosionForce / SphereMass()).ToString("0") + " m/s for a sphere at the center)");
                 explosionForce = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(explosionForce), -1f, 3f)), 0.1f, 1000f);
 
@@ -903,7 +814,6 @@ namespace McKrill.Avbd.Samples
             if (GUILayout.Button("Reset")) requestReset = true;
             GUILayout.EndHorizontal();
 
-            // Density, stiffness and the threshold on log scales.
             GUILayout.Label("Sphere density: " + sphereDensity.ToString("0.00") + "   (" + SphereMass().ToString("0.00") + " kg per sphere)");
             sphereDensity = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(sphereDensity), -1f, 1f)), 0.1f, 10f);
 
@@ -914,8 +824,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Fracture threshold: " + fractureThreshold.ToString(fractureThreshold < 10f ? "0.0" : "0"));
             fractureThreshold = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(fractureThreshold), 0f, 4f)), 1f, 1e4f);
 
-            // Plastic joints. The controls are always drawn (greyed out when plastic joints are off): a control that comes and goes while the panel
-            // is being laid out is an IMGUI error, and a click on the toggle changes the state in the middle of an event.
             GUILayout.Space(4f);
             plasticJoints = GUILayout.Toggle(plasticJoints, "Plastic yield: joints give way and keep the bend");
             bool wasEnabled = GUI.enabled;
@@ -966,7 +874,6 @@ namespace McKrill.Avbd.Samples
                     return;
             }
 
-            // Mouse events a panel control already used have the type Used and do not get here; the rest outside the panel are the scene's.
             if (panelScreenRect.Contains(e.mousePosition))
                 return;
 
@@ -986,14 +893,11 @@ namespace McKrill.Avbd.Samples
             }
             else if (controlCamera && e.type == EventType.ScrollWheel)
             {
-                // The wheel sets the speed of the camera: up is faster. IMGUI gives it as a delta of a few units per notch, negative when scrolled up.
                 if (e.delta.y != 0f)
                     moveSpeed = Mathf.Clamp(moveSpeed * (e.delta.y < 0f ? 1.2f : 1f / 1.2f), 0.1f, 1000f);
                 e.Use();
             }
         }
-
-        // ---- helpers -----------------------------------------------------------------------------------
 
         static readonly Color ShotColor = new Color(1f, 0.25f, 0.15f);
     }

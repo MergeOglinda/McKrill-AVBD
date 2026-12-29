@@ -9,11 +9,7 @@ import { sdfSupportsSource, sdfMeshWitnessParallel } from './wgsl-sdf-supports.t
 import { SDF_FIELDS_WGSL } from './wgsl-sdf-fields.ts';
 import { SPHERE_FEATURE } from './layout.ts';
 import { SDF_MAX_POINTS } from './sdf-layout.ts';
-/** Standalone Algorithm 1 pass: one invocation per pair, four cached + one new
- * candidate, independent per-point normals.
- */
-/** sdfNarrowphaseWGSL for a pass whose pair results hold `maxPoints` points. */
-export const sdfNarrowphaseSource = (maxPoints: number = SDF_MAX_POINTS, seedStride = 0, splitSupports = false, groupsPerRow = 65535) => /* wgsl */ `
+export const sdfNarrowphaseSource = (maxPoints: number = SDF_MAX_POINTS, seedStride = 0, splitSupports = false, groupsPerRow = 65535) => `
 struct Params { counts: vec4u, values: vec4f, distances: vec4f, flags: vec4u, opt: vec4u }
 struct Body { position: vec4f, rotation: vec4f, velocity: vec4f, omega: vec4f, lo: vec4f, hi: vec4f, anchorRotation: vec4f }
 struct Point { x: vec4f, normal: vec4f, anchorA: vec4f, anchorB: vec4f, flags: vec4u, ellipsoidA: vec4f, ellipsoidB: vec4f }
@@ -41,8 +37,6 @@ var<private> lo: vec3f;
 var<private> hi: vec3f;
 var<private> rng: u32;
 ${SDF_FIELDS_WGSL}
-// Per-pair/step 32-bit RNG. Intentional scheduling-independent GPU policy, not
-// the CPU oracle's global 64-bit PCG stream. Seed selection is tested separately.
 fn hash(value: u32) -> u32 { var x=value; x=(x^(x>>16u))*0x7feb352du; x=(x^(x>>15u))*0x846ca68bu; return x^(x>>16u); }
 fn randomU32() -> u32 { rng=hash(rng+0x9e3779b9u); return rng; }
 fn randomFloat() -> f32 { return f32(randomU32()>>8u)/16777216.0; }
@@ -52,11 +46,9 @@ fn objective(p: vec3f) -> f32 {
   for(var i=0u;i<work.identity.w;i++) { value -= params.values.z*length(p-work.points[i].x.xyz); }
   return value;
 }
-// Objective with its analytic gradient (collide.cpp): xyz gradient, w value. One query.
 fn objectiveGradient(p: vec3f) -> vec4f {
   work.stats.x++; let a=worldField(bodyA,p); let b=worldField(bodyB,p);
   let root=sqrt((a.phi-b.phi)*(a.phi-b.phi)+params.values.y); var value=0.5*(a.phi+b.phi+root);
-  // Hardmax (epsilon=0) uses the midpoint subgradient at an exact tie.
   var t=0.0; if(root>0.0) { t=(a.phi-b.phi)/root; }
   var gradient=a.gradient*(0.5*(1.0+t))+b.gradient*(0.5*(1.0-t));
   for(var i=0u;i<work.identity.w;i++) {
@@ -66,7 +58,6 @@ fn objectiveGradient(p: vec3f) -> vec4f {
   return vec4f(gradient,value);
 }
 var<private> ellipsoidState: mat3x3f;
-// Deep-cut ellipsoid method [LM24] (optimize.cpp). E is symmetric, so row/column order agrees.
 fn ellipsoidMethod(seed: vec3f, initial: mat3x3f) -> vec3f {
   var x=seed; var E=initial; var best=clamp(x,lo,hi); var bestValue=3.4e38; var it=0u;
   for(;it<params.flags.x;it++) {
@@ -90,9 +81,7 @@ fn ellipsoidMethod(seed: vec3f, initial: mat3x3f) -> vec3f {
   }
   work.stats.y+=it; ellipsoidState=E; return best;
 }
-// Uniform direction (maths.h onSphere): z, then the angle.
 fn onSphere() -> vec3f { let z=-1.0+2.0*randomFloat(); let angle=6.2831855*randomFloat(); let r=sqrt(max(0.0,1.0-z*z)); return vec3f(r*cos(angle),r*sin(angle),z); }
-// Stochastic projected gradient descent [RM51] (optimize.cpp).
 fn gradientDescent(seed: vec3f) -> vec3f {
   var x=clamp(seed,lo,hi); var best=x; var bestValue=3.4e38; var it=0u; let stepSize=bitcast<f32>(params.opt.y);
   for(;it<params.flags.x;it++) {
@@ -128,7 +117,6 @@ fn optimize(seed: vec3f, step: vec3f) -> vec3f {
 }
 fn inside(p: vec3f) -> bool { return all(p>=lo) && all(p<=hi); }
 fn seedPoint() -> vec3f {
-  // Explicit draws avoid depending on constructor-argument evaluation ordering.
   let rx=randomFloat(); let ry=randomFloat(); let rz=randomFloat(); var p=lo+(hi-lo)*vec3f(rx,ry,rz); var n=0u;
   if(params.flags.z==0u) { return p; }
   for(var b=0u;b<2u;b++) {
@@ -144,7 +132,6 @@ fn velocity(body: Body,p: vec3f) -> vec3f { return body.velocity.xyz+cross(body.
 fn addPoint(old: Point, seed: vec3f, cached: bool) {
   var ellipsoidA=vec4f(1,0,0,1); var ellipsoidB=vec4f(0,1,0,0); var p: vec3f;
   if(params.opt.x==1u) {
-    // An ellipsoid centred at the seed enclosing V; cached points blend 0.75/0.25 (collide.cpp).
     let extent=0.5*(hi-lo)+abs(seed-0.5*(lo+hi)); let d=extent*extent*3.0;
     var E=mat3x3f(vec3f(d.x,0,0),vec3f(0,d.y,0),vec3f(0,0,d.z));
     if(cached) {
@@ -167,20 +154,16 @@ fn addPoint(old: Point, seed: vec3f, cached: bool) {
   var separation=a.phi+b.phi;
   if(a.phi>0.0 || b.phi>0.0) {
     let gap=offsetA-offsetB; separation=length(gap);
-    // Unsigned distance misclassifies an embedded surface as a positive gap.
     if(params.distances.z!=0.0 && (a.phi<=0.0 || b.phi<=0.0)) {
       let fixedA=bodyA.velocity.w!=0.0 && atlas[bodyHeader(bodyA)].x==0u;
       let fixedB=bodyB.velocity.w!=0.0 && atlas[bodyHeader(bodyB)].x==0u;
       if(fixedA || fixedB) {
         normal=select(nb,na,fixedA); separation=dot(gap,normal);
-        // phi/|grad|^2 is unbounded where a voxel gradient vanishes; fall back to the bounded sum.
         let moving=select(a.gradient,b.gradient,fixedA); if(dot(moving,moving)<0.25) { separation=a.phi+b.phi; }
       }
     }
     if(a.phi>0.0 && b.phi>0.0 && separation>1e-6 && !(cached && dot(gap,old.normal.xyz)<0.0)) { normal=gap/separation; }
   }
-  // New ids stay below SDF_ROLLING_BIT and never equal SPHERE_FEATURE, which evalContact
-  // would otherwise treat as a built-in sphere contact.
   var id=old.flags.z; if(!cached) { work.stats.z++; if(work.stats.z==${SPHERE_FEATURE}u) { work.stats.z++; }
     if(work.stats.z==0u || work.stats.z>=0x20000000u) { work.stats.z=1u; } id=work.stats.z; }
   let point=Point(vec4f(p,min(a.phi,b.phi)),vec4f(normal,separation),
@@ -196,8 +179,6 @@ fn narrowphase(@builtin(global_invocation_id) invocation: vec3u) {
   if(pair.x==0xffffffffu) { results[slot]=work; return; }
   ${seedStride ? 'seedBodyA=pair.x;seedBodyB=pair.y;' : ''}
   bodyA=bodies[pair.x]; bodyB=bodies[pair.y]; let margin=vec3f(0.5*params.distances.x);
-  // Rolling surfaces must refresh anchors rather than pinning last frame's material point: analytic
-  // sphere, capsule, cylinder, cone and torus (atlas kinds 1-5). A pinned anchor sank rolling cylinders.
   let kindA=atlas[bodyHeader(bodyA)].x; let kindB=atlas[bodyHeader(bodyB)].x;
   work.stats.w=u32((kindA>=1u && kindA<=5u) || (kindB>=1u && kindB<=5u));
   lo=max(bodyA.lo.xyz-margin,bodyB.lo.xyz-margin); hi=min(bodyA.hi.xyz+margin,bodyB.hi.xyz+margin);
@@ -205,7 +186,6 @@ fn narrowphase(@builtin(global_invocation_id) invocation: vec3u) {
   rng=hash(pair.z^hash(params.counts.y)^hash(pair.x)^hash(pair.y+0x9e3779b9u));
   var cached=0u; var activeCount=0u;
   if(params.flags.y!=0u && pair.w!=0xffffffffu && pair.w<arrayLength(&previous)) {
-    // Read individual history entries; avoid a per-invocation copy of the entire contact array.
     if(all(previous[pair.w].identity.xyz==pair.xyz)) {
       work.stats.z=previous[pair.w].stats.z;
       for(var i=0u;i<min(previous[pair.w].identity.w,${maxPoints - 1}u);i++) {
@@ -219,11 +199,9 @@ fn narrowphase(@builtin(global_invocation_id) invocation: vec3u) {
       }
     }
   }
-  // Gradient descent keeps its samples under the convex skip (collide.cpp).
   let skip=params.flags.w!=0u && params.opt.x!=2u && activeCount>0u && activeCount==params.counts.z && atlas[bodyHeader(bodyA)].y!=0u && atlas[bodyHeader(bodyB)].y!=0u;
   let samples=select(params.counts.w,0u,skip)+params.counts.z-cached;
   for(var i=0u;i<samples;i++) { var empty: Point; addPoint(empty,seedPoint(),false); }
-  // First-wins duplicate rejection, then stable ranking (Algorithm 1).
   var unique=0u;
   for(var i=0u;i<work.identity.w;i++) {
     let point=work.points[i]; var duplicate=false;

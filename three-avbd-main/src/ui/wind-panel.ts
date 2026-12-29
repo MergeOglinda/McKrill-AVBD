@@ -1,22 +1,14 @@
-// The wind panel, shown by scenes with wind (the flag): a dial whose arrow is the wind, its
-// direction where the wind blows and its length the speed. The dial is the ground seen from
-// the camera (up = into the view), so the arrow turns as the camera orbits and a drag always
-// means what it looks like. Styles in controls.css.
-
 import './controls.css';
 
 export interface WindPanelOptions {
-  /** Current wind: speed (m/s) and angle (rad from +x, about z). */
   get(): { speed: number; angle: number };
   set(speed: number, angle: number): void;
-  /** The camera's heading on the ground: unit forward and right vectors (x, y). */
   basis(): { forward: [number, number]; right: [number, number] };
   max: number;
 }
 
 const SIZE = 120;
 const C = SIZE / 2;
-/** Dial radius (px) of the top speed. */
 const R = 50;
 
 export class WindPanel {
@@ -53,7 +45,6 @@ export class WindPanel {
       const dy = C - ((e.clientY - box.top) / box.height) * SIZE;
       const speed = Math.min(Math.hypot(dx, dy) / R, 1) * options.max;
       const { forward: f, right: r } = options.basis();
-      // Dial right is the camera's right, dial up its forward
       options.set(Math.round(speed * 2) / 2, Math.atan2(r[1] * dx + f[1] * dy, r[0] * dx + f[0] * dy));
       this.update();
     };
@@ -62,7 +53,6 @@ export class WindPanel {
       steer(e);
     });
     svg.addEventListener('pointermove', (e) => svg.hasPointerCapture(e.pointerId) && steer(e));
-    // Arrow keys: left/right turn by 15°, up/down change the speed by 1 m/s
     svg.addEventListener('keydown', (e) => {
       const { speed, angle } = options.get();
       const turn = { ArrowLeft: 1, ArrowRight: -1 }[e.key];
@@ -80,7 +70,6 @@ export class WindPanel {
     if (visible) this.update();
   }
 
-  /** Redraw from the current wind and camera (call as the camera moves). */
   update(): void {
     if (this.root.hidden) return;
     const { speed, angle } = this.options.get();

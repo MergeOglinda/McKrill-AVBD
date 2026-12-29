@@ -1,9 +1,3 @@
-// three-avbd/pool: fixed-template body pools for churn (projectiles, debris, effects). A pool
-// reserves its slots in a fixed-storage World (WorldOptions.storage) up front, uploads its
-// template (and pins its hull) once, and then hands out fresh bodies: each acquire is a new Body
-// handle with a new lifetime ID in one of its slots, released by `release` or `body.remove()`.
-// Acquire and release only queue CPU commands; neither grows GPU storage nor compiles anything.
-
 import { Body, World, type BodyOptions, type BodyState, type BoxOptions, type Quat, type Reservation, type SphereOptions, type Vec3 } from './world.ts';
 import { BodyLifecycleError } from './lifecycle.ts';
 import { MAX_HULL_VERTICES, type HullShape } from '../avbd3d/hull.ts';
@@ -11,17 +5,11 @@ import { checkDamping, checkGravityScale, checkSensor } from './world-validation
 
 type TemplateOptions<T> = Omit<T, keyof BodyState | 'enabled'>;
 
-/** What every body of a pool is: its shape, mass, material, filters and reporting. */
 export type BodyTemplate =
   | { kind: 'box'; options: TemplateOptions<BoxOptions> }
   | { kind: 'sphere'; options: TemplateOptions<SphereOptions> }
-  /**
-   * A cooked hull (convexHull). Spawn states place the body itself: its centre of mass, turned to
-   * the hull's principal axes (as Body.position and Body.rotation read), not the points' frame.
-   */
   | { kind: 'hull'; shape: HullShape; options?: TemplateOptions<BodyOptions> };
 
-/** Where an acquired body starts: its full pose, and (default zero) how it moves. */
 export type SpawnState = Pick<Required<BodyState>, 'position' | 'rotation'> & Pick<BodyState, 'velocity' | 'angularVelocity'>;
 
 export type AcquireResult = { ok: true; body: Body } | { ok: false; reason: 'capacity' | 'id-exhausted' | 'disposed' };
@@ -35,7 +23,6 @@ export interface BodyPoolStats {
   available: number;
 }
 
-/** A validated private copy of a template: later changes to the caller's objects don't reach it. */
 interface Resolved {
   shape: 'box' | 'sphere' | 'hull';
   size: Vec3;
@@ -68,7 +55,6 @@ function checkOptions(options: Record<string, unknown>): BodyOptions {
   if (options.gravityScale !== undefined) checkGravityScale(options.gravityScale, 'BodyPool template');
   const sensor = checkSensor(options.sensor, 'BodyPool template', true);
   const copy = { ...options, sensor } as BodyOptions & Record<string, unknown>;
-  // A frozen copy: later changes to the caller's pair do not reach the template or its leases
   if (options.damping !== undefined) copy.damping = checkDamping(options.damping, 'BodyPool template');
   if (options.massProperties !== undefined) {
     const m = options.massProperties as { mass: unknown; moments: unknown };
@@ -79,7 +65,6 @@ function checkOptions(options: Record<string, unknown>): BodyOptions {
   return copy;
 }
 
-/** A deep copy of a cooked hull, checked enough that packing it can't go out of bounds. */
 function copyHull(shape: HullShape): HullShape {
   const n = shape?.vertices?.length;
   if (!(shape?.vertices instanceof Float32Array) || n % 3 !== 0 || n < 12 || n / 3 > MAX_HULL_VERTICES) throw new TypeError('BodyPool template: hull vertices must be a Float32Array of 4 to 32 points (a shape from convexHull)');
@@ -151,18 +136,11 @@ export class BodyPool {
     this.template = template;
   }
 
-  /**
-   * Reserve `capacity` slots for bodies of `template`, upload it once (pinning a hull's geometry)
-   * and wait for the GPU. A typed failure leaves the World as it was; an invalid template or
-   * capacity throws, and a GPU failure during setup rejects and invalidates the World.
-   */
   static async create(world: World, options: { capacity: number; template: BodyTemplate }): Promise<PoolCreateResult> {
     if (!(world instanceof World)) throw new TypeError('BodyPool.create: pass a World');
     const capacity = options?.capacity;
     if (!Number.isSafeInteger(capacity) || capacity < 1) throw new RangeError('BodyPool.create: capacity must be a positive safe integer');
     const template = resolve(options.template);
-    // (The template's scale times the World's gravity is checked there, before anything is reserved)
-    // (and its larger damping rate times the World's dt)
     const damping = template.options.damping;
     const reservation = world.reserveBodies(capacity, template.hull, template.options.gravityScale ?? 1, Math.max(damping?.linear ?? 0, damping?.angular ?? 0), template.options.sensor ?? false);
     if (typeof reservation === 'string') return { ok: false, reason: reservation };
@@ -175,25 +153,21 @@ export class BodyPool {
     return { ok: true, pool: new BodyPool(world, reservation, template) };
   }
 
-  /** A fresh enabled body of the template in a vacant slot, or why there is none. */
   tryAcquire(state: SpawnState): AcquireResult {
     const initial = spawn(state);
     const t = this.template;
-    // A hull body's public shape is its own copy: changing it can't reach the pinned geometry
     const publicHull = t.hull ? copyHull(t.hull) : null;
     const options = t.options.massProperties ? { ...t.options, massProperties: { mass: t.options.massProperties.mass, moments: [...t.options.massProperties.moments] as Vec3 } } : { ...t.options };
     const result = this.world.acquireReserved(this.reservation, t.shape, t.size, { ...options, ...initial }, publicHull);
     return typeof result === 'string' ? { ok: false, reason: result } : { ok: true, body: result };
   }
 
-  /** Give a body back (as `body.remove()`). Only this pool's bodies; a released one is ignored. */
   release(body: Body): void {
     if (!(body instanceof Body) || body.owner !== this.reservation) throw new BodyLifecycleError('BodyPool.release: body is not from this pool');
     if (!body.alive || this.reservation.state !== 'active' || this.world.isDestroyed || this.world.error) return;
     body.remove();
   }
 
-  /** Whether the pool can still hand out bodies (not disposed, World alive). */
   get active(): boolean {
     return this.reservation.state === 'active' && !this.world.isDestroyed && !this.world.error;
   }
@@ -206,7 +180,6 @@ export class BodyPool {
     return Object.freeze({ capacity: this.capacity, leased, enabled, disabled: leased - enabled, available: this.reservation.vacant.length });
   }
 
-  /** Remove its live bodies and give its slots (and hull pin) back to the World. Idempotent. */
   dispose(): void {
     this.world.releaseReservation(this.reservation);
   }

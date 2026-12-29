@@ -1,6 +1,4 @@
 {
-  // The npm package (three-avbd): src/lib's entry points and what they reach, emitted as
-  // ES modules with declarations into build/ (the site builds to dist/ with Vite)
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": false,

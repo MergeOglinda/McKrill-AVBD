@@ -5,7 +5,6 @@
  * representations about the suitability of this software for any purpose.
  * It is provided "as is" without express or implied warranty.
  */
-// sdf-dcd-demo maths.h. Keep float32 operations separate from the AVBD f64 oracle.
 export type Vec = [number, number, number];
 export type Rotation = [number, number, number, number];
 export interface Aabb { min: Vec; max: Vec }
@@ -57,9 +56,7 @@ export class Random {
     return ((x >>> r) | (x << ((-r) & 31))) >>> 0;
   }
   uniform(): number { return (this.next() >>> 8) / 16777216; }
-  /** uniform(a, b): a + (b - a)·uniform(). */
   range(a: number, b: number): number { return add(a, mul(sub(b, a), this.uniform())); }
-  /** Uniform direction (maths.h onSphere): z, then the angle, are drawn in that order. */
   onSphere(): Vec {
     const z = this.range(-1, 1), a = this.range(0, mul(2, f(Math.PI))), r = sqrt(Math.max(0, sub(1, mul(z, z))));
     return [mul(r, cos(a)), mul(r, sin(a)), z];

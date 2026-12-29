@@ -1,33 +1,17 @@
-// The examples gallery (examples/index.html): every page, scene collection and command, as plain
-// data. Deliberately imports nothing: the gallery must load without the solver, Three.js, Rapier
-// or a GPU device. tests/gallery.test.ts checks this list against the real scene registries
-// (src/avbd2d/sim.ts, src/avbd3d/sim.ts via src/ui/scene-menu.ts, src/comparison/scenes.ts,
-// src/sdf-released/scenes.ts) and the Vite page inputs, so a new scene without an entry fails.
-//
-// Links are relative to /examples/index.html. Only query parameters the pages actually read are
-// used: `?scene=` on the 3D (/) and 2D (/2d.html) viewers and on compare-side.html. Pages without
-// a deep link (sdf.html, sdf-released.html, compare.html) list their contents with a `pick` hint.
-
 export type GroupId = 'contacts' | 'joints' | 'large' | 'sdf' | 'rapier' | 'library' | 'research';
-/** How you use it: an interactive scene, a page that prints a result, a measuring tool, a terminal command, or a written guide. */
 export type Kind = 'playable' | 'headless' | 'diagnostic' | 'benchmark' | 'command' | 'guide';
 export type Engine = 'avbd' | 'rapier';
-/** What it needs: WebGPU; WebGPU for the large scenes but CPU for the small ones; Node (no GPU); Node with headless Dawn; nothing (a static page). */
 export type Requirement = 'webgpu' | 'webgpu-or-cpu' | 'node' | 'node-gpu' | 'none';
 
 export interface Group { id: GroupId; title: string; blurb: string }
 
-/** A named scene or preset inside an entry: a direct link when the page reads one, else where to pick it. */
 export interface Item {
   label: string;
   href?: string;
-  /** Searchable names the item also covers, e.g. the body-count variants of one comparison family. */
   covers?: string[];
-  /** A very large scene: the link opens it paused and the chip is marked (see HEAVY_NOTE). */
   heavy?: boolean;
 }
 
-/** Shown with any entry that has heavy items. Paused does not bound the cost: the scene is still built in full. */
 export const HEAVY_NOTE = 'Marked heavy: opens paused, but the whole scene is still built. Memory and time on your device are not qualified.';
 
 export interface Link { label: string; href: string; note?: string }
@@ -35,32 +19,23 @@ export interface Link { label: string; href: string; note?: string }
 export interface Entry {
   id: string;
   title: string;
-  /** One concrete sentence: what to try and what it shows. */
   description: string;
   group: GroupId;
   kind: Kind;
   engines: Engine[];
   requires: Requirement;
-  /** Under active development; behaviour and API may change. */
   experimental?: boolean;
-  /** 2D or 3D, where it matters. */
   dimension?: '2D' | '3D';
-  /** Primary action. Absent for commands, which show `command` instead. */
   href?: string;
   command?: string;
-  /** Repository source path (shown as a "source" link). */
   source?: string;
-  /** Static illustration in /public/gallery (never a screenshot unless `thumbKind` says so). */
   thumb: string;
   thumbKind: 'illustration';
   thumbAlt: string;
   items?: Item[];
-  /** Hint shown above `items` when they cannot be linked directly. */
   pick?: string;
   links?: Link[];
-  /** Honest limits worth reading before drawing conclusions. */
   limits?: string;
-  /** Paired study: the same physical intent built in each engine. */
   pair?: { rapier: string; avbd: string };
 }
 
@@ -84,12 +59,10 @@ export const REQUIREMENT_LABELS: Record<Requirement, string> = {
 
 const scene3D = (name: string): Item => ({ label: name, href: `../index.html?scene=${encodeURIComponent(name)}` });
 const scene2D = (name: string): Item => ({ label: name, href: `../2d.html?scene=${encodeURIComponent(name)}` });
-/** A comparison case: the searchable case ID selects exactly the linked input. */
 const side = (label: string, scene: string): Item => {
   const heavy = isHeavyCase(scene);
   return { label, href: `../compare-side.html?scene=${scene}${heavy ? '&paused=1' : ''}`, covers: [scene], ...(heavy ? { heavy } : {}) };
 };
-/** Comparison cases of 9k bodies and up (rest-grid-10k, pile-10k, ring-9k, ring-110k...), named by their `Nk` count. */
 export function isHeavyCase(id: string): boolean {
   const thousands = /-(\d+)k(?:-|$)/.exec(id);
   return thousands !== null && Number(thousands[1]) >= 9;
@@ -99,7 +72,6 @@ const TWO_D_LIMITS = "The 2D solver is a TypeScript port of the authors' 2D demo
 export const sourceUrl = (path: string) => GITHUB + path;
 
 export const ENTRIES: Entry[] = [
-  // Start here (see FEATURED) is drawn from these entries; every entry belongs to one group.
   {
     id: 'playground-3d', title: '3D physics playground', group: 'contacts', kind: 'playable', engines: ['avbd'], requires: 'webgpu-or-cpu', dimension: '3D',
     description: 'Drag blocks, press Space to fire a cannonball and switch scenes from the menu. A one-time GPU speed check picks the opening scene: a 28,000-brick ring, a 2,000-body wall or a Pyramid.',
@@ -322,7 +294,6 @@ export const ENTRIES: Entry[] = [
   },
 ];
 
-/** The first row: a useful first pick of each sort. Ids of ENTRIES. */
 export const FEATURED: { id: string; why: string }[] = [
   { id: 'playground-3d', why: 'See it move' },
   { id: 'interlocking-pair', why: 'Compare with Rapier' },

@@ -1,10 +1,3 @@
-// Device-free lifecycle helpers for the interlocking study pages. No DOM, Three.js or Rapier imports.
-
-/**
- * Releases resources in reverse acquisition order. Every step runs even when an earlier one throws or rejects,
- * and a promise-returning step finishes before the next starts (the renderer must be gone before its device is
- * destroyed). Disposal is idempotent; a resource acquired after disposal began is released once the running disposal finishes.
- */
 export class DisposableScope {
   readonly #steps: (() => unknown)[] = [];
   readonly #lateError: (error: unknown) => void;
@@ -17,7 +10,6 @@ export class DisposableScope {
     void this.#done.then(() => settle(step)).then(errors => errors.forEach(this.#lateError));
   }
 
-  /** Starts synchronously: steps run back to back until one returns a promise, so a pagehide handler is not deferred. */
   dispose(): Promise<unknown[]> {
     return this.#done ??= (async () => {
       const errors: unknown[] = [];
@@ -36,10 +28,6 @@ async function settle(step: () => unknown): Promise<unknown[]> {
   try { await step(); return []; } catch (error) { return [error]; }
 }
 
-/**
- * Owns the single live study. A reset disposes the old study first and never overlaps another reset;
- * a study that finishes constructing after close() is disposed instead of adopted.
- */
 export function createStudySlot<S extends { dispose(): void }>(create: () => Promise<S>) {
   let current: S | undefined, busy = false, closed = false;
   return {
@@ -71,11 +59,6 @@ export function createStudySlot<S extends { dispose(): void }>(create: () => Pro
 
 export interface FixedStepResult { accumulator: number; steps: number; droppedSeconds: number; error?: unknown }
 
-/**
- * Advances a fixed-step simulation by `delta` seconds, running at most `maxSteps` steps. Debt beyond the cap is
- * reported as dropped time rather than carried. A throwing step stops the frame: its error is returned with the
- * steps that did complete, and the accumulator is cleared so a retry cannot replay stale time.
- */
 export function runFixedSteps(accumulator: number, delta: number, dt: number, maxSteps: number, step: () => void): FixedStepResult {
   accumulator += delta;
   let steps = 0;

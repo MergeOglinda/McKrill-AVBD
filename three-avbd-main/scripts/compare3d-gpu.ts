@@ -1,9 +1,7 @@
-// Compare an optimization with an unchanged checkout on the same device, sequentially.
-// node --experimental-transform-types scripts/compare3d-gpu.ts <baseline checkout>
 import assert from 'node:assert/strict';
 import { resolve, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
-import { device, skip } from '../tests-gpu/device.ts';
+import { device, skip } from './gpu-device.ts';
 
 if (!device) throw new Error(`GPU comparison unavailable: ${skip}`);
 if (!process.argv[2]) throw new Error('Pass the baseline checkout directory');

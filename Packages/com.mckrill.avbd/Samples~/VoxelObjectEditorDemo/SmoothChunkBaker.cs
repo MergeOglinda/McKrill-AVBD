@@ -6,48 +6,31 @@ using System.Threading.Tasks;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>What <see cref="SmoothChunkBaker.Bake"/> is told besides the mesh and the voxels.</summary>
     public sealed class SmoothChunkOptions
     {
-        /// <summary>Angles between neighboring triangles of up to this many degrees are smoothed; larger ones stay sharp edges.</summary>
         public float creaseDegrees = 50f;
 
-        /// <summary>
-        /// The farthest a piece of the mesh is given away, in cells (counted as the largest of the three index differences): a piece in a cell without a voxel goes to the
-        /// nearest voxel that is present, but not to one farther than this. 0 or less: no limit, every piece goes to the nearest voxel wherever it is.
-        /// </summary>
         public int maxReach;
 
-        /// <summary>How many threads the bake may use; 0 or less: one for each processor.</summary>
         public int maxThreads;
 
-        /// <summary>Called, from the thread that bakes, with the name of every stage as it starts (for a progress line). May be null.</summary>
         public Action<string> progress;
 
-        /// <summary>When cancelled, the bake stops soon and throws an <see cref="OperationCanceledException"/>.</summary>
         public CancellationToken cancel;
     }
 
-    /// <summary>The chunks that <see cref="SmoothChunkBaker.Bake"/> made, and what it did to make them.</summary>
     public sealed class SmoothChunkResult
     {
-        /// <summary>The chunk of every voxel that has one (the voxels that are plain boxes are not in it).</summary>
         public readonly Dictionary<VoxelCell, VoxelChunk> chunks = new Dictionary<VoxelCell, VoxelChunk>();
 
         public int vertices, triangles, capTriangles;
-        /// <summary>Cells without a voxel in which the mesh has surface, given to the nearest voxel that is present (all of them, including the ones next to a voxel).</summary>
         public int cellsGivenToAVoxel;
-        /// <summary>Of those, the cells whose nearest voxel is more than one cell away (the surface of a part that was removed or that never had a voxel).</summary>
         public int cellsGivenFarther;
-        /// <summary>The farthest a cell was given, in cells.</summary>
         public int farthestGiven;
-        /// <summary>Cells with surface that no voxel could take (none within the maximum reach).</summary>
         public int cellsLost;
         public int cavityTriangles, piecesInsideOtherShells;
 
-        /// <summary>The threads the bake was allowed to use.</summary>
         public int threads;
-        /// <summary>The time of every stage in milliseconds, in the order they ran.</summary>
         public readonly List<KeyValuePair<string, double>> stageMilliseconds = new List<KeyValuePair<string, double>>();
 
         public double TotalMilliseconds
@@ -61,7 +44,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        /// <summary>For example "3.2 s on 8 threads: orient 0.4, clip 0.9, caps 1.5 (seconds)": the stages that took at least a twentieth of the whole.</summary>
         public string TimingText()
         {
             double total = TotalMilliseconds;
@@ -88,17 +70,6 @@ namespace McKrill.Avbd.Samples
         }
     }
 
-    /// <summary>
-    /// Bakes the smooth surface of a mesh into the voxels of an object: for every voxel on the surface the piece of the mesh that belongs to it (a <see cref="VoxelChunk"/>). It is a port of
-    /// <c>Tools/Voxelize/smooth_chunks.py</c> (the steps and the constants are the same, see that file for the reasoning) with one change that makes it usable after the voxels were edited: the
-    /// mesh in a cell that has no voxel goes to the nearest voxel that is present, wherever that is, not only to one of the 26 cells around it. A voxel that was removed gives its piece of the mesh to the
-    /// voxels that are still there, and a part that was removed whole leaves its mesh glued to the voxels nearest to it.
-    ///
-    /// The work: (1) the mesh is turned into cell units (a cell c is [c, c + 1]); the winding of every shell is turned outward; smooth normals are computed; (2) every triangle is clipped against the
-    /// cells it overlaps; (3) the pieces that are inside another shell (such as the walls of a closed cavity) are left out; (4) the pieces of a cell go to its voxel, or to the nearest voxel;
-    /// (5) the faces of a chunk that border solid that is not in the same chunk get caps (the cross-section of the mesh, found by clipping and a ray test); (6) the vertices are written relative to the center of
-    /// the voxel and welded. Nothing here uses Unity, so it can be run in a test project.
-    /// </summary>
     public static class SmoothChunkBaker
     {
         const double Guard = 3.0e-4;
@@ -116,7 +87,6 @@ namespace McKrill.Avbd.Samples
         const long MaxBins = 4_000_000;
 
         static readonly int[][] Neighbors26 = BuildNeighbors();
-        // the six faces of a cell: the axis and the direction of the outward normal
         static readonly int[][] Faces = { new[] { 0, -1 }, new[] { 0, 1 }, new[] { 1, -1 }, new[] { 1, 1 }, new[] { 2, -1 }, new[] { 2, 1 } };
 
         static int[][] BuildNeighbors()
@@ -130,12 +100,9 @@ namespace McKrill.Avbd.Samples
             return list.ToArray();
         }
 
-        // ---- the inside test --------------------------------------------------------------------------------
-
-        /// <summary>Tells for points whether they are inside a closed mesh: the number of crossings of the ray up (+z) from the point is odd. The triangles are binned by their x, y box.</summary>
         sealed class PointParity
         {
-            readonly double[] tris;   // 9 numbers per triangle
+            readonly double[] tris;
             readonly double[] area2;
             readonly bool empty;
             double bin;
@@ -185,7 +152,6 @@ namespace McKrill.Avbd.Samples
                 bin = Math.Min(MaxBinSize, Math.Max(MinBinSize, 4.0 * usual));
                 bin = Math.Max(bin, Math.Sqrt((maxX - minX) * (maxY - minY) / MaxBins));
 
-                // the table of bins must stay small: a bin size that makes it too large is doubled
                 while (true)
                 {
                     originX = (int)Math.Floor(minX / bin);
@@ -254,7 +220,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        /// <summary>PointParity for a mesh of several shells: a point is inside if it is inside at least one of them.</summary>
         sealed class ShellPointParity
         {
             struct Shell
@@ -266,7 +231,6 @@ namespace McKrill.Avbd.Samples
 
             readonly List<Shell> shells = new List<Shell>();
 
-            /// <summary>`include` (or null for all) tells which triangles take part.</summary>
             public ShellPointParity(double[] tris, int[] labels, bool[] include)
             {
                 var byLabel = new SortedDictionary<int, List<int>>();
@@ -303,7 +267,6 @@ namespace McKrill.Avbd.Samples
                 }
             }
 
-            /// <summary>Is the point inside any shell but the one with the label `skip` (-1: none is left out)?</summary>
             public bool Inside(double[] point, int skip)
             {
                 foreach (Shell shell in shells)
@@ -318,8 +281,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // ---- pieces that are inside another shell -----------------------------------------------------------
-
         static double[] Midpoint(double[] a, double[] b)
         {
             var result = new double[6];
@@ -328,7 +289,6 @@ namespace McKrill.Avbd.Samples
             return result;
         }
 
-        /// <summary>The points at which a piece is tested against the other shells: its corners and its center.</summary>
         static List<double[]> PolygonProbes(List<double[]> polygon)
         {
             var probes = new List<double[]>();
@@ -346,7 +306,6 @@ namespace McKrill.Avbd.Samples
             return probes;
         }
 
-        /// <summary>The parts of a convex polygon (a piece of a triangle of shell `skip`) that are not inside another shell. The count is the number of pieces left out.</summary>
         static void OutsideOfOtherShells(List<double[]> polygon, int skip, ShellPointParity shells, int depth, List<List<double[]>> kept, ref int leftOut)
         {
             List<double[]> probes = PolygonProbes(polygon);
@@ -387,9 +346,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // ---- the mesh in cell units -------------------------------------------------------------------------
-
-        /// <summary>The corners of the triangles as numbers of vertices (3 per triangle): the corners at the same place (to a ten-millionth of the extent of the mesh) have the same number.</summary>
         static int[] WeldedCornerIds(double[] tris, out int vertexCount)
         {
             double[] low = { double.MaxValue, double.MaxValue, double.MaxValue }, high = { double.MinValue, double.MinValue, double.MinValue };
@@ -414,17 +370,16 @@ namespace McKrill.Avbd.Samples
             return corner;
         }
 
-        /// <summary>The shells whose triangles agree about their winding: every edge of the shell is run as often in one direction as in the other (so the shell is also closed).</summary>
         static HashSet<int> ConsistentShells(double[] tris, int[] labels)
         {
             int[] corner = WeldedCornerIds(tris, out _);
-            var balance = new Dictionary<(int, int, int), int>();   // (shell, vertex, vertex)
+            var balance = new Dictionary<(int, int, int), int>();
             for (int t = 0; t < labels.Length; t++)
                 for (int i = 0; i < 3; i++)
                 {
                     int a = corner[3 * t + i], b = corner[3 * t + (i + 1) % 3];
                     if (a == b)
-                        continue;   // a side that is shorter than the weld distance is no edge
+                        continue;
                     var key = (labels[t], Math.Min(a, b), Math.Max(a, b));
                     balance.TryGetValue(key, out int sum);
                     balance[key] = sum + (a < b ? 1 : -1);
@@ -436,7 +391,6 @@ namespace McKrill.Avbd.Samples
             return consistent;
         }
 
-        /// <summary>The shell of every triangle: triangles that share a vertex (at the same place) have the same label; the labels are numbered in the order of the first triangle of each shell.</summary>
         static int[] ShellLabels(double[] tris, out int count)
         {
             int triangleCount = tris.Length / 9;
@@ -474,15 +428,10 @@ namespace McKrill.Avbd.Samples
             return labels;
         }
 
-        /// <summary>
-        /// Makes the winding face outward and drops the triangles that have no area; returns the triangles that are kept, with their labels. A shell with a consistent winding is kept or turned as a
-        /// whole, by the sign of the volume it encloses. Only in a shell without one is every triangle tested by itself (it is turned if a point just in front of it is inside the shell): that test can
-        /// be wrong for a triangle at a sharp edge or a narrow gap, and a wrongly turned triangle is a hole in the drawn surface.
-        /// </summary>
         static double[] OrientOutward(double[] tris, int[] labels, ParallelOptions po, out int[] keptLabels)
         {
             int count = tris.Length / 9;
-            HashSet<int> consistent = ConsistentShells(tris, labels);   // of all triangles: one without area still joins its neighbors
+            HashSet<int> consistent = ConsistentShells(tris, labels);
             var kept = new List<int>();
             var unit = new List<double[]>();
             for (int t = 0; t < count; t++)
@@ -557,7 +506,6 @@ namespace McKrill.Avbd.Samples
             return result;
         }
 
-        /// <summary>Smooth normals for the three corners of every triangle (9 numbers per triangle): the angle-weighted mean of the normals of the triangles that share the corner and whose normals are within the crease angle of this one's.</summary>
         static double[] CornerNormals(double[] tris, double creaseDegrees, ParallelOptions po)
         {
             int count = tris.Length / 9;
@@ -622,9 +570,6 @@ namespace McKrill.Avbd.Samples
             return result;
         }
 
-        // ---- clipping ---------------------------------------------------------------------------------------
-
-        /// <summary>Sutherland-Hodgman against one plane. A vertex is (x, y, z, nx, ny, nz); the vertices on the plane are kept.</summary>
         static List<double[]> ClipAxis(List<double[]> polygon, int axis, double value, bool keepAbove)
         {
             var result = new List<double[]>(polygon.Count + 2);
@@ -675,10 +620,6 @@ namespace McKrill.Avbd.Samples
             last = (int)Math.Floor(high);
         }
 
-        /// <summary>
-        /// Clips a triangle against every cell it overlaps, as cell by cell clipping against the six planes in the order x, y, z (low, high) would, but narrowing the range of cells with every axis.
-        /// Calls `emit` with the cell and the part of the triangle in it, when that has an area.
-        /// </summary>
         static void ClipToCells(List<double[]> triangle, Action<int, int, int, List<double[]>> emit)
         {
             AxisRange(triangle, 0, out int x0, out int x1);
@@ -709,8 +650,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // ---- the caps ---------------------------------------------------------------------------------------
-
         struct P2
         {
             public readonly double u, v;
@@ -731,7 +670,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        /// <summary>The segments in which the convex polygons cross the plane (coordinate `axis` equal to `plane`), as pairs of points in the other two axes (u, v) = ((axis + 1) % 3, (axis + 2) % 3).</summary>
         static List<Segment> SliceSegments(List<List<double[]>> polygons, int axis, double plane)
         {
             int u = (axis + 1) % 3, v = (axis + 2) % 3;
@@ -756,7 +694,6 @@ namespace McKrill.Avbd.Samples
             return segments;
         }
 
-        /// <summary>The points of the polyline that the segments form, if they form exactly one open polyline; else null.</summary>
         static List<P2> Chain(List<Segment> segments)
         {
             var nodes = new List<P2>();
@@ -770,7 +707,7 @@ namespace McKrill.Avbd.Samples
             }
 
             var adjacent = new Dictionary<int, List<int>>();
-            var order = new List<int>();   // the nodes in the order they got a neighbor
+            var order = new List<int>();
             foreach (Segment s in segments)
             {
                 int ia = Node(s.a), ib = Node(s.b);
@@ -817,7 +754,6 @@ namespace McKrill.Avbd.Samples
 
         static double Mod4(double x) => x - 4.0 * Math.Floor(x / 4.0);
 
-        /// <summary>The place of a point on the border of the square as a number in [0, 4) going counterclockwise from the corner (u0, v0), or NaN if the point is not on the border.</summary>
         static double Perimeter(P2 p, double u0, double u1, double v0, double v1)
         {
             const double eps = 1e-7;
@@ -836,7 +772,6 @@ namespace McKrill.Avbd.Samples
         static double Cross(List<P2> points, int a, int b, int c) =>
             (points[b].u - points[a].u) * (points[c].v - points[a].v) - (points[b].v - points[a].v) * (points[c].u - points[a].u);
 
-        /// <summary>Ear clipping of a simple counterclockwise polygon in (u, v): triples of point numbers, or null if it fails.</summary>
         static List<int[]> TriangulatePolygon(List<P2> points)
         {
             int count = points.Count;
@@ -860,7 +795,7 @@ namespace McKrill.Avbd.Samples
                 {
                     int a = index[(i + index.Count - 1) % index.Count], b = index[i], c = index[(i + 1) % index.Count];
                     if (Cross(points, a, b, c) <= 1e-14)
-                        continue;   // a reflex corner, or a straight or doubled one
+                        continue;
                     bool blocked = false;
                     foreach (int j in index)
                         if (j != a && j != b && j != c && StrictlyInside(j, a, b, c))
@@ -877,7 +812,6 @@ namespace McKrill.Avbd.Samples
                 }
                 if (!found)
                 {
-                    // no ear: straight or doubled points keep the polygon from shrinking: take one out and go on, or give up
                     int straight = -1;
                     for (int i = 0; i < index.Count; i++)
                         if (Math.Abs(Cross(points, index[(i + index.Count - 1) % index.Count], index[i], index[(i + 1) % index.Count])) <= 1e-14)
@@ -898,7 +832,6 @@ namespace McKrill.Avbd.Samples
         static double TriangleTwiceArea(List<P2> polygon, int[] t) =>
             (polygon[t[1]].u - polygon[t[0]].u) * (polygon[t[2]].v - polygon[t[0]].v) - (polygon[t[1]].v - polygon[t[0]].v) * (polygon[t[2]].u - polygon[t[0]].u);
 
-        /// <summary>The cap when the cross-section within the square is one polyline from a point of the border to another: it cuts the square into two parts, of which one is inside. Null if the case is not this one.</summary>
         static List<P2[]> CapFromOneChain(List<P2> chain, double u0, double u1, double v0, double v1, Func<double, double, bool> isInside)
         {
             double ta = Perimeter(chain[0], u0, u1, v0, v1);
@@ -915,7 +848,6 @@ namespace McKrill.Avbd.Samples
             {
                 List<P2> first = part == 0 ? chain : reversed;
                 double taPart = part == 0 ? ta : tb, tbPart = part == 0 ? tb : ta;
-                // this part is bounded by the polyline (from the point at taPart to the point at tbPart) and the border from tbPart back to taPart, counterclockwise
                 var polygon = new List<P2>(first);
                 var ordered = new List<int>();
                 for (int k = 0; k < 4; k++)
@@ -934,21 +866,19 @@ namespace McKrill.Avbd.Samples
                     twiceArea += p.u * q.v - q.u * p.v;
                 }
                 if (twiceArea < 0.0)
-                    return null;   // the polyline folds back on itself: not a simple cut
+                    return null;
                 List<int[]> triangles = TriangulatePolygon(polygon);
                 if (triangles == null)
                     return null;
                 polygons[part] = polygon;
                 partTriangles[part] = triangles;
             }
-            // the two parts together are the square (a check of the cut)
             double total = 0.0;
             for (int part = 0; part < 2; part++)
                 foreach (int[] t in partTriangles[part])
                     total += 0.5 * TriangleTwiceArea(polygons[part], t);
             if (Math.Abs(total - (u1 - u0) * (v1 - v0)) > 1e-6 * (u1 - u0) * (v1 - v0))
                 return null;
-            // which part is inside: look at the middle of the largest triangle of the first one, which is far from the cut
             int[] best = null;
             double bestArea = double.MinValue;
             foreach (int[] t in partTriangles[0])
@@ -971,10 +901,6 @@ namespace McKrill.Avbd.Samples
             return result;
         }
 
-        /// <summary>
-        /// The inside of a cross-section within the square [u0, u1] x [v0, v1], as triangles in (u, v), counterclockwise. The usual case, one polyline from one point of the border to another, is cut into two
-        /// polygons that are triangulated. Any other case: the square is cut into slabs at the u of every segment end; in a slab the segments that span it do not cross, so the space between two of them alternates inside, outside.
-        /// </summary>
         static List<P2[]> CapPolygons(List<Segment> segments, double u0, double u1, double v0, double v1, Func<double, double, bool> isInside)
         {
             if (segments.Count > 0)
@@ -994,7 +920,7 @@ namespace McKrill.Avbd.Samples
                 if (s.b.u > u0 && s.b.u < u1) cutSet.Add(s.b.u);
             }
             var cuts = new List<double>(cutSet);
-            var lines = new List<double[]>();   // (u of the start, v there, u of the end, v there), the start has the smaller u
+            var lines = new List<double[]>();
             foreach (Segment s in segments)
             {
                 double ua = s.a.u, va = s.a.v, ub = s.b.u, vb = s.b.v;
@@ -1041,7 +967,6 @@ namespace McKrill.Avbd.Samples
                 var middles = new double[borders.Count];
                 for (int i = 0; i < borders.Count; i++)
                     middles[i] = 0.5 * (borders[i][0] + borders[i][1]);
-                // the space between two borders alternates between inside and outside; the thickest space tells which it is: the point is far from any surface
                 int thickest = 0;
                 double thickestSize = double.MinValue;
                 for (int i = 0; i < borders.Count - 1; i++)
@@ -1072,8 +997,6 @@ namespace McKrill.Avbd.Samples
             return triangles;
         }
 
-        // ---- the baking -------------------------------------------------------------------------------------
-
         sealed class Piece
         {
             public readonly int triangle;
@@ -1088,8 +1011,8 @@ namespace McKrill.Avbd.Samples
 
         sealed class ChunkBuild
         {
-            public readonly List<double[]> vertices = new List<double[]>();   // (x, y, z, nx, ny, nz) in cell units
-            public readonly List<int> triangles = new List<int>();            // three vertex numbers each
+            public readonly List<double[]> vertices = new List<double[]>();
+            public readonly List<int> triangles = new List<int>();
         }
 
         static void AddTriangle(ChunkBuild chunk, double[] a, double[] b, double[] c)
@@ -1113,11 +1036,6 @@ namespace McKrill.Avbd.Samples
             return corner;
         }
 
-        /// <summary>
-        /// The nearest voxel that is present to a cell that has none: the one whose box is nearest to `centroid` (a point in the cell); ties go to the one nearer in steps, then the first by index. Searches in growing
-        /// shells around the cell and stops when no farther shell can hold a nearer box; when the shells would hold more cells than there are voxels it goes over the voxels instead. `maxReach` (0: none) limits the
-        /// largest index difference. Returns false when there is no voxel within reach.
-        /// </summary>
         static bool NearestVoxel(VoxelCell cell, double[] centroid, HashSet<VoxelCell> solid, VoxelCell[] voxelList, int maxReach, out VoxelCell best)
         {
             best = default;
@@ -1153,7 +1071,6 @@ namespace McKrill.Avbd.Samples
                 visited += ring;
                 if (visited > 4L * voxelList.Length + 64)
                 {
-                    // the shells would hold more cells than there are voxels: look at the voxels
                     found = false;
                     bestDistance = double.MaxValue;
                     bestSteps = int.MaxValue;
@@ -1182,13 +1099,6 @@ namespace McKrill.Avbd.Samples
             return found;
         }
 
-        /// <summary>
-        /// Bakes the chunks of the voxels.
-        /// </summary>
-        /// <param name="triangles">The mesh: nine floats for each triangle (three corners, xyz), in the units of the object (the units of the voxel size and the origin) and in its frame (y up).</param>
-        /// <param name="originX">The origin of the grid of the object (the world position of the lower corner of cell (0, 0, 0)).</param>
-        /// <param name="voxelSize">The edge of a voxel.</param>
-        /// <param name="voxels">The voxels that are present (cells; the indices may be negative).</param>
         public static SmoothChunkResult Bake(float[] triangles, float originX, float originY, float originZ, float voxelSize, IReadOnlyCollection<VoxelCell> voxels, SmoothChunkOptions options)
         {
             if (options == null)
@@ -1198,8 +1108,6 @@ namespace McKrill.Avbd.Samples
                 return result;
             int threads = options.maxThreads > 0 ? options.maxThreads : Math.Max(1, Environment.ProcessorCount);
             result.threads = threads;
-            // The stages that fan out (the ray tests, the clipping, the caps and the welding) split their work over the threads: the work items are independent, read the same data and
-            // write each its own slot, and the results are joined in the order of the items, so the chunks do not depend on the number of threads or on their timing.
             var po = new ParallelOptions { MaxDegreeOfParallelism = threads, CancellationToken = options.cancel };
             var clock = Stopwatch.StartNew();
             string stageName = null;
@@ -1222,7 +1130,6 @@ namespace McKrill.Avbd.Samples
             solid.CopyTo(voxelList);
             Array.Sort(voxelList);
 
-            // the mesh in cell units, shrunk about the middle of its box and the voxels' by Guard and nudged, so that no face lies exactly in a plane between cells
             int triangleCount = triangles.Length / 9;
             var cellTris = new double[9 * triangleCount];
             double[] origin = { originX, originY, originZ };
@@ -1253,7 +1160,6 @@ namespace McKrill.Avbd.Samples
                 cellTris[m] = center[a] + (cellTris[m] - center[a]) * shrink[a] + GuardOffset[a];
             }
 
-            // 1. the shells, the winding turned outward, the smooth normals
             Stage("shells");
             int[] allLabels = ShellLabels(cellTris, out int shellCount);
             Stage("orient");
@@ -1267,7 +1173,6 @@ namespace McKrill.Avbd.Samples
             Stage("normals");
             double[] normals = CornerNormals(tris, options.creaseDegrees, po);
 
-            // 2. clip every triangle against the cells it overlaps (all of them: the surface of a part whose voxels were removed passes through cells that are far from any voxel)
             Stage("clip");
             var pieces = new Dictionary<VoxelCell, List<Piece>>();
             const int ClipBlock = 256;
@@ -1287,7 +1192,7 @@ namespace McKrill.Avbd.Samples
                 }
                 blockPieces[block] = found;
             });
-            foreach (List<KeyValuePair<VoxelCell, Piece>> found in blockPieces)   // in the order of the triangles
+            foreach (List<KeyValuePair<VoxelCell, Piece>> found in blockPieces)
                 foreach (KeyValuePair<VoxelCell, Piece> pair in found)
                 {
                     if (!pieces.TryGetValue(pair.Key, out List<Piece> list))
@@ -1297,9 +1202,6 @@ namespace McKrill.Avbd.Samples
             blockPieces = null;
 
             Stage("cavities");
-            // 2a. closed cavities. The wall of one is a connected piece of the mesh of its own (a shell) that is inside another shell and of which no triangle is in a cell that is not a voxel or that has
-            // an empty cell next to it. It is decided for the shell as a whole: a triangle of the outer surface can also have voxels all around it (the side of a narrow groove or recess), and without it
-            // the groove has no sides and the inside test of the caps is wrong for the points above it. The walls are only counted here: 2b leaves them out, and the inside test keeps them (the cavity is solid)
             var outsideCache = new Dictionary<VoxelCell, bool>();
             bool OnTheOutside(VoxelCell cell)
             {
@@ -1349,7 +1251,6 @@ namespace McKrill.Avbd.Samples
                 result.cavityTriangles = cavityCount;
             }
 
-            // 2b. a mesh of several shells is the union of them: the pieces of a shell that are inside another shell are inside the object
             if (shells != null)
             {
                 Stage("other shells");
@@ -1381,10 +1282,9 @@ namespace McKrill.Avbd.Samples
             }
 
             Stage("owners");
-            // 3. who owns what: a cell that is a voxel is its own chunk's; the pieces of a cell that is not a voxel go to the nearest voxel that is present
             var owner = new Dictionary<VoxelCell, VoxelCell>();
             var cellsWithPieces = new List<VoxelCell>(pieces.Keys);
-            cellsWithPieces.Sort();   // the same order every time
+            cellsWithPieces.Sort();
             foreach (VoxelCell cell in cellsWithPieces)
             {
                 if (solid.Contains(cell))
@@ -1422,7 +1322,6 @@ namespace McKrill.Avbd.Samples
                     result.cellsLost++;
                 }
             }
-            // the voxels that have no pieces are plain boxes, but they are solid: a chunk next to one needs a cap
             VoxelCell ChunkOf(VoxelCell cell, out bool has)
             {
                 if (owner.TryGetValue(cell, out VoxelCell chunkVoxel))
@@ -1434,7 +1333,6 @@ namespace McKrill.Avbd.Samples
                 return cell;
             }
 
-            // for the faces of the cells: does a solid cell that is not in this chunk's cells border it? "relevant" is a voxel or a cell next to one (where no piece means no mesh solid)
             bool Relevant(VoxelCell cell)
             {
                 if (solid.Contains(cell))
@@ -1446,11 +1344,9 @@ namespace McKrill.Avbd.Samples
             }
 
             Stage("caps");
-            // 4. the geometry of every chunk: its pieces, and the caps of the cells' faces that border another solid
-            var parity = new ShellPointParity(tris, labels, null);   // every triangle: a ray that misses a surface it crosses would turn the inside out
+            var parity = new ShellPointParity(tris, labels, null);
             var chunks = new Dictionary<VoxelCell, ChunkBuild>();
             int capCount = 0;
-            // every cell builds its own part of the chunk of its owner (the pieces of the cell and the caps of its faces), the parts are joined in the order of the cells
             var fragments = new ChunkBuild[cellsWithPieces.Count];
             var fragmentCaps = new int[cellsWithPieces.Count];
             Parallel.For(0, cellsWithPieces.Count, po, cellNumber =>
@@ -1474,9 +1370,9 @@ namespace McKrill.Avbd.Samples
                     var across = new VoxelCell(cell.i + (axis == 0 ? side : 0), cell.j + (axis == 1 ? side : 0), cell.k + (axis == 2 ? side : 0));
                     VoxelCell acrossChunk = ChunkOf(across, out bool acrossHas);
                     if (acrossHas && acrossChunk.Equals(chunkVoxel))
-                        continue;   // the same chunk goes on there: no face
+                        continue;
                     if (!solid.Contains(across) && !pieces.ContainsKey(across) && Relevant(across))
-                        continue;   // no solid there: the surface of the mesh is the end
+                        continue;
                     double plane = (axis == 0 ? cell.i : axis == 1 ? cell.j : cell.k) + (side > 0 ? 1.0 : 0.0);
                     int u = (axis + 1) % 3, v = (axis + 2) % 3;
                     int[] cellIndex = { cell.i, cell.j, cell.k };
@@ -1494,7 +1390,7 @@ namespace McKrill.Avbd.Samples
 
                     foreach (P2[] tri in CapPolygons(segments, cellIndex[u], cellIndex[u] + 1.0, cellIndex[v], cellIndex[v] + 1.0, IsInside))
                     {
-                        P2 p0 = tri[0], p1 = side > 0 ? tri[1] : tri[2], p2 = side > 0 ? tri[2] : tri[1];   // counterclockwise in (u, v) looks along -axis from +axis: normal +axis
+                        P2 p0 = tri[0], p1 = side > 0 ? tri[1] : tri[2], p2 = side > 0 ? tri[2] : tri[1];
                         AddTriangle(chunk, CapCorner(axis, u, v, plane, p0.u, p0.v, side), CapCorner(axis, u, v, plane, p1.u, p1.v, side), CapCorner(axis, u, v, plane, p2.u, p2.v, side));
                         caps++;
                     }
@@ -1518,7 +1414,6 @@ namespace McKrill.Avbd.Samples
             }
             fragments = null;
 
-            // 4b. a voxel that has no pieces of its own but owns the pieces of the cells around it (the surface passes outside of it) is solid all through: its faces toward other chunks are whole squares
             var ownersWithoutPieces = new List<VoxelCell>();
             var seenOwners = new HashSet<VoxelCell>();
             foreach (VoxelCell cell in cellsWithPieces)
@@ -1553,7 +1448,6 @@ namespace McKrill.Avbd.Samples
             }
 
             Stage("weld");
-            // 5. out: relative to the center of the voxel, in the units of the object, welded (a chunk at a time, on the threads)
             var order = new List<VoxelCell>(chunks.Keys);
             order.Sort();
             var built = new VoxelChunk[order.Count];

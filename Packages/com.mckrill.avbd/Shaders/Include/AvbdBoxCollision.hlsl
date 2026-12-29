@@ -3,12 +3,6 @@
 
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdQuaternion.hlsl"
 
-// Box-box narrow phase: separating-axis test over 15 axes, then either face clipping (up to 8 contacts) or one edge-edge contact. A port of
-// Reference/Solver/BoxCollision.cs, which ports upstream's collide.cpp; the feature keys are the same so that warm starting matches.
-//
-// Written with vectors only and no out parameters, so that Tools/HlslParity can compile this file as C++ and compare it with upstream.
-// The result is left in the g_ variables below, which are per-thread (static) in a compute shader.
-
 #define AVBD_BOX_MAX_CONTACTS 8
 #define AVBD_POLY_VERTS 16
 
@@ -16,11 +10,10 @@
 #define AVBD_PLANE_EPSILON       1.0e-5
 #define AVBD_CONTACT_MERGE_DIST_SQ 1.0e-6
 
-// Packed into the top byte of the feature key, so they must not change.
 #define AVBD_AXIS_FACE_A 0
 #define AVBD_AXIS_FACE_B 1
 #define AVBD_AXIS_EDGE   2
-#define AVBD_SAT_NO_AXIS 0xFFFFFFFFu // the axis index of a box that the separating axis does not belong to (the face axes are of one box)
+#define AVBD_SAT_NO_AXIS 0xFFFFFFFFu
 
 struct AvbdObb
 {
@@ -39,7 +32,7 @@ struct AvbdSatAxis
     float separation;
     float3 normalAB;
     bool valid;
-    bool gap; // set when the axis separates the boxes
+    bool gap;
 };
 
 struct AvbdFaceAxes
@@ -50,13 +43,11 @@ struct AvbdFaceAxes
     float extentV;
 };
 
-// Input poses of the pair being collided (set by AvbdCollideBoxes).
 static float3 g_posA;
 static float4 g_rotA;
 static float3 g_posB;
 static float4 g_rotB;
 
-// Output: contacts in A's and B's body space, their feature keys, and the contact normal pointing from B to A (the first row of the basis).
 static int    g_contactCount;
 static int    g_contactKey[AVBD_BOX_MAX_CONTACTS];
 static float3 g_contactRA[AVBD_BOX_MAX_CONTACTS];
@@ -64,7 +55,6 @@ static float3 g_contactRB[AVBD_BOX_MAX_CONTACTS];
 static float3 g_contactMid[AVBD_BOX_MAX_CONTACTS];
 static float3 g_normalBA;
 
-// Clipping scratch: two polygons of AVBD_POLY_VERTS vertices, the first at 0 and the second at AVBD_POLY_VERTS.
 static float3 g_clip[2 * AVBD_POLY_VERTS];
 
 AvbdObb AvbdMakeObb(float3 position, float4 rotation, float3 size)
@@ -150,8 +140,6 @@ uint AvbdChooseIncidentFaceAxis(AvbdObb box, float3 referenceNormal)
     return axis;
 }
 
-// Sutherland-Hodgman clip of the polygon at g_clip[srcBase ..] against the half-space dot(planeNormal, p) <= planeOffset. The result goes to
-// the other half of g_clip. Returns its vertex count.
 int AvbdClipPolygonAgainstPlane(int srcBase, int inCount, float3 planeNormal, float planeOffset)
 {
     if (inCount <= 0)
@@ -261,13 +249,11 @@ AvbdSatAxis AvbdTestAxis(AvbdObb boxA, AvbdObb boxB, float3 delta, float3 axis, 
     return best;
 }
 
-// The edge of the box along axisIndex that is furthest in direction dir. The two end points are returned in a pair of statics.
 static float3 g_edge0;
 static float3 g_edge1;
 
 void AvbdSupportEdge(AvbdObb box, uint axisIndex, float3 dir)
 {
-    // Unsigned: the modulus of a signed integer is slower.
     uint axis1 = (axisIndex + 1u) % 3u;
     uint axis2 = (axisIndex + 2u) % 3u;
 
@@ -358,7 +344,6 @@ int AvbdBuildFaceManifold(AvbdObb boxA, AvbdObb boxB, bool referenceIsA, uint re
     }
     float3 referenceOutward = referenceIsA ? normalAB : -normalAB;
 
-    // Reference face frame.
     float3 refAxis = AvbdObbAxis(referenceBox, referenceAxis);
     float refSign = dot(referenceOutward, refAxis) >= 0.0 ? 1.0 : -1.0;
     float3 refNormal = refAxis * refSign;
@@ -367,7 +352,6 @@ int AvbdBuildFaceManifold(AvbdObb boxA, AvbdObb boxB, bool referenceIsA, uint re
 
     uint incidentAxis = AvbdChooseIncidentFaceAxis(incidentBox, refNormal);
 
-    // Incident face, facing the reference face.
     float3 incAxis = AvbdObbAxis(incidentBox, incidentAxis);
     float incSign = dot(incAxis, refNormal) > 0.0 ? -1.0 : 1.0;
     float3 incNormal = incAxis * incSign;
@@ -380,7 +364,6 @@ int AvbdBuildFaceManifold(AvbdObb boxA, AvbdObb boxB, bool referenceIsA, uint re
     g_clip[3] = incCenter + incFace.u * incFace.extentU - incFace.v * incFace.extentV;
     int count = 4;
 
-    // Clip the incident face against the four side planes of the reference face. The polygon ping-pongs between the halves of g_clip.
     float3 n0 = refFace.u;
     float o0 = dot(n0, refCenter) + refFace.extentU;
     count = AvbdClipPolygonAgainstPlane(0, count, n0, o0);
@@ -405,7 +388,6 @@ int AvbdBuildFaceManifold(AvbdObb boxA, AvbdObb boxB, bool referenceIsA, uint re
     if (count == 0)
         return 0;
 
-    // After four clips the polygon is back in the first half.
     g_contactCount = 0;
     int featurePrefix = (referenceIsA ? AVBD_AXIS_FACE_A : AVBD_AXIS_FACE_B) << 24;
     featurePrefix |= (int)(referenceAxis & 0xFFu) << 16;
@@ -462,8 +444,6 @@ int AvbdBuildEdgeContact(AvbdObb boxA, AvbdObb boxB, uint axisA, uint axisB, flo
     return g_contactCount;
 }
 
-// Collides two boxes (full sizes, not half extents). Returns the number of contacts, 0 if the boxes do not overlap, and leaves them in the
-// g_contact* statics together with g_normalBA, the contact normal pointing from B to A.
 int AvbdCollideBoxes(float3 posA, float4 rotA, float3 sizeA, float3 posB, float4 rotB, float3 sizeB)
 {
     g_contactCount = 0;
@@ -533,4 +513,4 @@ int AvbdCollideBoxes(float3 posA, float4 rotA, float3 sizeA, float3 posB, float4
     return AvbdBuildFaceManifold(boxA, boxB, false, best.indexB, best.normalAB);
 }
 
-#endif // MCKRILL_AVBD_BOX_COLLISION_INCLUDED
+#endif

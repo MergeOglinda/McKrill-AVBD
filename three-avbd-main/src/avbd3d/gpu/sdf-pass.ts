@@ -1,4 +1,3 @@
-// Experimental standalone SDF pass. Importing this file never creates a GPU device.
 import type { Field } from '../ref/sdf/shapes.ts';
 import type { SdfBody } from '../ref/sdf/body.ts';
 import { collisionParams, type CollisionParams } from '../ref/sdf/manifold.ts';
@@ -6,14 +5,8 @@ import { sdfHistorySource } from './wgsl-sdf-history.ts';
 import { sdfNarrowphaseSource } from './wgsl-sdf.ts';
 import { packSdfAtlas, packSdfBodies, packSdfPairs, packSdfParams, decodeSdfResults, checkSdfPointCapacity, sdfResultWords, SDF_BODY_WORDS, SDF_MAX_POINTS, type SdfAtlas, type SdfPair, type GpuSdfResult } from './sdf-layout.ts';
 export interface SdfPassOptions { maxBodies: number; maxPairs: number; maxAtlasBytes?: number; meshVertexContacts?: boolean;
-  /** Points per pair result (default 5): bounds cacheSize ≤ maxPoints−1 and cache + samples ≤ maxPoints. */
   maxPoints?: number;
-  /** Diagnostic fallback for exact serial/parallel witness comparison. */
   parallelMeshWitnesses?: boolean }
-/** Standalone pass, also used by the internal production collision bridge.
- * Pairs are supplied by the caller; previous slots explicitly remap cache across
- * pair reorderings. Change pair keys when body slots are recycled or fields change.
- */
 export class SdfNarrowphasePass {
   readonly device: GPUDevice;
   readonly atlas: SdfAtlas;
@@ -37,9 +30,7 @@ export class SdfNarrowphasePass {
   private count = 0;
   private stepIndex = 0;
   private disposed = false;
-  /** Points per pair result, fixed at creation. */
   get maxPoints(): number { return this.options.maxPoints ?? SDF_MAX_POINTS; }
-  /** Words per pair result for this pass. */
   get resultWords(): number { return sdfResultWords(this.maxPoints); }
   static async create(device: GPUDevice, fields: readonly Field[], options: SdfPassOptions): Promise<SdfNarrowphasePass> {
     for (const value of [options.maxBodies, options.maxPairs]) if (!Number.isSafeInteger(value) || value < 1) throw new Error('SDF capacities must be positive integers');
@@ -48,7 +39,6 @@ export class SdfNarrowphasePass {
     if (options.maxBodies*SDF_BODY_WORDS*4>limit || options.maxPairs*resultWords*4>limit || Math.ceil(options.maxPairs/64)>device.limits.maxComputeWorkgroupsPerDimension) throw new Error('SDF pass capacities exceed device limits');
     if (device.limits.maxStorageBuffersPerShaderStage<5 || device.limits.maxComputeInvocationsPerWorkgroup<64) throw new Error('Device cannot run the SDF pass');
     const atlas=packSdfAtlas(fields,Math.min(options.maxAtlasBytes ?? 64*1024*1024,limit),options.meshVertexContacts);
-    // Bound the optional per-body seed cache; small scenes and large allocations keep the direct path.
     const stride=fields.reduce((n,f)=>Math.max(n,f.seeds.length),0);
     const seedStride=device.limits.maxStorageBuffersPerShaderStage>=6 && options.maxBodies>=256 && options.maxBodies<=device.limits.maxComputeWorkgroupsPerDimension && Math.ceil(stride/64)<=device.limits.maxComputeWorkgroupsPerDimension && stride*options.maxBodies*16<=Math.min(limit,128*1024*1024)?stride:0;
     const parallelSupports=!!options.meshVertexContacts && options.parallelMeshWitnesses!==false && !seedStride && device.limits.maxStorageBuffersPerShaderStage>=6 && options.maxPairs*32<=Math.min(limit,64*1024*1024);
@@ -87,8 +77,6 @@ export class SdfNarrowphasePass {
       throw error;
     }
   }
-  /** Writes and submits exactly one pass, so uniform uploads cannot race an
-   * unsubmitted encoder. No implicit readback or solver integration. */
   step(bodies: readonly SdfBody[], pairs: readonly SdfPair[], dt: number, params: CollisionParams=collisionParams()): void {
     if(this.disposed) throw new Error('SDF pass is disposed');
     if(params.meshVertexContacts && !this.options.meshVertexContacts)throw new Error('meshVertexContacts must be enabled when creating the SDF pass');
@@ -103,12 +91,10 @@ export class SdfNarrowphasePass {
     if(pairs.length) { const pass=encoder.beginComputePass(); this.encodeSeeds(pass,params); this.encodeSupports(pass,pairs.length,params); pass.setPipeline(this.pipeline); pass.setBindGroup(0,this.groups[next]); pass.dispatchWorkgroups(Math.ceil(pairs.length/64)); pass.end(); }
     this.device.queue.submit([encoder.finish()]); this.current=next; this.count=pairs.length; this.stepIndex=(this.stepIndex+1)>>>0;
   }
-  /** Internal bridge bindings; poses may be prepared directly from production GPU bodies. */
   get storage() {
     return { atlas: this.shapeBuffer, bodies: this.bodyBuffer, pairs: this.pairBuffer,
       current: this.output[this.current], previous: this.output[this.current^1] };
   }
-  /** The caller submits this pass before preparing another step. No implicit readback. */
   encodeFromGpu(pass: GPUComputePassEncoder, bodyCount: number, pairs: readonly SdfPair[], dt: number, params: CollisionParams, preparePairs?: () => void): void {
     if(this.disposed) throw new Error('SDF pass is disposed');
     if(params.meshVertexContacts && !this.options.meshVertexContacts)throw new Error('meshVertexContacts must be enabled when creating the SDF pass');
@@ -123,7 +109,6 @@ export class SdfNarrowphasePass {
     if(pairs.length) { this.encodeSupports(pass,pairs.length,params); pass.setPipeline(this.pipeline); pass.setBindGroup(0,this.groups[next]); pass.dispatchWorkgroups(Math.ceil(pairs.length/64)); }
     this.current=next; this.count=pairs.length; this.stepIndex=(this.stepIndex+1)>>>0;
   }
-  /** GPU broadphase fills candidates and remaps previous slots before dispatch. */
   encodeGeneratedPairs(pass: GPUComputePassEncoder, dt: number, params: CollisionParams, preparePairs: () => void): void {
     if(this.disposed) throw new Error('SDF pass is disposed');
     if(params.meshVertexContacts && !this.options.meshVertexContacts)throw new Error('meshVertexContacts must be enabled when creating the SDF pass');
@@ -146,7 +131,6 @@ export class SdfNarrowphasePass {
       pass.dispatchWorkgroups(Math.ceil(this.seedStride/64),this.options.maxBodies);
     }
   }
-  /** Reuse the immutable atlas and pipelines when only candidate capacity changes. */
   resized(maxPairs:number): SdfNarrowphasePass {
     if(this.disposed)throw new Error('SDF pass is disposed');
     const limit=Math.min(this.device.limits.maxBufferSize,this.device.limits.maxStorageBufferBindingSize);
@@ -155,7 +139,6 @@ export class SdfNarrowphasePass {
     if(this.witnessBuffer && maxPairs*32>Math.min(limit,64*1024*1024))throw new Error('SDF mesh witness growth exceeds cache byte limit');
     return new SdfNarrowphasePass(this.device,this.atlas,{...this.options,maxPairs},this.pipeline,this.historyPipeline,this.seedPipeline,this.seedStride,this.supportPipeline);
   }
-  /** GPU-only migration. The owner must install the replacement before another step. */
   inheritHistory(previous:SdfNarrowphasePass,retained:readonly boolean[]): void {
     if(this.disposed||previous.disposed||this.device!==previous.device||this===previous)throw new Error('Invalid SDF history owner');
     if(retained.length!==this.options.maxBodies)throw new Error('Invalid SDF retained slot count');

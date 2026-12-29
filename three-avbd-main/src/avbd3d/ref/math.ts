@@ -1,8 +1,3 @@
-// Vector, quaternion and 3x3 helpers matching avbd-demo3d's maths.h operation for operation,
-// so the f64 port reproduces the C++ (compiled in double) to round-off. Everything writes to
-// an `out` argument (safe to alias with the inputs) to keep the solver loops allocation-free.
-// Matrices are row-major Float64Array(9); quaternions are (x, y, z, w).
-
 export type V3 = Float64Array;
 export type Quat = Float64Array;
 export type M3 = Float64Array;
@@ -16,8 +11,6 @@ export const sign = (x: number): number => (x < 0 ? -1 : x > 0 ? 1 : 0);
 export const min = (a: number, b: number): number => (a < b ? a : b);
 export const max = (a: number, b: number): number => (a > b ? a : b);
 export const clamp = (x: number, a: number, b: number): number => max(a, min(b, x));
-
-// float3
 
 export const dot = (a: ArrayLike<number>, b: ArrayLike<number>): number => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 export const lengthSq = (v: ArrayLike<number>): number => dot(v, v);
@@ -36,15 +29,12 @@ export const scale3 = (out: V3, a: ArrayLike<number>, s: number): V3 => set3(out
 export const div3 = (out: V3, a: ArrayLike<number>, s: number): V3 => set3(out, a[0] / s, a[1] / s, a[2] / s);
 export const neg3 = (out: V3, a: ArrayLike<number>): V3 => set3(out, -a[0], -a[1], -a[2]);
 export const abs3 = (out: V3, a: ArrayLike<number>): V3 => set3(out, Math.abs(a[0]), Math.abs(a[1]), Math.abs(a[2]));
-/** out = a + b * s */
 export const addScaled3 = (out: V3, a: ArrayLike<number>, b: ArrayLike<number>, s: number): V3 =>
   set3(out, a[0] + b[0] * s, a[1] + b[1] * s, a[2] + b[2] * s);
 export const normalize3 = (out: V3, v: ArrayLike<number>): V3 => div3(out, v, length(v));
 
 export const cross = (out: V3, a: ArrayLike<number>, b: ArrayLike<number>): V3 =>
   set3(out, a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]);
-
-// quat
 
 export function set4(out: Quat, x: number, y: number, z: number, w: number): Quat {
   out[0] = x;
@@ -82,18 +72,11 @@ export function qnormalize(out: Quat, q: ArrayLike<number>): Quat {
 const qs = new Float64Array(4);
 const qs2 = new Float64Array(4);
 
-/** The demo's `quat - quat`: rotation vector (small angle) taking b to a, 2·vec(a·b⁻¹). */
 export function qsub(out: V3, a: ArrayLike<number>, b: ArrayLike<number>): V3 {
   qmul(qs, a, qinverse(qs, b));
   return set3(out, qs[0] * 2, qs[1] * 2, qs[2] * 2);
 }
 
-/**
- * The angle (rad, 0 to π) of the turn from orientation a to b, a⁻¹·b, whatever sign each quaternion
- * has (q and −q are one rotation): 2·atan2(|vec|, |w|), which is exact for small turns where an acos
- * of the dot is not, and exactly 0 for equal quaternions. `ao` and `bo` are where each starts in its
- * array (a joint record holds two). Not in maths.h.
- */
 export function qangle(a: ArrayLike<number>, b: ArrayLike<number>, ao = 0, bo = 0): number {
   if (a[ao] === b[bo] && a[ao + 1] === b[bo + 1] && a[ao + 2] === b[bo + 2] && a[ao + 3] === b[bo + 3]) return 0;
   const ax = -a[ao], ay = -a[ao + 1], az = -a[ao + 2], aw = a[ao + 3];
@@ -105,7 +88,6 @@ export function qangle(a: ArrayLike<number>, b: ArrayLike<number>, ao = 0, bo = 
   return 2 * Math.atan2(Math.sqrt(x * x + y * y + z * z), Math.abs(w));
 }
 
-/** The demo's `quat + float3`: integrate a rotation vector, normalize(a + (b, 0)·a·½). */
 export function qaddv(out: Quat, a: ArrayLike<number>, b: ArrayLike<number>): Quat {
   set4(qs2, b[0], b[1], b[2], 0);
   qmul(qs2, qs2, a);
@@ -132,12 +114,9 @@ export function transform(out: V3, p: ArrayLike<number>, q: ArrayLike<number>, v
   return add3(out, ts, p);
 }
 
-/** Rotate by the conjugate of q (world to body-local for a unit quaternion). */
 export function rotateInv(out: V3, q: ArrayLike<number>, v: ArrayLike<number>): V3 {
   return rotate(out, conjugate(qs, q), v);
 }
-
-// float3x3 (row-major)
 
 export function diagonal(out: M3, a: number, b: number, c: number): M3 {
   out.fill(0);
@@ -174,7 +153,6 @@ export function transpose(out: M3, a: M3): M3 {
   return out;
 }
 
-/** out = a · b, each entry dot(a.row(i), b.col(j)) as in maths.h. */
 export function mul(out: M3, a: M3, b: M3): M3 {
   const a0 = a[0], a1 = a[1], a2 = a[2], a3 = a[3], a4 = a[4], a5 = a[5], a6 = a[6], a7 = a[7], a8 = a[8];
   const b0 = b[0], b1 = b[1], b2 = b[2], b3 = b[3], b4 = b[4], b5 = b[5], b6 = b[6], b7 = b[7], b8 = b[8];
@@ -210,13 +188,11 @@ export function negm(out: M3, a: M3): M3 {
   return out;
 }
 
-/** outer(a, b): rows b·a.x, b·a.y, b·a.z. */
 export function outer(out: M3, a: ArrayLike<number>, b: ArrayLike<number>): M3 {
   for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) out[i * 3 + j] = b[j] * a[i];
   return out;
 }
 
-/** Diagonal of the column norms (the paper's lumped geometric stiffness, Sec. 3.5). */
 export function diagonalize(out: M3, m: M3): M3 {
   const c0 = Math.sqrt(m[0] * m[0] + m[3] * m[3] + m[6] * m[6]);
   const c1 = Math.sqrt(m[1] * m[1] + m[4] * m[4] + m[7] * m[7]);
@@ -224,7 +200,6 @@ export function diagonalize(out: M3, m: M3): M3 {
   return diagonal(out, c0, c1, c2);
 }
 
-/** Rows (n, t1, t2): the contact basis with the normal first. */
 export function orthonormal(out: M3, n: ArrayLike<number>): M3 {
   const t1 = Math.abs(n[0]) > Math.abs(n[2]) ? vec3(-n[1], n[0], 0) : vec3(0, -n[2], n[1]);
   normalize3(t1, t1);
@@ -237,10 +212,6 @@ export function orthonormal(out: M3, n: ArrayLike<number>): M3 {
   return out;
 }
 
-/**
- * Solve the 6x6 SPD system [aLin aCrossᵀ; aCross aAng]·x = b with an LDLᵀ decomposition
- * (maths.h `solve`). Only the lower triangle is read.
- */
 export function solve6(aLin: M3, aAng: M3, aCross: M3, bLin: ArrayLike<number>, bAng: ArrayLike<number>, xLin: V3, xAng: V3): void {
   const A11 = aLin[0];
   const A21 = aLin[3], A22 = aLin[4];
@@ -276,7 +247,6 @@ export function solve6(aLin: M3, aAng: M3, aCross: M3, bLin: ArrayLike<number>, 
 
   const D6 = A66 - (L61 * L61 * D1 + L62 * L62 * D2 + L63 * L63 * D3 + L64 * L64 * D4 + L65 * L65 * D5);
 
-  // Forward substitution: L·y = b
   const y1 = bLin[0];
   const y2 = bLin[1] - L21 * y1;
   const y3 = bLin[2] - L31 * y1 - L32 * y2;
@@ -284,7 +254,6 @@ export function solve6(aLin: M3, aAng: M3, aCross: M3, bLin: ArrayLike<number>, 
   const y5 = bAng[1] - L51 * y1 - L52 * y2 - L53 * y3 - L54 * y4;
   const y6 = bAng[2] - L61 * y1 - L62 * y2 - L63 * y3 - L64 * y4 - L65 * y5;
 
-  // Diagonal solve: D·z = y
   const z1 = y1 / D1;
   const z2 = y2 / D2;
   const z3 = y3 / D3;
@@ -292,7 +261,6 @@ export function solve6(aLin: M3, aAng: M3, aCross: M3, bLin: ArrayLike<number>, 
   const z5 = y5 / D5;
   const z6 = y6 / D6;
 
-  // Backward substitution: Lᵀ·x = z
   xAng[2] = z6;
   xAng[1] = z5 - L65 * xAng[2];
   xAng[0] = z4 - L54 * xAng[1] - L64 * xAng[2];

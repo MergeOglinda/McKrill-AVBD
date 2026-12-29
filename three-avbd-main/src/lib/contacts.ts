@@ -1,21 +1,13 @@
-// Contact events: after each step, a compute pass over the pairs the step touched, for the pairs
-// with a body that reports contacts. Each such pair goes into this step's hash set; one missing
-// from last step's set began touching (with where, the normal and how hard), and one in last
-// step's set missing from this one's stopped. So only the changes come back, a few bytes each,
-// with the next readback; pair keys are lifetime IDs, independent of reusable solver slots.
-
 import { BindGroupCache } from '../avbd3d/gpu/bind-group-cache.ts';
 import { B_POS, B_ROT, BODY_FLOATS, C_MANIFOLDS } from '../avbd3d/gpu/layout.ts';
 
-/** Words at the start of the table buffer: events written (may pass the capacity), set full. */
 const HEAD_WORDS = 4;
-/** vec4s per event: type, bodies and step; point and impulse; normal. */
 const EVENT_VEC4S = 3;
 export const BEGIN = 1;
 export const END = 2;
 
-const WGSL = /* wgsl */ `
-struct Manifold { ids: vec4u, geo: vec4f }   // a, b (a > b), first contact, count (low 4 bits); normal (b to a)
+const WGSL = `
+struct Manifold { ids: vec4u, geo: vec4f }
 struct Contact { rA: vec3f, key: u32, rB: vec3f, c0x: f32, pen: vec3f, c0y: f32, lam: vec3f, c0z: f32 }
 struct Params { prev: u32, now: u32, mask: u32, capacity: u32, pairs: u32, step: u32, dt: f32, pad: u32 }
 
@@ -24,7 +16,7 @@ struct Params { prev: u32, now: u32, mask: u32, capacity: u32, pairs: u32, step:
 @group(0) @binding(2) var<storage, read> contacts: array<Contact>;
 @group(0) @binding(3) var<storage, read> counters: array<u32>;
 @group(0) @binding(4) var<storage, read> watch: array<u32>;
-@group(0) @binding(5) var<storage, read_write> table: array<atomic<u32>>;   // head, then two sets: per slot a + 1, b
+@group(0) @binding(5) var<storage, read_write> table: array<atomic<u32>>;
 @group(0) @binding(6) var<storage, read_write> events: array<vec4f>;
 @group(0) @binding(7) var<uniform> params: Params;
 
@@ -55,7 +47,6 @@ fn insert(base: u32, a: u32, b: u32) {
       atomicStore(&table[s + 1u], b);
       return;
     }
-    // (A weak exchange can fail with the slot still empty: try it again)
     if (r.old_value != 0u) { h = (h + 1u) & params.mask; }
   }
   atomicOr(&table[1], 1u);
@@ -81,7 +72,6 @@ fn emit(kind: u32, a: u32, b: u32, point: vec3f, impulse: f32, normal: vec3f) {
   events[${EVENT_VEC4S}u * e + 2u] = vec4f(normal, 0.0);
 }
 
-/** Per pair this step: into this step's set, and a begin if it wasn't in last step's. */
 @compute @workgroup_size(64)
 fn touching(@builtin(global_invocation_id) id: vec3u) {
   let m = id.x;
@@ -95,7 +85,6 @@ fn touching(@builtin(global_invocation_id) id: vec3u) {
   if (count == 0u || ((watch[a] | watch[b]) & 0x80000000u) == 0u || idA == 0u || idB == 0u) { return; }
   insert(params.now, idA, idB);
   if (has(params.prev, idA, idB)) { return; }
-  // Where (the points' average, on a) and how hard (the normal force over the step)
   let pA = bodies[a * STRIDE + ${B_POS / 4}u].xyz;
   let qA = bodies[a * STRIDE + ${B_ROT / 4}u];
   var point = vec3f(0.0);
@@ -108,7 +97,6 @@ fn touching(@builtin(global_invocation_id) id: vec3u) {
   emit(${BEGIN}u, idA, idB, point / f32(count), abs(force) * params.dt, mf.geo.xyz);
 }
 
-/** Per slot of last step's set: an end if the pair isn't in this step's. */
 @compute @workgroup_size(64)
 fn ended(@builtin(global_invocation_id) id: vec3u) {
   if (id.x > params.mask) { return; }
@@ -120,7 +108,6 @@ fn ended(@builtin(global_invocation_id) id: vec3u) {
 }
 `;
 
-/** One event as read back: begin or end, the bodies' lifetime IDs, and for a begin where and how hard. */
 export interface RawContactEvent {
   kind: typeof BEGIN | typeof END;
   a: number;
@@ -135,22 +122,14 @@ export class ContactWatch {
   private readonly device: GPUDevice;
   private readonly pipelines: Record<'touching' | 'ended', GPUComputePipeline>;
   private readonly layout: GPUBindGroupLayout;
-  /** Per slot: lifetime ID in bits 0..30, reporting in bit 31. */
   private readonly watch: GPUBuffer;
   private readonly table: GPUBuffer;
   private readonly events: GPUBuffer;
   private readonly params: GPUBuffer;
-  /** Slots per set (a power of two). */
   private readonly setSlots: number;
-  /** The pairs it was sized for (each set holds at least twice as many). */
   readonly pairs: number;
   readonly capacity: number;
-  /**
-   * Its bind groups by the step storage they read: two, for the solver's two ping-pong contact
-   * storages (one group made each step, as the parity swapped, before).
-   */
   private readonly groups: BindGroupCache;
-  /** Which set is this step's. */
   private flip = 0;
   private readonly bodies: GPUBuffer;
 
@@ -174,33 +153,25 @@ export class ContactWatch {
     this.groups = new BindGroupCache(device, 2);
   }
 
-  /** The bind group for a step that left `storage`, made only the first time. */
   private group(storage: { manifolds: GPUBuffer; contacts: GPUBuffer; counters: GPUBuffer }): GPUBindGroup {
     const buffers = [this.bodies, storage.manifolds, storage.contacts, storage.counters, this.watch, this.table, this.events, this.params];
     return this.groups.get(this.layout, () => this.layout, buffers);
   }
 
-  /**
-   * Make the bind groups for these step storages now (at most two: the solver's
-   * `contactStorages()`), so `run` over either makes none. Runs no pass.
-   */
   prewarm(storages: readonly { manifolds: GPUBuffer; contacts: GPUBuffer; counters: GPUBuffer }[]): void {
     if (storages.length > 2) throw new Error('ContactWatch.prewarm: at most two storages (the solver ping-pongs two)');
     for (const storage of storages) this.group(storage);
   }
 
-  /** The most pairs a watch can be sized for whose sets fit in `bytes` (one binding). */
   static maxPairs(bytes: number): number {
     const slots = Math.floor((bytes / 4 - HEAD_WORDS) / 4);
     return slots >= 64 ? 2 ** Math.floor(Math.log2(slots)) / 2 : 0;
   }
 
-  /** Which bodies report their contacts. */
   setWatched(indices: number[], ids: number[], on: boolean[]): void {
     indices.forEach((index, k) => this.device.queue.writeBuffer(this.watch, index * 4, new Uint32Array([ids[k] | (on[k] ? 0x80000000 : 0)])));
   }
 
-  /** After a step: its pairs against the last step's. */
   run(storage: { manifolds: GPUBuffer; contacts: GPUBuffer; counters: GPUBuffer }, pairs: number, step: number, dt: number): void {
     const d = this.device;
     const group = this.group(storage);
@@ -221,11 +192,6 @@ export class ContactWatch {
     d.queue.submit([encoder.finish()]);
   }
 
-  /**
-   * The events since the last read (and how many didn't fit), clearing them. `full`: a step since
-   * the last read had more touching pairs than a set holds; those steps' events are unreliable
-   * (a pair left out of a set reads as beginning again, or as ending, at the next step).
-   */
   async read(): Promise<{ events: RawContactEvent[]; dropped: number; full: boolean }> {
     const d = this.device;
     const size = 16 + this.capacity * EVENT_VEC4S * 16;
@@ -255,7 +221,6 @@ export class ContactWatch {
         normal: [f[o + 8], f[o + 9], f[o + 10]],
       });
     }
-    // In step order (within a step, as the GPU wrote them)
     events.sort((x, y) => x.step - y.step);
     return { events, dropped: u[0] - n, full: u[1] !== 0 };
   }

@@ -1,8 +1,3 @@
-// The 3D viewer's per-scene panels (../ui/scene-panel.ts): replay and slow motion for the
-// smashes, the setting each showcase scene is about (weld strength, ball weight, mass ratio)
-// and a live number that shows it working, and the cannonball's size, mass and speed where
-// knocking things down is the point. Scenes without an entry get no panel.
-
 import type { CameraView, SceneOptions } from '../avbd3d/bench-scenes.ts';
 import { CUSTOM_3D, CUSTOM_MAX_3D } from '../avbd3d/custom.ts';
 import { towerTopView, towerView } from '../avbd3d/tower.ts';
@@ -13,25 +8,17 @@ import { ICONS } from '../ui/controls.ts';
 import { type PanelItem, PANEL_ICONS, type PanelSpec } from '../ui/scene-panel.ts';
 
 export interface ExtrasContext {
-  /** Rebuild the scene as it starts (keeping the camera and settings). */
   restart(): void;
-  /** Simulated seconds per real second. */
   speed(): number;
   setSpeed(value: number): void;
-  /** The scene's options (Scene3D.options); setting one rebuilds the scene. */
   option(key: string): number;
   setOption(key: string, value: number): void;
-  /** Set several options and rebuild as if newly chosen (camera and settings reset). */
   apply(options: SceneOptions): void;
   stats(): SimStats3D;
-  /** Cut loose what the scene offers to cut (Sim3D.cut). */
   cut(): void;
   bodyCount(): number;
-  /** What this device can run (null without a GPU). */
   budget(): DeviceBudget | null;
-  /** Glide the camera to `view`. */
   look(view: CameraView): void;
-  /** The cannonball Space fires. */
   ball: {
     radius(): number;
     setRadius(value: number): void;
@@ -43,7 +30,6 @@ export interface ExtrasContext {
   };
 }
 
-/** The cannonball's setting ranges, for the scene panels and Settings › Advanced alike. */
 export const CANNONBALL = {
   radius: { min: 0.2, max: 3 },
   mass: { min: 1, max: 10_000 },
@@ -80,7 +66,6 @@ const cannonball = (ctx: ExtrasContext): PanelItem[] => [
   { kind: 'range', label: 'Launch speed', ...CANNONBALL.speed, get: ctx.ball.speed, set: ctx.ball.setSpeed, format: (v) => `${v.toFixed(0)} m/s` },
   { kind: 'action', label: matchMedia('(hover: none)').matches ? 'Fire' : 'Fire (Space)', icon: ICONS.ball, secondary: true, run: ctx.ball.fire },
 ];
-/** A scene's panel with the cannonball's settings under it. */
 const withCannonball = (panel: (ctx: ExtrasContext) => PanelSpec) => (ctx: ExtrasContext) => {
   const spec = panel(ctx);
   return { ...spec, items: [...spec.items, { kind: 'heading', label: 'Cannonball' } as const, ...cannonball(ctx)] };

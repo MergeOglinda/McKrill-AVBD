@@ -1,8 +1,3 @@
-# Cuts the Starry Night clip (clips/starry.mp4, from shots.js S.starry) for posting: a square
-# crop on the painting and no text (the post says what it is); --captions adds a hook, and
-# --tag a "recorded live" note.
-#
-#   python3 tools/trailer/starry.py [--captions] [--tag] [--machine "Apple M4 Max"] [--out starry-night.mp4]
 import argparse, os, subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -41,7 +36,6 @@ def draw(name, s, x, y, size, t0, t1, color=INK):
     ])
 
 
-# (text, x, y, size, from, to, colour)
 CAPTIONS = [
     ('20,000 spheres, poured in at random', '(w-tw)/2', 60, 46, 0.2, 4.2, INK),
     ('How do they know where to land?', '(w-tw)/2', 60, 46, 9.0, 13.0, INK),

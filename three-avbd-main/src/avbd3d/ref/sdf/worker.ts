@@ -7,13 +7,11 @@ interface WireField { dimensions: Vec; origin: Vec; cell: number; grid: Float32A
 type WireResult = Omit<BakedSdf, 'field'> & { field: WireField };
 type Request = { type: 'bake'; id: number; mesh: TriangleMesh; options: WireOptions } | { type: 'cancel'; id: number };
 type Response = { type: 'progress'; id: number; fraction: number } | { type: 'result'; id: number; result: WireResult } | { type: 'error'; id: number; name: string; message: string };
-/** Minimal worker-global surface; call installSdfWorker(self) in a module Worker. */
 export interface SdfWorkerScope {
   addEventListener(type: 'message', listener: (event: MessageEvent<Request>) => void): void;
   removeEventListener(type: 'message', listener: (event: MessageEvent<Request>) => void): void;
   postMessage(message: Response, transfer: Transferable[]): void;
 }
-/** Installs a single-job worker; returns cleanup. No Worker is created implicitly. */
 export function installSdfWorker(scope: SdfWorkerScope): () => void {
   let active: { id: number; controller: AbortController } | undefined;
   const listener = (event: MessageEvent<Request>) => {
@@ -35,14 +33,10 @@ export function installSdfWorker(scope: SdfWorkerScope): () => void {
 }
 let nextId = 0;
 const busy = new WeakSet<Worker>();
-/** Copies input arrays before transfer; the caller's render buffers stay attached.
- * One job per supplied worker. Caller owns worker lifetime (terminate on disposal).
- */
 export function bakeVoxelSdfInWorker(worker: Worker, mesh: TriangleMesh, options: BakeOptions = {}): Promise<BakedSdf> {
   if (options.signal?.aborted) return Promise.reject(new DOMException('SDF bake aborted', 'AbortError'));
   if (busy.has(worker)) return Promise.reject(new Error('SDF worker is busy'));
   const id = ++nextId;
-  // Float64 copies preserve invalid fractional indices for worker-side validation.
   const positions = Float64Array.from(mesh.positions), indices = mesh.indices ? Float64Array.from(mesh.indices) : undefined;
   return new Promise((resolve, reject) => {
     busy.add(worker);

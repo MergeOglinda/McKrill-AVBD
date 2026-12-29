@@ -1,4 +1,3 @@
-// Run: node --experimental-transform-types examples/static-projectile.ts
 import { StaticQueryScene, boxMesh, type Vec3 } from '../src/lib/queries.ts';
 const scene = new StaticQueryScene();
 scene.addMesh({ ...boxMesh([.02, 4, 4]), position: [5, 1, 0] });

@@ -2,7 +2,6 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>CPU oracle of Shaders/Compute/AvbdGroupMove.compute (<see cref="AvbdGroupMover"/>). Any change to the kernel must be made here too.</summary>
     internal static class CpuGroupMove
     {
         public static void Run(CpuBodyArrays bodies, int count, uint groupMask, GroupMoveFields fields, float3 translation, float3 linearVelocity, float3 angularVelocity)
@@ -40,8 +39,6 @@ namespace McKrill.Avbd.Reference
             }
         }
 
-        /// <summary>Oracle of the kernel <c>HoldCapture</c>: for every slot below <paramref name="count"/>, the offset of the body from <paramref name="point"/> and w = 1 if it
-        /// is in the group (not free, in the mask, with mass), else all zero.</summary>
         public static float4[] HoldCapture(CpuBodyArrays bodies, int count, uint groupMask, float3 point)
         {
             var offsets = new float4[count];
@@ -51,7 +48,6 @@ namespace McKrill.Avbd.Reference
             return offsets;
         }
 
-        /// <summary>Oracle of the kernel <c>HoldApply</c>: every body that was remembered is put at <paramref name="point"/> plus its offset and gets the linear velocity.</summary>
         public static void Hold(CpuBodyArrays bodies, int count, uint groupMask, float3 point, float3 linearVelocity, float4[] offsets)
         {
             for (int slot = 0; slot < count; slot++)
@@ -71,7 +67,6 @@ namespace McKrill.Avbd.Reference
             }
         }
 
-        // The bodies the group kernels act on: not free, in the group, with mass (kinematic bodies are in).
         static bool IsMember(CpuBodyArrays bodies, int slot, uint groupMask)
         {
             return !bodies.IsFree(slot) && (bodies.Meta[slot].ident.y & groupMask) != 0u && bodies.Mass[slot].momentMass.w > 0f;

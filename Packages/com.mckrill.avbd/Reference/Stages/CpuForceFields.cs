@@ -2,24 +2,16 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU oracle for the force fields of stage P: the same arithmetic as ForceFieldAcceleration in Shaders/Compute/AvbdPredict.compute.
-    /// </summary>
     internal static class CpuForceFieldMath
     {
-        // Mirror the kinds and the flag of Shaders/Include/AvbdForceFields.hlsl.
         const uint None = 0u;
         const uint Constant = 1u;
         const uint GravityScale = 2u;
         const uint Drag = 3u;
         const uint Spring = 5u;
         const uint BodySpace = 1u;
-        const float FixedPoint = 1024f; // AVBD_FORCE_FIXED_POINT
+        const float FixedPoint = 1024f;
 
-        /// <summary>
-        /// What ForceFieldClear and ForceFieldAccumulate compute: 4 ints per field, for each spring the sum of the offsets (position - target) of the bodies of its
-        /// group in 1/1024 m, and their number. Run before the bodies are predicted.
-        /// </summary>
         public static int[] SpringSums(CpuBodyArrays bodies, int count, ForceFieldRecord[] fields, int slots)
         {
             var sums = new int[fields.Length * 4];
@@ -46,12 +38,6 @@ namespace McKrill.Avbd.Reference
             return sums;
         }
 
-        /// <summary>
-        /// The acceleration the fields give a body, in m/s^2. <paramref name="jointCount"/> is the number of joints and springs in its constraint list (the
-        /// entries after the contacts), which a drag field with shielding turns into an exposure.
-        /// </summary>
-        /// <param name="fields">The table (<see cref="AvbdSolver.AddForceField"/>), looked at in [0, slots); empty slots have kind 0.</param>
-        /// <param name="springSums">The result of <see cref="SpringSums"/>; may be null if there is no spring field.</param>
         public static float3 Acceleration(uint groupMask, uint jointCount, float mass, quaternion rotation, float3 linearVel, float3 gravity, float dt, ForceFieldRecord[] fields, int slots,
             int[] springSums = null)
         {

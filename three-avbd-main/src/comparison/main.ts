@@ -7,7 +7,6 @@ const download = document.querySelector<HTMLButtonElement>('#download')!;
 const status = document.querySelector<HTMLElement>('#status')!;
 const output = document.querySelector<HTMLElement>('#output')!;
 const select = document.querySelector<HTMLSelectElement>('#case')!;
-// The label is what a reader sees; the value stays the case ID that the run and its JSON report use.
 for (const name of CASES) select.add(new Option(caseLabel(name), name));
 let json = '';
 run.onclick = async () => {

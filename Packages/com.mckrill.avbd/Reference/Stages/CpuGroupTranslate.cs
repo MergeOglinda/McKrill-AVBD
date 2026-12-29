@@ -3,15 +3,8 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU oracle of the translation kernels of Shaders/Compute/AvbdGroupRotate.compute (<c>ResolveOffset</c>, <c>PatchJointsTranslate</c>, <c>TranslateBodies</c>; see <see cref="AvbdGroupRotator.Translate"/>).
-    /// Any change to the kernels must be made here too. As for <see cref="CpuGroupRotate"/>, the group is a <see cref="BodySelection"/> directly (in marked mode: the candidates that are marked, found
-    /// with <see cref="CpuGroupRotate.MarkConnected"/> by the caller), and a frame body that is not marked is the caller's to rule out (nothing moves then).
-    /// </summary>
     internal static class CpuGroupTranslate
     {
-        /// <summary>Oracle of <c>ResolveOffset</c>: the offset in world space, or false if the frame body is given and not in use.</summary>
-        /// <param name="frameSlot">The slot of the frame body that <paramref name="offset"/> is given in, or -1 for world space.</param>
         public static bool ResolveOffset(CpuBodyArrays bodies, int frameSlot, float3 offset, out float3 world)
         {
             world = offset;
@@ -26,7 +19,6 @@ namespace McKrill.Avbd.Reference
             return true;
         }
 
-        /// <summary>The whole call: the offset, the joints (from the poses before the move), then the bodies.</summary>
         public static void Run(CpuBodyArrays bodies, int count, BodySelection group, int frameSlot, float3 offset, GroupRotateOptions options,
             ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> joints)
         {
@@ -37,7 +29,6 @@ namespace McKrill.Avbd.Reference
             TranslateBodies(bodies, count, group, t, options);
         }
 
-        /// <summary>Oracle of <c>TranslateBodies</c> and, with <see cref="GroupRotateOptions.KeepStart"/>, of <c>TranslateBodiesWithVelocity</c>.</summary>
         public static void TranslateBodies(CpuBodyArrays bodies, int count, BodySelection group, float3 t, GroupRotateOptions options)
         {
             for (int slot = 0; slot < count; slot++)
@@ -47,7 +38,7 @@ namespace McKrill.Avbd.Reference
                 BodyStateRecord s = bodies.State[slot];
                 s.position = new float4(s.position.xyz + t, s.position.w);
                 if ((options & GroupRotateOptions.ShiftStart) != 0)
-                    s.startPosition = new float4(s.startPosition.xyz + t, s.startPosition.w); // position - startPosition is what it was
+                    s.startPosition = new float4(s.startPosition.xyz + t, s.startPosition.w);
                 if ((options & (GroupRotateOptions.KeepStart | GroupRotateOptions.ShiftStart)) == 0)
                 {
                     s.startPosition = s.position;
@@ -55,12 +46,11 @@ namespace McKrill.Avbd.Reference
                 }
                 bodies.State[slot] = s;
                 BodyMetaRecord meta = bodies.Meta[slot];
-                meta.state.w = 1u; // moved by a driver: the velocity update takes it as driven (sleep test)
+                meta.state.w = 1u;
                 bodies.Meta[slot] = meta;
             }
         }
 
-        /// <summary>Oracle of <c>PatchJointsTranslate</c>. Reads the poses before the move, so call it before <see cref="TranslateBodies"/>.</summary>
         public static void PatchJoints(CpuBodyArrays bodies, BodySelection group, float3 t, ConstraintRecord[] records, PlasticRecord[] plastic, IReadOnlyList<int> joints)
         {
             for (int n = 0; n < joints.Count; n++)

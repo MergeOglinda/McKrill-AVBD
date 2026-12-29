@@ -2,19 +2,14 @@ import { physicalQuality } from './physical-quality.ts';
 import { contactQuality } from './contact-quality.ts';
 import { dumpMovers, MoverTracker, type MoverDump } from './movers.ts';
 import { FINAL_WINDOW, finalWindow, REST_SPEED, restFraction, SETTLED_MAX_SPEED, type FinalWindow, type WindowSample } from './final-window.ts';
-// Timings wait for completed batches. An independent replay checks EVERY step outside the
-// timer, then must reproduce the timed final snapshot exactly before a result is accepted.
 import { createAdapter, initializeRapier, type Adapter, type Engine, type Settings } from './adapters.ts';
 import { jitterScene, makeScene, SCENE_VALIDITY, sceneHash, type CaseName, type Scene } from './scenes.ts';
 import { FLOOR_TARGET, percentile, quality, passesFloorTarget, type Quality, STATE_SIZE } from './quality.ts';
 
 export interface Options extends Settings {
   lead: number; steps: number; repeats: number; timeoutMs: number; batchSize: number; impactPhase: number;
-  /** Seeded horizontal position jitter (m) applied to every dynamic body; 0 is none. */
   jitter: number; jitterSeed: number;
-  /** Steps at the end of the measured window used by the final-window (resting) metrics. */
   finalWindow: number;
-  /** Diagnostic: report the N fastest bodies and N deepest pairs of the final window (0: off). */
   dumpMovers: number;
 }
 export const DEFAULTS: Options = { dt: 1 / 60, avbdIterations: 4, rapierIterations: 4,
@@ -43,14 +38,11 @@ export interface Result {
   measuredMaxRelativeDrift?: number; measuredContactTargetMet?: boolean; restingTargetMet?: boolean;
   contactTargetMet?: boolean; maxRelativeContactDepth?: number; maxContactDepth?: number;
   worstQuality?: Quality; floorTargetMet?: boolean; replayMatches?: boolean;
-  /** Resting metrics over the last `finalWindow` measured steps; the worst-over-window fields above are unchanged. */
   finalWindow?: FinalWindow;
-  /** With `dumpMovers`: the final window's fastest bodies and deepest pairs. */
   movers?: MoverDump;
 }
 const yieldToUI = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-/** Componentwise maxima; worstBody belongs to the largest absolute floor penetration. */
 function accumulate(worst: Quality | undefined, q: Quality): Quality {
   if (!worst) return { ...q };
   const result = { ...q };
@@ -82,7 +74,6 @@ export async function runOne(engine: Engine, scene: Scene, repeat: number, o: Op
     const initial = await adapter.snapshot();
     r.initialQuality = quality(scene, initial);
     r.initialContacts = contactQuality(scene, initial);
-    // Never let a batch straddle the lead-in/timed boundary. A short final batch retains its weight.
     for (const [count, measured] of [[o.lead, false], [o.steps, true]] as const) {
       for (let done = 0; done < count;) {
         check();
@@ -111,7 +102,6 @@ export async function runOne(engine: Engine, scene: Scene, repeat: number, o: Op
     const windowSamples: WindowSample[] = [];
     const windowStart = o.lead + Math.max(0, o.steps - o.finalWindow);
     const tracker = o.dumpMovers ? new MoverTracker(scene, SETTLED_MAX_SPEED) : undefined;
-    // Replay both lead-in and measurement windows, catching transient storage faults and NaNs.
     for (let step = 1; step <= o.lead + o.steps; step++) {
       check();
       adapter.step();

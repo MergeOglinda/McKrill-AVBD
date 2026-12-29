@@ -1,6 +1,3 @@
-// Dev-only browser host for the startup probe (STE-3003, docs/STARTUP_PROFILING.md). Deliberately not a
-// Vite build input or gallery entry: serve it from an isolated dev server only. Owns its device and
-// renderer; the core (src/comparison/startup-profile.ts) owns the cycle sequence and report rules.
 import * as THREE from 'three/webgpu';
 import packageText from '../package.json?raw';
 import { INTERLOCKING } from '../src/comparison/interlocking-scene.ts';
@@ -23,7 +20,6 @@ const status = element('status'), view = element('view'), output = element('repo
 const params = new URLSearchParams(location.search);
 const label = sanitizeLabel(params.get('label') ?? 'browser');
 const instrument = params.get('instrument') !== '0';
-// Dev-only attribution arm: imports the SDF bridge module graph before model creation, timed on its own.
 const preloadSdf = params.get('preloadSdf') === '1';
 const cyclesParam = Number(params.get('cycles') ?? STARTUP_MAX_CYCLES);
 const cycles = Number.isInteger(cyclesParam) && cyclesParam >= 1 && cyclesParam <= STARTUP_MAX_CYCLES ? cyclesParam : STARTUP_MAX_CYCLES;
@@ -31,7 +27,6 @@ let loadIndexInTab: number | null = null;
 try { loadIndexInTab = Number(sessionStorage.getItem('three-avbd:startup-profile:loads') ?? 0) + 1; sessionStorage.setItem('three-avbd:startup-profile:loads', String(loadIndexInTab)); }
 catch { loadIndexInTab = null; }
 const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
-// Records during the run (teardown included); finish() removes the listener and freezes the record before publication.
 const visibilityRecorder = recordVisibility(document, () => document.visibilityState, now);
 
 const pkg = JSON.parse(packageText) as { name: string; version: string; devDependencies: Record<string, string> };
@@ -100,7 +95,6 @@ try {
   timings.adapter = { value: now() - t };
   if (!adapter) throw Object.assign(new Error('No WebGPU adapter'), { refused: true });
   const info = adapter.info;
-  // Accessors read by name: GPUAdapterInfo fields are prototype getters, not own properties
   const assessment = assessAdapter({ vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description,
     isFallbackAdapter: (info as { isFallbackAdapter?: boolean }).isFallbackAdapter }, (adapter as { isFallbackAdapter?: unknown }).isFallbackAdapter);
   environment.adapter = assessment.record ?? unavailable('adapter info unavailable');
@@ -108,7 +102,7 @@ try {
   t = now();
   const device = await adapter.requestDevice({ requiredLimits: { maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage } });
   timings.device = { value: now() - t };
-  scope.add(async () => { device.destroy(); await device.lost; }); // World and renderer go first
+  scope.add(async () => { device.destroy(); await device.lost; });
   device.addEventListener('uncapturederror', e => gpuErrors.push(e.error.message));
   void device.lost.then(i => { if (i.reason !== 'destroyed') deviceLost = sanitizeMessage(i.message); });
   environment.limits = { maxBufferSize: device.limits.maxBufferSize, maxStorageBufferBindingSize: device.limits.maxStorageBufferBindingSize,
@@ -128,7 +122,6 @@ try {
   environment.viewport = { cssWidth: WIDTH, cssHeight: HEIGHT, devicePixelRatio, rendererPixelRatio: renderer.getPixelRatio(),
     canvasWidth: renderer.domElement.width, canvasHeight: renderer.domElement.height };
 
-  // Same scene as examples/interlocking-view.ts: four meshes, two lights, same authored geometry.
   const scene = new THREE.Scene(); scene.background = new THREE.Color(0x101216);
   const camera = new THREE.PerspectiveCamera(45, WIDTH / HEIGHT, .1, 100); camera.position.set(5, 4, 7); camera.lookAt(0, 2, 0);
   scene.add(new THREE.HemisphereLight(0xffffff, 0x34435e, 3));
@@ -142,7 +135,7 @@ try {
   const rings = [new THREE.Mesh(shape, material(0xe0b15b)), new THREE.Mesh(shape, material(0x67bdd5))]; scene.add(floor, peg, ...rings);
 
   status.textContent = `Running ${cycles} cycle(s), label ${label}${instrument ? '' : ', uninstrumented'}${preloadSdf ? ', SDF preloaded' : ''}…`;
-  if (preloadSdf) { // before model creation; the library is untouched and the import is the one World makes lazily
+  if (preloadSdf) {
     const t0 = now();
     try { await import('../src/avbd3d/gpu/sdf-bridge.ts'); environment.preloadSdf = { requested: true, importMs: { value: now() - t0 } }; }
     catch (e) { environment.preloadSdf = { requested: true, importMs: unavailable(`import failed: ${sanitizeMessage(e)}`) }; }
@@ -176,7 +169,6 @@ try {
   const refused = (e as { refused?: boolean }).refused === true;
   pendingReport = report(refused ? 'refused' : 'failed', { error: { phase: refused ? 'adapter' : 'acquire', message: sanitizeMessage(e) } });
 } finally {
-  // Every model was disposed inside its cycle; then renderer, instrumentation, device (reverse acquisition).
   const errors = await scope.dispose();
   const finalVisibility = visibilityRecorder.finish();
   environment.visibility = finalVisibility;

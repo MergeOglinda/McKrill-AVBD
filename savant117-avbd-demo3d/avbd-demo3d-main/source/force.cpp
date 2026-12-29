@@ -3,11 +3,9 @@
 Force::Force(Solver* solver, Rigid* bodyA, Rigid* bodyB)
     : solver(solver), bodyA(bodyA), bodyB(bodyB), nextA(0), nextB(0)
 {
-    // Add to solver linked list
     next = solver->forces;
     solver->forces = this;
 
-    // Add to body linked lists
     if (bodyA)
     {
         nextA = bodyA->forces;
@@ -23,13 +21,11 @@ Force::Force(Solver* solver, Rigid* bodyA, Rigid* bodyB)
 
 Force::~Force()
 {
-    // Remove from solver linked list
     Force** p = &solver->forces;
     while (*p != this)
         p = &(*p)->next;
     *p = next;
 
-    // Remove from body linked lists
     if (bodyA)
     {
         p = &bodyA->forces;

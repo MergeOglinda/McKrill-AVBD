@@ -1,8 +1,3 @@
-// Box-box narrowphase, ported from avbd-demo3d collide.cpp: SAT over the 3 + 3 face axes and
-// 9 edge-edge axes; a face axis clips the incident face against the reference face's side
-// planes (up to 8 contacts), an edge axis gives one closest-points contact. Feature keys
-// identify each contact across frames for warm starting.
-
 import type { Rigid } from './body.ts';
 import {
   add3,
@@ -35,7 +30,6 @@ const AXIS_EDGE = 2;
 
 export interface RawContact {
   feature: number;
-  /** Contact point on each body, in that body's local frame (relative to its centre). */
   rA: V3;
   rB: V3;
 }
@@ -259,7 +253,6 @@ function buildFaceManifold(
   const ref = buildFaceFrame(referenceBox, referenceAxis, referenceOutward);
   const incidentAxis = chooseIncidentFaceAxis(incidentBox, ref.normal);
 
-  // Clip the incident face against the four side planes of the reference face
   let poly = buildIncidentFace(incidentBox, incidentAxis, ref.normal);
   const planes: [V3, number][] = [
     [ref.u, ref.extentU],
@@ -305,10 +298,6 @@ function buildEdgeContact(bodyA: Rigid, bodyB: Rigid, boxA: OBB, boxB: OBB, axis
   return builder.contacts;
 }
 
-/**
- * Collide two boxes. Writes the contact basis to `basisOut` (rows: normal pointing from B to
- * A, then two tangents) and returns up to 8 contacts; empty when separated.
- */
 export function collide(bodyA: Rigid, bodyB: Rigid, basisOut: M3): RawContact[] {
   const boxA = makeOBB(bodyA);
   const boxB = makeOBB(bodyB);
@@ -329,7 +318,6 @@ export function collide(bodyA: Rigid, bodyB: Rigid, basisOut: M3): RawContact[] 
 
   if (!bestFace.valid) return [];
 
-  // Prefer a face axis unless an edge axis is clearly better (stabler manifolds)
   let best = bestFace;
   if (bestEdge.valid) {
     const edgeRelTol = 0.95;

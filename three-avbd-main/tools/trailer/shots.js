@@ -1,12 +1,7 @@
-// The trailer's shots (rig.js must be loaded). Each loads its scene paused, frames it, starts
-// recording as it resumes, and moves the camera in one continuous eased move (the friction
-// scenes hold still: a moving camera makes their shadow and AO noise shimmer).
 const T = window.T;
 const S = (T.shots = {});
-/** Options for T.runAll: the ring scene (the 28k ring is the 110k one at half the scale). */
 const opts = { ring: 'Brick Ring (110k)' };
 
-/** The body lowest in z but the ground (body 0): a rope's free end, a sagging chain's middle. */
 const lowest = () => {
   let best = -1, z = Infinity;
   for (let i = 1; i < sim().bodyCount; i++) {
@@ -67,7 +62,6 @@ S.breakable = async () => {
 };
 
 S.rope = async () => {
-  // The whole rope in frame with room above its block: it hangs 20 m
   const a = { target: [1.5, 0, 2.4], dist: 31, az: 94, el: 0.08 };
   await start('Rope', a);
   await T.warmGrab(lowest());
@@ -121,7 +115,6 @@ S.ragdolls = async () => {
 };
 
 S.static = async () => {
-  // A locked-off camera: moving views make the shadow and AO noise shimmer on the ramp
   await start('Static Friction', { target: [-6.5, 0, 4.8], dist: 23.5, az: 30, el: 0.31 });
   T.ui = ['.avbd-label'];
   return T.record('static', 7000, async () => {
@@ -158,7 +151,6 @@ S.columns = async () => {
   T.view(a);
   T.setBall(1.8, 4000, 70);
   await T.sleep(600);
-  // Paused so the warm-up grab leaves the columns standing
   state.paused = true;
   await T.warmGrab(lowest());
   state.paused = false;
@@ -173,13 +165,8 @@ S.columns = async () => {
   });
 };
 
-/** The cut's order. */
 const ORDER = ['ring', 'walls', 'breakable', 'rope', 'chain', 'springs', 'ragdolls', 'static', 'dynamic', 'flag', 'columns'];
 
-/**
- * Record every shot (or those named), save their numbers to clips/stats.json for build.py, and
- * list any shot that ran below 60 fps (its simulation was then slower than real time).
- */
 T.runAll = async (options = {}) => {
   Object.assign(opts, options);
   const names = options.only ?? ORDER;
@@ -194,16 +181,9 @@ T.runAll = async (options = {}) => {
   return { gpu: T.gpu, shots, slow: slow.length ? slow : 'none: every shot ran at 60 fps or better' };
 };
 
-/**
- * Starry Night, for its own clip: the whole pour in real time from the scene's own framing, a
- * locked-off camera (a moving one would only distract from the picture forming), then a push
- * in on the finished painting and two spheres grabbed out of it: one stirred through the pile
- * and flung out of the top, one thrown up and away.
- */
 S.starry = async () => {
   state.paused = true;
   await T.load('Starry Night (20k)');
-  // A little above level, so the floor in front shows the spheres that spill over the rim
   const view = T.current();
   const a = { ...view, target: [view.target[0], view.target[1], view.target[2] - 2], el: 0.16 };
   T.view(a);
@@ -214,7 +194,6 @@ S.starry = async () => {
     await T.sleep(26000);
     await T.tween(a, close, 3200);
     await T.sleep(250);
-    // Stir one through the swirl, then fling it up out of the frame
     const first = await T.grab([0, 0, 18.5], 0, 0, 1, 500);
     const [x, y] = [T.cursor.x, T.cursor.y];
     if (first >= 0) {
@@ -225,7 +204,6 @@ S.starry = async () => {
       T.lift();
     }
     await T.sleep(450);
-    // Throw another up and away
     const second = await T.grab([5, 0, 21.5], 0, 0, 1, 450);
     const [x2, y2] = [T.cursor.x, T.cursor.y];
     if (second >= 0) {
@@ -238,18 +216,10 @@ S.starry = async () => {
   return { ...stats, grabs };
 };
 
-/**
- * Mona Lisa Tower, for its own clip, shot the way a person plays with it: a nudge of the camera
- * round the tower as it starts to sag, "Look from above" as it falls, then, with the picture
- * settled, the face panned to the middle, the view tipped down and round, a scroll in close
- * enough to see the bricks, and a last slow turn. Every move is real input to the orbit
- * controls (drag orbits, right-drag pans, the wheel zooms), so it eases like a hand's.
- */
 S.tower = async () => {
   state.paused = true;
   await T.load('Mona Lisa Tower (50k)');
   T.ui = ['.avbd-panel'];
-  // The whole tower in frame, from a little above its foot
   T.view({ target: [0, 0, 46], dist: 205, az: -35, el: 0.22 });
   Object.assign(T.cursor, { x: 1320, y: 760 });
   const firstEmpty = (points) => points.find(([x, y]) => T.empty(x, y)) ?? points[0];
@@ -257,28 +227,22 @@ S.tower = async () => {
     const t0 = performance.now();
     const at = (s) => T.sleep(Math.max(0, t0 + 1000 * s - performance.now()));
     state.paused = false;
-    // A little look round the tower, dragging on the sky beside it
     await T.glide(1260, 330, 650);
     await T.drag([[1260, 330], [1200, 322], [1120, 330]], 1300);
     await T.sleep(250);
     await T.click([...document.querySelectorAll('.avbd-panel .action')].find((b) => b.textContent.includes('Look from above')), 750);
-    // Out of the way while the camera glides up
     await T.glide(430, 640, 1300, T.sine);
-    // The face into the middle (right-drag pans)
     await at(6.7);
     const face = T.screen([-4, 22, 2]);
     await T.glide(face[0] + 14, face[1] + 10, 700);
     await T.drag([[face[0] + 14, face[1] + 10], [W2() + 40, H2() - 30], [W2(), H2() - 40]], 1100, 2);
-    // Tip the view down and swing round it, dragging on the floor beside the picture
     await at(8.9);
     const floor = firstEmpty([[250, 720], [220, 520], [300, 900], [170, 330], [1700, 700]]);
     await T.glide(...floor, 650);
     await T.drag([floor, [floor[0] + 20, floor[1] - 80], [floor[0] + 45, floor[1] - 155]], 1500);
-    // Scroll in close
     await at(11.5);
     await T.glide(W2() + 30, H2() + 20, 500);
     await T.scroll(-1500, 2200);
-    // A last slow turn, dragging along the sky
     await at(14.9);
     const sky = firstEmpty([[1180, 110], [1100, 160], [900, 120]]);
     await T.glide(...sky, 600);

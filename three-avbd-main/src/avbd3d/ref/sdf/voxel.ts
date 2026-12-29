@@ -5,7 +5,6 @@
  * representations about the suitability of this software for any purpose.
  * It is provided "as is" without express or implied warranty.
  */
-// Upstream voxel.cpp interpolation. See bake.ts for CPU mesh preparation.
 import { f, add, sub, mul, vec, plus, minus, scale, divide, length, normalize, project, type Vec, type Aabb } from './math.ts';
 import type { Field, FieldSample } from './shapes.ts';
 export class VoxelField implements Field {
@@ -16,7 +15,6 @@ export class VoxelField implements Field {
   readonly dimensions: Vec;
   readonly origin: Vec;
   readonly cell: number;
-  /** Four floats per node: phi, gradient x/y/z. X varies fastest. */
   readonly grid: Float32Array;
   readonly surfaceTriangles?: Float32Array;
   constructor(dimensions: Vec, origin: Vec, cell: number, grid: Float32Array, bounds: Aabb, surfaceTriangles?: Float32Array) {

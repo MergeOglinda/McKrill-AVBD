@@ -5,14 +5,8 @@ using System.IO;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>
-    /// Reads the triangles of a mesh file: a Wavefront OBJ if the name ends with .obj (any case), otherwise an STL (binary or ASCII). A port of <c>read_mesh</c> and <c>transform</c> of
-    /// <c>Tools/Voxelize/voxelize_stl.py</c>. The result is nine floats for each triangle (three corners, xyz).
-    /// </summary>
     public static class MeshFileReader
     {
-        /// <summary>Reads the mesh and scales it; <paramref name="zUpToYUp"/> turns a mesh from a z-up tool into Unity's y-up frame: (x, y, z) becomes (x, z, -y), a rotation that keeps the winding.</summary>
-        /// <exception cref="InvalidDataException">The file is not a mesh this reader understands (the message says why).</exception>
         public static float[] Read(string path, float scale, bool zUpToYUp)
         {
             float[] triangles = string.Equals(Path.GetExtension(path), ".obj", StringComparison.OrdinalIgnoreCase) ? ReadObj(path) : ReadStl(path);
@@ -40,15 +34,15 @@ namespace McKrill.Avbd.Samples
             byte[] data = File.ReadAllBytes(path);
             if (data.Length >= 84)
             {
-                uint count = BitConverter.ToUInt32(data, 80);   // little endian, like the file (on the machines Unity runs on)
+                uint count = BitConverter.ToUInt32(data, 80);
                 if (!BitConverter.IsLittleEndian)
                     count = ((count & 0xFFu) << 24) | ((count & 0xFF00u) << 8) | ((count & 0xFF0000u) >> 8) | (count >> 24);
-                if ((long)data.Length == 84L + 50L * count)   // binary: an 80 byte header, a count, 50 bytes per triangle
+                if ((long)data.Length == 84L + 50L * count)
                 {
                     var result = new float[9 * (int)count];
                     for (int t = 0; t < (int)count; t++)
                     {
-                        int offset = 84 + 50 * t + 12;   // after the normal
+                        int offset = 84 + 50 * t + 12;
                         for (int k = 0; k < 9; k++)
                         {
                             if (BitConverter.IsLittleEndian)
@@ -87,16 +81,12 @@ namespace McKrill.Avbd.Samples
             return numbers.ToArray();
         }
 
-        /// <summary>
-        /// Only the vertices (v) and the faces (f) are read; lines, points, normals, texture coordinates and the rest are skipped. A face vertex is <c>v</c>, <c>v/vt</c>, <c>v//vn</c> or
-        /// <c>v/vt/vn</c>; an index is 1-based, or negative to count back from the last vertex defined so far. A polygon with more than three corners is split into a fan.
-        /// </summary>
         static float[] ReadObj(string path)
         {
             string text = File.ReadAllText(path);
-            text = text.Replace("\\\r\n", " ").Replace("\\\n", " ");   // a line that ends with a backslash goes on in the next one
+            text = text.Replace("\\\r\n", " ").Replace("\\\n", " ");
 
-            var vertices = new List<float>();   // three floats each
+            var vertices = new List<float>();
             var result = new List<float>();
             int lineNumber = 0;
             foreach (string rawLine in text.Split('\n'))

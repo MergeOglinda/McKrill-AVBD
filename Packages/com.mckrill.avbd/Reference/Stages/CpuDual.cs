@@ -2,14 +2,8 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU oracle for the dual update of stage D (<c>Joint.UpdateDual</c> in the reference solver): the same arithmetic as the
-    /// <c>Dual</c> kernel in Shaders/Compute/AvbdDual.compute. It evaluates the constraints at the current body poses, so it runs after
-    /// a primal sweep. The warm start that precedes the iterations is <see cref="CpuConstraintInit"/>. Springs and broken joints are left alone.
-    /// </summary>
     internal static class CpuDual
     {
-        /// <param name="plastic">The plastic array, for joints with the Plastic flag; null if there are none.</param>
         public static void Run(CpuBodyArrays bodies, ConstraintRecord[] constraints, int count, in AvbdSolverSettings settings, PlasticRecord[] plastic = null)
         {
             for (int i = 0; i < count; i++)
@@ -58,11 +52,10 @@ namespace McKrill.Avbd.Reference
             bool yielded = false;
             bool yieldedLin = false;
 
-            // Linear constraint
             if (math.lengthsq(penaltyLin) > 0f)
             {
                 float3 C = anchorA - anchorB;
-                float cap = settings.penaltyMax; // a hard constraint is limited by the maximum penalty only
+                float cap = settings.penaltyMax;
 
                 if ((flags & ConstraintFlags.HardLinear) != 0)
                 {
@@ -74,8 +67,6 @@ namespace McKrill.Avbd.Reference
                     cap = math.min(c.anchorA.w, settings.penaltyMax);
                 }
 
-                // Yield of the linear row: a multiplier above the yield value is clamped to it and the joint keeps the stretch it has (the anchor on
-                // body A moves below). A multiplier above the fracture threshold does not yield: the joint breaks.
                 if ((flags & ConstraintFlags.PlasticLinear) != 0)
                 {
                     float force = math.length(lambdaLin);
@@ -87,12 +78,10 @@ namespace McKrill.Avbd.Reference
                     }
                 }
 
-                // A yielding row does not ramp its penalty.
                 if (!yieldedLin)
                     penaltyLin = math.min(penaltyLin + math.abs(C) * settings.betaLin, new float3(cap));
             }
 
-            // Angular constraint
             if (math.lengthsq(penaltyAng) > 0f)
             {
                 float3 C = AvbdQuat.JointAngularError(rotA, rotB, rest) * c.c0Lin.w;
@@ -108,8 +97,6 @@ namespace McKrill.Avbd.Reference
                     cap = math.min(c.anchorB.w, settings.penaltyMax);
                 }
 
-                // Yield: a multiplier above the yield value is clamped to it and the joint keeps the bend it has (the rest rotation moves below). A
-                // multiplier above the fracture threshold does not yield: the joint breaks.
                 if (isPlastic)
                 {
                     float force = math.length(lambdaAng);
@@ -121,7 +108,6 @@ namespace McKrill.Avbd.Reference
                     }
                 }
 
-                // A yielding row does not ramp its penalty.
                 if (!yielded)
                     penaltyAng = math.min(penaltyAng + math.abs(C) * settings.betaAng, new float3(cap));
             }
@@ -137,15 +123,13 @@ namespace McKrill.Avbd.Reference
             bool stretchedOff = false;
             if (yieldedLin)
             {
-                // The anchor on body A moves to where the anchor on body B is now (in the body space of A; a joint to the world keeps a world point).
                 float3 moved = hasA ? AvbdQuat.Rotate(math.conjugate(rotA), anchorB - posA) : anchorB;
                 c.anchorA = new float4(moved, c.anchorA.w);
                 if ((flags & ConstraintFlags.StretchBreak) != 0)
                     stretchedOff = math.length(moved - plasticRecord.reserved.xyz) > plasticRecord.limits.w;
-                c.c0Lin = new float4(0f, 0f, 0f, c.c0Lin.w); // the stabilization reference of this step must not pull the stretch back
+                c.c0Lin = new float4(0f, 0f, 0f, c.c0Lin.w);
             }
 
-            // Fracture tests of the two rows, and the bend and stretch limits of a plastic joint
             uint packed = c.ident.z;
             if (bentOff || stretchedOff
                 || ((flags & ConstraintFlags.Fracturable) != 0 && math.lengthsq(lambdaAng) > c.c0Ang.w * c.c0Ang.w)
@@ -160,7 +144,6 @@ namespace McKrill.Avbd.Reference
 
             if (yielded)
             {
-                // The joint holds the bend it has now: C0, the stabilization reference of this step, must not pull it back.
                 c.c0Ang = new float4(0f, 0f, 0f, c.c0Ang.w);
                 CpuPlastic.Of(plastic, c).rest = rest.value;
             }

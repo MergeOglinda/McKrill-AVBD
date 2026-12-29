@@ -1,29 +1,7 @@
-// Convex hull contacts (GPU-only shape, ../hull.ts), included in the contacts module when the
-// device can bind the hull buffer (GpuSolver3D: hulls). Pairs with a hull on either side (the other
-// a hull, a box or a sphere) come here; box-box and sphere pairs keep their own paths.
-//
-// - SAT after Gregorius ("The Separating Axis Test between Convex Polyhedra", GDC 2013): face
-//   normals of both shapes by support points, then only the edge pairs whose Gauss-map arcs cross
-//   (they build a face of the Minkowski difference), so edges cost a few dot products each.
-// - Face contact: the incident face (the other shape's most anti-parallel) clipped by the reference
-//   face's side planes, points below the reference plane kept, at most 8 (deepest, then spread).
-// - Edge contact: closest points of the two edges.
-// - Sphere against hull: the closest point of the hull's surface, or the shallowest face when the
-//   centre is inside.
-//
-// Hull buffer (array<vec4u>, offsets in vec4s; f32 fields bitcast, so small integers are never read as
-// f32 subnormals, which implementations may flush): at a hull's header h,
-//   h:   vertex start, vertex count, face start, face count
-//   h+1: edge start, edge count, index start, 0
-// vertices (xyz), faces (2 vec4: normal + plane offset, then first index + count), vertex indices
-// (4 per vec4) and edges (vertex a, vertex b, face on each side), all in the body's frame. A body
-// is a hull when angVel.w >= SHAPE_HULL, its header at angVel.w - SHAPE_HULL.
-
-export const HULL_WGSL = /* wgsl */ `
+export const HULL_WGSL = `
 const MAX_CLIP = 64u;
 const NO_HULL = 0xffffffffu;
 
-/** A convex shape as the hull code sees it: a box (hull = NO_HULL, extents h) or a hull. */
 struct Poly {
   c: vec3f,
   q: vec4f,
@@ -32,8 +10,6 @@ struct Poly {
   vs: u32, nv: u32, fs: u32, nf: u32, es: u32, ne: u32, is: u32,
 }
 
-// Box topology: vertex v has signs (bit 0: x, 1: y, 2: z); faces +x -x +y -y +z -z as vertex
-// loops; edges as vertex a, vertex b, the two faces they separate.
 var<private> BOX_FACE_VERTS: array<u32, 24> = array<u32, 24>(1u, 3u, 7u, 5u, 0u, 2u, 6u, 4u, 2u, 3u, 7u, 6u, 0u, 1u, 5u, 4u, 4u, 5u, 7u, 6u, 0u, 1u, 3u, 2u);
 var<private> BOX_EDGES: array<vec4u, 12> = array<vec4u, 12>(
   vec4u(0u, 1u, 3u, 5u), vec4u(2u, 3u, 2u, 5u), vec4u(4u, 5u, 3u, 4u), vec4u(6u, 7u, 2u, 4u),
@@ -73,7 +49,6 @@ fn vert(P: Poly, v: u32) -> vec3f {
   return P.c + qrotate(P.q, vertLocal(P, v));
 }
 
-/** Face f's world plane: outward normal (xyz) and offset (w). */
 fn facePlane(P: Poly, f: u32) -> vec4f {
   var nl: vec3f;
   var d: f32;
@@ -123,7 +98,6 @@ fn polySupport(P: Poly, dir: vec3f) -> vec3f {
 
 struct FaceQuery { sep: f32, face: u32 }
 
-/** The face of A whose plane B sticks out of least (largest separation). */
 fn queryFaces(A: Poly, B: Poly) -> FaceQuery {
   var out = FaceQuery(-3.4e38, 0u);
   for (var f = 0u; f < A.nf; f++) {
@@ -134,7 +108,6 @@ fn queryFaces(A: Poly, B: Poly) -> FaceQuery {
   return out;
 }
 
-/** The edges' Gauss-map arcs (a-b on A's, c-d on B's negated) cross: their cross product is a candidate axis. */
 fn minkowskiFace(a: vec3f, b: vec3f, c: vec3f, d: vec3f) -> bool {
   let bxa = cross(b, a);
   let dxc = cross(d, c);
@@ -147,7 +120,6 @@ fn minkowskiFace(a: vec3f, b: vec3f, c: vec3f, d: vec3f) -> bool {
 
 struct EdgeQuery { sep: f32, ea: u32, eb: u32, n: vec3f, valid: bool }
 
-/** Face f's outward normal in the shape's own frame. */
 fn faceNormalLocal(P: Poly, f: u32) -> vec3f {
   if (P.hull == NO_HULL) {
     var n = vec3f(0.0);
@@ -160,7 +132,6 @@ fn faceNormalLocal(P: Poly, f: u32) -> vec3f {
 fn queryEdges(A: Poly, B: Poly) -> EdgeQuery {
   var out: EdgeQuery;
   out.sep = -3.4e38;
-  // The Gauss-map test in B's frame: A's normals turned once per A edge, B's read as stored
   let toB = qmul(qconj(B.q), A.q);
   for (var i = 0u; i < A.ne; i++) {
     let ea = edgeOf(A, i);
@@ -175,7 +146,6 @@ fn queryEdges(A: Poly, B: Poly) -> EdgeQuery {
       let qb = vert(B, eb.y);
       var n = cross(qa - pa, qb - pb);
       let l = length(n);
-      // Parallel edges: their faces' normals already cover the axis
       if (l < 1e-5 * length(qa - pa) * length(qb - pb)) { continue; }
       n /= l;
       if (dot(n, pa - A.c) < 0.0) { n = -n; }
@@ -186,7 +156,6 @@ fn queryEdges(A: Poly, B: Poly) -> EdgeQuery {
   return out;
 }
 
-/** Clip poly (n points) to dot(pn, x) <= offset. */
 fn clipHull(src: ptr<function, array<vec3f, 64>>, n: u32, dst: ptr<function, array<vec3f, 64>>, pn: vec3f, offset: f32) -> u32 {
   if (n == 0u) { return 0u; }
   var count = 0u;
@@ -207,7 +176,6 @@ fn clipHull(src: ptr<function, array<vec3f, 64>>, n: u32, dst: ptr<function, arr
   return count;
 }
 
-/** Face contact: A's (refIsA) or B's face refFace is the reference face; the other shape's is clipped to it. */
 fn hullFaceContact(A: Poly, B: Poly, refIsA: bool, refFace: u32) -> Found {
   var found: Found;
   var R = B;
@@ -215,9 +183,6 @@ fn hullFaceContact(A: Poly, B: Poly, refIsA: bool, refFace: u32) -> Found {
   if (refIsA) { R = A; I = B; }
   let plane = facePlane(R, refFace);
   let rn = plane.xyz;
-  // Incident face: the other shape's most anti-parallel among those with its deepest vertex. The
-  // most anti-parallel of all may not touch that vertex on an irregular hull (it does on a box), and
-  // clipping it would then leave the deepest corner without a contact.
   var deepest = 0u;
   var low = 3.4e38;
   for (var v = 0u; v < I.nv; v++) {
@@ -237,7 +202,6 @@ fn hullFaceContact(A: Poly, B: Poly, refIsA: bool, refFace: u32) -> Found {
   var tmp: array<vec3f, 64>;
   var n = min(faceVertCount(I, inc), MAX_CLIP);
   for (var j = 0u; j < n; j++) { poly[j] = vert(I, faceVert(I, inc, j)); }
-  // Side planes of the reference face, outward from its centre
   let k = faceVertCount(R, refFace);
   var centre = vec3f(0.0);
   for (var j = 0u; j < k; j++) { centre += vert(R, faceVert(R, refFace, j)); }
@@ -253,10 +217,6 @@ fn hullFaceContact(A: Poly, B: Poly, refIsA: bool, refFace: u32) -> Found {
     n = clipHull(&poly, n, &tmp, s, dot(s, v0));
     for (var m = 0u; m < n; m++) { poly[m] = tmp[m]; }
   }
-  // Points on or below the reference plane; at most MAX_CONTACTS, the deepest first then the
-  // farthest from those chosen (the patch's extent is what keeps a resting shape upright)
-  // (feature keys use the point's index in the clipped polygon, as faceManifold does: stable from
-  // step to step, so warm starts and static-friction anchors stay with their point)
   var depth: array<f32, 64>;
   var index: array<u32, 64>;
   var keep = 0u;
@@ -314,7 +274,6 @@ fn hullEdgeContact(A: Poly, B: Poly, q: EdgeQuery) -> Found {
   return found;
 }
 
-/** Collide two convex shapes (at least one a hull); sat.n from A towards B. */
 fn collidePoly(A: Poly, B: Poly, sat: ptr<function, Sat>) -> Found {
   var none: Found;
   let fa = queryFaces(A, B);
@@ -323,7 +282,6 @@ fn collidePoly(A: Poly, B: Poly, sat: ptr<function, Sat>) -> Found {
   if (fb.sep > 0.0) { return none; }
   let eq = queryEdges(A, B);
   if (eq.valid && eq.sep > 0.0) { return none; }
-  // Faces are preferred (stabler manifolds) unless an edge axis is clearly better, as in collide
   let faceSep = max(fa.sep, fb.sep);
   var edgeWins = eq.valid && eq.sep > 0.95 * faceSep + 0.01;
   if ((params.flags & FLAG_FACE_BIAS) == 0u) { edgeWins = eq.valid && 0.95 * eq.sep > faceSep + 0.01; }
@@ -331,7 +289,6 @@ fn collidePoly(A: Poly, B: Poly, sat: ptr<function, Sat>) -> Found {
     *sat = Sat(AXIS_EDGE, eq.ea, eq.eb, eq.sep, eq.n, true);
     return hullEdgeContact(A, B, eq);
   }
-  // A's face unless B's separates more, as collide does
   if (fb.sep > fa.sep) {
     *sat = Sat(AXIS_FACE_B, 0u, fb.face, fb.sep, -facePlane(B, fb.face).xyz, true);
     return hullFaceContact(A, B, false, fb.face);
@@ -340,13 +297,11 @@ fn collidePoly(A: Poly, B: Poly, sat: ptr<function, Sat>) -> Found {
   return hullFaceContact(A, B, true, fa.face);
 }
 
-/** Closest point of segment ab to p. */
 fn segmentPoint(a: vec3f, b: vec3f, p: vec3f) -> vec3f {
   let d = b - a;
   return a + d * clamp(dot(p - a, d) / max(dot(d, d), 1e-20), 0.0, 1.0);
 }
 
-/** Sphere S (centre c, radius r) against hull X: as sphereBox (n from the sphere towards X). */
 fn sphereHull(c: vec3f, r: f32, X: Poly) -> SphereBoxHit {
   var out: SphereBoxHit;
   var deepest = -3.4e38;
@@ -357,7 +312,6 @@ fn sphereHull(c: vec3f, r: f32, X: Poly) -> SphereBoxHit {
   }
   if (deepest > r) { return out; }
   if (deepest <= 0.0) {
-    // Centre inside: out through the face it is least deep behind
     let n = facePlane(X, deepFace).xyz;
     out.hit = true;
     out.n = -n;
@@ -365,7 +319,6 @@ fn sphereHull(c: vec3f, r: f32, X: Poly) -> SphereBoxHit {
     out.onSphere = c - n * r;
     return out;
   }
-  // Outside: the closest point is on a face the centre is in front of
   var best = vec3f(0.0);
   var bestDist = 3.4e38;
   for (var f = 0u; f < X.nf; f++) {
@@ -396,7 +349,7 @@ fn sphereHull(c: vec3f, r: f32, X: Poly) -> SphereBoxHit {
   }
   if (bestDist > r) { return out; }
   var n = vec3f(0.0, 0.0, 1.0);
-  if (bestDist > 0.0) { n = (c - best) / bestDist; }  // from the hull towards the sphere
+  if (bestDist > 0.0) { n = (c - best) / bestDist; }
   out.hit = true;
   out.n = -n;
   out.onBox = best;

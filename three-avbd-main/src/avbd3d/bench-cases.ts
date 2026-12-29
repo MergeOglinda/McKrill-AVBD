@@ -1,32 +1,18 @@
-// The 3D GPU benchmark suite and its measurement, shared by the headless script
-// (scripts/bench3d-gpu.ts, Dawn) and the in-browser page (bench3d.html) that runs it on the
-// target hardware (M1, GTX 1080). Scenes in motion are timed in a short window right after a
-// fixed lead-in, so every machine times the same stretch of the simulation.
-
 import { compare } from '../avbd2d/gpu/timing.ts';
 import { boxColumns, boxPile, brickGables, brickRing, chainMail, jointedDrop, wallSmash } from './bench-scenes.ts';
 import { GpuSolver3D, PHASES, type StepProfile } from './gpu/solver.ts';
 import { Joint } from './ref/forces.ts';
 import { Solver } from './ref/solver.ts';
 
-/**
- * small: runs anywhere, quick. paper: the paper's 110k brick ring (Fig. 1) and a stand-in for
- * its jointed scene (Fig. 14). large: its 510k field of brick walls (Fig. 3).
- * steady: settled scenes the development notes track (docs/FINDINGS.md).
- */
 export type Tier = 'small' | 'paper' | 'large' | 'steady';
 
-/** What the paper reports for a scene one of ours stands in for (RTX 4090). */
 export interface PaperScene {
   figure: string;
   description: string;
   bodies: number;
   iterations: number;
-  /** Per frame, including collision detection. */
   totalMs: number;
-  /** The solver alone (Table 1), when reported. */
   solveMs?: number;
-  /** How our scene differs. */
   note: string;
 }
 
@@ -64,9 +50,7 @@ export interface BenchCase {
   tier: Tier;
   iterations: number;
   build: (solver: Solver) => void;
-  /** Steps before timing starts (capacities and the colour cap adapt meanwhile). */
   lead: number;
-  /** The paper's scene this one stands in for, if any. */
   paper?: PaperScene;
 }
 
@@ -85,7 +69,6 @@ export const BENCH_CASES: BenchCase[] = [
     lead: 60,
     paper: PAPER_SCENES.fig14,
   },
-  // Table 1 lists 3 iterations for this scene, the Fig. 3 caption 4
   { name: 'Brick gables 506k', tier: 'large', iterations: 3, build: (s) => brickGables(s), lead: 60, paper: PAPER_SCENES.fig3 },
   { name: 'Settled pile 32k', tier: 'steady', iterations: 4, build: (s) => boxPile(s, 40, 20), lead: 180 },
   { name: 'Box columns 100k', tier: 'steady', iterations: 4, build: (s) => boxColumns(s, 100, 10), lead: 180 },
@@ -100,26 +83,18 @@ export interface BenchResult {
   colors: number;
   clashes: number;
   overflow: number;
-  /** Wall time per step with the queue kept busy: what a frame costs. */
   wallMs: number;
-  /** Median GPU time per phase over isolated steps (timestamp queries), if supported. */
   gpu: StepProfile | null;
   buildMs: number;
-  /** Peak bytes of GPU buffers the solver held. */
   gpuBytes: number;
-  /** The paper's time for the scene this stands in for (display text). */
   paper?: string;
   error?: string;
 }
 
-/** One machine's run of the suite: what bench3d.html downloads and results.html reads. */
 export interface BenchReport {
-  /** A short name for the machine, e.g. "MacBook Pro M1". */
   machine: string;
   adapter: string;
-  /** How it was run: a browser (user agent) or the headless script. */
   source: string;
-  /** ISO date of the run. */
   date: string;
   timestamps: boolean;
   results: BenchResult[];
@@ -129,7 +104,6 @@ export const paperText = (p: PaperScene): string => `${p.totalMs} ms${p.solveMs 
 
 const yieldToEventLoop = () => new Promise((r) => setTimeout(r, 0));
 
-/** Build a case, run its lead-in, then time it: wall time per step and GPU time per phase. */
 export async function measureCase(device: GPUDevice, c: BenchCase, log: (text: string) => void = () => {}): Promise<BenchResult> {
   log(`${c.name}: building…`);
   await yieldToEventLoop();
@@ -152,7 +126,6 @@ export async function measureCase(device: GPUDevice, c: BenchCase, log: (text: s
     gpuBytes: 0,
     paper: c.paper && paperText(c.paper),
   };
-  // Count the solver's buffer bytes: wrap createBuffer for the duration of the case
   const createBuffer = device.createBuffer;
   let live = 0;
   device.createBuffer = (descriptor: GPUBufferDescriptor) => {
@@ -182,7 +155,6 @@ export async function measureCase(device: GPUDevice, c: BenchCase, log: (text: s
       if (i % 30 === 29) solver.adapt(await solver.readCounters());
     }
     log(`${c.name}: timing…`);
-    // One short window: the scene is in motion, so more rounds would time later stretches
     result.wallMs = (await compare(device, () => solver.step(), [{ name: 'wall', apply: () => {} }], { rounds: 2, batches: 5, perBatch: 10, warmup: 0 })).wall;
     const profiles: StepProfile[] = [];
     for (let i = 0; i < 10; i++) {

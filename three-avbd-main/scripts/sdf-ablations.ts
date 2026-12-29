@@ -1,6 +1,3 @@
-// Tables 3/4: released box/gear stacks, optimizer x smoothing/cache ablations.
-// GPU AVBD trajectories differ from the paper's CPU sequential-impulse trajectories.
-// Counts are per collision call; no CPU t_coll equivalence or timing claim is made.
 import { readFile, writeFile } from 'node:fs/promises';
 import { create, globals } from 'webgpu';
 import { loadReleasedScene, instantiateReleased, type ReadAsset } from '../src/sdf-released/scenes.ts';
@@ -13,8 +10,6 @@ const gpu=create([]),adapter=await gpu.requestAdapter();if(!adapter)throw new Er
 const device=await adapter.requestDevice({requiredLimits:{maxStorageBuffersPerShaderStage:adapter.limits.maxStorageBuffersPerShaderStage}});
 (globalThis as typeof globalThis & {__ablationGpu?:unknown}).__ablationGpu=[gpu,adapter,device];
 const errors:string[]=[];device.onuncapturederror=e=>errors.push(e.error.message);
-// Paper Tables 3/4, rows ordered optimizer then default/no-softmax/no-cache.
-// null is the paper's reported SGD/no-cache gear failure, not a zero measurement.
 const paper=[
   [[116,1000,2500],[116,2840,7100],[116,3800,7700],[116,550,550],[116,8100,8100],[116,3600,3600],[116,6600,6000],[116,8700,8700],[116,8500,8500]],
   [[12,180,420],[12,460,980],[12,420,860],[12,160,160],[12,1100,1100],[12,510,510],[12,700,700],[12,1200,1200],null]

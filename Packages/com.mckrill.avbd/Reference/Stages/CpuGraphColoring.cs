@@ -2,15 +2,8 @@ using System;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU oracle for stage C: the coloring that <c>AvbdColoring.compute</c> must produce. Bodies are visited in falling priority and each
-    /// takes the lowest color none of its already colored neighbors has. Jones-Plassmann on the GPU yields exactly this coloring for any
-    /// priority that is a strict total order. With <see cref="GraphColoringOrder.SlotOrder"/> it is <see cref="ConstraintTopology"/>'s
-    /// (and so the reference solver's) coloring.
-    /// </summary>
     internal static class CpuGraphColoring
     {
-        /// <summary>Mirrors HashSlot in AvbdColoring.compute.</summary>
         public static uint HashSlot(uint x)
         {
             unchecked
@@ -24,7 +17,6 @@ namespace McKrill.Avbd.Reference
             }
         }
 
-        /// <summary>True if body <paramref name="other"/> colors before body <paramref name="self"/>. Mirrors ColorsBefore in the shader.</summary>
         public static bool ColorsBefore(uint other, uint self, GraphColoringOrder order)
         {
             if (order == GraphColoringOrder.SlotOrder)
@@ -35,7 +27,6 @@ namespace McKrill.Avbd.Reference
             return hashOther != hashSelf ? hashOther > hashSelf : other > self;
         }
 
-        /// <summary>Color of every body slot below bodyCount, or -1 for a body that is not solved. The lists in <paramref name="topology"/> must be built.</summary>
         public static int[] Color(ConstraintRecord[] records, ConstraintTopology topology, bool[] solved, int bodyCount, GraphColoringOrder order)
         {
             var visit = new System.Collections.Generic.List<uint>();
@@ -70,12 +61,6 @@ namespace McKrill.Avbd.Reference
             return colors;
         }
 
-        /// <summary>
-        /// The persistent coloring (ColorKeep, ColorMark, ColorRelease, then Jones-Plassmann on what is released): a color below <paramref name="cap"/>
-        /// is kept; of two neighbors with one color the one that colors later loses it; the bodies without a color then take, in falling priority, the
-        /// lowest color none of their colored neighbors has, or the last color below the cap if there is none. The rounds the GPU runs, and its extra rounds,
-        /// only change how fast it gets there, not the result. <paramref name="forced"/> counts the bodies that took the last color for lack of a free one.
-        /// </summary>
         public static int[] Persistent(ConstraintRecord[] records, ConstraintTopology topology, bool[] solved, int bodyCount, GraphColoringOrder order,
             int[] previous, int cap, out int forced)
         {
@@ -83,7 +68,6 @@ namespace McKrill.Avbd.Reference
             for (int s = 0; s < bodyCount; s++)
                 colors[s] = solved[s] && previous[s] >= 0 && previous[s] < cap ? previous[s] : -1;
 
-            // Mark: reads only the colors that were kept, so the order of the bodies does not matter.
             var release = new bool[bodyCount];
             for (int s = 0; s < bodyCount; s++)
             {
@@ -123,11 +107,6 @@ namespace McKrill.Avbd.Reference
             return colors;
         }
 
-        /// <summary>
-        /// Color reduction, as ColorReduceBegin, ColorReduceRound and ColorReduceApply do it: <paramref name="passes"/> times, the bodies are recolored class by class,
-        /// the classes from the highest color down, each body taking the lowest color that none of its neighbors recolored so far has. The bodies of a class have
-        /// no constraint between them, so the order inside a class does not matter. The result is a proper coloring with no more colors than the input.
-        /// </summary>
         public static int[] Reduce(ConstraintRecord[] records, ConstraintTopology topology, bool[] solved, int bodyCount, int[] colors, int passes)
         {
             int[] current = (int[])colors.Clone();
@@ -161,7 +140,6 @@ namespace McKrill.Avbd.Reference
             return current;
         }
 
-        /// <summary>The solved bodies joined to <paramref name="slot"/> by a constraint (a body may come more than once).</summary>
         public static System.Collections.Generic.IEnumerable<int> Neighbors(ConstraintRecord[] records, ConstraintTopology topology, bool[] solved, uint slot)
         {
             int offset = (int)topology.Ranges[slot].range.x;

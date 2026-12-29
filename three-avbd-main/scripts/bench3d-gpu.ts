@@ -1,13 +1,7 @@
-// The 3D GPU benchmark suite (../src/avbd3d/bench-cases.ts) headless through Dawn: wall time
-// per step (queue kept busy) and GPU time per phase (timestamp queries, median of 10 isolated
-// steps, which run at lower clocks and so read high). bench3d.html runs the same suite in a
-// browser on the target hardware. Close other GPU work (browser tabs) while it runs.
-// Usage: pnpm bench3d:gpu [tier,tier,...|case name,...] [--json file --machine "name"]
-//   (default tiers: small,paper; --json writes a report for results.html, docs/data/bench3d/)
 import { writeFileSync } from 'node:fs';
 import { BENCH_CASES, type BenchReport, type BenchResult, measureCase } from '../src/avbd3d/bench-cases.ts';
 import { PHASES } from '../src/avbd3d/gpu/solver.ts';
-import { device, skip } from '../tests-gpu/device.ts';
+import { device, skip } from './gpu-device.ts';
 
 if (!device) {
   console.log(`skipped: ${skip}`);

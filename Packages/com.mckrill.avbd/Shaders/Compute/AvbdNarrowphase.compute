@@ -1,35 +1,4 @@
-// Stage N: narrow phase over the pairs of the broadphase (stage B). Manifolds live in a pool of slots: a slot holds a pair record
-// (_ContactPairs: x = body A = the higher slot, y = body B, both AVBD_INVALID for a free slot; the contact count; the stick bits; the normal and
-// the friction) and room for AVBD_MAX_CONTACTS contact points at slot * AVBD_MAX_CONTACTS in _ContactPoints (AvbdContactRecords.hlsl). A pair keeps
-// its slot for as long as it has contacts, which is how the warm start finds the previous contacts. Free slots are on a stack (_FreeList, top = _NpControl[FREE_TOP]).
-// These are the slots [0, _SlotCapacity) of the pool, for the pairs of bodies. The slots of the ground follow them, with a stack and a high-water mark of their own.
-//
-// Run after stage P (which keeps the start-of-step pose of every body) and after the broadphase, in this order:
-//   NpClearTable   empties the hash table that maps a pair to its slot (_PairTable, open addressing, size a power of two)
-//   NpPlan         one thread: the sizes of the dispatches below, from counts that are on the GPU (the high-water mark of the slots and the
-//                  pair counts of the broadphase), written as indirect dispatch arguments (_NpArgs). Run again after NpAllocate, which can
-//                  raise the high-water mark, for the sizes of Narrowphase and of the dual update of the contacts (AvbdDual.compute)
-//   NpRetire       one thread per slot, of both regions: a slot whose body was spawned or removed since the last step (_DirtySlots) is freed, so a
-//                  recycled slot does not inherit the manifolds of the body that had it; every other used slot of a pair of bodies enters the hash table
-//   NpAllocate     one thread per candidate pair of the broadphase: a pair that has no slot yet and whose boxes collide takes one from the free
-//                  stack. The pairs of the broadphase are unique, so a new slot needs no entry in the table. With no free slot the pair is
-//                  dropped (counted in _NpControl[OVERFLOW]) and tried again next step
-//   Narrowphase    one thread per slot of the pairs of bodies: collides the two boxes at their start-of-step poses, merges the result with the slot's
-//                  manifold of the last step, writes the contacts and their warm start (the reference solver's Manifold.Initialize). A slot without
-//                  contacts is freed
-//
-// Which pairs may get a manifold is the broadphase's decision (at least one solved body, overlapping bounding spheres, no joint or spring
-// between the bodies). A manifold that exists is tested every step, whether the broadphase lists its pair or not, like the reference solver.
-// NpRetire, NpAllocate and Narrowphase are dispatched indirectly, so the host never needs a count: they run over the slots below the
-// high-water mark and the pairs the broadphase stored, not over the capacity of the pool and of the bins. A thread compares its item with the
-// counts again, because the last group of a dispatch can overshoot.
-// Shapes: a box collides with a box by the SAT, anything with a sphere by one contact point (AvbdSphereCollision.hlsl).
-// The heightfield body (a static terrain) is not handled here: it is not in the broadphase either. Its pairs have the ground region of this pool and a stage of
-// their own (AvbdHeightfieldNarrowphase.compute: HfAllocate after NpAllocate, HfNarrowphase after Narrowphase). Narrowphase never sees a slot of the ground;
-// NpRetire frees the ground slots of recycled bodies too.
-// A thread of the last kernel reads and writes only its own slot, so there is no ordering. Mirrored by Reference/Stages/CpuContacts.cs,
-// which tests every pair of bodies instead and must give the same manifolds.
-
+#pragma use_dxc d3d12
 #pragma kernel NpClearTable
 #pragma kernel NpPlan
 #pragma kernel NpRetire
@@ -45,20 +14,17 @@ StructuredBuffer<BodyStateRecord>    _BodyState;
 StructuredBuffer<BodyMassRecord>     _BodyMass;
 StructuredBuffer<BodyShapeRecord>    _BodyShape;
 StructuredBuffer<uint>                _BodyFlags;
-// The pool (_ContactPairs, _ContactPoints, _PairTable, _FreeList, _NpControl) is declared in AvbdManifoldPool.hlsl.
-StructuredBuffer<uint>               _DirtySlots;   // bit per body slot: the slot was spawned or removed since the last step
-StructuredBuffer<PairRecord>         _Pairs;        // candidate pairs of the broadphase: dynamic-dynamic bin, then dynamic-static bin
-StructuredBuffer<uint>               _BpControl;    // counters of the broadphase (AVBD_BP_*)
-RWByteAddressBuffer                  _NpArgs;       // AVBD_NP_ARGS_COUNT x (groups x, groups y, 1): an indirect arguments buffer
+StructuredBuffer<uint>               _DirtySlots;
+StructuredBuffer<PairRecord>         _Pairs;
+StructuredBuffer<uint>               _BpControl;
+RWByteAddressBuffer                  _NpArgs;
 
-uint _Base;                // NpClearTable: first item to process
-uint _Count;               // NpClearTable: end of the range, items [_Base, _Count)
-uint _Bin;                 // NpAllocate: 0 = the dynamic-dynamic bin of the broadphase, 1 = the dynamic-static bin
-uint _DynamicPairCapacity; // capacity of the broadphase's bins, to find the pairs in _Pairs
+uint _Base;
+uint _Count;
+uint _Bin;
+uint _DynamicPairCapacity;
 uint _StaticPairCapacity;
 
-// Collides two bodies of any kind (AVBD_KIND_BOX, AVBD_KIND_SPHERE): boxes with the SAT of AvbdCollideBoxes, anything with a sphere by one contact.
-// Sizes are the full sizes of the shape record (a sphere: its diameter in every component). Returns the number of contacts and leaves them in the statics.
 int AvbdCollideShapes(uint kindA, float3 posA, float4 rotA, float3 sizeA, uint kindB, float3 posB, float4 rotB, float3 sizeB)
 {
     if (kindA == AVBD_KIND_SPHERE)
@@ -72,13 +38,11 @@ int AvbdCollideShapes(uint kindA, float3 posA, float4 rotA, float3 sizeA, uint k
     return AvbdCollideBoxes(posA, rotA, sizeA, posB, rotB, sizeB);
 }
 
-// Bit `index` of a bit set stored in 32-bit words, given the word that holds it (bits[index >> 5]).
 bool BitIsSet(uint word, uint index)
 {
     return (word & (1u << (index & 31u))) != 0u;
 }
 
-// Pairs the broadphase stored in a bin: its counters can be above its capacity.
 uint StoredPairs(uint bin)
 {
     return bin == 0u ? min(_BpControl[AVBD_BP_DYNAMIC_PAIRS], _DynamicPairCapacity)
@@ -93,16 +57,15 @@ void WriteArgs(uint entry, uint count)
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void NpClearTable(uint3 id : SV_DispatchThreadID)
 {
-    uint entry = _Base + id.x; // the table is a power of two of at least AVBD_GROUP_SIZE entries: the dispatch has no thread past it
+    uint entry = _Base + id.x;
     _PairTable[entry] = AVBD_INVALID;
 }
 
-// Runs once before NpRetire and once after NpAllocate (the high-water mark and the pair counts are final by then).
 [numthreads(1, 1, 1)]
 void NpPlan(uint3 id : SV_DispatchThreadID)
 {
     uint slots = SlotsInUse();
-    uint groundSlots = GroundSlotsInUse(); // final in the second run: HfAllocate is before it
+    uint groundSlots = GroundSlotsInUse();
     WriteArgs(AVBD_NP_ARGS_RETIRE, slots + groundSlots);
     WriteArgs(AVBD_NP_ARGS_ALLOCATE_DYNAMIC, StoredPairs(0u));
     WriteArgs(AVBD_NP_ARGS_ALLOCATE_STATIC, StoredPairs(1u));
@@ -135,9 +98,8 @@ void NpRetire(uint3 id : SV_DispatchThreadID)
     }
 
     if (ground)
-        return; // found through _GroundSlot, not the table
+        return;
 
-    // Enter the table. Every used slot holds a different pair, and the table has room for twice the slots, so this ends.
     uint entry = HashPair(pair.x, pair.y);
     for (uint probe = 0u; probe <= _TableMask; probe++)
     {
@@ -152,25 +114,17 @@ void NpRetire(uint3 id : SV_DispatchThreadID)
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void NpAllocate(uint3 id : SV_DispatchThreadID)
 {
-    // An item of one of the two bins; the static bin follows the dynamic one in _Pairs. Only the pairs the broadphase stored.
     uint item = AvbdIndirectItem(id);
     if (item >= StoredPairs(_Bin))
         return;
-    uint index = _Bin == 0u ? item : _DynamicPairCapacity + item; // index in _Pairs
+    uint index = _Bin == 0u ? item : _DynamicPairCapacity + item;
 
     uint4 pairWord = _Pairs[index].pair;
     uint2 bodies = pairWord.xy;
 
-    // Does the pair have a slot already?
     if (PairHasSlot(bodies.x, bodies.y))
         return;
 
-    // A candidate is a pair of overlapping bounding spheres, far more often than a pair of touching boxes: only a pair whose boxes collide takes a
-    // slot, or the slots would be spent on candidates that the next kernel frees again. (The collision is computed twice for a new pair, once
-    // here and once in Narrowphase; pairs that have a slot are only collided there.)
-    // The shape kinds come with the pair (AVBD_PAIR_SPHERE_*), so that a pair does not read _BodyFlags here. Two spheres are not collided: the broadphase
-    // passed the pair with the test that this one repeats (the distance of the centers against the sum of the radii, on the same poses), so the slot is
-    // taken for it, and if rounding made the two disagree, Narrowphase frees the slot again, as for any pair that has one.
     if ((pairWord.w & (AVBD_PAIR_SPHERE_A | AVBD_PAIR_SPHERE_B)) != (AVBD_PAIR_SPHERE_A | AVBD_PAIR_SPHERE_B))
     {
         BodyStateRecord stateA = _BodyState[bodies.x];
@@ -195,11 +149,11 @@ void Narrowphase(uint3 id : SV_DispatchThreadID)
     uint4 pair = _ContactPairs[slot].ident;
     if (pair.x == AVBD_INVALID)
         return;
-    uint a = pair.x; // the higher slot is body A, like the reference solver
+    uint a = pair.x;
     uint b = pair.y;
 
     uint oldCount = pair.z;
-    uint oldStick = pair.w & AVBD_CONTACT_STICK_MASK; // the mark of the fused dual update (above the stick bits) is not carried over
+    uint oldStick = pair.w & AVBD_CONTACT_STICK_MASK;
     if (oldCount > AVBD_MAX_CONTACTS)
         oldCount = 0u;
 
@@ -208,13 +162,10 @@ void Narrowphase(uint3 id : SV_DispatchThreadID)
     float massA = _BodyMass[a].momentMass.w;
     float massB = _BodyMass[b].momentMass.w;
 
-    // Free slots take no part. Two bodies that are not solved cannot move each other, so their contacts would change nothing.
     bool solvedA = AvbdIsSolved(metaA, massA);
     bool solvedB = AvbdIsSolved(metaB, massB);
     if ((metaA & AVBD_BODY_FLAG_FREE) || (metaB & AVBD_BODY_FLAG_FREE) || (!solvedA && !solvedB))
     {
-        // A sleeping body does not move and nothing that moves is near it (the broadphase wakes it otherwise), so its manifold is kept as it is, with its
-        // warm start, for when the body wakes; the pair is not collided again either. Only a pair with no sleeper in it is given back.
         if (!((metaA | metaB) & AVBD_BODY_FLAG_FREE) && ((metaA | metaB) & AVBD_BODY_FLAG_ASLEEP))
             return;
         FreeSlot(slot);
@@ -233,7 +184,7 @@ void Narrowphase(uint3 id : SV_DispatchThreadID)
     uint count = (uint)AvbdCollideShapes(AvbdBodyKind(metaA), posA, rotA, shapeA.xyz, AvbdBodyKind(metaB), posB, rotB, shapeB.xyz);
     if (count == 0u)
     {
-        FreeSlot(slot); // the manifold is removed, and with it the multipliers and penalties
+        FreeSlot(slot);
         return;
     }
 

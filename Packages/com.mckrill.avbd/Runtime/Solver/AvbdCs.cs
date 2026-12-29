@@ -4,21 +4,11 @@ using UnityEngine.Rendering;
 
 namespace McKrill.Avbd
 {
-    /// <summary>
-    /// Where the compute calls of the step go. Null (the default) means the GPU's graphics queue, right away, like a plain ComputeShader. While
-    /// <see cref="AvbdSolver"/> records a step for the async compute queue (<see cref="AvbdSolver.OverlapStepWithRendering"/>) it holds that step's command
-    /// buffer, and every <see cref="Cs"/> call becomes a command in it. Main thread only, like the solver.
-    /// </summary>
     internal static class AvbdRecording
     {
-        /// <summary>Where the step is being recorded to, or null.</summary>
         public static AvbdRecorder Current;
     }
 
-    /// <summary>
-    /// The commands of a recorded step, as the stages issue them. <see cref="CommandBufferRecorder"/> puts them into a <see cref="CommandBuffer"/> (the solver's own async
-    /// command buffer); the URP render graph feature (Runtime.URP) puts them into the command buffer of a render graph compute pass, which has a different type.
-    /// </summary>
     internal abstract class AvbdRecorder
     {
         public abstract void SetBuffer(ComputeShader shader, int kernel, int id, GraphicsBuffer buffer);
@@ -32,7 +22,6 @@ namespace McKrill.Avbd
         public abstract void DisableKeyword(ComputeShader shader, LocalKeyword keyword);
     }
 
-    /// <summary>Records into a plain <see cref="CommandBuffer"/>.</summary>
     internal sealed class CommandBufferRecorder : AvbdRecorder
     {
         public CommandBuffer Cmd;
@@ -48,16 +37,8 @@ namespace McKrill.Avbd
         public override void DisableKeyword(ComputeShader shader, LocalKeyword keyword) => Cmd.DisableKeyword(shader, keyword);
     }
 
-    /// <summary>
-    /// A compute shader as the solver's stages use it: the same calls as <see cref="ComputeShader"/> (SetBuffer, SetInt, SetVector, Dispatch,
-    /// DispatchIndirect, the keywords), which run at once, or are recorded into <see cref="AvbdRecording.Current"/> if there is one. The choice is made at every
-    /// call, not when the struct is made, so a stage keeps one in a field and works in both modes. A ComputeShader converts to it implicitly; the other
-    /// way is deliberately not provided, because a call that went through the plain shader would run at once even in the middle of a recorded step
-    /// (use <see cref="Asset"/> for what only needs the asset, like FindKernel, which is also here).
-    /// </summary>
     internal readonly struct Cs
     {
-        /// <summary>The compute shader asset.</summary>
         public readonly ComputeShader Asset;
 
         public Cs(ComputeShader shader) => Asset = shader;
@@ -102,7 +83,6 @@ namespace McKrill.Avbd
                 Asset.SetVector(id, value);
         }
 
-        /// <summary>A uint4 / int4 uniform: four integers at once (<c>ComputeShader.SetInts</c>).</summary>
         public void SetInts(int id, int x, int y, int z, int w)
         {
             AvbdRecorder cmd = AvbdRecording.Current;
@@ -130,7 +110,6 @@ namespace McKrill.Avbd
                 Asset.DispatchIndirect(kernel, arguments, offset);
         }
 
-        // The keywords of the compute shaders are local ones. A command buffer takes a LocalKeyword, which is made from the name once per shader.
         static readonly Dictionary<(ComputeShader, string), LocalKeyword> Keywords = new Dictionary<(ComputeShader, string), LocalKeyword>();
 
         static LocalKeyword KeywordOf(ComputeShader shader, string name)

@@ -5,19 +5,6 @@ using McKrill.Avbd.Reference;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>
-    /// Runs the CPU reference solver live and draws it with one cube per body.
-    ///
-    /// This is a visualization of the reference (the test oracle), not of the GPU solver: it is
-    /// managed code with an O(n^2) broadphase and one GameObject per body, so it is meant for looking
-    /// at behavior, not for performance. The GPU package will not use GameObjects for bodies.
-    ///
-    /// The solver works in upstream's z-up frame. A child transform rotated -90 degrees about X turns
-    /// that into Unity's y-up world, so solver positions and rotations are copied over unchanged.
-    ///
-    /// Input is read through IMGUI events only, so it works whether the project uses the old Input
-    /// Manager or the Input System package.
-    /// </summary>
     [AddComponentMenu("McKrill AVBD/Reference Solver Demo")]
     [DisallowMultipleComponent]
     public sealed class ReferenceSolverDemo : MonoBehaviour
@@ -70,8 +57,6 @@ namespace McKrill.Avbd.Samples
         bool behindRealTime;
         float stepMs;
 
-        // Requests made from OnGUI. They are applied in Update so the IMGUI control count never
-        // changes between the Layout and Repaint passes of one frame.
         bool requestStep;
         bool requestDrop;
         bool requestReload;
@@ -81,15 +66,13 @@ namespace McKrill.Avbd.Samples
         GUIStyle boldLabel;
         readonly System.Random rng = new System.Random(12345);
 
-        // ---- lifecycle ---------------------------------------------------------------------------------
-
         void OnEnable()
         {
             solver = new ReferenceSolver();
 
             root = new GameObject("AVBD Reference Simulation").transform;
             root.SetParent(transform, false);
-            root.localRotation = Quaternion.Euler(-90f, 0f, 0f); // solver z-up -> Unity y-up
+            root.localRotation = Quaternion.Euler(-90f, 0f, 0f);
 
             boxShader = FindShader("Universal Render Pipeline/Lit", "Standard", "Sprites/Default", "Hidden/Internal-Colored");
             lineShader = FindShader("Universal Render Pipeline/Unlit", "Sprites/Default", "Hidden/Internal-Colored");
@@ -179,8 +162,6 @@ namespace McKrill.Avbd.Samples
             cam.transform.SetPositionAndRotation(orbitTarget + rot * new Vector3(0f, 0f, -orbitDistance), rot);
         }
 
-        // ---- scene management --------------------------------------------------------------------------
-
         void LoadScene(SceneKind kind)
         {
             scene = kind;
@@ -246,7 +227,6 @@ namespace McKrill.Avbd.Samples
 
         float RandomRange(float min, float max) => min + (float)rng.NextDouble() * (max - min);
 
-        // Bounds of everything except the huge ground slabs, in solver space.
         void ComputeBounds(out float3 lo, out float3 hi)
         {
             lo = new float3(float.MaxValue);
@@ -277,8 +257,6 @@ namespace McKrill.Avbd.Samples
             float fov = cam != null ? cam.fieldOfView : 60f;
             orbitDistance = radius / Mathf.Sin(0.5f * fov * Mathf.Deg2Rad) * 1.05f;
         }
-
-        // ---- stepping and visuals ----------------------------------------------------------------------
 
         void StepOnce()
         {
@@ -389,8 +367,6 @@ namespace McKrill.Avbd.Samples
             return lines[index];
         }
 
-        // ---- camera and light --------------------------------------------------------------------------
-
         void SetUpCameraAndLight()
         {
             cam = Camera.main;
@@ -419,8 +395,6 @@ namespace McKrill.Avbd.Samples
                 light.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
             }
         }
-
-        // ---- IMGUI -------------------------------------------------------------------------------------
 
         void OnGUI()
         {
@@ -575,8 +549,6 @@ namespace McKrill.Avbd.Samples
                 e.Use();
             }
         }
-
-        // ---- helpers -----------------------------------------------------------------------------------
 
         static Vector3 ToVector3(float3 v) => new Vector3(v.x, v.y, v.z);
 

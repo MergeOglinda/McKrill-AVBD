@@ -5,9 +5,6 @@ using UnityEngine;
 
 namespace ProfilerDataExporter
 {
-    /// <summary>
-    /// Wrapper for unity internal SplitterGUILayout class
-    /// </summary>
     public class SplitterGUILayout
     {
         private static readonly Type SplitterGuiLayoutType = typeof(Editor).Assembly.GetType("UnityEditor.SplitterGUILayout");
@@ -113,9 +110,6 @@ namespace ProfilerDataExporter
             }
         }
 
-        /// <summary>
-        /// Wrapper for unity internal SplitterGUILayout.GUISplitterGroup class
-        /// </summary>
         private class GUISplitterGroup
         {
             public static readonly Type GuiSplitterGroupType = SplitterGuiLayoutType.GetNestedType("GUISplitterGroup", BindingFlags.NonPublic);

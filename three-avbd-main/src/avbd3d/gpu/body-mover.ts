@@ -1,4 +1,3 @@
-// On-demand, bounded commands over active kinematics only. Existing solver bindings stay intact.
 import { BODY_LIFECYCLE_WGSL, PRELUDE_3D } from './layout.ts';
 
 const WGSL = `${PRELUDE_3D}
@@ -22,8 +21,6 @@ fn main(@builtin(global_invocation_id) id: vec3u) {
     if (d.w < 0.0) { d = -d; }
     let sine = length(d.xyz);
     if (sine > 1e-7) {
-      // qadd uses normalized Euler integration. tan gives exactly the requested
-      // shortest-arc fraction on this step, including a large final rotation.
       let halfAngle = atan2(sine, max(d.w, 0.0)) / m.timing.x;
       omega = d.xyz / sine * (2.0 * tan(min(halfAngle, 1.5706963)) / m.timing.y);
     }
@@ -69,7 +66,6 @@ export class BodyMover {
   apply(commands: MoveCommand[]): void {
     if (!commands.length) return;
     if (commands.length > this.capacity) throw new Error('Body command capacity exceeded');
-    // (A slot past the bodies would be clamped onto another body by the GPU)
     for (const c of commands) if (!(Number.isInteger(c.index) && c.index >= 0 && c.index < this.capacity)) throw new Error(`Body command: no body slot ${c.index}`);
     commands.forEach((c, k) => {
       const o = k * 12;

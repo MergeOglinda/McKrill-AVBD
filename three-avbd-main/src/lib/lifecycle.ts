@@ -12,7 +12,6 @@ export class UnsupportedLifecycleError extends BodyLifecycleError {
 export function checkEnabled(enabled: boolean): void {
   if (typeof enabled !== 'boolean') throw new BodyLifecycleError('Body enabled must be boolean');
 }
-/** Reset assigns velocities at call time; later ordinary assignments may replace them. */
 export function resetBodyPatch(input: BodyPatch): BodyPatch {
   return { velocity: [0, 0, 0], angularVelocity: [0, 0, 0], ...copyBodyPatch(input) };
 }

@@ -10,7 +10,6 @@ import type { SdfBody } from './body.ts';
 export const softmax = (a: number, b: number, epsilon: number) => mul(0.5, add(add(a, b), sqrt(add(mul(sub(a, b), sub(a, b)), epsilon))));
 export interface Counters { pairs: number; contacts: number; queries: number; iterations: number }
 export const counters = (): Counters => ({ pairs: 0, contacts: 0, queries: 0, iterations: 0 });
-/** Eq. 3: softmax distance minus repulsion from the current manifold. */
 export function objective(a: SdfBody, b: SdfBody, points: { x: Vec }[], epsilon: number, alpha: number, stats: Counters): (x: Vec) => number {
   return x => {
     stats.queries++;
@@ -19,7 +18,6 @@ export function objective(a: SdfBody, b: SdfBody, points: { x: Vec }[], epsilon:
     return value;
   };
 }
-/** Sec. 3.3: upstream domain-clamped Nelder–Mead; stable insertion order for ties. */
 export function nelderMead(g: (x: Vec) => number, seed: Vec, domain: Aabb, initialStep: Vec, tolerance: number, limit: number): { x: Vec; iterations: number } {
   const x = project(seed, domain), v: Vec[] = [x, [...x], [...x], [...x]];
   for (let i = 0; i < 3; i++) {
@@ -49,7 +47,6 @@ export function nelderMead(g: (x: Vec) => number, seed: Vec, domain: Aabb, initi
   return { x: v[best], iterations: it };
 }
 
-/** 3×3 matrix as rows, matching upstream float3x3. */
 export type Mat3 = [Vec, Vec, Vec];
 const matVec = (m: Mat3, v: Vec): Vec => [dot(m[0], v), dot(m[1], v), dot(m[2], v)];
 const matScale = (m: Mat3, s: number): Mat3 => [scale(m[0], s), scale(m[1], s), scale(m[2], s)];
@@ -60,8 +57,6 @@ const outer = (a: Vec, b: Vec): Mat3 => [scale(b, a[0]), scale(b, a[1]), scale(b
 export const diagonal = (d: Vec): Mat3 => [[d[0], 0, 0], [0, d[1], 0], [0, 0, d[2]]];
 export const blendEllipsoids = (cached: Mat3, fresh: Mat3): Mat3 => matAdd(matScale(cached, 0.75), matScale(fresh, 0.25));
 
-/** Objective with its analytic gradient (collide.cpp Objective with grad): the softmax blend of
- * the field gradients, minus the repulsion gradient. Counts one query, like the value-only form. */
 export function objectiveGradient(a: SdfBody, b: SdfBody, points: { x: Vec }[], epsilon: number, alpha: number, stats: Counters): (x: Vec) => { value: number; gradient: Vec } {
   return x => {
     stats.queries++;
@@ -79,8 +74,6 @@ export function objectiveGradient(a: SdfBody, b: SdfBody, points: { x: Vec }[], 
   };
 }
 
-/** Deep-cut ellipsoid method [LM24] (optimize.cpp ellipsoidMethod). E is updated in place-style and
- * returned for warm starting; the best feasible point is the result. */
 export function ellipsoidMethod(g: (x: Vec) => { value: number; gradient: Vec }, seed: Vec, domain: Aabb, ellipsoid: Mat3, tolerance: number, limit: number): { x: Vec; iterations: number; ellipsoid: Mat3 } {
   const n = 3;
   let x: Vec = [...seed], E = ellipsoid, best = project(seed, domain), bestValue = Infinity, it = 0;
@@ -108,9 +101,6 @@ export function ellipsoidMethod(g: (x: Vec) => { value: number; gradient: Vec },
   return { x: best, iterations: it, ellipsoid: E };
 }
 
-/** Stochastic projected gradient descent [RM51] (optimize.cpp gradientDescent): decaying step and
- * a decaying random perturbation drawn from the shared stream. `stepStop` false drops the
- * ‖Δx‖ < τ test (opt-in `sgdGradientStopOnly`); upstream always applies it. */
 export function gradientDescent(g: (x: Vec) => { value: number; gradient: Vec }, seed: Vec, domain: Aabb, stepSize: number, tolerance: number, limit: number, rng: Random, stepStop = true): { x: Vec; iterations: number } {
   let x = project(seed, domain), best = x, bestValue = Infinity, it = 0;
   for (; it < limit; it++) {

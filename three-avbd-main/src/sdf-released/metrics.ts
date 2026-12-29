@@ -5,8 +5,6 @@ import type { GpuSdfResult } from '../avbd3d/gpu/sdf-layout.ts';
 import type { ReleasedScene, Sample } from './scenes.ts';
 import type { Quat, Vec3 } from '../lib/world.ts';
 
-/** Comparable conventions: final collision substep for pairs/contacts/depth,
- * sum all substeps for paired queries/optimizer iterations, then post-step energy. */
 export async function measuredFrame(scene:ReleasedScene, world:World, bodies:Body[], frame:number, vertices=false):Promise<Sample> {
   let queries=0, iterations=0, results:GpuSdfResult[]=[];
   for(let s=0;s<Math.round(scene.capture.solver.dt/world.dt);s++) {

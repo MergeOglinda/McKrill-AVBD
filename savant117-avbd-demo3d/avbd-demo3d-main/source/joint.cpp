@@ -21,19 +21,14 @@ Joint::Joint(Solver* solver, Rigid* bodyA, Rigid* bodyB, float3 rA, float3 rB, f
 
 bool Joint::initialize()
 {
-    // Store constraint function at beginnning of timestep C(x-)
-    // Note: if bodyA is null, it is assumed that the joint connects a body to the world space position rA
     C0Lin = (bodyA ? transform(bodyA->positionLin, bodyA->positionAng, rA) : rA) - transform(bodyB->positionLin, bodyB->positionAng, rB);
     C0Ang = ((bodyA ? bodyA->positionAng : quat{ 0, 0, 0, 1 }) - bodyB->positionAng) * torqueArm;
 
-    // Warmstart the dual variables and penalty parameters (Eq. 19)
-    // Penalty is safely clamped to a minimum and maximum value
     lambdaLin = lambdaLin * solver->alpha * solver->gamma;
     lambdaAng = lambdaAng * solver->alpha * solver->gamma;
     penaltyLin = clamp(penaltyLin * solver->gamma, PENALTY_MIN, PENALTY_MAX);
     penaltyAng = clamp(penaltyAng * solver->gamma, PENALTY_MIN, PENALTY_MAX);
 
-    // Clamp penalty to material stiffness
     penaltyLin = min(penaltyLin, stiffnessLin);
     penaltyAng = min(penaltyAng, stiffnessAng);
 
@@ -42,25 +37,19 @@ bool Joint::initialize()
 
 void Joint::updatePrimal(Rigid* body, float alpha, float3x3& lhsLin, float3x3& lhsAng, float3x3& lhsCross, float3& rhsLin, float3& rhsAng)
 {
-    // Linear constraint
     if (lengthSq(penaltyLin) > 0)
     {
-        // Compute constraint and jacobians
         float3x3 K = diagonal(penaltyLin.x, penaltyLin.y, penaltyLin.z);
         float3 C = (bodyA ? transform(bodyA->positionLin, bodyA->positionAng, rA) : rA) - transform(bodyB->positionLin, bodyB->positionAng, rB);
         
-        // Stabilization
         if (isinf(stiffnessLin))
             C -= C0Lin * alpha;
 
-        // Compute force
         float3 F = K * C + lambdaLin;
 
-        // Choose jacobian depending on input body
         float3x3 jLin = body == bodyA ? float3x3{ 1, 0, 0, 0, 1, 0, 0, 0, 1 } : float3x3{ -1, 0, 0, 0, -1, 0, 0, 0, -1 };
         float3x3 jAng = body == bodyA ? skew(-rotate(bodyA->positionAng, rA)) : skew(rotate(bodyB->positionAng, rB));
 
-        // Stamp into LHS
         float3x3 jLinT = transpose(jLin);
         float3x3 jAngT = transpose(jAng);
         float3x3 jAngTk = jAngT * K;
@@ -69,7 +58,6 @@ void Joint::updatePrimal(Rigid* body, float alpha, float3x3& lhsLin, float3x3& l
         lhsAng += jAngTk * jAng;
         lhsCross += jAngTk * jLin;
 
-        // Diagonal approximation for higher order terms
         float3 r = body == bodyA ? rotate(bodyA->positionAng, rA) : -rotate(bodyB->positionAng, rB);
         float3x3 H = 
             geometricStiffnessBallSocket(0, r) * F[0] +
@@ -77,85 +65,64 @@ void Joint::updatePrimal(Rigid* body, float alpha, float3x3& lhsLin, float3x3& l
             geometricStiffnessBallSocket(2, r) * F[2];
         lhsAng += diagonalize(H);
 
-        // Stamp into RHS
         rhsLin += jLinT * F;
         rhsAng += jAngT * F;
     }
 
-    // Angular constraint
     if (lengthSq(penaltyAng) > 0)
     {
-        // Compute constraint and jacobians
         float3x3 K = diagonal(penaltyAng.x, penaltyAng.y, penaltyAng.z);
         float3 C = ((bodyA ? bodyA->positionAng : quat{ 0, 0, 0, 1 }) - bodyB->positionAng) * torqueArm;
 
-        // Stabilization
         if (isinf(stiffnessAng))
             C -= C0Ang * alpha;
 
-        // Compute force
         float3 F = K * C + lambdaAng;
 
-        // Choose jacobian depending on input body
         float3x3 jAng = (body == bodyA ? float3x3{ 1, 0, 0, 0, 1, 0, 0, 0, 1 } : float3x3{ -1, 0, 0, 0, -1, 0, 0, 0, -1 }) * torqueArm;
 
-        // Stamp into LHS
         lhsAng += transpose(jAng) * K * jAng;
 
-        // Stamp into RHS
         rhsAng += transpose(jAng) * F;
     }
 }
 
 void Joint::updateDual(float alpha)
 {
-    // Linear constraint
     if (lengthSq(penaltyLin) > 0)
     {
-        // Compute constraint and jacobians
         float3x3 K = diagonal(penaltyLin.x, penaltyLin.y, penaltyLin.z);
         float3 C = (bodyA ? transform(bodyA->positionLin, bodyA->positionAng, rA) : rA) - transform(bodyB->positionLin, bodyB->positionAng, rB);
 
         if (isinf(stiffnessLin))
         {
-            // Stabilization
             C -= C0Lin * alpha;
 
-            // Compute force
             float3 F = K * C + lambdaLin;
 
-            // Store updated force
             lambdaLin = F;
         }
 
-        // Update the penalty parameter and clamp to material stiffness if we are within the force bounds (Eq. 16)
         penaltyLin = min(penaltyLin + abs(C) * solver->betaLin, min(stiffnessLin, PENALTY_MAX));
     }
 
-    // Angular constraint
     if (lengthSq(penaltyAng) > 0)
     {
-        // Compute constraint and jacobians
         float3x3 K = diagonal(penaltyAng.x, penaltyAng.y, penaltyAng.z);
         float3 C = ((bodyA ? bodyA->positionAng : quat{ 0, 0, 0, 1 }) - bodyB->positionAng) * torqueArm;
 
         if (isinf(stiffnessAng))
         {
-            // Stabilization
             C -= C0Ang * alpha;
 
-            // Compute force
             float3 F = K * C + lambdaAng;
 
-            // Store updated force
             lambdaAng = F;
         }
 
-        // Update the penalty parameter and clamp to material stiffness if we are within the force bounds (Eq. 16)
         penaltyAng = min(penaltyAng + abs(C) * solver->betaAng, min(stiffnessAng, PENALTY_MAX));
     }
 
-    // Fracture test
     if (lengthSq(lambdaAng) > fracture * fracture)
     {
         penaltyLin = { 0, 0, 0 };

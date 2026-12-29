@@ -1,7 +1,3 @@
-// The demos' title card (#card in index.html and 2d.html; styles in page.css): collapsible
-// by clicking anywhere on its title bar, collapsed state remembered per viewer, and collapsed
-// from the start on narrow screens.
-
 const NARROW = 760;
 
 export function titleCard(storageKey: string): void {
@@ -21,14 +17,12 @@ export function titleCard(storageKey: string): void {
   } catch {
     set(window.innerWidth < NARROW);
   }
-  // The whole title bar toggles (the button inside it too, by bubbling)
   head.onclick = () => {
     const collapsed = !card.classList.contains('collapsed');
     set(collapsed);
     try {
       localStorage.setItem(storageKey, collapsed ? '1' : '0');
     } catch {
-      // Storage unavailable: the card just doesn't remember
     }
   };
 }

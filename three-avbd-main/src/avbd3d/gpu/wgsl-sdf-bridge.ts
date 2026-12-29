@@ -1,9 +1,8 @@
-// Internal bridge: preserve the production contact ABI with one manifold per SDF point.
 import { PRELUDE_3D } from './layout.ts';
 import { IGNORE_PAIRS_WGSL } from './wgsl-collision.ts';
 import { SDF_MAX_POINTS } from './sdf-layout.ts';
 
-export const sdfPrepareWGSL = /* wgsl */ `
+export const sdfPrepareWGSL = `
 ${PRELUDE_3D}
 struct SdfBody { position: vec4f, rotation: vec4f, velocity: vec4f, omega: vec4f, lo: vec4f, hi: vec4f, anchorRotation: vec4f }
 @group(0) @binding(0) var<storage,read> bodies: array<Body>;
@@ -25,8 +24,7 @@ struct Config { info: vec4u, rotation: vec4f }
     vec4f(body.angVel.xyz,bitcast<f32>(h)),vec4f(lo,bitcast<f32>(config.z)),vec4f(hi,0),configs[i].rotation);
 }`;
 
-/** sdfExportWGSL for a pass whose pair results hold `maxPoints` points. */
-export const sdfExportSource = (maxPoints: number = SDF_MAX_POINTS) => /* wgsl */ `
+export const sdfExportSource = (maxPoints: number = SDF_MAX_POINTS) => `
 ${PRELUDE_3D}
 struct Point { x: vec4f, normal: vec4f, anchorA: vec4f, anchorB: vec4f, flags: vec4u, ellipsoidA: vec4f, ellipsoidB: vec4f }
 struct Result { identity: vec4u, stats: vec4u, points: array<Point,${maxPoints}> }
@@ -52,10 +50,7 @@ struct BridgeParams { counts: vec4u, distances: vec4f }
     let n=-point.normal.xyz; let basis=orthonormal(n);
     var rA=point.anchorA.xyz; var rB=point.anchorB.xyz;
     var lam=vec3f(0); var pen=vec3f(0); var stick=0u;
-    // Only the previous SDF result can identify the solved production point.
-    // Its export slot is separate from pair keys and from rank/sort position.
     if(point.flags.y!=0u && pair.w!=0xffffffffu && pair.w<arrayLength(&previous)) {
-      // Read individual history entries; avoid a per-invocation copy of the entire contact array.
       if(all(previous[pair.w].identity.xyz==pair.xyz)) {
         for(var j=0u;j<previous[pair.w].identity.w;j++) {
           let prior=previous[pair.w].points[j];
@@ -67,7 +62,6 @@ struct BridgeParams { counts: vec4u, distances: vec4f }
             if(stick!=0u && bridge.distances.z>0.0) {
               let retained=bodies[a].pos.xyz+qrotate(bodies[a].rot,k.rA)-bodies[b].pos.xyz-qrotate(bodies[b].rot,k.rB);
               let moved=max(length(rA-k.rA),length(rB-k.rB));
-              // A relocated optimizer point cannot keep an unrelated material constraint.
               if(moved>3.0*bridge.distances.z && point.normal.w<dot(n,retained)-bridge.distances.z) { stick=0u; }
             }
             if(stick!=0u) { rA=k.rA; rB=k.rB; }
@@ -77,8 +71,6 @@ struct BridgeParams { counts: vec4u, distances: vec4f }
       }
     }
     let d=bodies[a].pos.xyz+qrotate(bodies[a].rot,rA)-bodies[b].pos.xyz-qrotate(bodies[b].rot,rB);
-    // A sticking constraint retains its material anchors. Its normal error must
-    // use those same anchors, not the optimizer's newly relocated contact.
     let separation=select(point.normal.w,dot(n,d),stick!=0u);
     let c0=vec3f(separation-bridge.distances.x+bridge.distances.y,
       select(0.0,dot(basis[1],d),stick!=0u),select(0.0,dot(basis[2],d),stick!=0u));
@@ -104,8 +96,7 @@ struct BridgeParams { counts: vec4u, distances: vec4f }
 export const sdfExportWGSL = sdfExportSource();
 
 
-/** Conservative SDF bounds and the exact production mask/joint exclusion policy. */
-export const sdfFilterWGSL = /* wgsl */ `
+export const sdfFilterWGSL = `
 ${PRELUDE_3D}
 struct SdfBody { position: vec4f, rotation: vec4f, velocity: vec4f, omega: vec4f, lo: vec4f, hi: vec4f, anchorRotation: vec4f }
 struct BridgeParams { counts: vec4u, distances: vec4f }
@@ -128,9 +119,7 @@ ${IGNORE_PAIRS_WGSL}
   }
 }`;
 
-/** One reporting manifold per physical pair. Solver manifolds/forces stay untouched. */
-/** sdfEventsWGSL for a pass whose pair results hold `maxPoints` points. */
-export const sdfEventsSource = (maxPoints: number = SDF_MAX_POINTS) => /* wgsl */ `
+export const sdfEventsSource = (maxPoints: number = SDF_MAX_POINTS) => `
 ${PRELUDE_3D}
 struct Point { x: vec4f, normal: vec4f, anchorA: vec4f, anchorB: vec4f, flags: vec4u, ellipsoidA: vec4f, ellipsoidB: vec4f }
 struct Result { identity: vec4u, stats: vec4u, points: array<Point,${maxPoints}> }

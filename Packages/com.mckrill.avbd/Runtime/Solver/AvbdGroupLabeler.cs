@@ -4,11 +4,6 @@ using UnityEngine;
 
 namespace McKrill.Avbd
 {
-    /// <summary>
-    /// Changes the group masks (<see cref="BodyDescriptor.groupMask"/>) of the bodies near a point, on the GPU. The group mask is the label that
-    /// <see cref="ForceFieldDescriptor"/> fields use, so this picks a group of bodies for a field without the CPU reading the bodies: a ray cast
-    /// (<see cref="AvbdRaycaster"/>) finds a point, <see cref="Label"/> puts a bit on every body within a radius of it, and a field with that bit acts on them.
-    /// </summary>
     public sealed class AvbdGroupLabeler : IDisposable
     {
         readonly AvbdBodyBuffers bodies;
@@ -30,12 +25,6 @@ namespace McKrill.Avbd
             labelKernel = shader.FindKernel("Label");
         }
 
-        /// <summary>
-        /// Gives every body whose box is within <paramref name="radius"/> of <paramref name="center"/> (distance 0 inside the box) the group mask
-        /// <c>(mask | setBits) &amp; ~clearBits</c>. Static and kinematic bodies are labelled too; only free slots are skipped. It runs on the GPU in order
-        /// with the steps and edits submitted before it, and acts on the poses the last step left.
-        /// </summary>
-        /// <param name="radius">In m, not negative. 0 selects the bodies that contain the point.</param>
         public void Label(float3 center, float radius, uint setBits, uint clearBits)
         {
             if (disposed)
@@ -50,7 +39,6 @@ namespace McKrill.Avbd
             AvbdDispatch.Linear(shader, labelKernel, bodies.HighWaterMark);
         }
 
-        /// <summary>Clears <paramref name="bits"/> from the group mask of every body.</summary>
         public void ClearAll(uint bits)
         {
             Label(float3.zero, 1e18f, 0u, bits);

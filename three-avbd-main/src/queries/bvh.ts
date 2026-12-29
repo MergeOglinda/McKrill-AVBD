@@ -1,7 +1,6 @@
 import type { Triangle, Vec3 } from './geometry.ts';
 
 export interface QueryStats { nodesVisited: number; trianglesTested: number }
-/** Flat binary tree: six bounds and four integers (left, right, start, count) per node. */
 export class TriangleBvh {
   readonly bounds: Float64Array;
   readonly nodes: Int32Array;

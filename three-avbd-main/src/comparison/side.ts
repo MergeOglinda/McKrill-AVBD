@@ -1,6 +1,3 @@
-// Side-by-side live view (compare-side.html): the same comparison scene in Rapier (left, WASM on
-// the CPU) and AVBD (right, WebGPU), stepped once per animation frame with the same dt. Uses the
-// harness adapters and the rendering shared with compare-frame.html; this is a demo, not a benchmark.
 import * as THREE from 'three/webgpu';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { createAdapter, type Adapter, type Engine } from './adapters.ts';
@@ -18,9 +15,7 @@ const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as 
 const status = $('status');
 const families = sceneFamilies();
 let settings: SideSettings = parseSettings(location.search);
-/** Above this many bodies the body–body overlap check (sweep and prune) is skipped. */
 const CONTACT_CHECK_LIMIT = 12_000;
-/** Seconds between quality readbacks while running (AVBD's needs a full body readback). */
 const QUALITY_INTERVAL_MS = 1000;
 
 interface Side {
@@ -31,9 +26,7 @@ interface Side {
   controls: OrbitControls;
   view?: BodyView;
   sim?: Adapter;
-  /** Rapier: world.step() wall time. AVBD: CPU encode + submit of one step. */
   submit: RollingStats;
-  /** AVBD only: submit start until queue.onSubmittedWorkDone() resolves (queue drained first). */
   completed: RollingStats;
   errors: string[];
   quality: string;
@@ -46,7 +39,6 @@ let lastQuality = 0;
 let stepRequests = 0;
 let fittedScene = '';
 
-// ---- Controls -------------------------------------------------------------------------------
 const sceneSelect = $<HTMLSelectElement>('scene'), scaleSelect = $<HTMLSelectElement>('scale');
 const pauseButton = $<HTMLButtonElement>('pause');
 const groups: Record<ReturnType<typeof familyValidity>, string> = {
@@ -83,7 +75,6 @@ function syncControls(): void {
   $<HTMLInputElement>('link').checked = settings.linkCameras;
   pauseButton.textContent = settings.paused ? 'Play' : 'Pause';
   const v = validity(settings.scene), entry = SCENE_VALIDITY[settings.scene];
-  // The ID stays visible: it is what the URL (?scene=) and the harness reports use.
   $('validity').textContent = `${caseLabel(settings.scene)} (${settings.scene}): ${v.kind === 'unclassified' ? v.note : `${v.note} (${entry!.kind} scene)`}` +
     (entry?.lead ? `. The harness measures it after ${entry.lead} lead-in steps; this view starts at step 0.` : '.') +
     ` ${caseSummary(settings.scene)}`;
@@ -120,7 +111,6 @@ $('defaults').onclick = () => update({ avbdIterations: DEFAULTS.avbdIterations, 
   avbdMargin: DEFAULTS.avbdMargin, rapierSleeping: DEFAULTS.rapierSleeping }, true);
 syncControls();
 
-// ---- Work queue: building, stepping and readbacks never overlap -------------------------------
 let work: Promise<void> = Promise.resolve();
 let pending = 0;
 function serial(task: () => Promise<void>): Promise<void> {
@@ -130,7 +120,6 @@ function serial(task: () => Promise<void>): Promise<void> {
   return work;
 }
 
-// ---- Renderers and the shared camera -------------------------------------------------------
 let sides: Side[] = [];
 let syncing = false;
 function syncCamera(from: Side, to: Side): void {
@@ -162,7 +151,6 @@ function resize(): void {
     s.camera.updateProjectionMatrix();
   }
 }
-/** Frame the dynamic bodies and the ground point under them; kept across resets of one scene. */
 function fit(scene: Scene): void {
   const box = new THREE.Box3().expandByPoint(new THREE.Vector3(scene.bodies[0].position[0], scene.bodies[0].position[1], scene.groundTop));
   for (const b of scene.bodies.slice(1)) box.expandByPoint(new THREE.Vector3(...b.position as [number, number, number]));
@@ -177,7 +165,6 @@ function fit(scene: Scene): void {
   }
 }
 
-// ---- Build, step, measure ----------------------------------------------------------------
 const config = () => ({ ...DEFAULTS, dt: settings.dt, avbdIterations: settings.avbdIterations, rapierIterations: settings.rapierIterations,
   avbdMargin: settings.avbdMargin, rapierSleeping: settings.rapierSleeping });
 async function build(): Promise<void> {
@@ -206,7 +193,6 @@ async function stepBoth(): Promise<void> {
       s.submit.push(performance.now() - t);
       s.view!.writePoses(s.device, await sim.snapshot());
     } else {
-      // Drain the previous frame's render so the completed time covers this step only.
       await sim.complete();
       const t0 = performance.now();
       sim.step();
@@ -235,7 +221,6 @@ async function measureQuality(): Promise<void> {
   lastQuality = performance.now();
 }
 
-// ---- Panels --------------------------------------------------------------------------------
 const escape = (text: string) => text.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]!);
 const ms = (v: number) => Number.isFinite(v) ? v.toFixed(v < 1 ? 3 : 2) : '—';
 function settingsText(s: Side): string {
@@ -262,7 +247,6 @@ function renderPanel(s: Side): void {
     (s.errors.length ? `<br><span class="bad">GPU error: ${escape(s.errors[0])}</span>` : '');
 }
 
-// ---- Main loop -----------------------------------------------------------------------------
 async function tick(): Promise<void> {
   if (!manifest || !sides.every(s => s.sim)) return;
   const stepping = !settings.paused || stepRequests > 0;

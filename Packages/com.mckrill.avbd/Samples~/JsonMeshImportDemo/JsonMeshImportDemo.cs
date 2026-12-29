@@ -6,42 +6,14 @@ using UnityEngine.Rendering;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>
-    /// Spawns the objects of every voxel file in the <c>JsonMeshImportDemo</c> folder under <c>Resources</c> (JSON written by <c>Tools/Voxelize/voxelize_stl.py</c> from an STL mesh) on the GPU solver. Every voxel is a box
-    /// body and every joint of the file is a ball-socket joint with a hard angle lock between two boxes, at the middle between their centers (the two are
-    /// neighbors in a file from the voxelizer, but any two voxels can be joined: a joint of the Voxel Object Editor Demo may reach across the object), that
-    /// fractures like the joints of the GPU Fracture Wall Demo. The objects stand on the ground 5 m apart (center to center, along x); you shoot boxes at them
-    /// or blow them up.
-    ///
-    /// The files are not listed anywhere. In the editor every text asset in a <c>Resources/JsonMeshImportDemo</c> folder is spawned, in the order of their names. A built player
-    /// spawns every <c>.json</c> file of a folder on disk instead (by default the <c>Objects</c> folder next to the application; see <c>objectFolder</c>) and nothing else: an empty folder
-    /// is an empty scene. The folder is made at the first start with the files that were built in. Reset reads it again.
-    ///
-    /// The simulation runs entirely through the package's public API (<see cref="AvbdBodyBuffers"/>, <see cref="AvbdConstraintBuffers"/>,
-    /// <see cref="AvbdSolver.Step"/>), and drawing is one instanced draw call that reads the poses from the solver's buffer, as in the Fracture Wall Demo.
-    ///
-    /// With <c>smoothSurface</c> on, the blocks on the surface of an object are drawn as the pieces of the smooth surface that the voxelizer baked for them (a file
-    /// written with <c>--smooth</c>): one mesh for all pieces, each moved rigidly with its block by the vertex shader, in one more draw call. Intact, the object
-    /// looks smooth. A block that breaks off still is a block: its curved outside and its flat cut faces. The physics does not change, the bodies are the same boxes
-    /// (or the same spheres with <c>sphereVoxels</c>: they are drawn as the boxes are, the pieces and the cubes, since a piece moves with the pose of its block, not with its shape).
-    /// The scene is y-up, so solver positions and rotations are used as Unity world positions and rotations. Input is read through IMGUI events, so it works
-    /// with the Input Manager and with the Input System package.
-    /// </summary>
     [AddComponentMenu("McKrill AVBD/JSON Mesh Import Demo")]
     [DisallowMultipleComponent]
     public sealed class JsonMeshImportDemo : MonoBehaviour
     {
-        /// <summary>
-        /// The folder, inside any <c>Resources</c> folder of the project, whose files are spawned: one object per text asset (<c>.json</c>), in the order of their names.
-        /// The sample ships a sphere, a torus and a cube in it; add a file there and it is spawned the next time the demo builds the scene (Play or Reset).
-        /// </summary>
         const string VoxelFolder = "JsonMeshImportDemo";
 
-        /// <summary>Distance between the centers of two neighboring objects, along x, in meters.</summary>
         const float ObjectSpacing = 25f;
 
-        // Mirror of the package's state record (design doc, section 3): position, rotation, start-of-step position and rotation.
-        // The package keeps its own struct internal; the demo only checks the stride of the public buffer against this copy (the draw shader reads the buffer).
         struct BodyStateRecord
         {
             public float4 position;
@@ -50,7 +22,6 @@ namespace McKrill.Avbd.Samples
             public float4 startRotation;
         }
 
-        // What the shader reads for each box (32 B, mirrors Instance in AvbdInstancedBoxes.shader): the body slot, the size and the color.
         struct InstanceData
         {
             public uint slot;
@@ -64,8 +35,6 @@ namespace McKrill.Avbd.Samples
             public float size;
         }
 
-        // One vertex of the mesh of all chunks (mirrors the vertex shader of AvbdBlockChunks.shader): position and normal relative to the block, and the number
-        // of the block's record in the chunk instance buffer.
         struct ChunkVertex
         {
             public float3 position;
@@ -73,14 +42,13 @@ namespace McKrill.Avbd.Samples
             public uint block;
         }
 
-        // A voxel file that was read, with where it stands in the scene.
         sealed class VoxelObject
         {
             public string name;
             public VoxelMeshData data;
-            public float3 offset;   // added to the file's coordinates: puts the object on the ground at its place in the row
-            public float3 extent;   // size of the object's bounding box in meters
-            public float3 boxMin;   // the bounding box of the voxels in the file's frame (offset puts it in the scene)
+            public float3 offset;
+            public float3 extent;
+            public float3 boxMin;
             public float3 boxMax;
         }
 
@@ -218,12 +186,10 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
-        const float VoxelGap = 0.01f;       // meters between the faces of neighboring boxes (less for tiny voxels): the objects start almost at rest, and
-                                            // voxels that touch only along an edge or at a corner do not start inside each other
-        const float MaxGapFraction = 0.05f; // of the voxel size
+        const float VoxelGap = 0.01f;
+        const float MaxGapFraction = 0.05f;
         const bool zCurveOrder = true;
 
-        // What a left click does.
         enum ClickMode
         {
             Shoot,
@@ -232,15 +198,12 @@ namespace McKrill.Avbd.Samples
             Grab,
         }
 
-        // Every body the demo spawns is in DemoGroup. The group mask of a new body has all bits set, which would put it in every group, so the bodies get
-        // this one bit and the grab (a spring force field, see Grab below) labels the bodies it holds with GrabGroup and nothing else.
         const uint DemoGroup = 1u;
         const uint GrabGroup = 2u;
 
         AvbdBodyBuffers bodies;
         AvbdConstraintBuffers constraints;
         AvbdSolver solver;
-        // Drawing: one instance per body. The first staticCount instances (the ground and the voxels) are written once per Reset, the shots follow.
         InstanceData[] instances;
         GraphicsBuffer instanceBuffer;
         int staticCount;
@@ -248,25 +211,22 @@ namespace McKrill.Avbd.Samples
         int jointCount;
         int voxelTotal;
 
-        readonly List<InstanceData> staticInstances = new List<InstanceData>(); // ground and voxels
-        readonly List<Shot> shots = new List<Shot>();                            // oldest first
-        readonly List<VoxelObject> objects = new List<VoxelObject>();            // the files that were read
-        readonly List<string> objectLines = new List<string>();                  // one line per file of the folder for the panel: what was read, or why not
+        readonly List<InstanceData> staticInstances = new List<InstanceData>();
+        readonly List<Shot> shots = new List<Shot>();
+        readonly List<VoxelObject> objects = new List<VoxelObject>();
+        readonly List<string> objectLines = new List<string>();
         Material boxMaterial;
         Material chunkMaterial;
-        // The ground: the heights (the same ones the heightfield body collides with), and the mesh that draws them, one block of the chunk shader's kind (position relative to the body, the body's slot and color in a record of its own).
         HeightfieldData terrain;
         Material groundMaterial;
         Mesh groundMesh;
         GraphicsBuffer groundInstanceBuffer;
         Mesh cubeMesh;
-        // The smooth pieces: one record (slot, color) for each block that is drawn as a chunk, and one mesh of all the chunks.
         GraphicsBuffer chunkInstanceBuffer;
-        InstanceData[] chunkInstances;      // what the buffer holds now (the selection changes colors)
-        InstanceData[] chunkBaseInstances;  // the colors without a selection
-        int[] chunkBlockOfSlot = new int[0]; // body slot -> number of its record in the chunk buffer, or -1
+        InstanceData[] chunkInstances;
+        InstanceData[] chunkBaseInstances;
+        int[] chunkBlockOfSlot = new int[0];
         Mesh chunkMesh;
-        // The vertices of chunkMesh, for the continuous surface.
         readonly List<float3> chunkPositions = new List<float3>();
         readonly List<float3> chunkNormals = new List<float3>();
         readonly List<uint> chunkBlocks = new List<uint>();
@@ -286,14 +246,13 @@ namespace McKrill.Avbd.Samples
         float accumulator;
         bool paused;
         bool behindRealTime;
-        bool tunnelRisk; // set in Update, not in OnGUI: a control that appears or disappears between Layout and Repaint is an IMGUI error
+        bool tunnelRisk;
         float stepMs;
         float frameMs;
 
-        // Requests made from OnGUI, applied in Update so the IMGUI control count never changes between Layout and Repaint.
         bool requestShoot;
         bool requestExplode;
-        int requestMode = -1;          // the click mode asked for in the panel, or -1
+        int requestMode = -1;
         bool requestGrabStart;
         bool requestThrowClick;
         bool requestReset;
@@ -302,81 +261,49 @@ namespace McKrill.Avbd.Samples
 
         ClickMode clickMode = ClickMode.Shoot;
         string explosionStatus = "";
-        AvbdRaycaster raycaster;       // the ray of an explosion, cast on the GPU
-        int simulationVersion;         // counts the simulations built, so that the answer of a ray cast of an old one is dropped
+        AvbdRaycaster raycaster;
+        int simulationVersion;
         const float RayMaxDistance = 10000f;
 
-        // Grab: hold the left mouse button in Grab mode. The ray of the click is cast on the GPU like the one of an explosion; when the hit is back, the
-        // bodies within the radius of the hit get the group mask bit GrabGroup (AvbdGroupLabeler, on the GPU) and a spring force field for GrabGroup pulls their
-        // centroid to a point in front of the camera, at the distance the ray hit. The blocks move together and keep their arrangement; the joints between
-        // them and the rest of the object stretch and break. Letting go removes the field and the labels.
-        // With grabDirect no force field is made: once a frame, before the steps, every labelled body is placed on its own (AvbdGroupMover.Hold, on the GPU) at its offset from
-        // the held point (remembered when the grab began) plus the held point, and gets the velocity of the held point. The place is absolute, so what the steps did to a body
-        // (gravity, contacts, the joints to the rest of the object) is undone every frame: the group does not sink and keeps its arrangement, and it follows the camera. Let
-        // go, the blocks keep the velocity of the point and fly on. Their mass and moments of inertia are not touched.
         AvbdGroupLabeler labeler;
         AvbdGroupMover mover;
 
-        // The F-18 orbit ("Toggle F18 orbit"). The F-18 file (f18.json) has three labels (the optional "labels" key of the voxel files): "master" (one voxel, in the cockpit), and "left_elevator" and
-        // "right_elevator" (the horizontal stabilators, colored red and green: the left plate and the right plate, side 0 and 1). The nose of the shipped file points to -x, the model is y-up and the
-        // pilot's left is -z. A file with the master label (one voxel) and both elevator labels can fly; if several such files are spawned, only the first one (in the order of the files) can fly: it is
-        // the one that gets a master, a connectivity, the sets and the drives below; the others are ordinary objects (their elevators are colored as well, a file with only elevator labels too).
-        // While the toggle is on, an AvbdGroupRotationDriver moves the airplane in every step, inside the step (after the solve, before the velocity update), with four drives on one
-        // connectivity, so the single AvbdConnectivity.Refresh of that step (from the master over the intact joints, after the solve) serves all of them, and only the voxels that are still joined to
-        // the master move (a piece that has broken off stays where it is):
-        //   move   (GroupMoveToDrive)    brings the point in the middle of the airplane (fixed to the master voxel) to a target position in the world: the point on the circle, plus the climb.
-        //   turn   (GroupRotateToDrive)  brings the master voxel to a target orientation: the yaw of the circle (the nose along the direction of travel), about the same point.
-        //   elevators (two GroupRotationDrives, the plates)   sweep between +ElevatorMaxDegrees and -ElevatorMaxDegrees, relative moves, and the only drives that have an end (IsDone).
-        // The targets of the flight are absolute: each step they are computed from how long the flight has run (the climb so far, the angle on the circle) and nothing is read back from the GPU,
-        // no velocity is accounted for and nothing compensates gravity: the airplane is put on the target (or as near as MaxFlightSpeed and MaxTurnRate allow), and with the start pose kept
-        // (GroupStartPose.Keep) the velocity update gives it (target - where it was at the start of the step) / dt, so the voxels that break off fly on with it. With the toggle off the two
-        // drives are disabled (Enabled = false: they have no IsDone and run while enabled): nothing holds the airplane, it goes on with the velocity that the last step gave it and falls. On
-        // again, it chases the target of the flight (which has stood still while the toggle was off) at the limited speed, and carries on round the circle from there.
-        // The elevators shift the start pose (GroupStartPose.Shift): the start pose of a plate voxel moves with it, so the move of a step neither gives the voxel a velocity nor takes the one that
-        // the solve gave it, which is the airplane's. A plate that was reset instead would stand still in the velocity update, and the fuselage (flying at OrbitSpeed) would leave it behind; one
-        // that kept the start would get a velocity of its own move and pull the rest of the airplane. The order of the drives in a step does not matter.
-        // The toggle is the switch of all of them: off, the two absolute drives are disabled and the elevators are told to stay where they are (the driver stops listening to the solver).
-        // The center of rotation of a plate is a point in the frame of one voxel of its root row (the row of the plate next to the fuselage: its voxels that are joined to a voxel outside the plate, at the span position nearest the master), the axis is fixed to that voxel's frame, and the joints between the plate
-        // and the fuselage are patched with the rotation.
         const string MasterLabel = "master", LeftElevatorLabel = "left_elevator", RightElevatorLabel = "right_elevator";
         const float LeftElevatorHue = 0f, RightElevatorHue = 1f / 3f, ElevatorSaturation = 0.85f;
-        static readonly Vector3 ElevatorAxisLocal = new Vector3(0f, 0f, 1f); // the span axis, in the frame of the pivot voxel (the voxels start unrotated, so it is the world z axis then)
-        const float ElevatorPivotChord = 1f / 3f; // the axis is this far from the leading edge, as a fraction of the chord
-        // The flight, hard-coded (not in the panel).
-        const float OrbitRadius = 40f;                 // m: the radius of the circle
-        const float OrbitHeight = 20f;                 // m above where the airplane stands
-        const float OrbitSpeed = 30f;                  // m/s along the circle
-        const float ClimbSpeed = 10f;                  // m/s up to the height
-        const float ElevatorMaxDegrees = 45f;          // the elevators sweep between + and - this angle
+        static readonly Vector3 ElevatorAxisLocal = new Vector3(0f, 0f, 1f);
+        const float ElevatorPivotChord = 1f / 3f;
+        const float OrbitRadius = 40f;
+        const float OrbitHeight = 20f;
+        const float OrbitSpeed = 30f;
+        const float ClimbSpeed = 10f;
+        const float ElevatorMaxDegrees = 45f;
         const float ElevatorDegreesPerSecond = 30f;
-        const float MaxFlightSpeed = 60f;              // m/s: the most that the airplane moves towards its target (twice OrbitSpeed: it can catch up with it)
-        const float MaxTurnRate = 2f;                  // rad/s: the most that it turns towards the target orientation
-        static readonly float3 NoseDirection = new float3(-1f, 0f, 0f); // the nose of f18.json in the world (the voxels start unrotated)
+        const float MaxFlightSpeed = 60f;
+        const float MaxTurnRate = 2f;
+        static readonly float3 NoseDirection = new float3(-1f, 0f, 0f);
         AvbdGroupRotator rotator;
-        AvbdConnectivity connectivity;                       // which voxels of the flying airplane are joined to its master voxel
-        AvbdVoxelSurface surface;                            // the shared corners of the voxel objects, for drawing
-        BodyHandle masterHandle = BodyHandle.Invalid;        // the master voxel of the flying airplane
-        readonly BodySelection[] plateSelection = new BodySelection[2]; // the voxels of each plate: the candidates of its rotation
-        readonly GroupRotateSet[] plateSets = new GroupRotateSet[2];    // the candidates and the joints to patch of each plate, on the GPU: uploaded once, when the model is built
-        GroupRotateSet bodySet;                                         // every voxel of the flying airplane (no joint crosses its border), on the GPU
+        AvbdConnectivity connectivity;
+        AvbdVoxelSurface surface;
+        BodyHandle masterHandle = BodyHandle.Invalid;
+        readonly BodySelection[] plateSelection = new BodySelection[2];
+        readonly GroupRotateSet[] plateSets = new GroupRotateSet[2];
+        GroupRotateSet bodySet;
         readonly BodyHandle[] elevatorPivot = new BodyHandle[2];
         readonly float3[] elevatorPivotLocal = new float3[2];
-        readonly List<int>[] elevatorJoints = { new List<int>(), new List<int>() };      // the joints between the plate and the fuselage: patched
-        float3 yawPivotLocal;                                           // the middle of the airplane in the frame of the master voxel
-        bool hasFlyer;                                                  // there is an F-18 with a master voxel: the toggle is shown
-        bool orbitOn;                                                   // the toggle
-        bool flying;                                                    // the drives of the flight are running (the toggle was on at the last step)
-        bool elevatorsUp;                                               // the sweep of the elevators goes up (towards +ElevatorMaxDegrees)
-        float climb;                                                    // how far up the flight has climbed, m (up to OrbitHeight)
-        float orbitAngle;                                               // how far round the circle, radians
-        float3 flightMiddle;                                            // the middle of the airplane when the model was built, in the world
-        AvbdGroupRotationDriver flightDriver;                           // moves the airplane and the plates a little in every step, inside the step
-        GroupMoveToDrive moveDrive;                                     // the airplane (the point in its middle) to the target position
-        GroupRotateToDrive turnDrive;                                   // the airplane to the target orientation
+        readonly List<int>[] elevatorJoints = { new List<int>(), new List<int>() };
+        float3 yawPivotLocal;
+        bool hasFlyer;
+        bool orbitOn;
+        bool flying;
+        bool elevatorsUp;
+        float climb;
+        float orbitAngle;
+        float3 flightMiddle;
+        AvbdGroupRotationDriver flightDriver;
+        GroupMoveToDrive moveDrive;
+        GroupRotateToDrive turnDrive;
         readonly GroupRotationDrive[] elevatorDrives = new GroupRotationDrive[2];
 
-        // 0 for a voxel of the left elevator, 1 for the right one, -1 for any other voxel, by voxel number, from the labels of the file; null for a file with neither elevator label.
-        // (The color of a plate; the root row is found by MarkRootRows.)
         static sbyte[] ElevatorSides(VoxelMeshData data)
         {
             int[] left = data.FindLabel(LeftElevatorLabel);
@@ -395,7 +322,6 @@ namespace McKrill.Avbd.Samples
             return sides;
         }
 
-        // The number of the master voxel of a file that can fly (the master label names exactly one voxel, and both elevator labels name at least one), else -1.
         static int FlyerMaster(VoxelMeshData data)
         {
             int[] master = data.FindLabel(MasterLabel);
@@ -406,8 +332,6 @@ namespace McKrill.Avbd.Samples
             return master[0];
         }
 
-        // The root row of each plate of the flying airplane (rootRow[first + n] = true): the voxels of the plate that are joined to a voxel that is not in it (the fuselage), and of those
-        // the ones at the span position (z) nearest the master voxel: the row of the plate next to the fuselage. `positions` are the voxels' world positions in the scene's numbering.
         static void MarkRootRows(VoxelMeshData data, sbyte[] sides, float3[] positions, int first, int masterNumber, bool[] rootRow)
         {
             var joined = new bool[data.voxelCount];
@@ -443,8 +367,6 @@ namespace McKrill.Avbd.Samples
 
         static long HingePairKey(int a, int b) => a < b ? ((long)a << 32) | (uint)b : ((long)b << 32) | (uint)a;
 
-        // The hinges of a file: the points of each axis (in the frame of the file, moved by the object's offset) go to `axes`, and each pair of voxels of the hinge (scene numbers: `first` + the
-        // file's number) to `pairs`, with the index of its axis and the hinge. A pair that two hinges list belongs to the first (the file's check refuses that).
         static void AddFileHinges(VoxelMeshData data, float3 offset, int first, List<(float3 p1, float3 p2)> axes, Dictionary<long, (int axis, VoxelHingeData hinge)> pairs)
         {
             foreach (VoxelHingeData hinge in data.hinges)
@@ -457,20 +379,15 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // A hinge between two voxels about an axis (AvbdConstraintBuffers.AddHinge): the voxels are unrotated at the start, and the axis is given in the world. True if the two joints were made.
         bool AddHingeJoints(BodyHandle bodyA, float3 positionA, BodyHandle bodyB, float3 positionB, (float3 p1, float3 p2) axis, JointParameters parameters, float friction = 0f)
         {
             if (!bodyA.IsValid || !bodyB.IsValid)
                 return false;
-            // The linear options of the joint (the angular fracture, yield and bend limit of the demo do not apply to a hinge, and a soft hinge has no multiplier to test), and the friction.
             HingeJoints hinge = constraints.AddHinge(bodyA, positionA, quaternion.identity, bodyB, positionB, quaternion.identity, axis.p1, axis.p2,
                 parameters.stiffness, parameters.fractureLinear, parameters.yieldLinear, parameters.stretchLimit, friction);
             return hinge.IsValid;
         }
 
-        // The hinge of each plate of an airplane that does not fly (the plate swings free about its axis): the axis is the line along the span (z) through the plate's layer at ElevatorPivotChord of the
-        // chord from its leading edge (the smaller x). Its two points are at the two ends of the plate's span, as far apart as the plate is long (at least one voxel), so that the hinge is stiff about
-        // the other axes. hingeOf[first + n] = the index of the axis in `axes` for every voxel of a plate (the pairs between the plate and the fuselage then become hinges, in the pair loop).
         void AddHingeAxes(VoxelMeshData data, sbyte[] sides, float3[] positions, int first, int[] hingeOf, List<(float3 p1, float3 p2)> axes)
         {
             for (int side = 0; side < 2; side++)
@@ -503,56 +420,47 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        int requestGrabDirect = -1;    // 1 or 0 to switch the grab style, or -1 (applied in Update, like the mode)
-        bool grabIsDirect;             // the style of the grab that is active (the setting can change while it is held: it ends the grab)
-        float3 grabLastTarget;         // direct grab: where the held point was at the last frame
-        bool grabFirstMove;            // direct grab: the next UpdateGrab only begins the hold (remembers where each block is relative to the held point)
-        bool grabHeld;                 // the button is down (set in OnGUI)
-        bool grabActive;               // the bodies are labelled and the field exists
-        int grabToken;                 // changes at every start and end, so that the answer of a ray cast of a grab that is over is dropped
-        float grabDistance;            // meters from the camera to the point that is held
+        int requestGrabDirect = -1;
+        bool grabIsDirect;
+        float3 grabLastTarget;
+        bool grabFirstMove;
+        bool grabHeld;
+        bool grabActive;
+        int grabToken;
+        float grabDistance;
         ForceFieldHandle grabField;
         string grabStatus = "";
-        ForceFieldHandle dragField;    // the air drag field, while airDrag is on
-        float dragFieldCoefficient;    // what the field has now
+        ForceFieldHandle dragField;
+        float dragFieldCoefficient;
         bool dragFieldShielded;
 
-        // Throw: in Throw mode the first left click casts a ray on the GPU (like an explosion) and selects the voxel it hits and every voxel that is joined to
-        // it by a joint that has not fractured (the whole object while it is whole, one piece of it after it broke); the selection is drawn in SelectedColor. The
-        // next click puts the selection in front of the camera, the way a shot is placed, with the velocity of the Throw speed. Which joints are intact is read
-        // back once, at the first click (AvbdConstraintBuffers.ReadIntactJointLinks).
         static readonly Color SelectedColor = new Color(0.2f, 0.95f, 0.35f);
-        int[] staticIndexOfSlot = new int[0];            // body slot -> index into the static instances, or -1
-        readonly List<BodyHandle> staticHandleList = new List<BodyHandle>(); // the body of every static instance (the ground, the voxels)
-        readonly List<float3> staticSizeList = new List<float3>();           // the size of the box of every static instance (the cube instance has size 0 for a block drawn as a chunk)
-        readonly List<bool> staticImmobileList = new List<bool>();           // true for a static instance without mass (the ground)
-        readonly List<int> selectedStatic = new List<int>(); // indices of the selected voxels
-        BodyHandle selectedShot;                         // a selected shot (shots have no joints: it is selected alone)
-        bool selectionAnchored;                          // the selection is joined to an immobile body (not with this demo's files; kept for the shared code)
-        bool castingSelection;                           // the ray of a selection is on its way
+        int[] staticIndexOfSlot = new int[0];
+        readonly List<BodyHandle> staticHandleList = new List<BodyHandle>();
+        readonly List<float3> staticSizeList = new List<float3>();
+        readonly List<bool> staticImmobileList = new List<bool>();
+        readonly List<int> selectedStatic = new List<int>();
+        BodyHandle selectedShot;
+        bool selectionAnchored;
+        bool castingSelection;
         string throwStatus = "";
 
         Rect panelScreenRect;
-        Rect objectsPanelScreenRect;   // the panel of the objects, top right
+        Rect objectsPanelScreenRect;
         GUIStyle boldLabel;
         GUIStyle foldoutStyle;
 
-        // The categories of the panels that fold away. A click on a header only asks (requestFold); the section opens or closes in Update, like the other
-        // requests, because a section that comes or goes in the middle of an event changes the IMGUI control count between its Layout and its Repaint.
         const string FolderControl = "JsonMeshImportObjectFolder";
-        bool typingInText;            // the text field of the folder has the keyboard: the keys are not controls
+        bool typingInText;
 
         enum Fold
         {
-            ClickOptions, Blocks, Joints, Plastic, Linear, Help,     // the left panel
-            Objects, Stepping, Stabilization, Gravity                // the right panel
+            ClickOptions, Blocks, Joints, Plastic, Linear, Help,
+            Objects, Stepping, Stabilization, Gravity
         }
 
-        // One entry per category, in the order of Fold. Open at the start: what the first minutes need (the click mode, the blocks, the controls, the objects and the time step). The rest is a click away.
         readonly bool[] foldOpen = { true, true, false, false, false, true, true, true, false, false };
-        int requestFold = -1;          // the section whose header was clicked, or -1
-
-        // ---- lifecycle ---------------------------------------------------------------------------------
+        int requestFold = -1;
 
         void OnEnable()
         {
@@ -565,17 +473,15 @@ namespace McKrill.Avbd.Samples
             }
             boxMaterial = new Material(boxShader) { hideFlags = HideFlags.HideAndDontSave };
 
-            // Optional: without the chunk shader (or where it is not supported) every block is a cube.
             Shader chunkShader = AvbdShaderSet.Load()?.BlockChunks;
             if (chunkShader != null && chunkShader.isSupported)
             {
                 chunkMaterial = new Material(chunkShader) { hideFlags = HideFlags.HideAndDontSave };
-                groundMaterial = new Material(chunkShader) { hideFlags = HideFlags.HideAndDontSave }; // its own buffers, so its own material
+                groundMaterial = new Material(chunkShader) { hideFlags = HideFlags.HideAndDontSave };
             }
             else
                 Debug.LogWarning("JSON Mesh Import Demo: the package's block chunk shader is missing or not supported on this device, so every block is drawn as a cube.");
 
-            // The cube mesh comes from a primitive that is destroyed again: it keeps the demo free of mesh assets.
             meshSource = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cubeMesh = meshSource.GetComponent<MeshFilter>().sharedMesh;
             meshSource.SetActive(false);
@@ -605,7 +511,7 @@ namespace McKrill.Avbd.Samples
                 if (createdCamera) Destroy(cam.gameObject);
                 else
                 {
-                    cam.enabled = true; // it may have been left to the step to render (RenderFrameNow)
+                    cam.enabled = true;
                     if (controlCamera) cam.transform.SetPositionAndRotation(savedCameraPosition, savedCameraRotation);
                 }
             }
@@ -618,8 +524,8 @@ namespace McKrill.Avbd.Samples
         {
             if (!focus)
             {
-                held.Clear(); // a key released while the window had no focus never sends its KeyUp
-                grabHeld = false; // nor does the button
+                held.Clear();
+                grabHeld = false;
             }
         }
 
@@ -659,7 +565,7 @@ namespace McKrill.Avbd.Samples
                 requestFold = -1;
             }
             if (selectedShot.IsValid && !bodies.IsAlive(selectedShot))
-                ClearSelection(); // the shot was removed
+                ClearSelection();
             if (requestThrowClick)
             {
                 if (clickMode == ClickMode.Throw)
@@ -668,8 +574,8 @@ namespace McKrill.Avbd.Samples
             }
             if (requestGrabDirect >= 0)
             {
-                EndGrab(); // a grab keeps the style it started with; the next click uses the new one
-                grabToken++; // and the answer of a ray cast that is on its way, made for the old style, is dropped
+                EndGrab();
+                grabToken++;
                 grabDirect = requestGrabDirect == 1;
                 requestGrabDirect = -1;
             }
@@ -701,23 +607,19 @@ namespace McKrill.Avbd.Samples
             UpdateGrab();
             tunnelRisk = shotSpeed * solver.Settings.dt > shotSize;
 
-            // The settings (the panel at the right) take effect at the next step.
             solver.Settings = CurrentSettings();
             solver.FuseDualUpdate = fuseDualUpdate;
 
             UpdateAirDrag();
 
-            // Make spawns and removals visible to the readback below, also while paused.
             bodies.ApplyEdits();
 
-            // Which voxels are still joined, as of the steps before this frame: before the steps below (it waits for the end of the last one).
             if (surface != null && continuousSurface)
             {
                 surface.HideCoveredFaces = hideCoveredFaces;
                 surface.Refresh();
             }
 
-            // With asyncPhysics the camera is rendered by hand, from inside the step (RenderFrameNow), so it must not render by itself as well.
             bool renderFromStep = RenderFromStep;
             if (cam != null)
                 cam.enabled = !renderFromStep;
@@ -744,7 +646,7 @@ namespace McKrill.Avbd.Samples
             }
 
             if (renderFromStep)
-                RenderFrameNow(); // a frame without a step (paused), or a step that did not get as far as the hook, still has to be drawn
+                RenderFrameNow();
             else
                 DrawBodies();
         }
@@ -756,16 +658,11 @@ namespace McKrill.Avbd.Samples
             cam.transform.SetPositionAndRotation(camPosition, Quaternion.Euler(pitch, yaw, 0f));
         }
 
-        // ---- loading -----------------------------------------------------------------------------------
-
-        // One voxel file to spawn: the name of the file without its extension, its text, and where it was read from (for the messages).
         struct VoxelSource
         {
             public string name, text, location;
         }
 
-        // The folder on disk that a built player reads by default: "Objects" next to the application (next to the .app on macOS), or in the persistent data folder on platforms
-        // where the application's own folder cannot be written.
         static string DefaultPlayerFolder()
         {
 #if UNITY_STANDALONE_WIN || UNITY_STANDALONE_LINUX
@@ -777,8 +674,6 @@ namespace McKrill.Avbd.Samples
 #endif
         }
 
-        // The folder on disk that the objects are read from, or null for the files that are built in: the one typed in the panel (quotes around a pasted path are dropped), else
-        // the default folder of a built player (the editor has none: it reads the Resources folder).
         string ChosenFolder(out bool typed)
         {
             string text = objectFolder == null ? "" : objectFolder.Trim().Trim('"').Trim();
@@ -788,7 +683,6 @@ namespace McKrill.Avbd.Samples
             return Application.isEditor ? null : DefaultPlayerFolder();
         }
 
-        // The text assets of the Resources folder VoxelFolder (the files that come with the sample), in the order of their names.
         static TextAsset[] BundledFiles()
         {
             TextAsset[] files = Resources.LoadAll<TextAsset>(VoxelFolder);
@@ -796,8 +690,6 @@ namespace McKrill.Avbd.Samples
             return files;
         }
 
-        // Writes the files that were built in into a folder that was just made, so that a player starts with them there. Returns how many were written; a file that cannot be written
-        // is reported and skipped.
         int WriteBundledFiles(string folder)
         {
             int written = 0;
@@ -818,9 +710,6 @@ namespace McKrill.Avbd.Samples
             return written;
         }
 
-        // The voxel files to spawn, in the order of their names. A built player reads the .json files of a folder on disk and nothing else: an empty folder is an empty scene. The folder
-        // that is made at the first start gets the files that were built in; one that exists is never filled again, so a file that is deleted stays deleted. The editor with no folder
-        // typed reads the sample's own Resources files instead. A file that cannot be read is reported (log and panel) and left out.
         void GatherSources(List<VoxelSource> into)
         {
             string folder = ChosenFolder(out bool typed);
@@ -889,7 +778,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // Reads every voxel file that GatherSources finds, in the order of their names. A file that cannot be parsed is reported (log and panel) and left out; the rest is still spawned.
         void LoadObjects()
         {
             objects.Clear();
@@ -909,8 +797,7 @@ namespace McKrill.Avbd.Samples
                     continue;
                 }
 
-                // The bounding box of the voxels that are there (the grid of the file can be larger), in the file's frame.
-                float3 min = new float3(float.MaxValue), max = new float3(float.MinValue); // in cells, with the offsets of voxels off the grid
+                float3 min = new float3(float.MaxValue), max = new float3(float.MinValue);
                 for (int n = 0; n < data.voxelCount; n++)
                 {
                     float3 at = data.VoxelPosition(n);
@@ -921,8 +808,6 @@ namespace McKrill.Avbd.Samples
                 float3 boxMin = origin + min * data.voxelSize;
                 float3 boxMax = origin + (max + 1f) * data.voxelSize;
 
-                // Object i of n stands at x = (i - (n - 1) / 2) * spacing, centered on x = 0, with the middle of its bounding box on that spot in x and z and its
-                // lowest face on the ground. The count n is not known yet, so the offsets get their x in the pass below.
                 var item = new VoxelObject
                 {
                     name = name,
@@ -949,12 +834,10 @@ namespace McKrill.Avbd.Samples
             for (int i = 0; i < objects.Count; i++)
                 objects[i].offset.x += (i - (objects.Count - 1) * 0.5f) * ObjectSpacing;
 
-            // Every object stands on the highest point of the ground under its footprint (its bounding box in x and z), with its lowest face there.
             foreach (VoxelObject o in objects)
                 o.offset.y += GroundTop(o.boxMin.x + o.offset.x, o.boxMax.x + o.offset.x, o.boxMin.z + o.offset.z, o.boxMax.z + o.offset.z);
         }
 
-        // The ground (the terrain of the heightfield body): flat at y = 0 without a height map, else the red channel of the texture over groundSize meters, as a grid of cells of about groundCellSize.
         HeightfieldData BuildTerrain()
         {
             float size = Mathf.Max(groundSize, 10f);
@@ -977,8 +860,6 @@ namespace McKrill.Avbd.Samples
             return HeightfieldData.CreateFlat(size, size, size);
         }
 
-        // The highest point of the ground over the rectangle [xMin, xMax] x [zMin, zMax]: the vertices inside it and a sampling of the surface at a quarter of a cell. (The surface is bilinear in a cell, so its
-        // highest point over a rectangle is at a vertex, on the border of the rectangle or at a crossing of the border with a cell line; the border is sampled finely enough for a voxel's worth of error at most.)
         float GroundTop(float xMin, float xMax, float zMin, float zMax)
         {
             if (terrain == null)
@@ -1002,16 +883,13 @@ namespace McKrill.Avbd.Samples
             return float.IsNegativeInfinity(top) ? 0f : top;
         }
 
-        // The mesh of the ground, from the same heights as the body: a vertex for every grid point and one in the middle of every cell (position in the body's frame, the normal of the surface
-        // there), four triangles per cell around the middle. The surface is bilinear in a cell: the mesh meets it at the corners, along the edges and in the middle, and is off by at most a
-        // sixteenth of the cell's twist (h00 - h10 - h01 + h11) elsewhere. Drawn by the block chunk shader as one block, the ground's body.
         void CreateGroundMesh(BodyHandle ground, Color color)
         {
             if (groundMaterial == null || terrain == null || !ground.IsValid)
                 return;
             int nx = terrain.CountX;
             int nz = terrain.CountZ;
-            var vertices = new ChunkVertex[nx * nz + (nx - 1) * (nz - 1)]; // the grid points, then the middles of the cells
+            var vertices = new ChunkVertex[nx * nz + (nx - 1) * (nz - 1)];
             for (int j = 0; j < nz; j++)
                 for (int i = 0; i < nx; i++)
                 {
@@ -1037,7 +915,7 @@ namespace McKrill.Avbd.Samples
                     float z = terrain.Origin.y + (j + 0.5f) * terrain.CellSize;
                     terrain.TrySample(x, z, out float height, out float3 normal);
                     vertices[middle] = new ChunkVertex { position = new float3(x, height, z), normal = normal, block = 0u };
-                    indices[n++] = middle; indices[n++] = v00; indices[n++] = v01; // clockwise seen from above, which is the front side in Unity
+                    indices[n++] = middle; indices[n++] = v00; indices[n++] = v01;
                     indices[n++] = middle; indices[n++] = v01; indices[n++] = v11;
                     indices[n++] = middle; indices[n++] = v11; indices[n++] = v10;
                     indices[n++] = middle; indices[n++] = v10; indices[n++] = v00;
@@ -1060,7 +938,6 @@ namespace McKrill.Avbd.Samples
             groundMaterial.SetBuffer("_Instances", groundInstanceBuffer);
         }
 
-        // The name shown in the panel: the asset name (Unity leaves out the ".json" of the file) without a ".voxels" from "engine.voxels.json".
         static string DisplayName(string assetName)
         {
             string name = assetName;
@@ -1070,8 +947,6 @@ namespace McKrill.Avbd.Samples
                 name = name.Substring(0, name.Length - ".voxels".Length);
             return name;
         }
-
-        // ---- simulation --------------------------------------------------------------------------------
 
         void BuildSimulation()
         {
@@ -1083,7 +958,6 @@ namespace McKrill.Avbd.Samples
             foreach (VoxelObject o in objects)
                 jointsInFiles += o.data.jointCount;
 
-            // Bodies: the ground, the voxels and the shots.
             maxShots = Mathf.Max(maxShots, 1);
             int capacity = 1 + voxelTotal + maxShots + 8;
             bodies = new AvbdBodyBuffers(capacity);
@@ -1091,20 +965,15 @@ namespace McKrill.Avbd.Samples
                 throw new System.InvalidOperationException("The package's body state record changed; update BodyStateRecord in JsonMeshImportDemo.");
             staticInstances.Clear();
 
-            AvbdSolverSettings settings = AvbdSolverSettings.Default; // 60 Hz, gravity (0, -10, 0): Unity's y-up
+            AvbdSolverSettings settings = AvbdSolverSettings.Default;
             settings.penaltyMin = 2000f;
             settings.iterations = iterations;
-            // Manifold slots: a voxel touches up to 26 others, but at rest only the joined ones (which make no manifold) and a few more; a shot can lie on or
-            // inside a dozen. A pair that finds no slot just gets no contacts until one is free.
             int manifoldSlots = Mathf.Min(voxelTotal * 8 + maxShots * 16 + 256, AvbdConstraintBuffers.MaxContactManifolds);
-            // The plastic array only exists if the joints can be plastic: without it the solver runs the joint kernels with no plastic code at all.
-            // A plate that is hinged (every F-18 after the first) has two joints where the file has one between the plate and the fuselage: room for one more for each such pair.
-            // (Counted for every file with elevators, the flying one too: a few more records than needed.)
             int hingeExtra = 0;
-            bool setsPlastic = false; // a joint property set or a hinge of a file lets its joints yield
+            bool setsPlastic = false;
             foreach (VoxelObject o in objects)
             {
-                hingeExtra += o.data.CountHingeJoints(); // a hinge pair of a file is two joints where the file has one
+                hingeExtra += o.data.CountHingeJoints();
                 if (o.data.hinges != null)
                     foreach (VoxelHingeData hinge in o.data.hinges)
                         if ((hinge.linearYield != null && hinge.linearYield.mode == 2) || (hinge.friction != null && hinge.friction.mode == 2))
@@ -1127,63 +996,52 @@ namespace McKrill.Avbd.Samples
             constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, (plasticJoints || (linearYield && rigidJoints) || setsPlastic) ? jointCapacity : 0);
             constraints.ColoringReductionPasses = colorReductionPasses;
             solver = new AvbdSolver(bodies, settings, null, constraints);
-            // With spheres for voxels the rays (the explosion, the selection of a throw and the grab) hit the cube that is drawn around each sphere: a ray that goes
-            // through the gaps between the spheres would hit something far behind the surface that is on the screen. The only spheres of the demo are the voxels.
             raycaster = new AvbdRaycaster(bodies) { SpheresAsBoxes = sphereVoxels };
             labeler = new AvbdGroupLabeler(bodies);
             mover = new AvbdGroupMover(bodies);
             simulationVersion++;
 
-            // The ground and every voxel go in one batch (the ground is element 0, then the voxels object by object, in the order of the file), so that the bodies
-            // can be placed in Z-curve order. The handles come back in the order of the list; the joints and the instances use them.
             var descriptors = new List<BodyDescriptor>(1 + voxelTotal);
             var instanceSizes = new List<float3>(1 + voxelTotal);
             var instanceColors = new List<Color>(1 + voxelTotal);
             staticHandleList.Clear();
             staticImmobileList.Clear();
-            var positions = new float3[voxelTotal]; // world position of every voxel, in the same order
-            var elevatorSide = new sbyte[voxelTotal]; // 0 or 1 for the voxels of an elevator, else -1
-            var rootRow = new bool[voxelTotal];       // true for the voxels of the root row of an elevator (the row next to the fuselage): the pivot voxel is one of them
-            var hingeOf = new int[voxelTotal];        // for the voxels of a plate that hangs on a hinge: the index of its axis in hingeAxes, else -1
+            var positions = new float3[voxelTotal];
+            var elevatorSide = new sbyte[voxelTotal];
+            var rootRow = new bool[voxelTotal];
+            var hingeOf = new int[voxelTotal];
             for (int n = 0; n < hingeOf.Length; n++)
                 hingeOf[n] = -1;
             var hingeAxes = new List<(float3 p1, float3 p2)>();
-            // The hinges of the files (the hinges key, written by the Voxel Object Editor Demo): the pair of two voxels (scene numbers, smaller first) -> the index of its axis in hingeAxes. A hinge
-            // joint is a joint of the file that is made as a hinge. The flying airplane's own hinges are not used (its plates are driven by the group rotation, which patches ordinary joints).
             var fileHingePairs = new Dictionary<long, (int axis, VoxelHingeData hinge)>();
-            // The joint property sets of the files: the pair of two voxels (scene numbers, smaller first) -> the index of its parameters in jointSetParameters (resolved against the demo's settings).
             var jointSetOfPair = new Dictionary<long, int>();
             var jointSetParameters = new List<JointParameters>();
 
-            // Ground: the heightfield body. It is drawn as a mesh of its heights (CreateGroundMesh), not as the box instance of element 0; without the chunk shader the instance stays,
-            // as a thin slab on the plane y = 0 (only a flat ground can be drawn that way).
             BodyDescriptor groundBody = BodyDescriptor.Heightfield(terrain, float3.zero);
             groundBody.groupMask = DemoGroup;
             descriptors.Add(groundBody);
             instanceSizes.Add(groundMaterial != null ? terrain.BoundingSize : new float3(terrain.BoundingSize.x, 0.02f, terrain.BoundingSize.z));
             instanceColors.Add(new Color(0.30f, 0.33f, 0.36f));
 
-            int first = 0; // index in positions of the first voxel of the object
-            int masterVoxel = -1, masterObjectFirst = 0, masterObjectCount = 0; // the master voxel of the F-18 (the voxel of the label master) and the range of the voxels of that object
+            int first = 0;
+            int masterVoxel = -1, masterObjectFirst = 0, masterObjectCount = 0;
             for (int i = 0; i < objects.Count; i++)
             {
                 VoxelObject o = objects[i];
                 VoxelMeshData data = o.data;
-                sbyte[] sides = ElevatorSides(data); // null: no elevators in this file
-                int flyerMaster = masterVoxel < 0 ? FlyerMaster(data) : -1; // the first F-18 is the one that can fly
+                sbyte[] sides = ElevatorSides(data);
+                int flyerMaster = masterVoxel < 0 ? FlyerMaster(data) : -1;
                 if (flyerMaster >= 0)
                 {
                     masterVoxel = first + flyerMaster;
                     masterObjectFirst = first;
                     masterObjectCount = data.voxelCount;
                 }
-                // The box is a little smaller than the cell: neighbors that are not joined (those that touch along an edge or at a corner) start apart.
                 float edge = data.voxelSize - Mathf.Min(VoxelGap, MaxGapFraction * data.voxelSize);
                 var size = new float3(edge);
-                // A sphere has the edge as its diameter and the same mass: the density follows from the volume. It is drawn as the box of that edge is.
                 float volume = sphereVoxels ? Mathf.PI / 6f * edge * edge * edge : edge * edge * edge;
                 float density = voxelMass / volume;
-                int[] voxelSetOf = VoxelSetIndices(data); // the voxel property set of each voxel of the file, or -1; null when the file has none
+                int[] voxelSetOf = VoxelSetIndices(data);
                 AddFileJointSets(data, first, jointSetParameters, jointSetOfPair);
                 int[] depths = VoxelDepths(data, out int deepest);
                 for (int n = 0; n < data.voxelCount; n++)
@@ -1212,20 +1070,18 @@ namespace McKrill.Avbd.Samples
                 }
                 bool fileHinges = flyerMaster < 0 && data.hinges != null && data.hinges.Length > 0;
                 if (fileHinges)
-                    AddFileHinges(data, o.offset, first, hingeAxes, fileHingePairs); // the file says where its hinges are
+                    AddFileHinges(data, o.offset, first, hingeAxes, fileHingePairs);
                 if (flyerMaster >= 0)
                     MarkRootRows(data, sides, positions, first, flyerMaster, rootRow);
                 else if (sides != null && !fileHinges)
-                    AddHingeAxes(data, sides, positions, first, hingeOf, hingeAxes); // any other airplane: its elevators swing free
+                    AddHingeAxes(data, sides, positions, first, hingeOf, hingeAxes);
                 first += data.voxelCount;
             }
             var spawned = new BodyHandle[descriptors.Count];
             bodies.SpawnBatch(descriptors, spawned, zCurveOrder);
 
-            // The blocks that are drawn as chunks (those of a file with chunks, with the smooth surface on) are not cubes in the instance list: they get a record in
-            // the chunk instance buffer instead. Index in the list of descriptors: 1 + the voxel's number in the whole scene.
             bool[] drawnAsChunk = new bool[spawned.Length];
-            bool chunksWanted = smoothSurface && chunkMaterial != null; // the same for a sphere body as for a box: a piece moves with the pose of its block, whatever the shape
+            bool chunksWanted = smoothSurface && chunkMaterial != null;
             if (chunksWanted)
             {
                 first = 0;
@@ -1238,24 +1094,20 @@ namespace McKrill.Avbd.Samples
                 }
             }
             for (int i = 0; i < spawned.Length; i++)
-                AddStaticInstance(spawned[i], instanceSizes[i], instanceColors[i], i == 0, drawnAsChunk[i] || (i == 0 && groundMaterial != null)); // element 0 is the ground: drawn as a mesh, no cube
+                AddStaticInstance(spawned[i], instanceSizes[i], instanceColors[i], i == 0, drawnAsChunk[i] || (i == 0 && groundMaterial != null));
             CreateGroundMesh(spawned[0], instanceColors[0]);
-            // Per descriptor, the faces of its cell that its drawing fills: all of a box, and for a block drawn as a chunk what the chunk's cut faces fill.
             var filledFaces = new byte[spawned.Length];
             for (int i = 0; i < filledFaces.Length; i++)
                 filledFaces[i] = AvbdVoxelSurface.AllFaces;
             if (chunksWanted)
                 CreateChunkMesh(spawned, drawnAsChunk, instanceColors, filledFaces);
 
-            // Joints: one for every pair of the file. The records are added in the order of the bodies' slots (the lower slot of the pair first, then the higher), not
-            // in the order of the file: the bodies sit in Z-curve order, so the ~14 records of one body, and those of its neighbors, end up in neighboring memory,
-            // and the primal sweep and the dual update read them with fewer cache misses. The solver computes the same thing in either order.
             int pairCount = 0;
             foreach (VoxelObject o in objects)
                 pairCount += o.data.jointCount;
             var pairKeys = new ulong[pairCount];
-            var pairIds = new int[pairCount]; // the pair's index in the list of all pairs: file by file, in the order of the file
-            var pairA = new int[pairCount];   // voxel numbers in the whole scene
+            var pairIds = new int[pairCount];
+            var pairA = new int[pairCount];
             var pairB = new int[pairCount];
             int pair = 0;
             first = 0;
@@ -1268,7 +1120,7 @@ namespace McKrill.Avbd.Samples
                     int b = first + pairs[2 * m + 1];
                     BodyHandle handleA = spawned[1 + a];
                     BodyHandle handleB = spawned[1 + b];
-                    ulong key = ulong.MaxValue; // a pair with a body that was not spawned makes no joint (Join skips it): last
+                    ulong key = ulong.MaxValue;
                     if (handleA.IsValid && handleB.IsValid)
                     {
                         uint low = (uint)Mathf.Min(handleA.Slot, handleB.Slot);
@@ -1288,24 +1140,21 @@ namespace McKrill.Avbd.Samples
             jointCount = 0;
             elevatorJoints[0].Clear();
             elevatorJoints[1].Clear();
-            var surfaceJoints = new List<int>(); // the joints across which the drawn surface is one piece
+            var surfaceJoints = new List<int>();
             JointParameters demoParameters = DemoJointParameters();
             for (int m = 0; m < pairCount; m++)
             {
                 int a = pairA[pairIds[m]];
                 int b = pairB[pairIds[m]];
-                // The properties of this joint: those of its property set if it has one, else the demo's settings.
                 JointParameters parameters = demoParameters;
                 if (jointSetOfPair.Count > 0 && jointSetOfPair.TryGetValue(HingePairKey(a, b), out int parameterSet))
                     parameters = jointSetParameters[parameterSet];
-                // A pair that a hinge of the file lists: the hinge takes the place of the joint (two ball joints on the axis, between the same two voxels).
                 if (fileHingePairs.Count > 0 && fileHingePairs.TryGetValue(HingePairKey(a, b), out (int axis, VoxelHingeData hinge) fileHinge))
                 {
                     if (AddHingeJoints(spawned[1 + a], positions[a], spawned[1 + b], positions[b], hingeAxes[fileHinge.axis], ResolveFileHinge(fileHinge.hinge, parameters), Overridden(fileHinge.hinge.friction, 0f)))
                         jointCount += 2;
                     continue;
                 }
-                // A pair of a hinged plate and the fuselage is not a joint of its own: the hinge takes its place (two ball joints on the axis of the plate, between the same two voxels).
                 int plateVoxel = hingeOf[a] >= 0 ? a : (hingeOf[b] >= 0 ? b : -1);
                 if (plateVoxel >= 0 && (elevatorSide[a] >= 0) != (elevatorSide[b] >= 0))
                 {
@@ -1318,10 +1167,8 @@ namespace McKrill.Avbd.Samples
                 int joint = Join(spawned[1 + a], positions[a], spawned[1 + b], positions[b], parameters);
                 if (joint < 0)
                     continue;
-                // Not the joints between an elevator and the rest: the plate turns against the fuselage, so the two are not one surface. (Hinges are not Join's.)
                 if (elevatorSide[a] == elevatorSide[b])
                     surfaceJoints.Add(joint);
-                // The joints between a plate and the fuselage (a voxel that is in no elevator) are the ones the plate's rotation patches: the plate is the group, so they cross its border.
                 if (a >= masterObjectFirst && a < masterObjectFirst + masterObjectCount && (elevatorSide[a] >= 0) != (elevatorSide[b] >= 0))
                     elevatorJoints[elevatorSide[a] >= 0 ? elevatorSide[a] : elevatorSide[b]].Add(joint);
             }
@@ -1335,7 +1182,6 @@ namespace McKrill.Avbd.Samples
             stepMs = 0f;
         }
 
-        // The shared corners of every object, from the cells of its file. The voxels are spawned unrotated, so the axes of the file's lattice are the axes of the boxes.
         void BuildSurface(BodyHandle[] spawned, List<int> joints, byte[] filledFaces)
         {
             if (constraints.HasPendingChanges)
@@ -1358,23 +1204,17 @@ namespace McKrill.Avbd.Samples
                 first += data.voxelCount;
             }
 
-            // The meshes that the surface deforms once per frame.
             surface.SetBoxMesh(cubeMesh);
             if (chunkPositions.Count > 0)
                 surface.SetChunkVertices(chunkPositions, chunkNormals, chunkBlocks, chunkInstanceBuffer);
         }
 
-        // The flying airplane: the first F-18 (its voxels are bodyFirst to bodyFirst + bodyCount - 1 in the scene's numbering). Its master voxel, the candidates (all of its voxels, and the voxels of each
-        // plate), the middle of the airplane for the yaw, and the pivot voxel and pivot point of each elevator. The axis of an elevator goes through the root row (the row of the plate that borders
-        // the fuselage) at ElevatorPivotChord of the chord from the leading edge (the smaller i); the pivot voxel is the voxel of the root row nearest to that point, and the point is given in its frame.
-        // Everything that the drives need goes to the GPU now, not in a step: the joints are built (that reads the shapes and states of the bodies back, once, which waits for the GPU), the object of the
-        // connectivity is set, and the candidates and joints to patch are uploaded as sets that the steps then use as they are.
         void BuildFlight(BodyHandle[] spawned, float3[] positions, sbyte[] side, bool[] rootRow, int masterVoxel, int bodyFirst, int bodyCount)
         {
             hasFlyer = false;
             flying = false;
             climb = 0f;
-            elevatorsUp = true; // the first sweep goes up
+            elevatorsUp = true;
             orbitAngle = 0f;
             masterHandle = masterVoxel >= 0 ? spawned[1 + masterVoxel] : BodyHandle.Invalid;
             if (!masterHandle.IsValid || bodyCount <= 0)
@@ -1391,7 +1231,6 @@ namespace McKrill.Avbd.Samples
                 airplaneMin = math.min(airplaneMin, positions[g]);
                 airplaneMax = math.max(airplaneMax, positions[g]);
             }
-            // The yaw turns the airplane about the vertical through its middle; the point is fixed to the master voxel (the voxels start unrotated, so the offset in the world is the offset in its frame).
             float3 middle = (airplaneMin + airplaneMax) * 0.5f;
             yawPivotLocal = middle - positions[masterVoxel];
             flightMiddle = middle;
@@ -1401,7 +1240,7 @@ namespace McKrill.Avbd.Samples
                 elevatorPivot[s] = BodyHandle.Invalid;
                 plateSelection[s] = new BodySelection(bodies.Capacity);
                 float3 min = new float3(float.MaxValue), max = new float3(float.MinValue);
-                float rootZ = 0f; // the span position of the root row
+                float rootZ = 0f;
                 int count = 0;
                 for (int g = bodyFirst; g < bodyFirst + bodyCount; g++)
                 {
@@ -1417,7 +1256,6 @@ namespace McKrill.Avbd.Samples
                 if (count == 0)
                     continue;
 
-                // The axis goes through the root row, at ElevatorPivotChord of the chord of the plate from its leading edge.
                 float3 target = (min + max) * 0.5f;
                 target.x = math.lerp(min.x, max.x, ElevatorPivotChord);
                 target.z = rootZ;
@@ -1425,7 +1263,7 @@ namespace McKrill.Avbd.Samples
                 float bestDistance = float.MaxValue;
                 for (int g = bodyFirst; g < bodyFirst + bodyCount; g++)
                 {
-                    if (side[g] != s || !rootRow[g] || !spawned[1 + g].IsValid) // the pivot voxel is one of the row that borders the fuselage
+                    if (side[g] != s || !rootRow[g] || !spawned[1 + g].IsValid)
                         continue;
                     float d = math.lengthsq(positions[g] - target);
                     if (d < bestDistance)
@@ -1437,7 +1275,7 @@ namespace McKrill.Avbd.Samples
                 if (best < 0)
                     continue;
                 elevatorPivot[s] = spawned[1 + best];
-                elevatorPivotLocal[s] = target - positions[best]; // the voxels start unrotated, so the offset in the world is the offset in the voxel's frame
+                elevatorPivotLocal[s] = target - positions[best];
             }
 
             rotator = new AvbdGroupRotator(bodies, constraints);
@@ -1446,9 +1284,8 @@ namespace McKrill.Avbd.Samples
                 constraints.Rebuild();
             if (!bodies.IsAlive(masterHandle))
                 return;
-            connectivity.SetObject(masterHandle); // the voxels of the island of the master (the file's joints never join two objects)
+            connectivity.SetObject(masterHandle);
 
-            // The drives, in the order in which they are applied in a step (with the start poses as they are set here the order does not matter: see the comment at the fields). No joint crosses the border of the whole airplane (the file's joints never join two objects), so its set has no joints to patch.
             flightDriver = new AvbdGroupRotationDriver(solver, rotator);
             bodySet = rotator.CreateSet(airplane);
             for (int s = 0; s < 2; s++)
@@ -1458,15 +1295,13 @@ namespace McKrill.Avbd.Samples
                 plateSets[s] = rotator.CreateSet(plateSelection[s], elevatorJoints[s]);
                 elevatorDrives[s] = flightDriver.AddDrive(connectivity, plateSets[s], elevatorPivot[s], elevatorPivotLocal[s], ElevatorAxisLocal, ElevatorDegreesPerSecond * Mathf.Deg2Rad, startPose: GroupStartPose.Shift);
             }
-            // Absolute drives: they start disabled (UpdateFlight enables them) and have no IsDone. Both refer to the master voxel; the point and the pivot are the middle of the airplane. The targets start where the airplane is.
             moveDrive = flightDriver.AddMoveToDrive(connectivity, bodySet, masterHandle, yawPivotLocal, MaxFlightSpeed, GroupStartPose.Keep);
             turnDrive = flightDriver.AddRotateToDrive(connectivity, bodySet, masterHandle, yawPivotLocal, MaxTurnRate, GroupStartPose.Keep);
             moveDrive.TargetPosition = flightMiddle;
-            turnDrive.TargetRotation = quaternion.identity; // the voxels start unrotated
+            turnDrive.TargetRotation = quaternion.identity;
             hasFlyer = true;
         }
 
-        // Called before every step. The toggle switches the absolute drives; while it is on, the targets of this step are computed from how long the flight has run. Nothing is read back.
         void UpdateFlight()
         {
             if (flightDriver == null || solver == null)
@@ -1478,7 +1313,6 @@ namespace McKrill.Avbd.Samples
                 turnDrive.Enabled = flying;
                 if (!flying)
                 {
-                    // The elevators stop where they are.
                     for (int s = 0; s < 2; s++)
                     {
                         if (elevatorDrives[s] != null)
@@ -1490,20 +1324,16 @@ namespace McKrill.Avbd.Samples
                 return;
 
             float dt = solver.Settings.dt;
-            // The climb goes first (at ClimbSpeed up to OrbitHeight), then the circle (at OrbitSpeed along it).
             float3 up = new float3(0f, 1f, 0f);
             if (climb < OrbitHeight)
                 climb = math.min(OrbitHeight, climb + ClimbSpeed * dt);
             else
                 orbitAngle += OrbitSpeed / OrbitRadius * dt;
-            // The airplane turns about the center of the circle, which is a radius to the side of the middle of the airplane (the nose points along the tangent): the middle of the airplane is at
-            // center + yaw * r0, with r0 the vector from the center to the middle when the flight began, and the airplane is turned by the yaw itself. (up x (nose x up) = nose.)
             float3 fromCenter = OrbitRadius * math.cross(NoseDirection, up);
             quaternion yaw = quaternion.AxisAngle(up, orbitAngle);
             moveDrive.TargetPosition = flightMiddle - fromCenter + math.mul(yaw, fromCenter) + up * climb;
             turnDrive.TargetRotation = yaw;
 
-            // The elevators sweep between the two limits (both plates have the same angle): the direction turns round at a limit, and is kept in between, also when the flight starts again.
             float limit = ElevatorMaxDegrees * Mathf.Deg2Rad;
             for (int s = 0; s < 2; s++)
             {
@@ -1523,11 +1353,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // The mesh of all chunks, and the record of each (the body slot and the color of its block). The chunks of a file are stored one after the other, so the
-        // vertices of chunk c of an object are the file's vertices chunkVertexStart[c] up to chunkVertexStart[c + 1] - 1, and the vertex number of a triangle's
-        // corner is counted from the first of them. Positions and normals are relative to the block: the vertex shader moves them with the block's pose.
-        // The vertices of cut faces also carry the face (the continuous surface leaves them out while the voxel across is joined); a vertex that a cut face shares
-        // with another triangle is there twice. filledFaces gets, for each block that is drawn as a chunk, the faces of its cell that its cut faces fill.
         void CreateChunkMesh(BodyHandle[] spawned, bool[] drawnAsChunk, List<Color> colors, byte[] filledFaces)
         {
             var blocks = new List<InstanceData>();
@@ -1536,10 +1361,10 @@ namespace McKrill.Avbd.Samples
             chunkNormals.Clear();
             chunkBlocks.Clear();
             var indices = new List<int>();
-            var positions = new List<float3>();               // of the chunk at hand
+            var positions = new List<float3>();
             var normals = new List<float3>();
             var triangles = new List<int>();
-            var emitted = new Dictionary<int, int>();         // vertex of the chunk and face tag -> vertex of the mesh
+            var emitted = new Dictionary<int, int>();
             int first = 0;
             foreach (VoxelObject o in objects)
             {
@@ -1571,7 +1396,7 @@ namespace McKrill.Avbd.Samples
                     {
                         int v = triangles[m];
                         int face = triangleFaces[m / 3];
-                        int key = v * 7 + face + 1; // one vertex for each face tag it is used with
+                        int key = v * 7 + face + 1;
                         if (!emitted.TryGetValue(key, out int index))
                         {
                             index = vertices.Count;
@@ -1600,7 +1425,7 @@ namespace McKrill.Avbd.Samples
             chunkMesh.SetIndexBufferParams(indices.Count, IndexFormat.UInt32);
             chunkMesh.SetIndexBufferData(indices, 0, 0, indices.Count, MeshUpdateFlags.DontRecalculateBounds);
             chunkMesh.SetSubMesh(0, new SubMeshDescriptor(0, indices.Count), MeshUpdateFlags.DontRecalculateBounds);
-            chunkMesh.bounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f)); // the blocks move on the GPU
+            chunkMesh.bounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f));
 
             chunkBaseInstances = blocks.ToArray();
             chunkInstances = blocks.ToArray();
@@ -1615,9 +1440,6 @@ namespace McKrill.Avbd.Samples
             chunkMaterial.SetBuffer("_Instances", chunkInstanceBuffer);
         }
 
-        // A ball-socket joint at the middle between the two voxels (the middle of the face they share, for neighbors by a face; for two voxels that are far apart
-        // the middle of the line between them), with a rigid angle lock.
-        // Both anchors are that point, so the joint starts satisfied.
         int Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB, JointParameters p)
         {
             if (!a.IsValid || !b.IsValid)
@@ -1630,7 +1452,6 @@ namespace McKrill.Avbd.Samples
             return index;
         }
 
-        // What AddJoint takes for a joint: the demo's settings (the sliders), or those of a joint property set of the file on top of them.
         struct JointParameters
         {
             public float stiffness, fracture, yield, bendLimit, fractureLinear, yieldLinear, stretchLimit;
@@ -1638,7 +1459,6 @@ namespace McKrill.Avbd.Samples
 
         JointParameters DemoJointParameters()
         {
-            // The linear options need a hard linear row (AddJoint throws otherwise), so they apply to rigid joints only.
             return new JointParameters
             {
                 stiffness = rigidJoints ? float.PositiveInfinity : jointStiffness,
@@ -1651,7 +1471,6 @@ namespace McKrill.Avbd.Samples
             };
         }
 
-        // A property of a set on top of the demo's value: mode 0 or none leaves it, 1 is infinite, 2 is the number (times `scale`, for the bend limit's degrees).
         static float Overridden(VoxelPropertyData property, float demoValue, float scale = 1f)
         {
             if (property == null || property.mode == 0)
@@ -1659,8 +1478,6 @@ namespace McKrill.Avbd.Samples
             return property.mode == 1 ? float.PositiveInfinity : property.value * scale;
         }
 
-        // The parameters of a joint property set. The rules of AddJoint are kept whatever the set and the sliders say: a soft joint has no linear fracture, yield or stretch limit, a bend limit needs a
-        // yield limit, and a stretch limit needs a linear yield limit (the one that is missing wins).
         JointParameters ResolveJointSet(JointSetData set)
         {
             JointParameters p = DemoJointParameters();
@@ -1676,7 +1493,6 @@ namespace McKrill.Avbd.Samples
             return KeepLinearRules(p);
         }
 
-        // The parameters of a hinge of a file: what the hinge sets itself on top of `p`, what the joint would get.
         static JointParameters ResolveFileHinge(VoxelHingeData hinge, JointParameters p)
         {
             p.stiffness = Overridden(hinge.stiffness, p.stiffness);
@@ -1686,7 +1502,6 @@ namespace McKrill.Avbd.Samples
             return KeepLinearRules(p);
         }
 
-        // A soft joint has no linear fracture, yield or stretch limit, and a stretch limit needs a linear yield limit (AddJoint throws otherwise).
         static JointParameters KeepLinearRules(JointParameters p)
         {
             if (!float.IsPositiveInfinity(p.stiffness))
@@ -1696,7 +1511,6 @@ namespace McKrill.Avbd.Samples
             return p;
         }
 
-        // The index in data.voxelSets of the set of each voxel (-1: none), or null for a file without voxel sets.
         static int[] VoxelSetIndices(VoxelMeshData data)
         {
             if (data.voxelSets == null || data.voxelSets.Length == 0)
@@ -1710,7 +1524,6 @@ namespace McKrill.Avbd.Samples
             return of;
         }
 
-        // The joint property sets of a file: the parameters of each go to `parameters`, and each pair of voxels of the set (scene numbers: `first` + the file's number) to `pairs`, with the index of its parameters.
         void AddFileJointSets(VoxelMeshData data, int first, List<JointParameters> parameters, Dictionary<long, int> pairs)
         {
             if (data.jointSets == null)
@@ -1723,12 +1536,9 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // Brightness of a block on the surface of an object, and of the blocks deepest inside it (an object that is one block thick is all surface).
         const float SurfaceBrightness = 0.92f;
         const float CoreBrightness = 0.12f;
 
-        // Each object has its own hue, and a block is darker the deeper it is inside the object: depth 0 is a block with an empty cell next to it (also across an
-        // edge or a corner), and the brightness falls in a line from SurfaceBrightness to CoreBrightness at the deepest block of the object.
         static Color VoxelColor(int objectIndex, int depth, int deepest)
         {
             float hue = Mathf.Repeat(0.02f + 0.17f * objectIndex, 1f);
@@ -1736,9 +1546,6 @@ namespace McKrill.Avbd.Samples
             return Color.HSVToRGB(hue, 0.55f, Mathf.Lerp(SurfaceBrightness, CoreBrightness, t));
         }
 
-        // The depth of every voxel of the file: the number of blocks between it and the nearest empty cell. A breadth-first sweep from the blocks that have an empty
-        // cell among their 26 neighbors (depth 0); each step inward is 1 more, so it is the distance in cells counted with the largest coordinate difference. The
-        // grid is padded by one cell on each side, so that every voxel has all 26 neighbors in it.
         static int[] VoxelDepths(VoxelMeshData data, out int deepest)
         {
             int count = data.voxelCount;
@@ -1756,8 +1563,7 @@ namespace McKrill.Avbd.Samples
                 minK = Mathf.Min(minK, k); maxK = Mathf.Max(maxK, k);
             }
             int sizeI = maxI - minI + 3, sizeJ = maxJ - minJ + 3, sizeK = maxK - minK + 3;
-            // cell (i, j, k) is at ((i - minI + 1) * sizeJ + (j - minJ + 1)) * sizeK + (k - minK + 1)
-            var voxelAt = new int[sizeI * sizeJ * sizeK]; // 0 = empty, else the voxel's number + 1
+            var voxelAt = new int[sizeI * sizeJ * sizeK];
             var cellOf = new int[count];
             for (int n = 0; n < count; n++)
             {
@@ -1806,8 +1612,6 @@ namespace McKrill.Avbd.Samples
             return depths;
         }
 
-        // A block that is drawn as a chunk stays in the list of static instances (the selection of Throw works on it), but its cube has size 0: the cube shader
-        // draws nothing for it. Its real size is in staticSizeList.
         void AddStaticInstance(BodyHandle handle, float3 size, Color color, bool immobile = false, bool drawnAsChunk = false)
         {
             if (!handle.IsValid)
@@ -1820,13 +1624,11 @@ namespace McKrill.Avbd.Samples
 
         static InstanceData MakeInstance(BodyHandle handle, float3 size, Color color)
         {
-            // The shader outputs the color as it is, so a project in the linear color space needs the linear value.
             if (QualitySettings.activeColorSpace == ColorSpace.Linear)
                 color = color.linear;
             return new InstanceData { slot = (uint)handle.Slot, sizeX = size.x, sizeY = size.y, sizeZ = size.z, color = ShaderColor(color) };
         }
 
-        // The shader outputs the color as it is, so a project in the linear color space needs the linear value.
         static float4 ShaderColor(Color color)
         {
             if (QualitySettings.activeColorSpace == ColorSpace.Linear)
@@ -1834,7 +1636,6 @@ namespace McKrill.Avbd.Samples
             return new float4(color.r, color.g, color.b, 1f);
         }
 
-        // The buffer holds the static instances (written now) and room for the most shots that can exist; the shots are written when they change.
         void CreateInstanceBuffer()
         {
             staticCount = staticInstances.Count;
@@ -1853,7 +1654,6 @@ namespace McKrill.Avbd.Samples
             boxMaterial.SetBuffer("_Instances", instanceBuffer);
         }
 
-        // The solver's constants as the panel has them. A value that would not pass the solver's check is brought into range (the highest penalty is not below the lowest).
         AvbdSolverSettings CurrentSettings()
         {
             float lowest = Mathf.Max(penaltyMin, 1e-3f);
@@ -1870,7 +1670,6 @@ namespace McKrill.Avbd.Samples
                 penaltyMax = Mathf.Max(penaltyMax, lowest),
                 sphereContactAngularDamping = Mathf.Max(sphereRollingDamping, 0f),
                 sphereContactLinearDamping = Mathf.Max(sphereLinearDamping, 0f),
-                // The other sleeping values are the solver's defaults: this struct is built from zeros, so every field has to be given.
                 enableSleeping = enableSleeping,
                 sleepMinSteps = Mathf.Max(sleepMinSteps, 1),
                 sleepDistance = Mathf.Max(sleepDistance, 0f),
@@ -1881,7 +1680,6 @@ namespace McKrill.Avbd.Samples
             };
         }
 
-        // A sphere of the demo: in DemoGroup only.
         static BodyDescriptor DemoSphere(float radius, float density, float3 position)
         {
             BodyDescriptor d = BodyDescriptor.Sphere(radius, density, position);
@@ -1889,7 +1687,6 @@ namespace McKrill.Avbd.Samples
             return d;
         }
 
-        // A box of the demo: in DemoGroup only.
         static BodyDescriptor DemoBox(float3 size, float density, float3 position)
         {
             BodyDescriptor d = BodyDescriptor.Box(size, density, position);
@@ -1934,7 +1731,7 @@ namespace McKrill.Avbd.Samples
             grabHeld = false;
             grabToken++;
             grabField = ForceFieldHandle.Invalid;
-            dragField = ForceFieldHandle.Invalid; // the solver that held it is disposed below
+            dragField = ForceFieldHandle.Invalid;
             grabStatus = "";
             grabIsDirect = false;
             if (labeler != null) labeler.Dispose();
@@ -1972,9 +1769,6 @@ namespace McKrill.Avbd.Samples
             bodies = null;
         }
 
-        // ---- Throw -------------------------------------------------------------------------------------
-
-        // The click of Throw mode: select what the ray meets, or, with a selection, throw it.
         void ThrowClick()
         {
             if (castingSelection || cam == null)
@@ -1990,7 +1784,7 @@ namespace McKrill.Avbd.Samples
             float3 origin = cam.transform.position;
             float3 direction = cam.transform.forward;
             direction = math.normalizesafe(direction);
-            int version = simulationVersion; // a Reset before the answer arrives makes it stale
+            int version = simulationVersion;
 
             castingSelection = true;
             throwStatus = "Casting the ray...";
@@ -2017,13 +1811,11 @@ namespace McKrill.Avbd.Samples
             return math.length(math.max(math.abs(local) - size * 0.5f, 0f));
         }
 
-        // Selects the body whose box contains the point where the ray met the scene (the point is on its surface, so the nearest box within a small distance),
-        // and, for a block, every block that can be reached from it through intact joints without passing through an immobile block.
         void SelectAt(float3 point)
         {
             var state = new BodyStateRecord[bodies.Capacity];
-            bodies.WaitForAsyncWork(); // the step may be running on the compute queue
-            bodies.State.GetData(state); // the poses of the last step; waits for the GPU once
+            bodies.WaitForAsyncWork();
+            bodies.State.GetData(state);
 
             const float tolerance = 0.1f;
             float best = tolerance;
@@ -2054,7 +1846,7 @@ namespace McKrill.Avbd.Samples
             if (bestShot.IsValid)
             {
                 selectedShot = bestShot;
-                shotsChanged = true; // the shot is drawn in the color of the selection
+                shotsChanged = true;
                 selectionAnchored = false;
                 throwStatus = "Selected a shot.";
                 return;
@@ -2070,7 +1862,6 @@ namespace McKrill.Avbd.Samples
                 return;
             }
 
-            // The joints that are intact now (read back from the GPU), as a graph over the body slots.
             var links = new List<int2>();
             constraints.ReadIntactJointLinks(links);
             int capacity = bodies.Capacity;
@@ -2095,7 +1886,7 @@ namespace McKrill.Avbd.Samples
             int seed = staticHandleList[bestStatic].Slot;
             visited[seed] = true;
             pending.Push(seed);
-            int heldByImmobile = 0; // joints from the selection to immobile blocks
+            int heldByImmobile = 0;
             while (pending.Count > 0)
             {
                 int slot = pending.Pop();
@@ -2132,7 +1923,6 @@ namespace McKrill.Avbd.Samples
                 + (selectionAnchored ? " " + heldByImmobile + " joints still hold them to the ground: they cannot be thrown until those break." : "");
         }
 
-        // The chunks of the selected blocks get the color of the selection (or their own again): the cube of such a block is not drawn.
         void ColorChunks(bool selected)
         {
             if (chunkInstanceBuffer == null || chunkInstances == null)
@@ -2165,8 +1955,6 @@ namespace McKrill.Avbd.Samples
             selectionAnchored = false;
         }
 
-        // Puts the selection in front of the camera, the way a shot is placed (clear of the near plane: its farthest block is 0.6 m ahead), keeping the arrangement
-        // and the rotation of every block, and gives each block the velocity of the throw. The bodies are set from the CPU: the poses were read just now.
         void ThrowSelection()
         {
             if (selectionAnchored)
@@ -2176,7 +1964,7 @@ namespace McKrill.Avbd.Samples
             }
 
             var handles = new List<BodyHandle>();
-            var sizes = new List<float>(); // the radius of the sphere around each box
+            var sizes = new List<float>();
             if (selectedShot.IsValid)
             {
                 for (int i = 0; i < shots.Count; i++)
@@ -2202,7 +1990,7 @@ namespace McKrill.Avbd.Samples
             }
 
             var state = new BodyStateRecord[bodies.Capacity];
-            bodies.WaitForAsyncWork(); // the step may be running on the compute queue
+            bodies.WaitForAsyncWork();
             bodies.State.GetData(state);
             float3 centroid = float3.zero;
             foreach (BodyHandle h in handles)
@@ -2233,7 +2021,7 @@ namespace McKrill.Avbd.Samples
         {
             if (cam == null)
                 return;
-            int shotLimit = Mathf.Min(maxShots, instances.Length - staticCount); // what the instance buffer was made for
+            int shotLimit = Mathf.Min(maxShots, instances.Length - staticCount);
             while (shots.Count >= shotLimit)
                 RemoveShot(0);
 
@@ -2241,7 +2029,6 @@ namespace McKrill.Avbd.Samples
             float3 direction = t.forward;
             float size = shotSize;
 
-            // Start just in front of the camera, clear of the near plane, and fly the way the camera looks.
             BodyDescriptor descriptor = DemoBox(new float3(size), shotMass / (size * size * size), (float3)t.position + direction * (size + 0.6f));
             descriptor.rotation = t.rotation;
             descriptor.linearVelocity = direction * shotSpeed;
@@ -2254,12 +2041,6 @@ namespace McKrill.Avbd.Samples
             shotsChanged = true;
         }
 
-        // An explosion where the ray from the center of the camera meets a body, pushed explosionDepth meters further along the ray. The ray is cast on the GPU
-        // (AvbdRaycaster) against the poses where they are, so the CPU never reads them: the answer (the nearest body, and the hit point and the direction of the ray in
-        // the frame of that body) comes back a few frames later, and then the explosion is queued (AvbdSolver.Explode). The answer is late and the blocks move in the
-        // meantime, so the explosion is queued relative to the block: the package turns it into a world position at the start of the step that applies it, from the
-        // pose of the block then, so it goes off at the point of the block that was clicked, where that point is now. The package applies it in the predict stage of
-        // the next step, so while the simulation is paused it waits for the next Step. The radius, force and depth of the click are the ones in the panel when it is clicked.
         void Explode()
         {
             if (cam == null)
@@ -2271,7 +2052,7 @@ namespace McKrill.Avbd.Samples
             float radius = explosionRadius;
             float force = explosionForce;
             float depth = explosionDepth;
-            int version = simulationVersion; // a Reset before the answer arrives makes it stale
+            int version = simulationVersion;
 
             explosionStatus = "Casting the ray...";
             raycaster.Cast(origin, direction, RayMaxDistance, hit =>
@@ -2287,7 +2068,6 @@ namespace McKrill.Avbd.Samples
                 string waits = paused ? " (waits for the next step)" : "";
                 if (hit.body.IsValid)
                 {
-                    // Depth goes along the ray in the frame of the block, so the center is a fixed point of the block, inside it, however the block turns.
                     float3 local = hit.localPoint + math.normalizesafe(hit.localDirection) * depth;
                     explosionStatus = solver.Explode(hit.body, local, radius, force)
                         ? "Explosion on block " + hit.body.Slot + ", " + hit.distance.ToString("0.0") + " m to the surface" + waits
@@ -2295,7 +2075,6 @@ namespace McKrill.Avbd.Samples
                     return;
                 }
 
-                // The block was removed before the answer arrived (or the ray hit nothing that has a handle): the explosion goes where the ray met it.
                 float3 center = origin + math.normalizesafe(direction) * (hit.distance + depth);
                 explosionStatus = solver.Explode(center, radius, force)
                     ? "Explosion at (" + center.x.ToString("0.0") + ", " + center.y.ToString("0.0") + ", " + center.z.ToString("0.0") + "), "
@@ -2304,7 +2083,6 @@ namespace McKrill.Avbd.Samples
             });
         }
 
-        // Where the camera is and which way it looks: the pose of this frame (the camera object gets it in LateUpdate).
         void GetCameraRay(out float3 origin, out float3 direction)
         {
             if (controlCamera || cam == null)
@@ -2319,8 +2097,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // The spring of the grab: the held point is on the line of sight at grabDistance, and the stiffness grows with how far the grabbed blocks are from that line,
-        // that is, from the center of the screen (the field does it on the GPU, from the centroid of the blocks).
         ForceFieldDescriptor GrabSpring(float3 origin, float3 direction)
         {
             float3 forward = math.normalizesafe(direction);
@@ -2342,7 +2118,7 @@ namespace McKrill.Avbd.Samples
             raycaster.Cast(origin, direction, RayMaxDistance, (hit, distance) =>
             {
                 if (token != grabToken || version != simulationVersion || solver == null || !grabHeld || clickMode != ClickMode.Grab)
-                    return; // the button was released, the mode changed or the simulation was rebuilt while the ray was on its way
+                    return;
                 if (!hit)
                 {
                     grabStatus = "Nothing to grab: the ray from the camera hit nothing.";
@@ -2355,8 +2131,6 @@ namespace McKrill.Avbd.Samples
                 grabDistance = distance;
                 if (direct)
                 {
-                    // No field: the next UpdateGrab begins the hold and takes the point the camera holds then as the start, so the blocks do not jump by the way the
-                    // camera moved while the ray was on its way.
                     grabIsDirect = true;
                     grabFirstMove = true;
                     grabActive = true;
@@ -2377,7 +2151,6 @@ namespace McKrill.Avbd.Samples
             });
         }
 
-        // Every frame while a grab is held: the target is the point the camera looks at, at the distance of the grab, and the sliders of the panel apply.
         void UpdateGrab()
         {
             if (!grabActive || solver == null)
@@ -2390,9 +2163,6 @@ namespace McKrill.Avbd.Samples
                 return;
             }
 
-            // Direct: the held point is where the camera looks, at the distance of the grab. The first frame remembers where every block is relative to it. Every later
-            // frame puts every block at the point plus its own offset, with the velocity of the point (its move over the time of the frame): the blocks follow the camera
-            // exactly, and a block that is let go keeps that velocity. Paused, they follow the camera at rest. A very short frame is taken as 4 ms.
             float3 target = origin + math.normalizesafe(direction) * grabDistance;
             if (grabFirstMove)
             {
@@ -2433,9 +2203,6 @@ namespace McKrill.Avbd.Samples
                 RemoveShot(shots.Count - 1);
         }
 
-        // The air drag field: added when airDrag is turned on, changed when its settings change, removed when it is turned off (at most one table upload per change).
-        // The voxels of a chunk have 18 joints inside it and 13 on a flat face (18-neighborhood), which the shielding turns into an exposure; the rest of the demo
-        // does not depend on it.
         void UpdateAirDrag()
         {
             if (solver == null)
@@ -2460,15 +2227,13 @@ namespace McKrill.Avbd.Samples
 
         static bool SolverSupportsAsync => AvbdSolver.AsyncComputeSupported;
 
-        // The frame is rendered from inside the step (AvbdSolver.RenderStateReady), right after the copy of the poses and before the step's commands are recorded, so the GPU
-        // starts on the shadow pass and the drawing while the CPU records the step, which runs on the compute queue beside them. The camera does not render by itself then.
         bool RenderFromStep => asyncPhysics && SolverSupportsAsync && cam != null;
         int renderedFrame = -1;
 
         void RenderFrameNow()
         {
             if (renderedFrame == Time.frameCount)
-                return; // more than one step in a frame: the first one has rendered it
+                return;
             renderedFrame = Time.frameCount;
             DrawBodies();
             cam.Render();
@@ -2477,9 +2242,9 @@ namespace McKrill.Avbd.Samples
         void StepOnce()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            solver.OverlapTailWithRendering = shadows; // the tail of the step overlaps the shadow pass
-            solver.OverlapStepWithRendering = asyncPhysics; // or the whole step overlaps the drawing of the step before
-            UpdateFlight(); // the targets of the drives that move the F-18 in this step
+            solver.OverlapTailWithRendering = shadows;
+            solver.OverlapStepWithRendering = asyncPhysics;
+            UpdateFlight();
             solver.RenderStateReady = RenderFromStep ? RenderFrameNow : null;
             solver.Step();
             watch.Stop();
@@ -2487,18 +2252,14 @@ namespace McKrill.Avbd.Samples
             stepMs = stepMs <= 0f ? ms : Mathf.Lerp(stepMs, ms, 0.1f);
         }
 
-        // One instanced draw of every body. The poses stay in the solver's buffer; the only data that goes to the GPU is the list of shots, and only
-        // when a shot was fired or removed.
         void DrawBodies()
         {
-            // The poses to draw: the solver's copy from before the last step when the physics runs on the compute queue (one frame behind), else the live ones.
             boxMaterial.SetBuffer("_Poses", bodies.RenderState);
             if (chunkMaterial != null)
                 chunkMaterial.SetBuffer("_Poses", bodies.RenderState);
             if (groundMaterial != null && groundMesh != null)
                 groundMaterial.SetBuffer("_Poses", bodies.RenderState);
 
-            // The corners of the surface from the poses that are drawn; off, the materials draw every body rigidly.
             if (surface != null && continuousSurface)
             {
                 surface.SmoothLighting = smoothLighting;
@@ -2524,7 +2285,6 @@ namespace McKrill.Avbd.Samples
                 shotsChanged = false;
             }
 
-            // The light is the scene's sun if there is one (the direction towards it), else a fixed direction.
             Vector3 toLight = new Vector3(0.45f, 0.75f, -0.45f).normalized;
             Color lightColor = new Color(0.85f, 0.85f, 0.85f);
             Light sun = RenderSettings.sun != null ? RenderSettings.sun : createdLight != null ? createdLight.GetComponent<Light>() : null;
@@ -2538,7 +2298,6 @@ namespace McKrill.Avbd.Samples
 
             var renderParams = new RenderParams(boxMaterial)
             {
-                // The bodies move on the GPU, so the CPU does not know where they are: a bounds that contains the scene keeps them from being culled.
                 worldBounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f)),
                 shadowCastingMode = shadows ? UnityEngine.Rendering.ShadowCastingMode.On : UnityEngine.Rendering.ShadowCastingMode.Off,
                 receiveShadows = shadows,
@@ -2546,7 +2305,6 @@ namespace McKrill.Avbd.Samples
             };
             Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, staticCount + shots.Count);
 
-            // The ground: the mesh of the heightfield, lit like the chunks.
             if (groundMesh != null)
             {
                 SetLight(groundMaterial, toLight, lightColor, ambient);
@@ -2554,7 +2312,6 @@ namespace McKrill.Avbd.Samples
                 Graphics.RenderMeshPrimitives(renderParams, groundMesh, 0, 1);
             }
 
-            // The smooth pieces of the blocks on the surface: the same light, one more draw call for all of them.
             if (chunkMesh != null)
             {
                 chunkMaterial.SetVector("_LightDirection", toLight);
@@ -2572,9 +2329,6 @@ namespace McKrill.Avbd.Samples
             material.SetColor("_AmbientColor", ambient);
         }
 
-        // ---- camera and light --------------------------------------------------------------------------
-
-        // In front of the row of objects, far enough back to see all of it, at about half the height of the tallest. Reset leaves the camera where it is.
         void PlaceCameraInFrontOfObjects()
         {
             float width = ObjectSpacing, height = 2f, depth = ObjectSpacing;
@@ -2640,8 +2394,6 @@ namespace McKrill.Avbd.Samples
             camPosition += move * (speed * Time.unscaledDeltaTime);
         }
 
-        // ---- IMGUI -------------------------------------------------------------------------------------
-
         void OnGUI()
         {
             if (bodies == null)
@@ -2655,7 +2407,6 @@ namespace McKrill.Avbd.Samples
             Event e = Event.current;
             if (e.type == EventType.Repaint)
                 DrawCrosshair();
-            // The release of the button ends a grab wherever it happens, also over a panel, where a control may use the event (rawType is the original).
             if (e.rawType == EventType.MouseUp && e.button == 0)
                 grabHeld = false;
 
@@ -2690,7 +2441,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.BeginArea(new Rect(margin, margin, width, Screen.height / scale - 2f * margin));
             GUILayout.BeginVertical(GUI.skin.box);
 
-            // What a left click does. The buttons only ask: the mode changes in Update, so the controls below never change in the middle of an event.
             GUILayout.Label("Left click:", boldLabel);
             GUILayout.BeginHorizontal();
             for (int i = 0; i < ClickModeNames.Length; i++)
@@ -2711,7 +2461,6 @@ namespace McKrill.Avbd.Samples
             if (GUILayout.Button("Reset")) requestReset = true;
             GUILayout.EndHorizontal();
 
-            // Mass, stiffness and the threshold on log scales. A category is folded away with its header.
             if (Foldout(Fold.Blocks, "Blocks"))
                 DrawBlockSettings();
             if (Foldout(Fold.Joints, "Joints and fracture"))
@@ -2744,7 +2493,6 @@ namespace McKrill.Avbd.Samples
             GUI.matrix = oldMatrix;
         }
 
-        // The objects and, below them, the solver's settings, in a panel of their own at the top right of the screen.
         void DrawObjectsPanel()
         {
             const float margin = 8f;
@@ -2771,7 +2519,6 @@ namespace McKrill.Avbd.Samples
             }
             GUILayout.EndVertical();
 
-            // Below it, the solver's settings (AvbdSolverSettings). The controls never come and go, and none of them needs a Reset.
             GUILayout.Space(4f);
             GUILayout.BeginVertical(GUI.skin.box);
             GUILayout.Label("AVBD solver settings (apply at the next step)", boldLabel);
@@ -2792,9 +2539,9 @@ namespace McKrill.Avbd.Samples
                 betaLin = d.betaLin;
                 betaAng = d.betaAng;
                 gamma = d.gamma;
-                penaltyMin = 2000f; // the demo's own lowest penalty
+                penaltyMin = 2000f;
                 penaltyMax = d.penaltyMax;
-                sphereRollingDamping = 5f; // the demo's own default (the solver's is off)
+                sphereRollingDamping = 5f;
                 sphereLinearDamping = d.sphereContactLinearDamping;
                 enableSleeping = d.enableSleeping;
                 sleepMinSteps = d.sleepMinSteps;
@@ -2814,7 +2561,6 @@ namespace McKrill.Avbd.Samples
             GUI.matrix = oldMatrix;
         }
 
-        // The options of the click mode that is on.
         void DrawClickModeOptions()
         {
             if (clickMode == ClickMode.Shoot)
@@ -2825,7 +2571,6 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("Size: " + shotSize.ToString("0.00") + " m");
                 shotSize = GUILayout.HorizontalSlider(shotSize, 0.2f, 2f);
 
-                // Mass on a log scale: 0.1 to 200.
                 GUILayout.Label("Mass: " + shotMass.ToString(shotMass < 10f ? "0.0" : "0") + " kg   (density " + (shotMass / (shotSize * shotSize * shotSize)).ToString("0.#") + ")");
                 float logMass = GUILayout.HorizontalSlider(Mathf.Log10(shotMass), -1f, Mathf.Log10(200f));
                 shotMass = Mathf.Clamp(Mathf.Pow(10f, logMass), 0.1f, 200f);
@@ -2847,7 +2592,6 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("Radius: " + explosionRadius.ToString("0.0") + " m");
                 explosionRadius = GUILayout.HorizontalSlider(explosionRadius, 1f, 50f);
 
-                // Force on a log scale: 0.1 to 1000 N s. A voxel at the center gets force / mass.
                 GUILayout.Label("Force: " + explosionForce.ToString(explosionForce < 10f ? "0.0" : "0") + " N s   (" + (explosionForce / voxelMass).ToString("0") + " m/s for a voxel at the center)");
                 explosionForce = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(explosionForce), -1f, 3f)), 0.1f, 1000f);
 
@@ -2861,14 +2605,11 @@ namespace McKrill.Avbd.Samples
                 GUILayout.Label("Radius: " + grabRadius.ToString("0.0") + " m   (blocks around the point the ray hits)");
                 grabRadius = GUILayout.HorizontalSlider(grabRadius, 0.1f, 10f);
 
-                // How the blocks are grabbed. The toggle only asks (the style changes in Update). The sliders of the force are always drawn and greyed out in the
-                // direct style: a control that comes and goes while the panel is drawn is an IMGUI error.
                 bool grabEnabled = GUI.enabled;
                 if (GUILayout.Toggle(grabDirect, "Direct: move the blocks, no force (mass and inertia unchanged)") != grabDirect)
                     requestGrabDirect = grabDirect ? 0 : 1;
                 GUI.enabled = grabEnabled && !grabDirect;
 
-                // Stiffness on a log scale: 10 to 2000 N/m. Each block gets this times the distance of the group from the held point, in newtons.
                 GUILayout.Label("Force: " + grabForce.ToString("0") + " N/m   (a pull of this many N per meter the blocks are from the held point)");
                 grabForce = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(grabForce), 1f, Mathf.Log10(2000f))), 10f, 2000f);
 
@@ -2884,12 +2625,10 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // The blocks of the objects (the voxels).
         void DrawBlockSettings()
         {
             smoothSurface = GUILayout.Toggle(smoothSurface, "Smooth surface (needs chunks in the file, see the objects panel)");
             continuousSurface = GUILayout.Toggle(continuousSurface, "Continuous surface (joined voxels share corners)");
-            // Always drawn, greyed out without the surface: a control that comes and goes while the panel is drawn is an IMGUI error.
             bool wasEnabled = GUI.enabled;
             GUI.enabled = wasEnabled && continuousSurface;
             smoothLighting = GUILayout.Toggle(smoothLighting, "Smooth lighting across voxels (off is cheaper)");
@@ -2907,7 +2646,6 @@ namespace McKrill.Avbd.Samples
             voxelMass = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(voxelMass), -2f, 1f)), 0.01f, 10f);
         }
 
-        // The joints between the blocks and the fracture threshold.
         void DrawJointSettings()
         {
             rigidJoints = GUILayout.Toggle(rigidJoints, "Rigid joints");
@@ -2918,8 +2656,6 @@ namespace McKrill.Avbd.Samples
             fractureThreshold = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(fractureThreshold), 0f, 4f)), 1f, 1e4f);
         }
 
-        // Plastic joints. The controls are always drawn (greyed out when plastic joints are off): a control that comes and goes while the panel
-        // is being laid out is an IMGUI error, and a click on the toggle changes the state in the middle of an event.
         void DrawPlasticSettings()
         {
             GUILayout.Space(4f);
@@ -2936,7 +2672,6 @@ namespace McKrill.Avbd.Samples
             GUI.enabled = wasEnabled;
         }
 
-        // Linear fracture and plasticity: only for rigid joints (greyed out otherwise).
         void DrawLinearSettings()
         {
             bool wasEnabled = GUI.enabled;
@@ -2959,7 +2694,6 @@ namespace McKrill.Avbd.Samples
             GUI.enabled = wasEnabled;
         }
 
-        // Time step, iterations and the cost of a frame.
         void DrawSteppingSettings()
         {
             GUILayout.Label("Time step: " + (1f / stepsPerSecond * 1000f).ToString("0.0") + " ms   (" + stepsPerSecond.ToString("0") + " steps per second)");
@@ -2974,7 +2708,6 @@ namespace McKrill.Avbd.Samples
             fuseDualUpdate = GUILayout.Toggle(fuseDualUpdate, "Dual update inside the primal sweeps   (same result, fewer dispatches)");
         }
 
-        // Stabilization and the penalties.
         void DrawStabilizationSettings()
         {
             GUILayout.Label("Alpha: " + alpha.ToString("0.000") + "   (stabilization: 1 none, 0 full)");
@@ -2990,7 +2723,6 @@ namespace McKrill.Avbd.Samples
             penaltyMax = LogSlider("Penalty max", penaltyMax, 1f, 1e12f, "   (highest penalty of a row)");
         }
 
-        // Gravity, the rolling damping of spheres and the air drag. The controls are always drawn (greyed out when a force is off).
         void DrawGravityAndForces()
         {
             GUILayout.Label("Gravity: (" + gravity.x.ToString("0.0") + ", " + gravity.y.ToString("0.0") + ", " + gravity.z.ToString("0.0") + ") m/s^2");
@@ -3003,7 +2735,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Sphere linear damping: " + sphereLinearDamping.ToString("0.0") + " /s   (velocity decay of a sphere that touches something; 0 is off)");
             sphereLinearDamping = GUILayout.HorizontalSlider(sphereLinearDamping, 0f, 20f);
 
-            // Sleeping: the thresholds are on a log scale (the distance 0.0001 to 10 m, the force 0.001 to 1,000,000).
             GUILayout.Space(4f);
             enableSleeping = GUILayout.Toggle(enableSleeping, "Sleeping objects (an object sleeps whole)");
             bool sleepEnabled = GUI.enabled;
@@ -3016,7 +2747,6 @@ namespace McKrill.Avbd.Samples
             sleepForce = Mathf.Clamp(Mathf.Pow(10f, GUILayout.HorizontalSlider(Mathf.Log10(Mathf.Max(sleepForce, 1e-3f)), -3f, 6f)), 1e-3f, 1e6f);
             GUI.enabled = sleepEnabled;
 
-            // Air drag: the controls are always drawn (greyed out when it is off).
             GUILayout.Space(4f);
             airDrag = GUILayout.Toggle(airDrag, "Air drag on the voxels");
             bool airEnabled = GUI.enabled;
@@ -3026,8 +2756,6 @@ namespace McKrill.Avbd.Samples
             GUI.enabled = airEnabled;
         }
 
-        // The header of a category: a button that shows whether the category is open ("[-]") or folded away ("[+]"). Returns whether it is open, and the controls of
-        // the category are drawn only then. The click only asks (see Fold).
         bool Foldout(Fold category, string title)
         {
             bool open = foldOpen[(int)category];
@@ -3036,7 +2764,6 @@ namespace McKrill.Avbd.Samples
             return open;
         }
 
-        // A slider on a log scale (the value in [min, max]) with its label.
         static float LogSlider(string name, float value, float min, float max, string note)
         {
             GUILayout.Label(name + ": " + value.ToString("G4") + note);
@@ -3050,7 +2777,7 @@ namespace McKrill.Avbd.Samples
             {
                 case EventType.KeyDown:
                     if (typingInText)
-                        return; // the text field has it
+                        return;
                     held.Add(e.keyCode);
                     if (e.keyCode == KeyCode.Space) { paused = !paused; e.Use(); }
                     else if (e.keyCode == KeyCode.R) { requestReset = true; e.Use(); }
@@ -3062,13 +2789,12 @@ namespace McKrill.Avbd.Samples
                     return;
             }
 
-            // Mouse events a panel control already used have the type Used and do not get here; the rest outside the panel are the scene's.
             if (panelScreenRect.Contains(e.mousePosition) || objectsPanelScreenRect.Contains(e.mousePosition))
                 return;
 
             if (e.type == EventType.MouseDown && e.button == 0)
             {
-                GUI.FocusControl(""); // a click on the scene takes the keyboard back from the text field
+                GUI.FocusControl("");
                 if (clickMode == ClickMode.Explode)
                     requestExplode = true;
                 else if (clickMode == ClickMode.Throw)
@@ -3090,14 +2816,11 @@ namespace McKrill.Avbd.Samples
             }
             else if (controlCamera && e.type == EventType.ScrollWheel)
             {
-                // The wheel sets the speed of the camera: up is faster. IMGUI gives it as a delta of a few units per notch, negative when scrolled up.
                 if (e.delta.y != 0f)
                     moveSpeed = Mathf.Clamp(moveSpeed * (e.delta.y < 0f ? 1.2f : 1f / 1.2f), 0.1f, 1000f);
                 e.Use();
             }
         }
-
-        // ---- helpers -----------------------------------------------------------------------------------
 
         static readonly string[] ClickModeNames = { "Shot", "Explosion", "Throw", "Grab" };
 

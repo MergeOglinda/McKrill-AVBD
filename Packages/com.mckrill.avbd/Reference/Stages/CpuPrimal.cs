@@ -2,15 +2,8 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU oracle for stage V: the same arithmetic as Shaders/Compute/AvbdPrimal.compute, on <see cref="CpuBodyArrays"/> and the
-    /// constraint records, in the order of the colored sweep. Tests check it against <see cref="ReferenceSolver"/> (one iteration in
-    /// <see cref="GaussSeidelMode.Colored"/>) and check the GPU kernel against it.
-    /// </summary>
     internal static class CpuPrimal
     {
-        /// <summary>Runs one primal sweep: every color in turn, every body of the color. Returns the number of failed solves.</summary>
-        /// <param name="plastic">The plastic array, for joints with the Plastic flag; null if there are none.</param>
         public static int Sweep(CpuBodyArrays bodies, ConstraintRecord[] constraints, ConstraintTopology topology, in AvbdSolverSettings settings, PlasticRecord[] plastic = null)
         {
             int failures = 0;
@@ -24,7 +17,6 @@ namespace McKrill.Avbd.Reference
             return failures;
         }
 
-        // Returns false only if the 6x6 solve failed. A skipped body (free, kinematic, massless) counts as success.
         public static bool SolveBody(CpuBodyArrays bodies, ConstraintRecord[] constraints, ConstraintTopology topology, int slot, in AvbdSolverSettings settings,
             PlasticRecord[] plastic = null)
         {
@@ -131,7 +123,6 @@ namespace McKrill.Avbd.Reference
             float3 penaltyLin = c.penaltyLin.xyz;
             float3 penaltyAng = c.penaltyAng.xyz;
 
-            // Linear constraint
             if (math.lengthsq(penaltyLin) > 0f)
             {
                 float3x3 K = AvbdMat3.Diagonal(penaltyLin);
@@ -153,7 +144,6 @@ namespace McKrill.Avbd.Reference
                 sys.lhsAng += math.mul(jAngTk, jAng);
                 sys.lhsCross += math.mul(jAngTk, jLin);
 
-                // -dot(F, r) I + r F^T: the sum of the geometric stiffness terms (see the kernel).
                 float3 r = isA ? rWorldA : -rWorldB;
                 float3x3 H = -math.dot(F, r) * float3x3.identity + AvbdQuat.Outer(r, F);
                 sys.lhsAng += AvbdMat3.Diagonalize(H);
@@ -162,7 +152,6 @@ namespace McKrill.Avbd.Reference
                 sys.rhsAng += math.mul(jAngT, F);
             }
 
-            // Angular constraint
             if (math.lengthsq(penaltyAng) > 0f)
             {
                 float3x3 K = AvbdMat3.Diagonal(penaltyAng);
@@ -181,7 +170,6 @@ namespace McKrill.Avbd.Reference
             }
         }
 
-        // One contact point: both bodies' displacements from the start of the step enter the constraint value.
         static void StampContact(
             CpuBodyArrays bodies, in ConstraintRecord c, uint slot, float3 selfPos, quaternion selfRot, in AvbdSolverSettings settings, ref AvbdPrimalSystem sys)
         {

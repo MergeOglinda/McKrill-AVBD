@@ -8,15 +8,6 @@ using UnityEngine;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>
-    /// An editor for voxel objects. It loads the JSON that <c>Tools/Voxelize/voxelize_stl.py</c> writes (the files of the JSON Mesh Import Demo), lets you add and remove voxels and
-    /// joints with the mouse, and saves the result as a voxel file that the JSON Mesh Import Demo reads like any other. There is no simulation here: the voxels are only drawn.
-    ///
-    /// The edits are in <see cref="VoxelObjectModel"/> (the voxels, the joints, undo and redo, picking with a ray) and the file in <see cref="VoxelObjectFile"/>; this component is
-    /// the view and the input: the camera, the tools, the panel. The object is drawn with the package's instanced box shader (<c>AvbdInstancedBoxes</c>) from a buffer of poses of
-    /// its own, one box per voxel and one thin box per joint, in one draw call, so it works in the render pipelines that the other demos work in. Input is read through IMGUI
-    /// events, so it works with the Input Manager and with the Input System package.
-    /// </summary>
     [AddComponentMenu("McKrill AVBD/Voxel Object Editor Demo")]
     [DisallowMultipleComponent]
     public sealed class VoxelObjectEditorDemo : MonoBehaviour
@@ -27,11 +18,10 @@ namespace McKrill.Avbd.Samples
         [Tooltip("The object (a file of the resource folder, without the extension) that is loaded when the scene starts. If it is not there, a new block is made.")]
         [SerializeField] string startObject = "Cube";
 
-        // What the shader reads (mirrors AvbdPose and AvbdInstance in AvbdInstancedBoxes.shader): 64 B for a pose, 32 B for an instance.
         struct BoxPose
         {
             public Vector4 position;
-            public Vector4 rotation; // x, y, z, w
+            public Vector4 rotation;
             public Vector4 startPosition;
             public Vector4 startRotation;
         }
@@ -55,8 +45,6 @@ namespace McKrill.Avbd.Samples
             Properties,
         }
 
-        // What a click or a drag does with the Select tool: paints the selection with a brush, selects what a rectangle on the screen covers, selects the part under the mouse,
-        // selects what a box or a sphere that is drawn in the scene holds, selects a chain of joints between two voxels, or moves the selected voxels.
         enum SelectMode
         {
             Paint,
@@ -73,7 +61,6 @@ namespace McKrill.Avbd.Samples
             Sphere,
         }
 
-        // What a drag of the mouse moves: the selected voxels, the volume (its center handle) or one of its faces.
         enum Drag
         {
             None,
@@ -105,32 +92,27 @@ namespace McKrill.Avbd.Samples
         const string ReachControl = "VoxelObjectEditorReach";
         const string ThreadsControl = "VoxelObjectEditorThreads";
         const string HingeNameControl = "VoxelObjectEditorHingeName";
-        const string HingeAxisControl = "VoxelObjectEditorHingeAxis"; // + 0, 1, 2
+        const string HingeAxisControl = "VoxelObjectEditorHingeAxis";
         const string PropNameControl = "VoxelObjectEditorPropName";
-        const string PropFieldControl = "VoxelObjectEditorPropField"; // + the number of the property
-        const int HingeFieldNumber = 20;                              // the numbers of the Hinge tool's property fields, after those of the Properties tool
+        const string PropFieldControl = "VoxelObjectEditorPropField";
+        const int HingeFieldNumber = 20;
         const string SaveFolderName = "VoxelObjectEditorDemo";
 
-        // The room in the buffers for what is drawn besides the model (the grid, the highlights), and the most joints that are drawn (a joint is a box).
         const int OverlayMax = 16384;
-        // Of the voxels inside the volume and of the ghosts of a move, at most this many are drawn (the rest are selected or moved all the same).
         const int PreviewMax = 6000;
-        // The most voxels of an object for which the route is previewed under the mouse every time the mouse moves to another voxel (a search can look at every voxel).
         const int PathPreviewMaxVoxels = 20000;
-        // The distance on the screen, in IMGUI pixels, within which the mouse picks a handle of the volume.
         const float HandlePickPixels = 13f;
         const float MinMoveSpeed = 0.1f, MaxMoveSpeed = 1000f;
         const int MaxDrawnLinks = 300000;
-        // With at most this many joints, the one under the mouse is looked for every frame in the cut joint tool; with more it is looked for at the click.
         const int HoverLinkMax = 20000;
-        const float JointThickness = 0.14f; // of the voxel size
+        const float JointThickness = 0.14f;
 
         static readonly Color VoxelColorA = new Color(0.62f, 0.70f, 0.82f);
         static readonly Color VoxelColorB = new Color(0.55f, 0.64f, 0.78f);
         static readonly Color JointColor = new Color(0.95f, 0.60f, 0.12f);
-        static readonly Color LongJointColor = new Color(0.15f, 0.85f, 0.90f); // a joint between voxels that are not neighbors
-        static readonly Color HingeJointColor = new Color(0.60f, 0.95f, 0.15f); // a joint of a hinge (it crosses the frontier of the rotating piece)
-        static readonly Color PropertyJointColor = new Color(0.62f, 0.40f, 0.95f); // a joint that a joint property set changes
+        static readonly Color LongJointColor = new Color(0.15f, 0.85f, 0.90f);
+        static readonly Color HingeJointColor = new Color(0.60f, 0.95f, 0.15f);
+        static readonly Color PropertyJointColor = new Color(0.62f, 0.40f, 0.95f);
         static readonly Color HingeAxisColor = new Color(0.95f, 0.95f, 0.30f);
         static readonly Color GridColor = new Color(0.20f, 0.22f, 0.26f);
         static readonly Color GhostColor = new Color(0.25f, 0.90f, 0.35f);
@@ -142,11 +124,9 @@ namespace McKrill.Avbd.Samples
         static readonly Color MirrorColor = new Color(1.0f, 0.78f, 0.20f);
         static readonly Color PathColor = new Color(1.0f, 0.45f, 0.62f);
 
-        // ---- state -------------------------------------------------------------------------------------
-
         VoxelObjectModel model;
-        string loadedPath;            // the file that the object was loaded from or saved to; null for a resource or a new object
-        string pathField = "";        // the path in the text field of the panel
+        string loadedPath;
+        string pathField = "";
         string saveFolder;
         string status = "";
         string[] resourceNames = new string[0];
@@ -156,34 +136,30 @@ namespace McKrill.Avbd.Samples
         int brush = 1;
         bool joinNewVoxels = true;
         SelectMode selectMode = SelectMode.Paint;
-        string labelField = "";       // the name in the text field of the Labels group
-        string activeLabel;           // the label that Label paint, "Label new voxels" and the buttons of the Labels group work on; null for none
+        string labelField = "";
+        string activeLabel;
         bool labelNewVoxels = true;
         bool showLabels = true;
         readonly List<string> labelScratch = new List<string>();
         readonly List<VoxelCell> brushScratch = new List<VoxelCell>();
-        int layer;                    // the layer (j) of the grid that clicks in empty space add voxels on
+        int layer;
         VoxelObjectModel longLinkModel;
         int longLinkVersion, longLinkCount, chunkVoxelCount;
-        bool keepLongJoints = true;   // Rebuild all joints leaves the joints between voxels that are not neighbors alone
-        VoxelCell anchor;             // the first voxel of a joint
+        bool keepLongJoints = true;
+        VoxelCell anchor;
         bool anchorSet;
         string partsText = "";
         int partsVersion = -1;
 
-        // The Hinge tool: the fields of the hinge that is being made (the labels are picked from the list of the labels), what they mean in the object now (found again when the object or a field
-        // changes), and the geometry of the hinges that the object has (for the axis lines in the scene).
-        // The Properties tool: a property set is a label that carries properties (see VoxelObjectModel). The fields are the definition of the set that the button gives to the label; a property
-        // that is "as the demo" is not changed by the set.
         sealed class PropertyField
         {
-            public int mode;   // PropertyValue.AsDemo, Off or Number
+            public int mode;
             public string text;
             public PropertyField(string text) { this.text = text; }
         }
 
-        string propSet = "";                 // the name of the set (a label) in the text field
-        bool propVoxels = true, propJoints;  // which kinds of properties the set has
+        string propSet = "";
+        bool propVoxels = true, propJoints;
         JointScope propScope = JointScope.Inside;
         readonly PropertyField propDensity = new PropertyField("1"), propFriction = new PropertyField("0.5"), propStiffness = new PropertyField("5000"), propFracture = new PropertyField("600"),
             propYield = new PropertyField("400"), propBend = new PropertyField("30"), propLinearFracture = new PropertyField("900"), propLinearYield = new PropertyField("400"), propStretch = new PropertyField("0.09");
@@ -191,10 +167,9 @@ namespace McKrill.Avbd.Samples
         string propPreviewText = "";
 
         string hingeName = "hinge";
-        string hingePiece;            // the label of the rotating piece; null for none
-        string hingeCenter;           // the label of the voxel that the axis goes through; null for none
+        string hingePiece;
+        string hingeCenter;
         readonly string[] hingeAxisText = { "0", "0", "1" };
-        // What the hinge joints get; "demo" leaves it to the settings of the JSON Mesh Import Demo.
         readonly PropertyField hingeStiffness = new PropertyField("5000"), hingeLinearFracture = new PropertyField("900"), hingeLinearYield = new PropertyField("400"), hingeStretch = new PropertyField("0.09"), hingeFriction = new PropertyField("100");
         string hingePreviewKey;
         string hingePreviewText = "";
@@ -204,65 +179,59 @@ namespace McKrill.Avbd.Samples
         readonly List<KeyValuePair<VoxelHinge, VoxelObjectModel.HingeGeometry>> hingeGizmo = new List<KeyValuePair<VoxelHinge, VoxelObjectModel.HingeGeometry>>();
         readonly List<string> hingeProblemScratch = new List<string>();
 
-        // The volume of the Volume mode, in cell units (see VoxelObjectModel.CollectInBox): a box from volumeMin to volumeMax, or a sphere around volumeCenter. Made visible with lines and handles.
         VolumeShape volumeShape = VolumeShape.Box;
         bool volumeSet;
         Vector3 volumeMin, volumeMax;
         Vector3 volumeCenter;
         float volumeRadius;
-        bool snapVolume = true;       // the faces and the radius move in whole cells (half cells for a radius), the volume moves by whole cells
-        int hoverHandle = -1;         // 0 to 5: the faces (-x, +x, -y, +y, -z, +z; for a sphere the points of the axes), 6: the center
+        bool snapVolume = true;
+        int hoverHandle = -1;
         readonly List<VoxelCell> volumeInside = new List<VoxelCell>();
         int volumeStamp, insideStamp = -1, insideVersion = -1;
 
-        // A drag of the mouse that moves something (set at the press, used until the button goes up).
         Drag drag;
-        bool dragVertical;            // Shift at the press: up and down instead of along the ground
-        Vector3 dragAnchor, dragGrab; // the point of the thing that was grabbed and the point of the drag plane (or axis) that the mouse ray met at the press
+        bool dragVertical;
+        Vector3 dragAnchor, dragGrab;
         Vector3 dragAxis;
         float dragS0;
         Vector3 dragMin, dragMax, dragCenter;
         float dragRadius;
         int dragHandle;
-        bool moveSnap = true;         // Snap to grid: the selected voxels move by whole cells; off, by any distance
-        Vector3 moveDelta;            // where the selected voxels would go, in cells
-        bool moveBlocked;             // some target cell has a voxel that does not move
+        bool moveSnap = true;
+        Vector3 moveDelta;
+        bool moveBlocked;
         readonly List<VoxelCell> ghostCells = new List<VoxelCell>();
-        bool moveKeepJoints;          // the joints between a moved voxel and one left behind stay (stretched) instead of being cut
-        bool moveJoinAtTarget;        // the moved voxels are joined to the voxels they land next to
-        bool volumeFollows = true;    // the volume moves with the selected voxels
+        bool moveKeepJoints;
+        bool moveJoinAtTarget;
+        bool volumeFollows = true;
 
-        // Mirroring the selected voxels (the Mirror group): the axis (0 = x, 1 = y, 2 = z) and the plane, in half cells from the grid's zero (VoxelObjectModel.MirrorCell).
         int mirrorAxis;
         int mirrorPlane;
         bool mirrorPlaneSet;
         bool mirrorJoin = true;
         readonly List<VoxelCell> mirrorCells = new List<VoxelCell>();
 
-        // Merging: the object lists and Load this path add an object to the current one instead of replacing it.
         bool mergeMode;
         VoxelObjectModel.MergePlacement mergePlacement = VoxelObjectModel.MergePlacement.Beside;
         bool mergeJoin;
         readonly List<VoxelCell> mergedCells = new List<VoxelCell>();
 
-        // The route of the Path mode.
         PathRoute pathRoute = PathRoute.Shortest;
         bool pathStartSet;
         VoxelCell pathStart;
-        readonly List<VoxelCell> pathCells = new List<VoxelCell>();   // the route that was found at the last click, drawn until the object changes
+        readonly List<VoxelCell> pathCells = new List<VoxelCell>();
         int pathVersion = -1;
-        readonly List<VoxelCell> previewCells = new List<VoxelCell>(); // the route to the voxel under the mouse
+        readonly List<VoxelCell> previewCells = new List<VoxelCell>();
         bool previewValid;
         VoxelCell previewFrom, previewTo;
         PathRoute previewRoute;
         int previewVersion = -1;
 
-        float voxelScale = 0.8f;      // the drawn edge of a voxel as a fraction of its cell, so that the joints between them can be seen
+        float voxelScale = 0.8f;
         bool showJoints = true;
         bool showGrid = true;
         bool shadows = true;
 
-        // What the mouse points at (set in Update).
         bool hoverVoxel;
         VoxelCell hoverHit, hoverBefore;
         bool hoverPlane;
@@ -271,34 +240,29 @@ namespace McKrill.Avbd.Samples
         VoxelLink hoverLinkValue;
         string hoverText = "";
 
-        // A stroke of the mouse (one undo step): the cells added in it are skipped by the ray, so a stroke does not grow towards the camera.
         bool strokeOpen;
         readonly HashSet<VoxelCell> strokeCells = new HashSet<VoxelCell>();
         int strokeAdded, strokeRemoved, strokeLabeled, strokeUnlabeled;
-        bool strokeShift, strokeControl; // the modifier keys when the stroke began: Ctrl takes voxels from the selection; with Label paint, either takes the label away
-        bool boxActive;                  // a rectangle of the Select tool is being dragged
+        bool strokeShift, strokeControl;
+        bool boxActive;
         Vector2 boxStart;
-        bool boxClickValid;              // a click without a drag in Box mode selects the voxel that was under the mouse at the press
+        bool boxClickValid;
         VoxelCell boxClickCell;
         Vector2 lastProcessedMouse;
 
-        // Input, set in OnGUI and used in Update.
-        Vector2 mouse;                // IMGUI coordinates: y down
+        Vector2 mouse;
         bool leftHeld, leftPressed, looking;
-        bool typingInText;            // a text field of the panel has the keyboard focus (set in OnGUI)
-        bool pressShift, pressControl; // the modifier keys at the press of the left button
-        bool selectTake;              // the selection tools take voxels out of the selection instead of adding to it (Ctrl at the press does the opposite of this)
+        bool typingInText;
+        bool pressShift, pressControl;
+        bool selectTake;
         readonly HashSet<KeyCode> held = new HashSet<KeyCode>();
-        // The three pieces of the interface, in screen pixels (set when the GUI is drawn; the mouse over any of them is not over the scene): the panel on the left, the tool options on the
-        // right and the row of tool buttons at the bottom.
         Rect panelRect, optionsRect, toolbarRect;
         Vector2 panelScroll, optionsScroll;
         readonly bool[] foldOpen = { true, true, true, false, false, true, false, false };
-        readonly Queue<Action> requests = new Queue<Action>(); // what the panel asks for; done in Update, so the controls never change between Layout and Repaint
+        readonly Queue<Action> requests = new Queue<Action>();
         string discardKey, overwriteKey;
         GUIStyle boldLabel, foldoutStyle, wrapLabel;
 
-        // Camera.
         Camera cam;
         bool createdCamera;
         Vector3 savedCameraPosition;
@@ -307,10 +271,8 @@ namespace McKrill.Avbd.Samples
         Vector3 camPosition;
         float yaw, pitch;
         float moveSpeed = 4f;
-        bool speedChosen;             // the speed was set by the user: framing the object leaves it alone
+        bool speedChosen;
 
-        // One vertex of the mesh of the smooth pieces (mirrors the vertex shader of AvbdBlockChunks.shader): position and normal relative to the center of the voxel, and the
-        // number of the voxel's record in the instance buffer (the shader takes the voxel's pose and color from it, as the boxes do).
         struct ChunkVertex
         {
             public Vector3 position;
@@ -318,27 +280,25 @@ namespace McKrill.Avbd.Samples
             public uint block;
         }
 
-        // Drawing.
         Material boxMaterial;
         Mesh cubeMesh;
-        Material chunkMaterial;       // optional: without the chunk shader there is no smooth surface option
+        Material chunkMaterial;
         Mesh chunkMesh;
-        // Re-baking the chunks (see SmoothChunkBaker).
         string meshPathField = "";
         string meshScaleField = "1";
         bool meshZUp;
         string creaseField = "50";
         string reachField = "0";
         string threadsField = "0";
-        RebakeJob rebake;             // the re-bake that is running on other threads, or null
+        RebakeJob rebake;
         bool keepOtherChunks;
-        bool smoothSurface;           // the voxels that have a chunk are drawn as the chunk (the smooth surface of the file), not as a box
+        bool smoothSurface;
         bool builtSmooth;
         int chunkMeshVersion = -1, chunkIndexCount;
         readonly List<ChunkVertex> chunkVertices = new List<ChunkVertex>();
         readonly List<int> chunkIndices = new List<int>();
-        readonly List<int> chunkSlots = new List<int>();          // the number of the record of each voxel that is drawn as a chunk...
-        readonly List<VoxelCell> chunkCells = new List<VoxelCell>(); // ...and its cell
+        readonly List<int> chunkSlots = new List<int>();
+        readonly List<VoxelCell> chunkCells = new List<VoxelCell>();
         GameObject meshSource;
         GraphicsBuffer poseBuffer, instanceBuffer;
         BoxPose[] poses;
@@ -352,8 +312,6 @@ namespace McKrill.Avbd.Samples
         bool forceRebuild;
         bool jointsHidden;
 
-        // ---- lifecycle ---------------------------------------------------------------------------------
-
         void OnEnable()
         {
             Shader boxShader = AvbdShaderSet.Load()?.InstancedBoxes;
@@ -365,12 +323,10 @@ namespace McKrill.Avbd.Samples
             }
             boxMaterial = new Material(boxShader) { hideFlags = HideFlags.HideAndDontSave };
 
-            // Optional: without the chunk shader (or where it is not supported) the smooth surface cannot be drawn.
             Shader chunkShader = AvbdShaderSet.Load()?.BlockChunks;
             if (chunkShader != null && chunkShader.isSupported)
                 chunkMaterial = new Material(chunkShader) { hideFlags = HideFlags.HideAndDontSave };
 
-            // The cube mesh comes from a primitive that is destroyed again: it keeps the demo free of mesh assets.
             meshSource = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cubeMesh = meshSource.GetComponent<MeshFilter>().sharedMesh;
             meshSource.SetActive(false);
@@ -389,7 +345,7 @@ namespace McKrill.Avbd.Samples
         void OnDisable()
         {
             if (rebake != null)
-                rebake.cancel.Cancel();   // the thread stops at its next check; its result is dropped
+                rebake.cancel.Cancel();
             if (model != null && model.IsModified)
                 Debug.LogWarning("Voxel Object Editor Demo: the object \"" + model.name + "\" has edits that were not saved.");
             EndStroke();
@@ -465,8 +421,6 @@ namespace McKrill.Avbd.Samples
 
         void Request(Action action) => requests.Enqueue(action);
 
-        // ---- loading, saving ---------------------------------------------------------------------------
-
         void RefreshLists()
         {
             var names = new List<string>();
@@ -490,7 +444,6 @@ namespace McKrill.Avbd.Samples
             savedNames = files.ToArray();
         }
 
-        // True when it is fine to replace the object: it has no unsaved edits, or the same request was made twice in a row.
         bool ConfirmDiscard(string key)
         {
             if (model == null || !model.IsModified)
@@ -552,7 +505,6 @@ namespace McKrill.Avbd.Samples
             status = "loaded " + label + ": " + model.VoxelCount + " voxels, " + model.LinkCount + " joints" + (message != null ? " (" + message + ")" : "");
         }
 
-        // Adds the object that was loaded to the current one (one undo step) and selects its voxels, so that the Move mode can place them.
         void MergeLoaded(VoxelObjectModel other, string label, string loadNote)
         {
             EndStroke();
@@ -568,7 +520,6 @@ namespace McKrill.Avbd.Samples
                 + (note != null ? " (" + note + ")" : "") + (loadNote != null ? " (" + loadNote + ")" : "");
         }
 
-        // True when it is fine to load: merging replaces nothing, so it needs no confirmation.
         bool MayLoad(string key) => mergeMode || ConfirmDiscard(key);
 
         void NewBlock()
@@ -582,7 +533,6 @@ namespace McKrill.Avbd.Samples
             status = "a new block of 4 x 4 x 4 voxels";
         }
 
-        // After another object was adopted: the grid layer, the selection and the camera.
         void ResetViewOfModel()
         {
             anchorSet = false;
@@ -610,7 +560,6 @@ namespace McKrill.Avbd.Samples
                 status = "nothing to save: the object has no voxels (a voxel file needs at least one)";
                 return;
             }
-            // A file that exists and is not the one this object came from is not overwritten by the first click.
             if (File.Exists(path) && !SamePath(path, loadedPath) && overwriteKey != path)
             {
                 overwriteKey = path;
@@ -647,8 +596,6 @@ namespace McKrill.Avbd.Samples
                 return false;
             }
         }
-
-        // ---- editing -----------------------------------------------------------------------------------
 
         void SetTool(Tool newTool)
         {
@@ -732,7 +679,6 @@ namespace McKrill.Avbd.Samples
             }
             else if (leftHeld && drag != Drag.None && cam != null)
             {
-                // A drag goes on over the panel and outside the window too, so it uses the mouse whether or not it is "usable".
                 UpdateDrag(cam.ScreenPointToRay(new Vector3(mouse.x, Screen.height - mouse.y, 0f)));
             }
             else if (leftHeld && strokeOpen && usable && IsDragTool() && (mouse - lastProcessedMouse).sqrMagnitude >= 9f)
@@ -755,16 +701,12 @@ namespace McKrill.Avbd.Samples
 
         bool VolumeActive => tool == Tool.Select && selectMode == SelectMode.Volume && volumeSet;
 
-        // The tools whose drag goes on working as the mouse moves.
         bool IsDragTool() => tool == Tool.AddVoxel || tool == Tool.RemoveVoxel || tool == Tool.PaintLabel || (tool == Tool.Select && selectMode == SelectMode.Paint);
 
-        // What a stroke of the selection tools does: add to the selection or take from it. The switch in the panel sets it, Ctrl at the press does the opposite.
         SelectionOp StrokeSelectionOp() => selectTake != strokeControl ? SelectionOp.Remove : SelectionOp.Add;
 
-        // The same for the preview under the mouse, with the keys as they are held now.
         bool TakingNow() => selectTake != (held.Contains(KeyCode.LeftControl) || held.Contains(KeyCode.RightControl) || held.Contains(KeyCode.LeftCommand) || held.Contains(KeyCode.RightCommand));
 
-        // A click with the Select tool. The selection stays until it is cleared (the Clear button or Esc): a click or a drag adds to it or takes from it (the Add / Remove switch of the tool; Ctrl does the opposite).
         void BeginSelect(Ray ray)
         {
             switch (selectMode)
@@ -790,7 +732,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // The mouse button of a rectangle went up: select the voxels whose centers are inside it, also those behind others. A rectangle smaller than a few pixels is a click.
         void FinishBox()
         {
             boxActive = false;
@@ -804,7 +745,7 @@ namespace McKrill.Avbd.Samples
             if (cam == null)
                 return;
             float x0 = Mathf.Min(boxStart.x, mouse.x), x1 = Mathf.Max(boxStart.x, mouse.x);
-            float y0 = Mathf.Min(boxStart.y, mouse.y), y1 = Mathf.Max(boxStart.y, mouse.y); // IMGUI coordinates: y down
+            float y0 = Mathf.Min(boxStart.y, mouse.y), y1 = Mathf.Max(boxStart.y, mouse.y);
             var inside = new List<VoxelCell>();
             foreach (VoxelCell cell in model.Voxels)
             {
@@ -824,7 +765,6 @@ namespace McKrill.Avbd.Samples
 
             if (tool == Tool.AddVoxel && !hoverVoxel && Mathf.Abs(d.y) > 1e-6f)
             {
-                // Empty space: the plane of the grid, at the bottom of the layer.
                 float planeY = model.originY + layer * model.voxelSize;
                 float t = (planeY - o.y) / d.y;
                 if (t > 0f && t < 10000f)
@@ -853,7 +793,6 @@ namespace McKrill.Avbd.Samples
 
         int CountLinksOf(VoxelCell cell) => model.LinkCountOf(cell);
 
-        // The cell that a click adds a voxel at, and how far off the middle of it: flush with the voxel that was clicked, which may be off the grid.
         bool TryGetAddTarget(out VoxelCell target, out CellOffset offset)
         {
             offset = default;
@@ -861,13 +800,12 @@ namespace McKrill.Avbd.Samples
             {
                 target = hoverBefore;
                 offset = model.OffsetOf(hoverHit);
-                return !hoverBefore.Equals(hoverHit); // a ray that starts inside a voxel has no face to add on
+                return !hoverBefore.Equals(hoverHit);
             }
             target = hoverPlaneCell;
             return hoverPlane;
         }
 
-        // The cells of the brush around a cell: a cube of brush * brush * brush cells, the cell at its middle (or just above it for an even size).
         static void BrushRange(int size, out int low, out int high)
         {
             low = -((size - 1) / 2);
@@ -954,7 +892,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // The voxels of the brush around a cell (the cells that have a voxel).
         void CollectBrush(VoxelCell center, List<VoxelCell> into)
         {
             into.Clear();
@@ -969,7 +906,6 @@ namespace McKrill.Avbd.Samples
                     }
         }
 
-        // A color for a label that does not change when other labels come and go: the hue comes from a hash of the name.
         static Color LabelColor(string label)
         {
             uint hash = 2166136261u;
@@ -978,7 +914,6 @@ namespace McKrill.Avbd.Samples
             return Color.HSVToRGB((hash % 360u) / 360f, 0.65f, 0.92f);
         }
 
-        // The first click picks a voxel, the second one any other voxel (a neighbor or one far away): the joint between them is added, or removed if there is one. The second voxel is then the first of the next.
         void ClickForJoint()
         {
             if (!hoverVoxel)
@@ -1036,13 +971,10 @@ namespace McKrill.Avbd.Samples
         }
 
 
-        // ---- volume: a box or a sphere that is drawn in the scene -------------------------------------------
-
         Vector3 CellToWorld(Vector3 cells) => new Vector3(model.originX + cells.x * model.voxelSize, model.originY + cells.y * model.voxelSize, model.originZ + cells.z * model.voxelSize);
 
         Vector3 VolumeMiddle() => volumeShape == VolumeShape.Box ? (volumeMin + volumeMax) * 0.5f : volumeCenter;
 
-        // The handles: 0 to 5 are the faces of the box (or the points of the sphere on the axes): -x, +x, -y, +y, -z, +z. 6 is the center.
         Vector3 HandleCells(int handle)
         {
             Vector3 at = VolumeMiddle();
@@ -1059,7 +991,7 @@ namespace McKrill.Avbd.Samples
         {
             int best = -1;
             float bestDistance = HandlePickPixels;
-            for (int h = 6; h >= 0; h--) // the center first, so it wins a tie with a handle of a small volume
+            for (int h = 6; h >= 0; h--)
             {
                 if (!ToGui(CellToWorld(HandleCells(h)), out Vector2 at))
                     continue;
@@ -1126,7 +1058,6 @@ namespace McKrill.Avbd.Samples
             volumeStamp++;
         }
 
-        // The middle of the object, for a volume without a click on a voxel.
         void CreateVolumeInMiddle()
         {
             Vector3 middle = new Vector3(0.5f, 0.5f, 0.5f);
@@ -1162,7 +1093,6 @@ namespace McKrill.Avbd.Samples
             status = (op == SelectionOp.Remove ? "took " + changed + " voxels out of the selection" : "selected " + changed + " voxels of the " + volumeInside.Count + " inside the volume") + " (" + model.SelectedCount + " selected)";
         }
 
-        // A press with the Volume mode: on a handle it starts a drag; on a voxel it makes the volume there, or moves the one there to it.
         void BeginVolume(Ray ray)
         {
             if (volumeSet && hoverHandle >= 0)
@@ -1204,14 +1134,12 @@ namespace McKrill.Avbd.Samples
             }
             int axis = handle / 2;
             Vector3 direction = Vector3.zero;
-            direction[axis] = (handle & 1) == 0 ? -1f : 1f; // outwards
+            direction[axis] = (handle & 1) == 0 ? -1f : 1f;
             dragAxis = direction;
             if (!ClosestOnLine(ray, dragAnchor, dragAxis, out dragS0))
                 return;
             drag = Drag.VolumeHandle;
         }
-
-        // ---- moving the selected voxels with the mouse -----------------------------------------------------
 
         void BeginMoveSelection(Ray ray)
         {
@@ -1236,7 +1164,6 @@ namespace McKrill.Avbd.Samples
             moveDelta = Vector3.zero;
             moveBlocked = false;
 
-            // The ghosts: the selected voxels that have an unselected neighbor (the skin of the selection), as many as can be drawn.
             ghostCells.Clear();
             VoxelCell[] faces = VoxelObjectModel.AllOffsets(6);
             int skin = 0;
@@ -1258,8 +1185,6 @@ namespace McKrill.Avbd.Samples
             return false;
         }
 
-        // ---- the drag ---------------------------------------------------------------------------------------
-
         void CancelDrag()
         {
             drag = Drag.None;
@@ -1268,7 +1193,6 @@ namespace McKrill.Avbd.Samples
             ghostCells.Clear();
         }
 
-        // The point where the mouse ray meets the plane of the ground through the anchor, or with vertical the point of the vertical line through the anchor that is closest to the ray.
         static bool DragPoint(Ray ray, Vector3 anchor, bool vertical, out Vector3 point)
         {
             point = anchor;
@@ -1281,7 +1205,7 @@ namespace McKrill.Avbd.Samples
             }
             Vector3 d = ray.direction;
             if (Mathf.Abs(d.y) < 0.05f)
-                return false; // the ray is nearly parallel to the ground: the point would jump far away
+                return false;
             float t = (anchor.y - ray.origin.y) / d.y;
             if (t <= 0f)
                 return false;
@@ -1289,7 +1213,6 @@ namespace McKrill.Avbd.Samples
             return true;
         }
 
-        // The parameter s of the point origin + s * direction (direction is a unit vector) of the line that is closest to the ray. False when the two are nearly parallel.
         static bool ClosestOnLine(Ray ray, Vector3 origin, Vector3 direction, out float s)
         {
             Vector3 v = ray.direction.normalized;
@@ -1316,7 +1239,6 @@ namespace McKrill.Avbd.Samples
                     Vector3 delta = (point - dragGrab) / size;
                     if (drag == Drag.MoveSelection)
                     {
-                        // With Snap to grid by whole cells, else by the small steps that the model keeps positions in.
                         Vector3 move = moveSnap ? new Vector3(Mathf.Round(delta.x), Mathf.Round(delta.y), Mathf.Round(delta.z))
                             : new Vector3((float)CellOffset.Quantize(delta.x), (float)CellOffset.Quantize(delta.y), (float)CellOffset.Quantize(delta.z));
                         if (move != moveDelta)
@@ -1340,7 +1262,7 @@ namespace McKrill.Avbd.Samples
                 {
                     if (!ClosestOnLine(ray, dragAnchor, dragAxis, out float s))
                         return;
-                    float outward = (s - dragS0) / size; // in cells, positive away from the middle
+                    float outward = (s - dragS0) / size;
                     int axis = dragHandle / 2;
                     bool upper = (dragHandle & 1) == 1;
                     if (volumeShape == VolumeShape.Box)
@@ -1397,18 +1319,14 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // A move in cells as "(1, 0, -0.5)"; adding 0 turns a -0 into 0.
         static string MoveText(Vector3 move) =>
             "(" + (move.x + 0f).ToString("0.###", CultureInfo.InvariantCulture) + ", " + (move.y + 0f).ToString("0.###", CultureInfo.InvariantCulture) + ", " + (move.z + 0f).ToString("0.###", CultureInfo.InvariantCulture) + ")";
-
-        // ---- path: a chain of joints between two voxels ------------------------------------------------------
 
         static string RouteName(PathRoute route) => route == PathRoute.Shortest ? "shortest" : "most protected";
 
         string DescribePath(PathInfo info) =>
             info.voxels + " voxels, " + info.hops + " joints, " + (info.length * model.voxelSize).ToString("0.##") + " m long, depth min " + info.minDepth + " mean " + info.meanDepth.ToString("0.0");
 
-        // The first click picks the start, the second the end: the voxels of the route between them are selected (added to the selection, or taken out of it with the Remove switch; Ctrl does the opposite).
         void ClickForPath()
         {
             if (!hoverVoxel)
@@ -1439,7 +1357,6 @@ namespace McKrill.Avbd.Samples
             status = RouteName(pathRoute) + " route: " + DescribePath(info) + (takeRoute ? "; took " : "; selected ") + changed + " voxels " + (takeRoute ? "out of the selection" : "(" + model.SelectedCount + " selected)");
         }
 
-        // The route from the start to the voxel under the mouse, found again only when the voxel, the route or the object changes. Not for a big object: a search can take long.
         void UpdatePathPreview()
         {
             previewValid = false;
@@ -1472,8 +1389,6 @@ namespace McKrill.Avbd.Samples
                 AddOverlay(CellCenter(cell), Quaternion.identity, enlarged, color);
         }
 
-        // ---- the volume and its handles, drawn with IMGUI so that they show through the voxels ---------------------
-
         static void DrawGuiLine(Vector2 a, Vector2 b, float width, Color color)
         {
             Vector2 d = b - a;
@@ -1489,7 +1404,6 @@ namespace McKrill.Avbd.Samples
             GUI.color = old;
         }
 
-        // A line between two points of the world; the part behind the camera is cut off.
         void DrawWorldLine(Vector3 a, Vector3 b, Color color, float width)
         {
             Transform t = cam.transform;
@@ -1553,16 +1467,12 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // ---- camera speed ------------------------------------------------------------------------------------
-
         void ChangeSpeed(float factor)
         {
             moveSpeed = Mathf.Clamp(moveSpeed * factor, MinMoveSpeed, MaxMoveSpeed);
             speedChosen = true;
             status = "camera speed " + moveSpeed.ToString("0.##") + " m/s";
         }
-
-        // ---- camera and light --------------------------------------------------------------------------
 
         void SetUpCameraAndLight()
         {
@@ -1596,8 +1506,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // In front of the object, far enough back to see all of it, looking at its middle from the front, a little from above and the side.
-        // Draws the voxels that have a chunk with it, or as boxes (the F key and the toggle of the View group).
         void ToggleSmoothSurface()
         {
             if (chunkMaterial == null)
@@ -1630,7 +1538,6 @@ namespace McKrill.Avbd.Samples
 
         Vector3 CellCorner(int i, int j, int k) => new Vector3(model.originX + i * model.voxelSize, model.originY + j * model.voxelSize, model.originZ + k * model.voxelSize);
 
-        // Where the voxel of a cell is (the middle of the cell, or off it for a voxel that was moved off the grid).
         Vector3 CellCenter(VoxelCell cell) => PlaceCenter(cell, model.OffsetOf(cell));
 
         Vector3 PlaceCenter(VoxelCell cell, CellOffset offset) => new Vector3(
@@ -1660,9 +1567,6 @@ namespace McKrill.Avbd.Samples
                 cam.transform.SetPositionAndRotation(camPosition, Quaternion.Euler(pitch, yaw, 0f));
         }
 
-        // ---- drawing -----------------------------------------------------------------------------------
-
-        // The shader outputs the color as it is, so a project in the linear color space needs the linear value.
         static Vector4 ShaderColor(Color color)
         {
             if (QualitySettings.activeColorSpace == ColorSpace.Linear)
@@ -1692,13 +1596,11 @@ namespace McKrill.Avbd.Samples
             boxMaterial.SetBuffer("_Instances", instanceBuffer);
             if (chunkMaterial != null)
             {
-                // The same buffers: the record of a voxel (its slot and color) is also the record of its chunk, and the pose is the voxel's.
                 chunkMaterial.SetBuffer("_Poses", poseBuffer);
                 chunkMaterial.SetBuffer("_Instances", instanceBuffer);
             }
         }
 
-        // Writes a box for every voxel and, if they are shown, for every joint. Runs when the object or the way it is shown changed.
         void RebuildModelSection()
         {
             int linkCount = 0;
@@ -1714,7 +1616,6 @@ namespace McKrill.Avbd.Samples
 
             float size = model.voxelSize;
             Vector3 voxelBox = Vector3.one * (size * voxelScale);
-            // Voxels with a label take the color of their first label; the selection is drawn over it.
             Dictionary<VoxelCell, Color> labeled = null;
             if (showLabels && model.LabelNames.Count > 0)
             {
@@ -1738,7 +1639,6 @@ namespace McKrill.Avbd.Samples
                     color = labelColor;
                 if (model.IsSelected(cell))
                     color = SelectedColor;
-                // A voxel with a chunk is drawn as the chunk: its box has no size (as in the demos), and the chunk takes the same record.
                 bool asChunk = smooth && model.ChunkOf(cell) != null;
                 if (asChunk)
                 {
@@ -1751,9 +1651,9 @@ namespace McKrill.Avbd.Samples
             if (linkCount > 0)
             {
                 float thickness = size * JointThickness;
-                HashSet<VoxelLink> hingeLinks = model.HingeCount > 0 ? model.HingeLinks() : null; // the joints of the hinges are drawn in their own color
+                HashSet<VoxelLink> hingeLinks = model.HingeCount > 0 ? model.HingeLinks() : null;
                 model.CountPropertySets(out _, out int jointSetCount);
-                HashSet<VoxelLink> propertyLinks = jointSetCount > 0 ? model.LinksWithProperties() : null; // and the joints that a property set changes
+                HashSet<VoxelLink> propertyLinks = jointSetCount > 0 ? model.LinksWithProperties() : null;
                 foreach (VoxelLink link in model.Links)
                 {
                     Vector3 a = CellCenter(link.a), b = CellCenter(link.b);
@@ -1770,7 +1670,6 @@ namespace McKrill.Avbd.Samples
                 poseBuffer.SetData(poses, 0, 0, n);
                 instanceBuffer.SetData(instances, 0, 0, n);
             }
-            // The mesh of the chunks holds the number of each voxel's record, which changes with the voxels: it is made again when they change (a selection or a color changes only the records).
             if (!smooth)
             {
                 chunkMeshVersion = -1;
@@ -1789,10 +1688,8 @@ namespace McKrill.Avbd.Samples
             forceRebuild = false;
         }
 
-        // True when the voxels that have a chunk are drawn with it.
         bool SmoothDrawn => smoothSurface && chunkMaterial != null;
 
-        // The mesh of the chunks of the voxels in chunkCells; the vertices of a voxel's chunk carry the number of its record (chunkSlots).
         void BuildChunkMesh()
         {
             chunkVertices.Clear();
@@ -1830,7 +1727,7 @@ namespace McKrill.Avbd.Samples
             chunkMesh.SetIndexBufferParams(chunkIndices.Count, UnityEngine.Rendering.IndexFormat.UInt32);
             chunkMesh.SetIndexBufferData(chunkIndices, 0, 0, chunkIndices.Count, UnityEngine.Rendering.MeshUpdateFlags.DontRecalculateBounds);
             chunkMesh.SetSubMesh(0, new UnityEngine.Rendering.SubMeshDescriptor(0, chunkIndices.Count), UnityEngine.Rendering.MeshUpdateFlags.DontRecalculateBounds);
-            chunkMesh.bounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f)); // placed by the vertex shader
+            chunkMesh.bounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f));
         }
 
         void AddOverlay(Vector3 position, Quaternion rotation, Vector3 size, Color color)
@@ -1841,7 +1738,6 @@ namespace McKrill.Avbd.Samples
             overlayCount++;
         }
 
-        // The grid of the layer, the cells a click would add, the voxel a click would remove, the selected voxel of a joint.
         void BuildOverlay()
         {
             float size = model.voxelSize;
@@ -1858,7 +1754,7 @@ namespace McKrill.Avbd.Samples
                     VoxelCell min = default, max = default;
                     model.TryGetBounds(out min, out max);
                     int pad = 3;
-                    int i0 = min.i - pad, i1 = max.i + 1 + pad, k0 = min.k - pad, k1 = max.k + 1 + pad; // the numbers of the lines
+                    int i0 = min.i - pad, i1 = max.i + 1 + pad, k0 = min.k - pad, k1 = max.k + 1 + pad;
                     if (i1 - i0 > 80) { int mid = (i0 + i1) / 2; i0 = mid - 40; i1 = mid + 40; }
                     if (k1 - k0 > 80) { int mid = (k0 + k1) / 2; k0 = mid - 40; k1 = mid + 40; }
                     float y = model.originY + layer * size;
@@ -1920,7 +1816,6 @@ namespace McKrill.Avbd.Samples
                 }
                 else if (selectMode == SelectMode.Volume && volumeSet)
                 {
-                    // The voxels that Select inside would select.
                     int shown = Mathf.Min(volumeInside.Count, PreviewMax);
                     Color insideColor = selectTake ? RemoveColor : HoverColor;
                     for (int n = 0; n < shown; n++)
@@ -1993,7 +1888,6 @@ namespace McKrill.Avbd.Samples
             if (total == 0)
                 return;
 
-            // The light is the scene's sun if there is one (the direction towards it), else a fixed direction.
             Vector3 toLight = new Vector3(0.45f, 0.75f, -0.45f).normalized;
             Color lightColor = new Color(0.85f, 0.85f, 0.85f);
             Light sun = RenderSettings.sun != null ? RenderSettings.sun : createdLight != null ? createdLight.GetComponent<Light>() : null;
@@ -2008,7 +1902,6 @@ namespace McKrill.Avbd.Samples
 
             var renderParams = new RenderParams(boxMaterial)
             {
-                // The boxes are placed by the vertex shader, so the CPU does not know where they are: a bounds that contains everything keeps them from being culled.
                 worldBounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f)),
                 shadowCastingMode = shadows ? UnityEngine.Rendering.ShadowCastingMode.On : UnityEngine.Rendering.ShadowCastingMode.Off,
                 receiveShadows = shadows,
@@ -2026,8 +1919,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // ---- IMGUI -------------------------------------------------------------------------------------
-
         void OnGUI()
         {
             if (model == null)
@@ -2043,7 +1934,6 @@ namespace McKrill.Avbd.Samples
             Event e = Event.current;
             if (e.isMouse || e.type == EventType.Repaint || e.type == EventType.ScrollWheel)
                 mouse = e.mousePosition;
-            // The release of a button ends what it started wherever it happens, also over the panel, where a control may use the event (rawType is the original).
             if (e.rawType == EventType.MouseUp)
             {
                 if (e.button == 0) leftHeld = false;
@@ -2052,7 +1942,7 @@ namespace McKrill.Avbd.Samples
 
             bool overPanel = OverInterface(e.mousePosition);
             if (e.type == EventType.Repaint && cam != null && VolumeActive)
-                DrawVolumeGizmo(); // under the panel
+                DrawVolumeGizmo();
             if (e.type == EventType.Repaint && cam != null && MirrorPreviewActive)
                 DrawMirrorPlane();
             if (e.type == EventType.Repaint && cam != null && tool == Tool.Hinge)
@@ -2071,7 +1961,7 @@ namespace McKrill.Avbd.Samples
         {
             if (e.type == EventType.MouseDown && !overPanel)
             {
-                GUI.FocusControl(null); // a click on the scene ends the editing of the path
+                GUI.FocusControl(null);
                 if (e.button == 0)
                 {
                     leftHeld = true;
@@ -2091,7 +1981,6 @@ namespace McKrill.Avbd.Samples
             }
             else if (e.type == EventType.ScrollWheel && !overPanel && e.delta.y != 0f)
             {
-                // The wheel sets the speed of the camera: up is faster. IMGUI gives it as a delta of a few units per notch, negative when scrolled up.
                 ChangeSpeed(e.delta.y < 0f ? 1.2f : 1f / 1.2f);
             }
             else if (e.type == EventType.KeyDown && !typingInText)
@@ -2210,12 +2099,11 @@ namespace McKrill.Avbd.Samples
         bool OverInterface(Vector2 point) => panelRect.Contains(point) || optionsRect.Contains(point) || toolbarRect.Contains(point);
 
         const float PanelMargin = 8f;
-        const float PanelWidth = 360f;        // the panel on the left
-        const float OptionsWidth = 340f;      // the tool options on the right
-        const float ToolbarHeight = 44f;      // the row of tool buttons at the bottom
+        const float PanelWidth = 360f;
+        const float OptionsWidth = 340f;
+        const float ToolbarHeight = 44f;
         const float ToolButtonWidth = 112f;
 
-        // The interface, drawn at one scale (it grows with the screen): the panel on the left, the options of the tool on the right and the tool buttons in a row at the bottom, between the two.
         void DrawPanel()
         {
             float scale = Mathf.Clamp(Screen.height / 800f, 1f, 2.5f);
@@ -2243,8 +2131,8 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label(model.name + (model.IsModified ? "  (unsaved edits)" : ""), boldLabel);
             if (longLinkModel != model || longLinkVersion != model.Version)
             {
-                longLinkCount = model.CountLongLinks(); // the joints between voxels that are not neighbors; counted again after a change only
-                chunkVoxelCount = model.CountChunks();  // the voxels that still have the smooth surface of the file
+                longLinkCount = model.CountLongLinks();
+                chunkVoxelCount = model.CountChunks();
                 longLinkModel = model;
                 longLinkVersion = model.Version;
             }
@@ -2290,14 +2178,13 @@ namespace McKrill.Avbd.Samples
                 panelRect = new Rect(0f, 0f, (width + 2f * margin) * scale, Screen.height);
         }
 
-        // The options of the tool that is chosen (and of the mode of the Select tool), in a panel at the right edge of the screen.
         void DrawOptionsPanel(float scale)
         {
             float screenWidth = Screen.width / scale;
             var area = new Rect(screenWidth - PanelMargin - OptionsWidth, PanelMargin, OptionsWidth, Screen.height / scale - 2f * PanelMargin);
             GUILayout.BeginArea(area);
             GUILayout.BeginVertical(GUI.skin.box);
-            GUILayout.Label("Tool options: " + ToolNames[(int)tool].Substring(2), boldLabel); // (the name without its key)
+            GUILayout.Label("Tool options: " + ToolNames[(int)tool].Substring(2), boldLabel);
             optionsScroll = GUILayout.BeginScrollView(optionsScroll);
             DrawToolOptions();
             GUILayout.EndScrollView();
@@ -2308,7 +2195,6 @@ namespace McKrill.Avbd.Samples
                 optionsRect = new Rect((area.xMin - PanelMargin) * scale, 0f, Screen.width - (area.xMin - PanelMargin) * scale, Screen.height);
         }
 
-        // The tool buttons in a row at the bottom of the screen, in the space between the panel on the left and the options on the right.
         void DrawToolbar(float scale)
         {
             float screenWidth = Screen.width / scale;
@@ -2511,9 +2397,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Grow adds the voxels that share a face with the selection, Shrink takes out those on its edge. The selection is not saved and undo does not change it; removing the selected voxels can be undone.", wrapLabel);
         }
 
-        // ---- mirroring the selected voxels ------------------------------------------------------------------
-
-        // The plane and the copies are drawn while the Mirror group is open and something is selected.
         bool MirrorPreviewActive => model != null && foldOpen[(int)Fold.Mirror] && mirrorPlaneSet && model.SelectedCount > 0;
 
         static readonly string[] AxisNames = { "X", "Y", "Z" };
@@ -2524,7 +2407,6 @@ namespace McKrill.Avbd.Samples
 
         float AxisOrigin(int axis) => axis == 0 ? model.originX : axis == 1 ? model.originY : model.originZ;
 
-        // Puts the plane at a face or the middle of the selection (or of the object when nothing is selected): 0 = the lowest face, 1 = the middle, 2 = the highest face.
         void SnapMirrorPlane(int where, bool wholeObject)
         {
             int lo = int.MaxValue, hi = int.MinValue;
@@ -2554,10 +2436,9 @@ namespace McKrill.Avbd.Samples
         void SetMirrorAxis(int axis)
         {
             mirrorAxis = axis;
-            SnapMirrorPlane(2, false); // the coordinate of one axis means nothing on another: start at the far face of the selection
+            SnapMirrorPlane(2, false);
         }
 
-        // The copies that Mirror would make (green) and the voxels that already sit on their cells (red: no copy is made there).
         void AddMirrorOverlay(Vector3 enlarged)
         {
             int shown = 0;
@@ -2570,7 +2451,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // The mirror plane as a rectangle a cell wider than the object on both sides, with its diagonals.
         void DrawMirrorPlane()
         {
             if (!model.TryGetBounds(out VoxelCell min, out VoxelCell max))
@@ -2727,7 +2607,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("A voxel can have several labels. The labels are saved in the file (the optional labels array) with the voxels' numbers; the JSON Mesh Import Demo ignores them.", wrapLabel);
         }
 
-        // Makes the label of the name in the text field from the selected voxels (or gives them the label if there is one of that name already) and makes it the active label.
         void CreateLabelFromField()
         {
             EndStroke();
@@ -2766,8 +2645,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // ---- properties --------------------------------------------------------------------------------
-
         static void SetPropertyField(PropertyField field, PropertyValue value)
         {
             field.mode = value.mode;
@@ -2775,7 +2652,6 @@ namespace McKrill.Avbd.Samples
                 field.text = value.value.ToString("R", CultureInfo.InvariantCulture);
         }
 
-        // Puts the properties of a label in the fields (a kind that the label does not have is switched off).
         void LoadPropertyFields(string label)
         {
             propSet = label;
@@ -2815,7 +2691,6 @@ namespace McKrill.Avbd.Samples
             return true;
         }
 
-        // The voxel and joint properties in the fields (null for a kind that is switched off), or false with the reason.
         bool ReadPropertyFields(out VoxelProps voxel, out JointProps joint, out string error)
         {
             voxel = null;
@@ -2840,7 +2715,6 @@ namespace McKrill.Avbd.Samples
             return error == null;
         }
 
-        // One property: its caption, the three choices (as the demo has it, off, a number) and the number.
         void DrawPropertyField(string caption, PropertyField field, int control, bool allowOff, string unit, string asDemo = "demo")
         {
             GUILayout.BeginHorizontal();
@@ -2942,7 +2816,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Apply to the selection gives the selected voxels the label and sets its properties, as one undo step; Apply to the set changes the properties only. The fields are the whole definition: a kind that is not ticked is removed from the set. The sets follow the label (a voxel that is added, moved, mirrored or removed keeps its set with its label); a voxel or a joint that two sets claim takes the first set in the order of the labels. The file keeps each set with the voxels and the pairs of voxels it applies to, and the JSON Mesh Import Demo applies them when it builds the object (a soft joint has no linear limits; a joint that has a hinge pair keeps the stiffness and the linear limits, and what the hinge sets itself in the Hinge tool wins).", wrapLabel);
         }
 
-        // What the name means now (found again when the object, the name or the scope changes: counting joints walks over all of them).
         void RefreshPropertyPreview()
         {
             string name = propSet.Trim();
@@ -2961,7 +2834,6 @@ namespace McKrill.Avbd.Samples
             propPreviewText = text + " " + model.SelectedCount + " voxels are selected.";
         }
 
-        // Gives the label (made if it is not there) the properties of the fields, and the selected voxels if asked: one undo step.
         void ApplyProperties(bool giveSelection)
         {
             EndStroke();
@@ -2998,9 +2870,6 @@ namespace McKrill.Avbd.Samples
             propPreviewKey = null;
         }
 
-        // ---- hinges ------------------------------------------------------------------------------------
-
-        // The definition in the fields of the tool, or null with the reason.
         VoxelHinge ReadHingeFields(out string error)
         {
             var hinge = new VoxelHinge { name = hingeName.Trim(), piece = hingePiece ?? "", center = hingeCenter ?? "" };
@@ -3022,7 +2891,6 @@ namespace McKrill.Avbd.Samples
             return error == null ? hinge : null;
         }
 
-        // What the fields mean in the object as it is: found again when the object or a field changes, not every frame (it walks over the piece).
         void RefreshHingePreview()
         {
             string key = model.Version + "|" + model.connectivity + "|" + hingeName + "|" + hingePiece + "|" + hingeCenter + "|" + hingeAxisText[0] + "|" + hingeAxisText[1] + "|" + hingeAxisText[2]
@@ -3056,7 +2924,6 @@ namespace McKrill.Avbd.Samples
 
         static string FieldKey(PropertyField field) => field.mode + ":" + field.text;
 
-        // What a hinge sets itself, for the list of the hinges ("" when it leaves everything to the demo).
         static string HingeSettings(VoxelHinge hinge)
         {
             var text = new StringBuilder();
@@ -3075,7 +2942,6 @@ namespace McKrill.Avbd.Samples
             return text.ToString();
         }
 
-        // The properties of the hinge joints that the next press of the button makes.
         void DrawHingeProperties()
         {
             GUILayout.Label("Hinge joints (\"demo\": as the demo's settings are)", boldLabel);
@@ -3177,7 +3043,6 @@ namespace McKrill.Avbd.Samples
             hingeAxisText[2] = z.ToString(CultureInfo.InvariantCulture);
         }
 
-        // Puts the fields of an existing hinge in the tool.
         void EditHinge(string name)
         {
             VoxelHinge hinge = model.FindHinge(name);
@@ -3196,7 +3061,6 @@ namespace McKrill.Avbd.Samples
             SetPropertyField(hingeFriction, hinge.friction);
         }
 
-        // Makes (or replaces) the hinge of the fields and joins the frontier of its piece where there is no joint yet: one undo step.
         void MakeHinge()
         {
             EndStroke();
@@ -3223,7 +3087,6 @@ namespace McKrill.Avbd.Samples
                 + (added > 0 ? " (" + added + " of them new joints)" : "") + "; Ctrl+Z undoes it";
         }
 
-        // The axis of every hinge as a line in the scene, with a small cross at the center voxel; found again when the object changes.
         void DrawHingeGizmos()
         {
             if (model.HingeCount == 0)
@@ -3373,7 +3236,6 @@ namespace McKrill.Avbd.Samples
             }
         }
 
-        // A re-bake in the background: the mesh is read and baked on a thread of the pool (the baker uses more threads itself), the main thread only shows its stage and, when it is done, applies the result.
         sealed class RebakeJob
         {
             public readonly System.Threading.CancellationTokenSource cancel = new System.Threading.CancellationTokenSource();
@@ -3383,7 +3245,6 @@ namespace McKrill.Avbd.Samples
             public VoxelObjectModel model;
             public int versionAtStart;
             public bool keepOthers;
-            // what the thread leaves for the main thread
             public SmoothChunkResult result;
             public int triangleCount;
             public double readMilliseconds;
@@ -3437,7 +3298,6 @@ namespace McKrill.Avbd.Samples
             if (threads == 0)
                 threads = Math.Max(1, Environment.ProcessorCount - 1);
 
-            // the thread gets a copy of everything it needs: the model belongs to the main thread
             var voxels = new List<VoxelCell>(model.Voxels);
             float originX = model.originX, originY = model.originY, originZ = model.originZ, voxelSize = model.voxelSize;
             bool zUp = meshZUp;

@@ -1,26 +1,4 @@
-// The shared corners of voxel objects, for drawing (AvbdVoxelSurface). A voxel object is a set of bodies that sit on a lattice; each corner of the lattice is
-// shared by up to 8 voxels. A corner is computed once from all of its voxels, so voxels that are still joined there get the very same point and frame, and their
-// drawn surfaces meet. The physics is not touched: nothing here writes a body or a constraint array.
-//
-//   SurfaceLabels   which of the voxels around a corner are still joined there: they are the parts of the graph of the unbroken joints among them. One label (3 bits)
-//                   per voxel. Reads the constraint records, so it is dispatched when no step writes them (AvbdVoxelSurface.Refresh).
-//   SurfaceCorners  the point of the corner, for every voxel: the mean of where the voxels with its label put it with the poses they have now. Where voxels
-//                   joined there are stretched apart, the material narrows across the stretch.
-//   SurfaceFrames   the deformation at the corner, for every voxel: the mean over the voxels with its label of the three edges of the voxel that start or end at
-//                   the corner, per meter at rest. The vertex shader makes the normals from these, so the shading is continuous where the surface is.
-//   SurfaceCoveredCorners, SurfaceHiddenFaces
-//                   the faces of each voxel that nothing can see, because the voxel across them is joined at all 4 corners of the face; the draw shaders leave
-//                   them out. Dispatched after SurfaceLabels: first per corner, then per voxel.
-//   SurfaceBoxVertices, SurfaceChunkVertices
-//                   the finished vertices that the draw shaders read: the box mesh of every voxel and the chunk mesh, deformed to the corners. Dispatched after
-//                   SurfaceCorners and SurfaceFrames.
-//
-// The layout of the buffers is made by Runtime/Rendering/AvbdVoxelSurface.cs. The deforming itself and the reader of the draw shaders are in
-// Include/AvbdVoxelSurface.hlsl.
-//
-// Corner c of a voxel has the offset ((c & 1) ? +1 : -1, (c & 2) ? +1 : -1, (c & 4) ? +1 : -1) * cellSize / 2 from the center, in the frame of the body. Everything
-// that is per voxel corner is at voxel * 8 + c.
-
+#pragma use_dxc d3d12
 #pragma kernel SurfaceLabels
 #pragma kernel SurfaceCorners
 #pragma kernel SurfaceFrames
@@ -35,28 +13,24 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdConstraintRecords.hlsl"
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdVoxelSurface.hlsl"
 
-// Mirrors AvbdVoxelSurface.VoxelRecord.
 struct SurfaceVoxel
 {
-    uint slot;      // body slot, AVBD_INVALID once the body was removed
-    float cellSize; // edge of a cell of the object's lattice
-    uint filled;    // bit f: what is drawn for the voxel covers the whole face f of its cell
+    uint slot;
+    float cellSize;
+    uint filled;
     uint reserved;
 };
 
-// Faces of a cell: -x, +x, -y, +y, -z, +z (face 2 * axis + side). In a mask of covered or hidden faces, bit f is for the cut faces of a surface chunk and
-// bit 8 + f for the faces of a box.
-
-StructuredBuffer<uint4> _SurfaceCorners;  // per corner: x = first member, y = member count (1 to 8), z = first link, w = link count
-StructuredBuffer<uint> _SurfaceMembers;   // voxel << 3 | the corner of that voxel that is here
-StructuredBuffer<uint2> _SurfaceLinks;    // x = constraint index of a joint, y = member a | member b << 8 (both counted from the corner's first member)
+StructuredBuffer<uint4> _SurfaceCorners;
+StructuredBuffer<uint> _SurfaceMembers;
+StructuredBuffer<uint2> _SurfaceLinks;
 StructuredBuffer<SurfaceVoxel> _SurfaceVoxels;
 
-RWStructuredBuffer<uint> _SurfaceLabels;            // per corner: 3 bits per member
-RWStructuredBuffer<float4> _SurfaceCornerPositions; // per voxel corner: xyz = world position, w = cell size
-RWStructuredBuffer<AvbdSurfaceFrame> _SurfaceCornerFrames; // per voxel corner (mirrored by AvbdVoxelSurface.FrameRecord)
-RWStructuredBuffer<uint> _SurfaceCornerCovered;     // per voxel corner: the faces of the voxel that are covered at this corner
-RWStructuredBuffer<uint> _SurfaceHiddenFaces;       // per voxel: the faces that are covered at all of their corners
+RWStructuredBuffer<uint> _SurfaceLabels;
+RWStructuredBuffer<float4> _SurfaceCornerPositions;
+RWStructuredBuffer<AvbdSurfaceFrame> _SurfaceCornerFrames;
+RWStructuredBuffer<uint> _SurfaceCornerCovered;
+RWStructuredBuffer<uint> _SurfaceHiddenFaces;
 
 StructuredBuffer<BodyStateRecord> _BodyState;
 StructuredBuffer<uint> _BodyFlags;
@@ -64,7 +38,7 @@ StructuredBuffer<ConstraintRecord> _Constraints;
 
 uint _Base;
 uint _Count;
-float4 _SurfaceNarrowing; // x = AvbdVoxelSurface.Narrowing
+float4 _SurfaceNarrowing;
 
 uint LabelOf(uint labels, uint member)
 {
@@ -85,7 +59,7 @@ void SurfaceLabels(uint3 id : SV_DispatchThreadID)
         return;
     uint4 range = _SurfaceCorners[corner];
 
-    uint labels = 0xFAC688u; // every member its own: member i has the label i
+    uint labels = 0xFAC688u;
     for (uint l = range.z; l < range.z + range.w; l++)
     {
         uint2 link = _SurfaceLinks[l];
@@ -122,10 +96,10 @@ void SurfaceCorners(uint3 id : SV_DispatchThreadID)
     uint labels = _SurfaceLabels[corner];
 
     uint member[8];
-    float3 reach[8]; // from the voxel's center to this corner of it, in world axes
-    float3 world[8]; // where the voxel puts the corner, from `origin`
+    float3 reach[8];
+    float3 world[8];
     float cell[8];
-    float3 origin = float3(0.0, 0.0, 0.0); // the first voxel's center: the sums below then work with small numbers, far from the world's origin too
+    float3 origin = float3(0.0, 0.0, 0.0);
     uint count = min(range.y, 8u);
     for (uint m = 0u; m < count; m++)
     {
@@ -147,10 +121,6 @@ void SurfaceCorners(uint3 id : SV_DispatchThreadID)
         world[m] = center - origin + reach[m];
     }
 
-    // Narrowing: where joined voxels are stretched apart, their points for the corner disagree. The part of each disagreement that points from the corner back to
-    // the voxel's center (a negative dot with `reach`) measures that: on average it is -(half a cell)^2 times the sum of the stretches along the axes that have
-    // voxels on both sides of the corner. A rigid motion and a shear average to 0. The corner then moves towards the voxels' centers, by the mean of their reaches:
-    // that mean has nothing along the axes with voxels on both sides, so a surface only moves across the stretch, and a corner inside an object stays.
     float narrowing = _SurfaceNarrowing.x;
     for (uint j = 0u; j < count; j++)
     {
@@ -173,7 +143,7 @@ void SurfaceCorners(uint3 id : SV_DispatchThreadID)
         if (narrowing > 0.0)
         {
             float halfCell = 0.5 * cell[j];
-            float strain = (dot(position, reachSum) - dots) / (n * halfCell * halfCell); // -mean(dot(world - position, reach)) / halfCell^2
+            float strain = (dot(position, reachSum) - dots) / (n * halfCell * halfCell);
             position -= clamp(narrowing * strain, -0.5, 0.5) * (reachSum / n);
         }
         _SurfaceCornerPositions[member[j]] = float4(origin + position, cell[j]);
@@ -197,7 +167,7 @@ void SurfaceFrames(uint3 id : SV_DispatchThreadID)
     for (uint m = 0u; m < count; m++)
     {
         member[m] = _SurfaceMembers[range.x + m];
-        uint first = member[m] & ~7u; // the voxel's corner 0
+        uint first = member[m] & ~7u;
         uint c = member[m] & 7u;
         float inverseCell = 1.0 / _SurfaceVoxels[member[m] >> 3].cellSize;
         edgeX[m] = (_SurfaceCornerPositions[first + (c | 1u)].xyz - _SurfaceCornerPositions[first + (c & 6u)].xyz) * inverseCell;
@@ -232,9 +202,6 @@ void SurfaceFrames(uint3 id : SV_DispatchThreadID)
     }
 }
 
-// The voxel across face 2 * a + s of a voxel is, at a shared corner c of the voxel, the member with the corner c ^ (1 << a). It covers the face there if it has the
-// same label. A cut face of a chunk is then covered whatever is drawn across it (it is the other half of the same cut); a face of a box only if what is drawn
-// across it fills its own face.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void SurfaceCoveredCorners(uint3 id : SV_DispatchThreadID)
 {
@@ -254,11 +221,10 @@ void SurfaceCoveredCorners(uint3 id : SV_DispatchThreadID)
         {
             uint neighbor = _SurfaceMembers[range.x + other];
             uint differ = (member ^ neighbor) & 7u;
-            // One bit differs: the two voxels share a face.
             if (differ == 0u || (differ & (differ - 1u)) != 0u || LabelOf(labels, other) != label)
                 continue;
             uint axis = differ == 1u ? 0u : (differ == 2u ? 1u : 2u);
-            uint side = (member >> axis) & 1u; // of the face of `member`: its corner is on the high side if the neighbor's is on the low side
+            uint side = (member >> axis) & 1u;
             uint face = 2u * axis + side;
             covered |= 1u << face;
             uint facing = 2u * axis + (1u - side);
@@ -278,7 +244,6 @@ void SurfaceHiddenFaces(uint3 id : SV_DispatchThreadID)
     uint hidden = 0x3F3Fu;
     for (uint c = 0u; c < 8u; c++)
     {
-        // The 3 faces that have the corner c.
         uint touching = (1u << (c & 1u)) | (1u << (2u + ((c >> 1) & 1u))) | (1u << (4u + ((c >> 2) & 1u)));
         touching |= touching << 8;
         hidden &= _SurfaceCornerCovered[voxel * 8u + c] | ~touching;
@@ -286,7 +251,6 @@ void SurfaceHiddenFaces(uint3 id : SV_DispatchThreadID)
     _SurfaceHiddenFaces[voxel] = hidden;
 }
 
-// A vertex of the box mesh (a cube of edge 1 around the origin) and of the chunk mesh; a block of the chunk mesh, as the chunk draw shader's instance record.
 struct SurfaceBoxMeshVertex
 {
     float3 position;
@@ -296,7 +260,7 @@ struct SurfaceChunkMeshVertex
 {
     float3 position;
     float3 normal;
-    uint block; // AvbdVoxelSurface.ChunkBlock
+    uint block;
 };
 struct SurfaceChunkBlock
 {
@@ -308,10 +272,9 @@ struct SurfaceChunkBlock
 StructuredBuffer<SurfaceBoxMeshVertex> _SurfaceBoxMesh;
 StructuredBuffer<SurfaceChunkMeshVertex> _SurfaceChunkMesh;
 StructuredBuffer<SurfaceChunkBlock> _SurfaceChunkBlocks;
-RWStructuredBuffer<uint4> _SurfaceBoxVertices;   // at voxel * _AvbdSurfaceBoxVertexCount + vertex
-RWStructuredBuffer<uint4> _SurfaceChunkVertices; // at vertex
+RWStructuredBuffer<uint4> _SurfaceBoxVertices;
+RWStructuredBuffer<uint4> _SurfaceChunkVertices;
 
-// One thread per voxel: a vertex of the box is a corner of the cell, so 8 positions and 8 frames serve all of them. A voxel with all faces hidden costs one read.
 [numthreads(AVBD_GROUP_SIZE, 1, 1)]
 void SurfaceBoxVertices(uint3 id : SV_DispatchThreadID)
 {
@@ -337,7 +300,6 @@ void SurfaceBoxVertices(uint3 id : SV_DispatchThreadID)
         }
         else
         {
-            // The edges of this voxel that start or end at the corner: the normal of its own cell there.
             ex[c] = p[c | 1u] - p[c & 6u];
             ey[c] = p[c | 2u] - p[c & 5u];
             ez[c] = p[c | 4u] - p[c & 3u];
@@ -349,7 +311,7 @@ void SurfaceBoxVertices(uint3 id : SV_DispatchThreadID)
     {
         SurfaceBoxMeshVertex vertex = _SurfaceBoxMesh[v];
         if ((hidden & (1u << (8u + AvbdSurfaceBoxFace(vertex.normal)))) != 0u)
-            continue; // the draw shader does not read it
+            continue;
         uint corner = (vertex.position.x > 0.0 ? 1u : 0u) | (vertex.position.y > 0.0 ? 2u : 0u) | (vertex.position.z > 0.0 ? 4u : 0u);
         _SurfaceBoxVertices[voxel * vertexCount + v] = AvbdSurfaceFinishedVertex(p[corner], AvbdSurfaceCofactorNormal(ex[corner], ey[corner], ez[corner], vertex.normal));
     }
@@ -365,7 +327,7 @@ void SurfaceChunkVertices(uint3 id : SV_DispatchThreadID)
     uint voxel = _AvbdVoxelOfSlot[_SurfaceChunkBlocks[vertex.block & 0x1FFFFFFFu].slot];
     if (voxel == AVBD_SURFACE_NO_VOXEL)
         return;
-    uint cutFace = vertex.block >> 29; // 0, or 1 + the face
+    uint cutFace = vertex.block >> 29;
     if (cutFace != 0u && AvbdSurfaceFaceHidden(voxel, cutFace - 1u))
         return;
 

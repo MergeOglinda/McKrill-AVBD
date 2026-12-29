@@ -5,32 +5,10 @@ using UnityEngine;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>
-    /// The scene of the performance test <c>Scenario6_VoxelImpact35k</c> (see <c>Tests/Performance/VoxelImpactScene.cs</c>): six hollow objects made of 0.2 m
-    /// voxels, two cubes, two spheres and two toruses, 34 880 voxels and 241 872 joints together, that fly at one point from a ring around it at 25 m/s each
-    /// and collide there all at once. The three pairs that face each other meet head-on at 50 m/s; neighbors on the ring close in at 25 m/s. The objects
-    /// start 11 m from the point, 8 m above the ground, and the first voxels touch after about a fifth of a second.
-    ///
-    /// The voxels and joints are those of the JSON Mesh Import Demo, which this demo follows (every voxel is a box, neighbors that share a face or an edge are
-    /// linked by a fracturing ball-socket joint with a rigid angle lock), with the settings of the test: rigid joints that break at 600 and yield at 400,
-    /// in force and in angle (bend break at 30 degrees), the linear fracture and the linear yield on (stretch break at 4 cm), and 25 iterations per step. The
-    /// shapes are generated (no file): the objects are skins two voxels thick (0.4 m), so the scene has few voxels for its size.
-    /// At 50 m/s a pair of objects closes in by 0.83 m per step, a little more than the two skins are thick together (0.8 m): a deep first touch can
-    /// push a voxel through the skin of the other object, and a few voxels get through. Raise the iterations or lower the speed to see fewer.
-    ///
-    /// The simulation runs entirely through the package's public API; drawing never leaves the GPU: one instanced draw call draws every box, and the vertex
-    /// shader (<c>AvbdInstancedBoxes</c>) reads each box's pose from the solver's own body state buffer, as in the GPU Brick Ring Demo. In URP the boxes cast and receive the shadows of the scene's main light (<c>shadows</c>).
-    /// You can shoot boxes from the camera as well. Settings marked "Reset to apply" are read when the scene is built.
-    ///
-    /// The scene is y-up (the package default), so solver positions and rotations are used as Unity world positions and rotations.
-    /// Input is read through IMGUI events, so it works with the Input Manager and with the Input System package.
-    /// </summary>
     [AddComponentMenu("McKrill AVBD/Voxel Impact Demo")]
     [DisallowMultipleComponent]
     public sealed class VoxelImpactDemo : MonoBehaviour
     {
-        // Mirror of the package's state record (design doc, section 3): position, rotation, start-of-step position and rotation.
-        // The package keeps its own struct internal; the demo only checks the stride of the public buffer against this copy (the draw shader reads the buffer).
         struct BodyStateRecord
         {
             public float4 position;
@@ -39,7 +17,6 @@ namespace McKrill.Avbd.Samples
             public float4 startRotation;
         }
 
-        // What the shader reads for each box (32 B, mirrors Instance in AvbdInstancedBoxes.shader): the body slot, the size and the color.
         struct InstanceData
         {
             public uint slot;
@@ -107,7 +84,6 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(0.1f)] float moveSpeed = 12f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
-        // The scene of the test, written out here on purpose (the test has its own copy of these numbers): see VoxelImpactConfig.
         const float VoxelSize = 0.2f;
         const float VoxelMass = 0.25f;
         const float VoxelGap = 0.01f;
@@ -125,20 +101,19 @@ namespace McKrill.Avbd.Samples
         AvbdBodyBuffers bodies;
         AvbdConstraintBuffers constraints;
         AvbdSolver solver;
-        AvbdVoxelSurface surface; // the shared corners of the voxel objects, for drawing
-        // Drawing: one instance per body. The first staticCount instances (the ground, the voxels) are written once per Reset, the shots follow.
+        AvbdVoxelSurface surface;
         InstanceData[] instances;
         GraphicsBuffer instanceBuffer;
         int staticCount;
         int voxelCount;
         int jointCount;
         int stepCount;
-        int brokenJoints = -1;  // read back on request: the readback waits for the GPU
+        int brokenJoints = -1;
         bool shotsChanged;
         float buildMs;
 
-        readonly List<InstanceData> staticInstances = new List<InstanceData>(); // ground, voxels
-        readonly List<Shot> shots = new List<Shot>();                            // oldest first
+        readonly List<InstanceData> staticInstances = new List<InstanceData>();
+        readonly List<Shot> shots = new List<Shot>();
         Material boxMaterial;
         Mesh cubeMesh;
         GameObject meshSource;
@@ -156,11 +131,10 @@ namespace McKrill.Avbd.Samples
         float accumulator;
         bool paused;
         bool behindRealTime;
-        bool tunnelRisk; // set in Update, not in OnGUI: a control that appears or disappears between Layout and Repaint is an IMGUI error
+        bool tunnelRisk;
         float stepMs;
         float frameMs;
 
-        // Requests made from OnGUI, applied in Update so the IMGUI control count never changes between Layout and Repaint.
         bool requestShoot;
         bool requestReset;
         bool requestClearShots;
@@ -169,8 +143,6 @@ namespace McKrill.Avbd.Samples
 
         Rect panelScreenRect;
         GUIStyle boldLabel;
-
-        // ---- lifecycle ---------------------------------------------------------------------------------
 
         void OnEnable()
         {
@@ -183,7 +155,6 @@ namespace McKrill.Avbd.Samples
             }
             boxMaterial = new Material(boxShader) { hideFlags = HideFlags.HideAndDontSave };
 
-            // The cube mesh comes from a primitive that is destroyed again: it keeps the demo free of mesh assets.
             meshSource = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cubeMesh = meshSource.GetComponent<MeshFilter>().sharedMesh;
             meshSource.SetActive(false);
@@ -191,7 +162,6 @@ namespace McKrill.Avbd.Samples
             SetUpCameraAndLight();
             BuildSimulation();
 
-            // Camera: 38 m from the meeting point, to the side of the ring and a little above it, looking at the point. Reset leaves it where it is.
             camPosition = new Vector3(-20f, MeetingHeight + 6f, -32f);
             Vector3 target = new Vector3(0f, MeetingHeight - 1f, 0f);
             Vector3 euler = Quaternion.LookRotation(target - camPosition).eulerAngles;
@@ -223,7 +193,7 @@ namespace McKrill.Avbd.Samples
         void OnApplicationFocus(bool focus)
         {
             if (!focus)
-                held.Clear(); // a key released while the window had no focus never sends its KeyUp
+                held.Clear();
         }
 
         void Update()
@@ -260,7 +230,6 @@ namespace McKrill.Avbd.Samples
             MoveCamera();
             tunnelRisk = shotSpeed * solver.Settings.dt > shotSize;
 
-            // The settings take effect at the next step.
             AvbdSolverSettings settings = solver.Settings;
             if (settings.iterations != iterations)
             {
@@ -269,10 +238,8 @@ namespace McKrill.Avbd.Samples
             }
             solver.FuseDualUpdate = fuseDualUpdate;
 
-            // Make spawns and removals visible to the readback below, also while paused.
             bodies.ApplyEdits();
 
-            // Which voxels are still joined, as of the steps before this frame: before the steps below.
             if (surface != null && continuousSurface)
                 surface.Refresh();
 
@@ -307,9 +274,6 @@ namespace McKrill.Avbd.Samples
             cam.transform.SetPositionAndRotation(camPosition, Quaternion.Euler(pitch, yaw, 0f));
         }
 
-        // ---- simulation --------------------------------------------------------------------------------
-
-        // The skins of the three kinds of object, in voxels (see VoxelShape).
         VoxelShape[] MakeShapes()
         {
             var shapes = new VoxelShape[3];
@@ -334,7 +298,6 @@ namespace McKrill.Avbd.Samples
                 jointTotal += shapes[(int)Ring[o]].CountPairs();
             }
 
-            // Bodies: the ground, the voxels and the shots.
             maxShots = Mathf.Max(maxShots, 1);
             int capacity = 1 + voxelTotal + maxShots + 8;
             bodies = new AvbdBodyBuffers(capacity);
@@ -342,37 +305,32 @@ namespace McKrill.Avbd.Samples
                 throw new System.InvalidOperationException("The package's body state record changed; update BodyStateRecord in VoxelImpactDemo.");
             staticInstances.Clear();
 
-            AvbdSolverSettings settings = AvbdSolverSettings.Default; // 60 Hz, gravity (0, -10, 0): Unity's y-up
+            AvbdSolverSettings settings = AvbdSolverSettings.Default;
             settings.penaltyMin = PenaltyMin;
             settings.iterations = iterations;
-            // Manifold slots as in the JSON demo: room for what the voxels can touch (the joined ones make no manifold), and what a shot can lie on.
             int manifoldSlots = Mathf.Min(voxelTotal * 8 + maxShots * 16 + 256, AvbdConstraintBuffers.MaxContactManifolds);
-            // The plastic array only exists if the joints can be plastic: without it the solver runs the joint kernels with no plastic code at all.
             int jointCapacity = jointTotal + 8;
             constraints = new AvbdConstraintBuffers(bodies, jointCapacity, null, manifoldSlots, (plasticJoints || linearYield) ? jointCapacity : 0);
             constraints.ColoringReductionPasses = 4;
             solver = new AvbdSolver(bodies, settings, null, constraints);
             solver.FuseDualUpdate = fuseDualUpdate;
 
-            // The ground and every voxel go in one batch (the ground first, then the objects one after the other, their voxels in the order of the shape),
-            // placed in Z-curve order. The handles come back in the order of the list; the joints and the instances use them.
             var descriptors = new List<BodyDescriptor>(1 + voxelTotal);
             var colors = new List<Color>(1 + voxelTotal);
             var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);
             descriptors.Add(BodyDescriptor.Box(ground, 0f, new float3(0f, -0.5f, 0f)));
             colors.Add(new Color(0.30f, 0.33f, 0.36f));
 
-            // The box is a little smaller than the cell: neighbors that are not joined (those that touch along an edge or at a corner) start apart.
             float edge = VoxelSize - Mathf.Min(VoxelGap, 0.05f * VoxelSize);
             var voxelBox = new float3(edge);
             float density = VoxelMass / (edge * edge * edge);
             var positions = new float3[voxelTotal];
-            int first = 0; // index in positions of the first voxel of the object
+            int first = 0;
             for (int o = 0; o < ObjectCount; o++)
             {
                 VoxelShape shape = shapes[(int)Ring[o]];
                 float angle = o * (2f * Mathf.PI / ObjectCount);
-                var toObject = new float3(Mathf.Cos(angle), 0f, Mathf.Sin(angle)); // from the meeting point to the object
+                var toObject = new float3(Mathf.Cos(angle), 0f, Mathf.Sin(angle));
                 float3 center = new float3(0f, MeetingHeight, 0f) + toObject * RingRadius;
                 float3 velocity = -toObject * approachSpeed;
                 for (int n = 0; n < shape.Count; n++)
@@ -399,11 +357,9 @@ namespace McKrill.Avbd.Samples
                     voxelCount++;
             }
 
-            // Joints: one for every pair. The records are added in the order of the bodies' slots (the lower slot of the pair first, then the higher), not in the
-            // order of the shapes: see the JSON Mesh Import Demo. The solver computes the same thing in either order.
             var pairKeys = new ulong[jointTotal];
             var pairIds = new int[jointTotal];
-            var pairA = new int[jointTotal]; // voxel numbers in the whole scene
+            var pairA = new int[jointTotal];
             var pairB = new int[jointTotal];
             int pair = 0;
             first = 0;
@@ -417,7 +373,7 @@ namespace McKrill.Avbd.Samples
                     int b = first + pairs[m + 1];
                     BodyHandle handleA = spawned[1 + a];
                     BodyHandle handleB = spawned[1 + b];
-                    ulong key = ulong.MaxValue; // a pair with a body that was not spawned makes no joint (Join skips it): last
+                    ulong key = ulong.MaxValue;
                     if (handleA.IsValid && handleB.IsValid)
                     {
                         uint low = (uint)Mathf.Min(handleA.Slot, handleB.Slot);
@@ -445,7 +401,6 @@ namespace McKrill.Avbd.Samples
             }
             bodies.ApplyEdits();
 
-            // The shared corners of every object, from the cells of its shape. The voxels are spawned unrotated, so the axes of the cells are the axes of the boxes.
             constraints.Rebuild();
             surface = new AvbdVoxelSurface(bodies, constraints);
             first = 0;
@@ -457,7 +412,7 @@ namespace McKrill.Avbd.Samples
                 surface.Add(voxelBodies, shape.cells, VoxelSize, surfaceJoints);
                 first += shape.Count;
             }
-            surface.SetBoxMesh(cubeMesh); // deformed once per frame
+            surface.SetBoxMesh(cubeMesh);
 
             CreateInstanceBuffer();
 
@@ -469,9 +424,6 @@ namespace McKrill.Avbd.Samples
             buildMs = (float)watch.Elapsed.TotalMilliseconds;
         }
 
-        // A ball-socket joint at the middle between the two voxels, with a rigid angle lock. Both anchors are that point, so the joint starts satisfied.
-        // The objects are not rotated, so a local anchor is the offset from the voxel's center to that point.
-        // Returns the constraint index, or -1 if no joint was made.
         int Join(BodyHandle a, float3 positionA, BodyHandle b, float3 positionB)
         {
             if (!a.IsValid || !b.IsValid)
@@ -489,7 +441,6 @@ namespace McKrill.Avbd.Samples
             return index;
         }
 
-        // Each object has its own hue, and the voxels alternate a little in brightness so that you can see them.
         static Color VoxelColor(int objectIndex, int i, int j, int k)
         {
             float hue = Mathf.Repeat(0.02f + 0.17f * objectIndex, 1f);
@@ -498,13 +449,11 @@ namespace McKrill.Avbd.Samples
 
         static InstanceData MakeInstance(BodyHandle handle, float3 size, Color color)
         {
-            // The shader outputs the color as it is, so a project in the linear color space needs the linear value.
             if (QualitySettings.activeColorSpace == ColorSpace.Linear)
                 color = color.linear;
             return new InstanceData { slot = (uint)handle.Slot, sizeX = size.x, sizeY = size.y, sizeZ = size.z, color = new float4(color.r, color.g, color.b, 1f) };
         }
 
-        // The buffer holds the static instances (written now) and room for the most shots that can exist; the shots are written when they change.
         void CreateInstanceBuffer()
         {
             staticCount = staticInstances.Count;
@@ -540,7 +489,7 @@ namespace McKrill.Avbd.Samples
         {
             if (cam == null)
                 return;
-            int shotLimit = Mathf.Min(maxShots, instances.Length - staticCount); // what the instance buffer was made for
+            int shotLimit = Mathf.Min(maxShots, instances.Length - staticCount);
             while (shots.Count >= shotLimit)
                 RemoveShot(0);
 
@@ -548,7 +497,6 @@ namespace McKrill.Avbd.Samples
             float3 direction = t.forward;
             float size = shotSize;
 
-            // Start just in front of the camera, clear of the near plane, and fly the way the camera looks.
             BodyDescriptor descriptor = BodyDescriptor.Box(new float3(size), shotMass / (size * size * size), (float3)t.position + direction * (size + 0.6f));
             descriptor.rotation = t.rotation;
             descriptor.linearVelocity = direction * shotSpeed;
@@ -577,7 +525,7 @@ namespace McKrill.Avbd.Samples
         void StepOnce()
         {
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            solver.OverlapTailWithRendering = shadows; // the tail of the step overlaps the shadow pass
+            solver.OverlapTailWithRendering = shadows;
             solver.Step();
             watch.Stop();
             stepCount++;
@@ -585,11 +533,8 @@ namespace McKrill.Avbd.Samples
             stepMs = stepMs <= 0f ? ms : Mathf.Lerp(stepMs, ms, 0.1f);
         }
 
-        // One instanced draw of every body. The poses stay in the solver's buffer; the only data that goes to the GPU is the list of shots, and only
-        // when a shot was fired or removed.
         void DrawBodies()
         {
-            // The corners of the surface from the poses that are drawn; off, the material draws every body rigidly.
             if (surface != null && continuousSurface)
             {
                 surface.SmoothLighting = smoothLighting;
@@ -608,7 +553,6 @@ namespace McKrill.Avbd.Samples
                 shotsChanged = false;
             }
 
-            // The light is the scene's sun if there is one (the direction towards it), else a fixed direction.
             Vector3 toLight = new Vector3(0.45f, 0.75f, -0.45f).normalized;
             Color lightColor = new Color(0.85f, 0.85f, 0.85f);
             Light sun = RenderSettings.sun != null ? RenderSettings.sun : createdLight != null ? createdLight.GetComponent<Light>() : null;
@@ -623,7 +567,6 @@ namespace McKrill.Avbd.Samples
 
             var renderParams = new RenderParams(boxMaterial)
             {
-                // The bodies move on the GPU, so the CPU does not know where they are: a bounds that contains the scene keeps them from being culled.
                 worldBounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f)),
                 shadowCastingMode = shadows ? UnityEngine.Rendering.ShadowCastingMode.On : UnityEngine.Rendering.ShadowCastingMode.Off,
                 receiveShadows = shadows,
@@ -631,8 +574,6 @@ namespace McKrill.Avbd.Samples
             };
             Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, staticCount + shots.Count);
         }
-
-        // ---- camera and light --------------------------------------------------------------------------
 
         void SetUpCameraAndLight()
         {
@@ -684,8 +625,6 @@ namespace McKrill.Avbd.Samples
             camPosition += move * (speed * Time.unscaledDeltaTime);
         }
 
-        // ---- IMGUI -------------------------------------------------------------------------------------
-
         void OnGUI()
         {
             if (bodies == null)
@@ -732,7 +671,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Size: " + shotSize.ToString("0.00") + " m");
             shotSize = GUILayout.HorizontalSlider(shotSize, 0.2f, 4f);
 
-            // Mass on a log scale: 0.1 to 2000.
             GUILayout.Label("Mass: " + shotMass.ToString(shotMass < 10f ? "0.0" : "0") + " kg   (density " + (shotMass / (shotSize * shotSize * shotSize)).ToString("0.#") + ")");
             float logMass = GUILayout.HorizontalSlider(Mathf.Log10(shotMass), -1f, Mathf.Log10(2000f));
             shotMass = Mathf.Clamp(Mathf.Pow(10f, logMass), 0.1f, 2000f);
@@ -807,7 +745,6 @@ namespace McKrill.Avbd.Samples
                     return;
             }
 
-            // Mouse events a panel control already used have the type Used and do not get here; the rest outside the panel are the scene's.
             if (panelScreenRect.Contains(e.mousePosition))
                 return;
 
@@ -824,14 +761,11 @@ namespace McKrill.Avbd.Samples
             }
             else if (controlCamera && e.type == EventType.ScrollWheel)
             {
-                // The wheel sets the speed of the camera: up is faster. IMGUI gives it as a delta of a few units per notch, negative when scrolled up.
                 if (e.delta.y != 0f)
                     moveSpeed = Mathf.Clamp(moveSpeed * (e.delta.y < 0f ? 1.2f : 1f / 1.2f), 0.1f, 1000f);
                 e.Use();
             }
         }
-
-        // ---- helpers -----------------------------------------------------------------------------------
 
         static readonly Color ShotColor = new Color(1f, 0.25f, 0.15f);
     }

@@ -3,45 +3,24 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd
 {
-    /// <summary>
-    /// CPU construction of what stages G (per-body constraint lists) and C (graph coloring) will later build on the GPU:
-    /// the constraint list of every solved body, a greedy coloring, and the bodies bucketed by color.
-    ///
-    /// A body is "solved" if the primal stage updates it (not free, not kinematic, mass above zero). Every other body acts as a
-    /// fixed anchor: it gets no list and no color, and it creates no edge in the coloring graph.
-    /// Both orders match the reference solver so that the colored sweep is the same sequence of updates:
-    /// a body's list is newest constraint first, and coloring visits bodies from the highest slot down, giving each the lowest
-    /// color not used by a colored neighbor.
-    ///
-    /// Contacts are constraints too. They are not in the record array on the CPU: the narrow phase writes them on the GPU, in the dense
-    /// pair layout of <see cref="ContactLayout"/>, and only the count of each pair is known here. They come first in a body's list
-    /// (the reference solver creates manifolds after the joints and springs, so they are the newest forces), pairs in ascending order and
-    /// the contacts of a pair in order, which is also the order in which the reference solver's first step stamps them.
-    /// </summary>
     internal sealed class ConstraintTopology
     {
-        /// <summary>Per body, offset and count in <see cref="List"/> (rule: x = offset, y = count). Length = body count.</summary>
         public BodyRangeRecord[] Ranges = new BodyRangeRecord[0];
 
-        /// <summary>Constraint indices, grouped by body, newest first inside a group. Valid up to <see cref="ListCount"/>.</summary>
         public uint[] List = new uint[0];
 
-        /// <summary>For every entry of <see cref="List"/>, the other body of the constraint (AVBD_INVALID for the world).</summary>
         public uint[] ListOther = new uint[0];
 
         public int ListCount;
 
-        /// <summary>Solved body slots, grouped by color, highest slot first inside a group. Valid up to <see cref="ColorBodyCount"/>.</summary>
         public uint[] ColorBodies = new uint[0];
 
         public int ColorBodyCount;
 
-        /// <summary>Start of each color in <see cref="ColorBodies"/>; one extra entry at the end holds the total. Valid up to ColorCount + 1.</summary>
         public int[] ColorOffsets = new int[1];
 
         public int ColorCount;
 
-        /// <summary>Color of each body, or -1 for a body that is not solved.</summary>
         public int[] ColorOfBody = new int[0];
 
         public int ColorSize(int color) => ColorOffsets[color + 1] - ColorOffsets[color];
@@ -51,12 +30,6 @@ namespace McKrill.Avbd
         uint[] contactId = new uint[0];
         int contactCount;
 
-        /// <param name="records">Constraint records, index = constraint id.</param>
-        /// <param name="solved">One flag per body slot below <paramref name="bodyCount"/>.</param>
-        /// <param name="buildColoring">False builds only the lists; the coloring is then left to stage C on the GPU and the color fields stay empty.</param>
-        /// <param name="pairCounts">Contacts of each pair of the first <paramref name="contactBodies"/> slots, indexed as <see cref="ContactLayout.PairIndex"/>, or null for no contacts.</param>
-        /// <param name="contactBodies">Number of slots the pair counts cover (at most <paramref name="bodyCount"/>).</param>
-        /// <param name="contactBase">Constraint id of the first contact record.</param>
         public void Build(ConstraintRecord[] records, int recordCount, bool[] solved, int bodyCount, bool buildColoring = true,
             uint[] pairCounts = null, int contactBodies = 0, int contactBase = 0)
         {
@@ -73,12 +46,6 @@ namespace McKrill.Avbd
             BuildFromCollected(records, recordCount, solved, bodyCount, buildColoring);
         }
 
-        /// <summary>
-        /// Like <see cref="Build"/>, with the contacts of the manifold pool as the GPU lists them: slot s holds <paramref name="slotCounts"/>[s] contacts of
-        /// the pair (<paramref name="slotBodies"/>[s].x = body A, .y = body B; AVBD_INVALID = free slot). Every manifold is one list entry,
-        /// <see cref="AvbdConstraintLists.ContactFlag"/> | slot, however many contacts it has. The entries are in pair order (body A, then body B,
-        /// ascending), whatever slots the pairs occupy, so the lists do not depend on the order in which the GPU handed out the slots.
-        /// </summary>
         public void BuildWithManifolds(ConstraintRecord[] records, int recordCount, bool[] solved, int bodyCount, bool buildColoring,
             uint[] slotCounts, uint4[] slotBodies, int slotCount)
         {
@@ -96,9 +63,8 @@ namespace McKrill.Avbd
 
         void BuildFromCollected(ConstraintRecord[] records, int recordCount, bool[] solved, int bodyCount, bool buildColoring)
         {
-            // 1. List sizes. Constraints on bodies that are not solved are left out: nothing reads them.
             var counts = new int[bodyCount];
-            var contacts = new int[bodyCount]; // entries that are contacts: the first ones of each list
+            var contacts = new int[bodyCount];
             for (int i = 0; i < contactCount; i++)
             {
                 if (solved[contactA[i]]) { counts[contactA[i]]++; contacts[contactA[i]]++; }
@@ -130,7 +96,6 @@ namespace McKrill.Avbd
                 total += counts[s];
             }
 
-            // 2. Fill the lists, newest constraint first: the contacts, then the joints and springs from the last one added.
             List = new uint[total];
             ListOther = new uint[total];
             ListCount = total;
@@ -161,8 +126,7 @@ namespace McKrill.Avbd
             if (!buildColoring)
                 return;
 
-            // 3. Greedy first-fit coloring, highest slot first.
-            var stamp = new int[bodyCount + 2]; // stamp[c] == token: color c is used by a neighbor of the body being colored
+            var stamp = new int[bodyCount + 2];
             int token = 0;
             int colors = 0;
             for (int s = bodyCount - 1; s >= 0; s--)
@@ -189,7 +153,6 @@ namespace McKrill.Avbd
                     colors = color + 1;
             }
 
-            // 4. Bucket the bodies by color, keeping the visit order inside a color.
             ColorCount = colors;
             ColorOffsets = new int[colors + 1];
             for (int s = 0; s < bodyCount; s++)
@@ -208,8 +171,6 @@ namespace McKrill.Avbd
                     ColorBodies[next[ColorOfBody[s]]++] = (uint)s;
         }
 
-        // Lists the used manifold slots, in pair order, as (body A, body B, entry), one entry per manifold. Slots of two bodies that are not solved are
-        // skipped (the narrow phase writes none).
         void CollectManifoldContacts(uint[] slotCounts, uint4[] slotBodies, int slotCount, bool[] solved, int bodyCount)
         {
             contactCount = 0;
@@ -259,11 +220,8 @@ namespace McKrill.Avbd
                 contactCount++;
             }
         }
-        /// <summary>A fractured joint does nothing any more: the reference solver removes it, and the lists and the coloring leave it out.</summary>
         internal static bool IsBroken(in ConstraintRecord r) => (r.ident.z & (uint)ConstraintFlags.Broken) != 0u;
 
-        // Lists the contacts of the pairs that have any, in pair order, as (body A, body B, constraint id). Pairs of two bodies that are not solved are
-        // skipped (the narrow phase writes none).
         void CollectContacts(uint[] pairCounts, int contactBodies, int contactBase, bool[] solved)
         {
             contactCount = 0;

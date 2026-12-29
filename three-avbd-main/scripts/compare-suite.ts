@@ -1,5 +1,3 @@
-// Serial execution prevents competing GPU workloads from contaminating results.
-// node --experimental-transform-types scripts/compare-suite.ts <output-directory>
 import { mkdirSync, writeFileSync, openSync, closeSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -35,7 +33,6 @@ if (selected.some(name => !jobs.some(job => job.name === name))) throw new Error
 const statuses: { name: string; exit: number | null; error?: string }[] = [];
 for (const job of jobs.filter(job => !selected.length || selected.includes(job.name))) {
   console.log(`Starting ${job.name}`);
-  // Specific job flags override these defaults by replacing the corresponding pair.
   const defaults = ['--ccd', '--avbd-iterations', '16', '--avbd-margin', '0.001', '--lead', '0', '--repeats', '2', '--timeout-ms', '900000'];
   for (let i = 0; i < defaults.length; i++) {
     if (defaults[i].startsWith('--') && job.args.includes(defaults[i])) { defaults.splice(i, defaults[i] === '--ccd' ? 1 : 2); i--; }

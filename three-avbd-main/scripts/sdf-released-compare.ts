@@ -1,4 +1,3 @@
-// Bounded, sequential comparison. No baseline regeneration and no timing claims.
 import { readFile, writeFile } from 'node:fs/promises';
 import { create, globals } from 'webgpu';
 import { loadReleasedScene, instantiateReleased, releasedSettings, releasedScenes, type ReleasedProfile, type ReadAsset } from '../src/sdf-released/scenes.ts';
@@ -26,7 +25,6 @@ const report={meshVertexContacts,jitter,reference:'sdf-dcd-demo 1dcdf1e7fa07d16f
 try {
   for(const entry of releasedScenes.filter(s=>!sceneIds||sceneIds.includes(s.id))){
     const source=await loadReleasedScene(entry.id,read);
-    // Diagnostic opt-in only; released scenes do not enable mesh-plane contacts by default.
     const configured=meshVertexContacts?{...source,capture:{...source.capture,params:{...source.capture.params,meshVertexContacts:true}}}:source;
     const scene=jitterReleased(configured,jitter);
     const {world,bodies}=await instantiateReleased(scene,{device},profile);
@@ -34,7 +32,6 @@ try {
       const samples=[];
       for(let frame=1;frame<=frames;frame++){
         samples.push(await measuredFrame(scene,world,bodies,frame,frame%probeEvery===0||frame===frames));
-        // Release queue between frames and yield CPU; never batch thousands of steps.
         await device.queue.onSubmittedWorkDone();await new Promise(resolve=>setTimeout(resolve,5));
       }
       const source=scene.capture.samples.slice(0,frames),last=samples.at(-1)!,baseline=source.at(-1)!;

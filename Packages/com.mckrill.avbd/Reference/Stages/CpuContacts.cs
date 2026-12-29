@@ -4,19 +4,11 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU oracle of the contact stages: the narrow phase over all pairs (Shaders/Compute/AvbdNarrowphase.compute), the topology with
-    /// contacts, and the contact dual update (the DualContact kernel of AvbdDual.compute). The contact records live in the same array as
-    /// the joints and springs, from <see cref="ContactBase"/> on, in the pair layout of <see cref="ContactLayout"/>.
-    /// The collision itself is <see cref="BoxCollision"/>, the reference solver's port of upstream's collide(); the merge with the old
-    /// manifold and the warm start follow <see cref="AvbdManifold.Initialize"/>.
-    /// </summary>
     internal sealed class CpuContacts
     {
         public readonly int ContactBase;
         public readonly int ContactBodies;
 
-        /// <summary>Contacts per pair, indexed like <see cref="ContactLayout.PairIndex"/>.</summary>
         public readonly uint[] PairCounts;
 
         readonly bool[] excluded;
@@ -33,20 +25,18 @@ namespace McKrill.Avbd.Reference
             excluded = new bool[pairs];
         }
 
-        /// <summary>Length of a record array with room for <paramref name="jointCapacity"/> joints and springs and the contacts of <paramref name="contactBodies"/> bodies.</summary>
         public static int RecordCapacity(int jointCapacity, int contactBodies)
         {
             return jointCapacity + (int)ContactLayout.PairCount(contactBodies) * ContactLayout.MaxContactsPerPair;
         }
 
-        /// <summary>The reference solver creates no manifold between bodies that a joint or a spring joins: mark those pairs.</summary>
         public void ExcludeJoinedPairs(ConstraintRecord[] constraints, int jointCount)
         {
             Array.Clear(excluded, 0, excluded.Length);
             for (int i = 0; i < jointCount; i++)
             {
                 if (ConstraintTopology.IsBroken(constraints[i]))
-                    continue; // a fractured joint no longer joins the pair
+                    continue;
                 uint a = constraints[i].ident.x;
                 uint b = constraints[i].ident.y;
                 if (a == AvbdConst.Invalid || a >= (uint)ContactBodies || b >= (uint)ContactBodies)
@@ -55,10 +45,6 @@ namespace McKrill.Avbd.Reference
             }
         }
 
-        /// <summary>
-        /// For every body slot below <paramref name="bodyCount"/>: does it have a manifold with at least one contact point? What the velocity kernel finds in the
-        /// constraint lists and the pairs (<c>VelocityContact</c>), for the rolling resistance of spheres. Joints and springs do not count and do not exempt a body.
-        /// </summary>
         public bool[] Touching(int bodyCount)
         {
             var touching = new bool[bodyCount];
@@ -72,7 +58,6 @@ namespace McKrill.Avbd.Reference
             return touching;
         }
 
-        /// <summary>A spawned or removed slot does not keep the manifolds of its previous body.</summary>
         public void ForgetSlot(int slot)
         {
             if (slot >= ContactBodies)
@@ -88,7 +73,6 @@ namespace McKrill.Avbd.Reference
             return (flags & ((uint)BodyFlags.Free | (uint)BodyFlags.Kinematic)) == 0u && bodies.Mass[slot].momentMass.w > 0f;
         }
 
-        /// <summary>The Narrowphase kernel for every pair of the first <paramref name="bodyCount"/> slots (up to the contact bodies).</summary>
         public void Narrowphase(CpuBodyArrays bodies, ConstraintRecord[] constraints, in AvbdSolverSettings settings, int bodyCount)
         {
             int n = Math.Min(bodyCount, ContactBodies);
@@ -117,7 +101,6 @@ namespace McKrill.Avbd.Reference
             float3 posA = stateA.startPosition.xyz;
             float3 posB = stateB.startPosition.xyz;
 
-            // A new manifold needs overlapping bounding spheres and no force between the bodies; an existing one skips both tests.
             bool heightfieldA = CpuBroadphase.IsHeightfield(bodies, a);
             bool heightfieldB = CpuBroadphase.IsHeightfield(bodies, b);
             if (oldCount == 0)
@@ -129,7 +112,6 @@ namespace McKrill.Avbd.Reference
                 }
                 float3 dp = posA - posB;
                 float r = CpuBroadphase.Radius(bodies, a) + CpuBroadphase.Radius(bodies, b);
-                // The terrain's bounding sphere decides nothing (its collision does).
                 if (!heightfieldA && !heightfieldB && !(math.dot(dp, dp) <= r * r))
                 {
                     PairCounts[pair] = 0;
@@ -174,7 +156,6 @@ namespace McKrill.Avbd.Reference
                 float3 lambda = float3.zero;
                 bool stick = false;
 
-                // Merge with the old contact of the same feature.
                 for (int j = 0; j < oldCount; j++)
                 {
                     if ((int)old[j].ident.w != scratch[i].featureKey)
@@ -182,7 +163,6 @@ namespace McKrill.Avbd.Reference
                     penalty = old[j].penaltyLin.xyz;
                     lambda = old[j].lambdaLin.xyz;
                     stick = (old[j].ident.z & (uint)ConstraintFlags.Stick) != 0u;
-                    // Not for a sphere: its contact point moves over the surfaces as it rolls (see the shader's AvbdInitContacts).
                     if (stick && scratch[i].featureKey != ContactLayout.SphereFeature)
                     {
                         rA = old[j].anchorA.xyz;
@@ -191,7 +171,6 @@ namespace McKrill.Avbd.Reference
                     break;
                 }
 
-                // Error at the start-of-step pose, and the warm start.
                 float3 xA = AvbdQuat.Transform(posA, bodyA.PositionAng, rA);
                 float3 xB = AvbdQuat.Transform(posB, bodyB.PositionAng, rB);
                 float3 c0 = math.mul(basis, xA - xB) + new float3(ContactLayout.CollisionMargin, 0f, 0f);
@@ -214,7 +193,6 @@ namespace McKrill.Avbd.Reference
             PairCounts[pair] = (uint)count;
         }
 
-        /// <summary>Builds the lists and the coloring with the contacts of the last narrow phase, and stores the ranges in the body arrays.</summary>
         public ConstraintTopology BuildTopology(CpuBodyArrays bodies, ConstraintRecord[] constraints, int jointCount, int bodyCount)
         {
             var solved = new bool[bodyCount];
@@ -227,7 +205,6 @@ namespace McKrill.Avbd.Reference
             return topology;
         }
 
-        /// <summary>The DualContact kernel for every contact of every pair.</summary>
         public void Dual(CpuBodyArrays bodies, ConstraintRecord[] constraints, in AvbdSolverSettings settings, int bodyCount)
         {
             int n = Math.Min(bodyCount, ContactBodies);
@@ -241,7 +218,6 @@ namespace McKrill.Avbd.Reference
         }
     }
 
-    /// <summary>The math of one contact in the primal and dual stages, on a contact record: the arithmetic of Include/AvbdContactSolve.hlsl.</summary>
     internal static class CpuContactMath
     {
         public struct Eval
@@ -253,7 +229,6 @@ namespace McKrill.Avbd.Reference
             public float frictionScale;
         }
 
-        // Rows: the normal, then two tangents (upstream's orthonormal()).
         public static float3x3 Basis(float3 normal)
         {
             float3 t1 = math.abs(normal.x) > math.abs(normal.z)
@@ -270,7 +245,6 @@ namespace McKrill.Avbd.Reference
         {
             var e = new Eval();
             float3x3 basis = Basis(c.c0Ang.xyz);
-            // The lever arms are taken at the rotations given (the current ones; EvaluateAt passes the start-of-step ones for a sphere contact).
             float3 rAWorld = AvbdQuat.Rotate(rotA, c.anchorA.xyz);
             float3 rBWorld = AvbdQuat.Rotate(rotB, c.anchorB.xyz);
 
@@ -298,14 +272,11 @@ namespace McKrill.Avbd.Reference
             return e;
         }
 
-        // Displacements of both bodies from the start of the step, at the poses given for the two bodies.
         public static Eval EvaluateAt(
             CpuBodyArrays bodies, in ConstraintRecord c, float3 posA, quaternion rotA, float3 posB, quaternion rotB, float alpha)
         {
             BodyStateRecord a = bodies.State[c.ident.x];
             BodyStateRecord b = bodies.State[c.ident.y];
-            // A sphere contact takes its lever arms at the rotation of the start of the step (three-avbd): a rolling sphere turns about 0.1 rad per step,
-            // and a lever arm that turned with it would put a false separation into the normal row. The angular displacement is still measured from the start.
             bool sphere = (int)c.ident.w == ContactLayout.SphereFeature;
             quaternion leverA = sphere ? new quaternion(a.startRotation) : rotA;
             quaternion leverB = sphere ? new quaternion(b.startRotation) : rotB;
@@ -315,7 +286,6 @@ namespace McKrill.Avbd.Reference
                 posB - b.startPosition.xyz, AvbdQuat.DifferenceRaw(rotB, new quaternion(b.startRotation)), alpha);
         }
 
-        /// <summary>Adds the terms of the contact for the body being solved (A if <paramref name="isA"/>) to its system.</summary>
         public static void Stamp(in Eval e, float3 penalty, bool isA, ref AvbdPrimalSystem sys)
         {
             float3x3 K = AvbdMat3.Diagonal(penalty);
@@ -333,7 +303,6 @@ namespace McKrill.Avbd.Reference
             sys.rhsAng += math.mul(jAngT, e.F);
         }
 
-        /// <summary>The dual update of one contact record at the current body poses.</summary>
         public static void Dual(CpuBodyArrays bodies, ref ConstraintRecord c, in AvbdSolverSettings settings)
         {
             BodyStateRecord a = bodies.State[c.ident.x];

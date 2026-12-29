@@ -3,9 +3,6 @@ using System.Globalization;
 
 namespace ByteSizeLib
 {
-    /// <summary>
-    /// Represents a byte size value.
-    /// </summary>
     public struct ByteSize : IComparable<ByteSize>, IEquatable<ByteSize>
     {
         public static readonly ByteSize MinValue = ByteSize.FromBits(0);
@@ -38,7 +35,6 @@ namespace ByteSizeLib
         {
             get
             {
-                // Absolute value is used to deal with negative values
                 if (Math.Abs(this.PetaBytes) >= 1)
                     return ByteSize.PetaByteSymbol;
 
@@ -65,7 +61,6 @@ namespace ByteSizeLib
         {
             get
             {
-                // Absolute value is used to deal with negative values
                 if (Math.Abs(this.PetaBytes) >= 1)
                     return this.PetaBytes;
 
@@ -91,7 +86,6 @@ namespace ByteSizeLib
         public ByteSize(double byteSize)
             : this()
         {
-            // Get ceiling because bits are whole units
             Bits = (long)Math.Ceiling(byteSize * BitsInByte);
 
             Bytes = byteSize;
@@ -132,12 +126,6 @@ namespace ByteSizeLib
             return new ByteSize(value * BytesInPetaByte);
         }
 
-        /// <summary>
-        /// Converts the value of the current ByteSize object to a string.
-        /// The metric prefix symbol (bit, byte, kilo, mega, giga, tera) used is
-        /// the largest metric prefix such that the corresponding value is greater
-        //  than or equal to one.
-        /// </summary>
         public override string ToString()
         {
             return this.ToString("0.##", CultureInfo.CurrentCulture);
@@ -169,7 +157,6 @@ namespace ByteSizeLib
             if (has("KB"))
                 return output(this.KiloBytes);
 
-            // Byte and Bit symbol must be case-sensitive
             if (format.IndexOf(ByteSize.ByteSymbol) != -1)
                 return output(this.Bytes);
 
@@ -310,7 +297,6 @@ namespace ByteSizeLib
 
         public static ByteSize Parse(string s)
         {
-            // Arg checking
 #if NET35
             if (string.IsNullOrEmpty(s) || s.Trim() == "")
                 throw new ArgumentNullException("s", "String is null or whitespace");
@@ -319,8 +305,7 @@ namespace ByteSizeLib
                 throw new ArgumentNullException("s", "String is null or whitespace");
 #endif
 
-            // Get the index of the first non-digit character
-            s = s.TrimStart(); // Protect against leading spaces
+            s = s.TrimStart();
 
             var num = 0;
             var found = false;
@@ -328,7 +313,6 @@ namespace ByteSizeLib
             var decimalSeparator = Convert.ToChar(NumberFormatInfo.CurrentInfo.NumberDecimalSeparator);
             var groupSeparator = Convert.ToChar(NumberFormatInfo.CurrentInfo.NumberGroupSeparator);
 
-            // Pick first non-digit number
             for (num = 0; num < s.Length; num++)
                 if (!(char.IsDigit(s[num]) || s[num] == decimalSeparator || s[num] == groupSeparator))
                 {
@@ -341,20 +325,17 @@ namespace ByteSizeLib
 
             int lastNumber = num;
 
-            // Cut the input string in half
             string numberPart = s.Substring(0, lastNumber).Trim();
             string sizePart = s.Substring(lastNumber, s.Length - lastNumber).Trim();
 
-            // Get the numeric part
             double number;
             if (!double.TryParse(numberPart, NumberStyles.Float | NumberStyles.AllowThousands, NumberFormatInfo.CurrentInfo, out number))
                 throw new FormatException(string.Format("No number found in value '{0}'.", s));
 
-            // Get the magnitude part
             switch (sizePart)
             {
                 case "b":
-                    if (number % 1 != 0) // Can't have partial bits
+                    if (number % 1 != 0)
                         throw new FormatException(string.Format("Can't have partial bits for value '{0}'.", s));
 
                     return FromBits((long)number);

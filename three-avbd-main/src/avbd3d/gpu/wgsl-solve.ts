@@ -1,16 +1,5 @@
-// The 3D AVBD iterations on the GPU: warm starts, one primal (6-DOF Newton) pass per colour,
-// dual updates for joints and contacts, and the velocity update. The constraint math follows
-// ../ref (forces.ts, manifold.ts, solver.ts); rows are folded into a register accumulator as
-// outer products instead of the reference's 3x3 matrix products.
-
 import { BODY_LIFECYCLE_WGSL, PRELUDE_3D, PRIMAL_LANES_WGSL } from './layout.ts';
 
-/**
- * Built-in aux variant only: a dynamic body's incoming velocities decay by exp(-rate dt) (aux.y
- * linear, aux.z angular, 1/s) before the inertial target and warm start use them, once per step.
- * The decayed values are stored so updateVelocities' prevUp (the adaptive warm start's history)
- * is this step's actual starting velocity. Zero rates take no branch: the undamped arithmetic.
- */
 const DAMPING_WGSL = `  if (dynamic && (aux.y > 0.0 || aux.z > 0.0)) {
     vel = vec4f(vel.xyz * exp(-aux.y * dt), vel.w);
     angVel = angVel * exp(-aux.z * dt);
@@ -20,15 +9,14 @@ const DAMPING_WGSL = `  if (dynamic && (aux.y > 0.0 || aux.z > 0.0)) {
 `;
 
 function makeSolveWGSL(bodyAux: boolean, sensorProof = false): string {
-  return /* wgsl */ `
+  return `
 ${PRELUDE_3D}
 ${PRIMAL_LANES_WGSL}
 ${BODY_LIFECYCLE_WGSL}
 
-// Per-dispatch constants, selected with a dynamic uniform offset
 struct PassConstants {
-  color: u32,   // colour solved by this primal dispatch
-  alpha: f32,   // stabilization for this iteration
+  color: u32,
+  alpha: f32,
   pad0: u32,
   pad1: u32,
 }
@@ -36,7 +24,7 @@ struct PassConstants {
 @group(0) @binding(0) var<uniform> params: Params;
 @group(0) @binding(1) var<storage, read_write> bodies: array<Body>;
 @group(0) @binding(2) var<storage, read_write> joints: array<Joint>;
-@group(0) @binding(3) var<storage, read> info: array<vec4i>;  // type, bodyA (-1 = world), bodyB
+@group(0) @binding(3) var<storage, read> info: array<vec4i>;
 @group(0) @binding(4) var<storage, read_write> contacts: array<Contact>;
 @group(0) @binding(8) var<storage, read> manifolds: array<Manifold>;
 @group(0) @binding(5) var<storage, read> adj: array<u32>;
@@ -48,15 +36,10 @@ fn manifoldCount() -> u32 {
   return min(counters[C_MANIFOLDS], params.manifoldCapacity);
 }
 
-/** outer(u, v): row i, column j = u[i] v[j] (WGSL matrices are column-major). */
 fn outer(u: vec3f, v: vec3f) -> mat3x3f {
   return mat3x3f(u * v.x, u * v.y, u * v.z);
 }
 
-/**
- * One body's Newton system [lin crossᵀ; cross ang]·dx = rhs. cross holds row = angular
- * index, column = linear index.
- */
 struct Acc {
   lin: mat3x3f,
   ang: mat3x3f,
@@ -65,7 +48,6 @@ struct Acc {
   rAng: vec3f,
 }
 
-/** Fold one constraint row in: Jacobian (l, a) w.r.t. the body, stiffness k and force f. */
 fn addRow(acc: ptr<function, Acc>, l: vec3f, a: vec3f, k: f32, f: f32) {
   (*acc).lin += outer(l, l) * k;
   (*acc).ang += outer(a, a) * k;
@@ -73,8 +55,6 @@ fn addRow(acc: ptr<function, Acc>, l: vec3f, a: vec3f, k: f32, f: f32) {
   (*acc).rLin += l * f;
   (*acc).rAng += a * f;
 }
-
-// --- Joints and springs -----------------------------------------------------------------------
 
 fn anchorA(k: Joint, a: i32) -> vec3f {
   if (a < 0) { return k.rA.xyz; }
@@ -90,12 +70,6 @@ fn jointLinC(k: Joint, a: i32, b: i32) -> vec3f {
   return anchorA(k, a) - (qrotate(bodies[b].rot, k.rB.xyz) + bodies[b].pos.xyz);
 }
 
-/**
- * The angle lock's error: the turn from rotB to rotA·rest (the demo's qsub, 2·vec(q·rotB⁻¹)), in
- * length units by the torque arm. The identity rest gives the demo's qsub(rotA, rotB). q and -q
- * are one rotation, so the quaternion between them is taken in the hemisphere with w >= 0: the
- * short way round, and always restoring (rest, or the two bodies' quaternions, may carry either sign).
- */
 fn jointAngC(k: Joint, a: i32, b: i32) -> vec3f {
   let qb = bodies[b].rot;
   var d = qmul(qmul(rotA(a), k.rest), qconj(qb) / dot(qb, qb));
@@ -103,7 +77,6 @@ fn jointAngC(k: Joint, a: i32, b: i32) -> vec3f {
   return d.xyz * 2.0 * k.lamAng.w;
 }
 
-/** Stabilized linear / angular constraints (Eq. 18 on hard rows). */
 fn jointLinRows(k: Joint, a: i32, b: i32, alpha: f32) -> vec3f {
   return jointLinC(k, a, b) - select(vec3f(0.0), k.c0Lin.xyz * alpha, k.penLin.w >= HARD);
 }
@@ -133,19 +106,15 @@ fn addJoint(acc: ptr<function, Acc>, j: u32, alpha: f32, i: u32) {
     return;
   }
 
-  // Ball-socket rows
   if (dot(k.penLin.xyz, k.penLin.xyz) > 0.0) {
     let F = k.penLin.xyz * jointLinRows(k, a, b, alpha) + k.lamLin.xyz;
-    // Jacobian: sg·I (linear) and skew(-rA) for A, skew(rB) for B (angular); rows below
     var r: vec3f;
     if (isA) { r = qrotate(bodies[a].rot, k.rA.xyz); }
     else { r = -qrotate(bodies[b].rot, k.rB.xyz); }
-    // Row m of skew(-r): (-r) × e_m... written out: skew(v) rows (0,-vz,vy), (vz,0,-vx), (-vy,vx,0)
     let v = -r;
     addRow(acc, vec3f(sg, 0.0, 0.0), vec3f(0.0, -v.z, v.y), k.penLin.x, F.x);
     addRow(acc, vec3f(0.0, sg, 0.0), vec3f(v.z, 0.0, -v.x), k.penLin.y, F.y);
     addRow(acc, vec3f(0.0, 0.0, sg), vec3f(-v.y, v.x, 0.0), k.penLin.z, F.z);
-    // Diagonally lumped geometric stiffness (Sec. 3.5): column norms of -(r·F) I + r Fᵀ
     let rf = dot(r, F);
     let g = vec3f(
       length(r * F.x - vec3f(rf, 0.0, 0.0)),
@@ -154,7 +123,6 @@ fn addJoint(acc: ptr<function, Acc>, j: u32, alpha: f32, i: u32) {
     (*acc).ang += mat3x3f(vec3f(g.x, 0.0, 0.0), vec3f(0.0, g.y, 0.0), vec3f(0.0, 0.0, g.z));
   }
 
-  // Angle-lock rows: Jacobian sg·torqueArm·I on the angular part
   if (dot(k.penAng.xyz, k.penAng.xyz) > 0.0) {
     let F = k.penAng.xyz * jointAngRows(k, a, b, alpha) + k.lamAng.xyz;
     let s = sg * k.lamAng.w;
@@ -164,9 +132,6 @@ fn addJoint(acc: ptr<function, Acc>, j: u32, alpha: f32, i: u32) {
   }
 }
 
-// --- Contacts ---------------------------------------------------------------------------------
-
-/** What a contact needs of one body, loaded once per pair: rotation and displacement since x-. */
 struct PairBody {
   index: u32,
   rot: vec4f,
@@ -179,25 +144,16 @@ fn pairBody(i: u32) -> PairBody {
   return PairBody(i, rot, bodies[i].pos.xyz - bodies[i].initialPos.xyz, qsub(rot, bodies[i].initialRot));
 }
 
-/**
- * One contact point evaluated at the current poses: C, the force and the lever arms (callers
- * rebuild their own angular Jacobian rows from these; keeping all six rows live cost
- * registers, and the primal ran 60% slower on mixed piles).
- */
 struct ContactEval {
   rAW: vec3f,
   rBW: vec3f,
   C: vec3f,
-  F: vec3f,        // cone-clamped force
+  F: vec3f,
   frictionScale: f32,
   bounds: f32,
 }
 
 fn evalContact(k: Contact, basis: mat3x3f, friction: f32, A: PairBody, B: PairBody, alpha: f32) -> ContactEval {
-  // Lever arms at the current rotation, as the reference does for boxes. Sphere contacts use
-  // the step-start rotation instead (the Taylor point x-): a rolling sphere turns ~0.1 rad per
-  // step, and a lever arm rotated with it puts a false separation into the normal row, so the
-  // sphere sank through the ground while gaining energy.
   var rotA = A.rot;
   var rotB = B.rot;
   if ((k.key & ~STICK_BIT) == SPHERE_FEATURE || (k.key & SDF_ROLLING_BIT) != 0u) {
@@ -208,8 +164,6 @@ fn evalContact(k: Contact, basis: mat3x3f, friction: f32, A: PairBody, B: PairBo
   e.rAW = qrotate(rotA, k.rA);
   e.rBW = qrotate(rotB, k.rB);
 
-  // Taylor series approximation of C(x) about x- (Sec. 4), one row per basis vector l, with
-  // angular Jacobians rA × l and rB × (-l)
   let n = basis[0];
   let t1 = basis[1];
   let t2 = basis[2];
@@ -219,7 +173,6 @@ fn evalContact(k: Contact, basis: mat3x3f, friction: f32, A: PairBody, B: PairBo
     k.c0y * keep + dot(t1, A.dLin) - dot(t1, B.dLin) + dot(cross(e.rAW, t1), A.dAng) + dot(cross(e.rBW, -t1), B.dAng),
     k.c0z * keep + dot(t2, A.dLin) - dot(t2, B.dLin) + dot(cross(e.rAW, t2), A.dAng) + dot(cross(e.rBW, -t2), B.dAng));
   var F = k.pen * e.C + k.lam;
-  // Normal pushes only; friction is clamped to the cone
   F.x = min(F.x, 0.0);
   e.bounds = abs(F.x) * friction;
   e.frictionScale = length(F.yz);
@@ -230,8 +183,6 @@ fn evalContact(k: Contact, basis: mat3x3f, friction: f32, A: PairBody, B: PairBo
   return e;
 }
 
-// --- Warm start -------------------------------------------------------------------------------
-
 @compute @workgroup_size(64)
 fn warmStartJoints(@builtin(global_invocation_id) gid: vec3u) {
   let j = gid.x;
@@ -240,8 +191,6 @@ fn warmStartJoints(@builtin(global_invocation_id) gid: vec3u) {
   let a = info[j].y;
   let b = info[j].z;
   if ((a >= 0 && !bodyEnabled(u32(a))) || !bodyEnabled(u32(b))) { return; }
-  // Only the fields that change are stored back (not the anchors or the rests: a joint record is
-  // 160 bytes, and a joint-heavy scene runs this over every one)
   joints[j].c0Lin = vec4f(jointLinC(k, a, b), 0.0);
   joints[j].c0Ang = vec4f(jointAngC(k, a, b), k.c0Ang.w);
   if ((a >= 0 && bodyCold(u32(a))) || bodyCold(u32(b))) {
@@ -254,24 +203,14 @@ fn warmStartJoints(@builtin(global_invocation_id) gid: vec3u) {
   let decay = params.alpha * params.gamma;
   joints[j].lamLin = vec4f(k.lamLin.xyz * decay, k.lamLin.w);
   joints[j].lamAng = vec4f(k.lamAng.xyz * decay, k.lamAng.w);
-  // Penalties decay, stay within bounds, and never exceed the material stiffness
   joints[j].penLin = vec4f(min(clamp(k.penLin.xyz * params.gamma, vec3f(PENALTY_MIN), vec3f(PENALTY_MAX)), vec3f(k.penLin.w)), k.penLin.w);
   joints[j].penAng = vec4f(min(clamp(k.penAng.xyz * params.gamma, vec3f(PENALTY_MIN), vec3f(PENALTY_MAX)), vec3f(k.penAng.w)), k.penAng.w);
 }
 
-/**
- * The wind on a sail (a thin plate): pressure drag ½ρC_d A (n·u)|n·u| along its normal n, u
- * the wind relative to the plate, plus skin friction along the plate (6% of that
- * coefficient), which streams a flag out downwind. The wind gusts in time and across space,
- * sideways too (a few travelling sines), so a flag lying along it still catches it and
- * ripples. The pressure is linearised implicitly in the plate's normal speed (divided by
- * 1 + dt ∂a/∂v): a light plate in real air is stiff, and explicit drag would blow up.
- */
 fn windAccel(i: u32, x: vec3f, rot: vec4f, v: vec3f) -> vec3f {
   let t = f32(params.step) * params.dt;
   let w = params.wind.xyz;
   let speed = length(w);
-  // Gusts travel downwind: phases in the wind's frame (a downwind, c across)
   let d = select(vec3f(1.0, 0.0, 0.0), w / speed, speed > 1e-6);
   let side = vec3f(-d.y, d.x, 0.0);
   let a = dot(x, d);
@@ -284,7 +223,7 @@ fn windAccel(i: u32, x: vec3f, rot: vec4f, v: vec3f) -> vec3f {
   let u = w * (1.0 + g * along) + (side * (0.25 * across) + vec3f(0.0, 0.0, 0.1 * lift)) * (g * speed) - v;
   let n = qrotate(rot, vec3f(0.0, 0.0, 1.0));
   let size = bodies[i].size;
-  let k = params.wind.w * size.x * size.y / size.w; // ½ρC_d A / m
+  let k = params.wind.w * size.x * size.y / size.w;
   let un = dot(u, n);
   let ut = u - n * un;
   return n * (k * un * abs(un) / (1.0 + 2.0 * params.dt * k * abs(un))) + ut * (0.06 * k * length(ut));
@@ -294,7 +233,7 @@ fn windAccel(i: u32, x: vec3f, rot: vec4f, v: vec3f) -> vec3f {
 fn warmStartBodies(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= params.bodyCount || !bodyEnabled(i)) { return; }
-${bodyAux ? '  let aux = bodyAux[i];\n' : ''}  // Field-wise loads and stores: only the poses change (whole-record copies moved 320 bytes)
+${bodyAux ? '  let aux = bodyAux[i];\n' : ''}
   let pos = bodies[i].pos;
   let rot = bodies[i].rot;
   ${bodyAux ? 'var' : 'let'} vel = bodies[i].vel;
@@ -303,49 +242,31 @@ ${bodyAux ? '  let aux = bodyAux[i];\n' : ''}  // Field-wise loads and stores: o
   let g = params.gravity${bodyAux ? ' * aux.x' : ''};
   let dynamic = bodies[i].size.w > 0.0;
 ${bodyAux ? DAMPING_WGSL : ''}
-  // Inertial target (Eq. 2), with the wind's push on sails as a second external force
   var inertialPos = pos.xyz + vel.xyz * dt;
   if (dynamic) { inertialPos += params.up.xyz * (g * (dt * dt)); }
   if (dynamic && bodies[i].angVel.w == SHAPE_SAIL) { inertialPos += windAccel(i, pos.xyz, rot, vel.xyz) * (dt * dt); }
   bodies[i].inertialPos = vec4f(inertialPos, bodies[i].inertialPos.w);
   bodies[i].inertialRot = qadd(rot, angVel * dt);
 
-  // Adaptive warm start (original VBD paper), along up; vel.w holds last step's velocity along up. With
-  // FLAG_START_AT_REST a body slower than REST_SPEED starts from x- instead: at few
-  // iterations a resting stack never corrects the extrapolated guess, which pumps tall walls
-  // until they buckle (docs/FINDINGS.md, Stage 8m)
   var w = 0.0;
   if (abs(g) > 0.0) { w = clamp((dot(vel.xyz, params.up.xyz) - vel.w) / dt * sign(g) / abs(g), 0.0, 1.0); }
   let slow = length(vel.xyz) + length(angVel) * bodies[i].moment.w < REST_SPEED;
   let atRest = (params.flags & FLAG_START_AT_REST) != 0u && slow;
 
-  // Collision has consumed the rewritten-slot flag.
   bodies[i].initialPos = vec4f(pos.xyz, 0.0);
   bodies[i].initialRot = rot;
   if (dynamic && !atRest) {
     bodies[i].pos = vec4f(pos.xyz + vel.xyz * dt + params.up.xyz * (g * (w * dt * dt)), pos.w);
     bodies[i].rot = qadd(rot, angVel * dt);
   }
-  // A fixed body with a velocity is kinematic: it moves by it over the step, from where it
-  // started (initialPos), so what it touches sees it slide and is pushed and carried along
   if (!dynamic && (any(vel.xyz != vec3f(0.0)) || any(angVel != vec3f(0.0)))) {
     bodies[i].pos = vec4f(pos.xyz + vel.xyz * dt, pos.w);
     bodies[i].rot = qadd(rot, angVel * dt);
   }
 }
 
-// --- Primal: one colour -----------------------------------------------------------------------
-
-/** A partial system per body slot handed between lanes (primal). */
 var<workgroup> partials: array<Acc, 32>;
 
-/**
- * One colour's bodies, lanesFor(colour size) threads per body: each lane accumulates every
- * lanes-th adjacency entry, the partial systems are summed in workgroup memory (halving the
- * lanes each round), and lane 0 solves. Bodies of one colour share no constraint, so writing
- * poses in place never races with a neighbour's read for a proper colouring. A clashing
- * colour keeps the same buckets and lanes but runs its workgroup chunks in a defined order.
- */
 var<workgroup> serialColor: u32;
 @compute @workgroup_size(64)
 fn primal(@builtin(local_invocation_id) lid: vec3u, @builtin(workgroup_id) wid: vec3u) {
@@ -368,13 +289,10 @@ fn primalChunks(c: u32, local: u32) {
   let threads = workgroupUniformLoad(&serialThreads);
   for (var chunk = 0u; chunk < groupsFor(threads); chunk++) {
     primalColor(c, local, chunk, 1u);
-    // Every pose write in this chunk is visible before the next chunk reads neighbours.
     storageBarrier();
   }
 }
 
-// All work stays in one workgroup, including buckets larger than one chunk. Colours
-// remain ordered; independent bodies within a colour can be solved chunk by chunk.
 var<workgroup> sparseThreads: u32;
 @compute @workgroup_size(64)
 fn primalSparse(@builtin(local_invocation_id) lid: vec3u) {
@@ -409,7 +327,6 @@ fn primalColor(c: u32, local: u32, group: u32, serial: u32) {
     live = bodyEnabled(i);
     if (live) { acc = accumulate(i, lane, lanes); }
   }
-  // Lanes s..2s-1 hand their sums to lanes 0..s-1 (constant bounds keep the barriers uniform)
   for (var s = 4u; s > 0u; s >>= 1u) {
     let merging = s < lanes;
     if (merging && lane >= s && lane < 2u * s) { partials[slot * s + lane - s] = acc; }
@@ -424,15 +341,10 @@ fn primalColor(c: u32, local: u32, group: u32, serial: u32) {
     }
     workgroupBarrier();
   }
-  // Workgroup-memory reduction barriers do not order the storage reads against pose writes.
   if (serial != 0u) { storageBarrier(); }
   if (live && lane == 0u) { finishBody(i, acc); }
 }
 
-/**
- * Body i's Newton system from adjacency entries lane, lane + lanes, ... (lane 0 also adds the
- * inertia terms); lanes > 1 split a body's constraints across threads.
- */
 fn accumulate(i: u32, lane: u32, lanes: u32) -> Acc {
   let pos = bodies[i].pos;
   let rot = bodies[i].rot;
@@ -447,11 +359,6 @@ fn accumulate(i: u32, lane: u32, lanes: u32) -> Acc {
     acc.rAng = I * qsub(rot, bodies[i].inertialRot);
   }
 
-  // One flat loop over joints and contact points: each iteration handles one point, loading
-  // its pair when the previous pair runs out. Only what the point needs stays live across
-  // iterations (partner and own rotation/displacement, the normal): live registers limit
-  // how many threads hide memory latency, and mixed piles run in small, latency-bound
-  // per-colour dispatches.
   var e = adj[i] + lane;
   let end = adj[i + 1u];
   var c = 0u;
@@ -487,7 +394,6 @@ ${sensorProof ? `      let count = pairCount(mf);
     c++;
     let basis = orthonormal(normal);
     let ev = evalContact(k, basis, friction, A, B, pc.alpha);
-    // This body's rows: linear ±l, angular r × (±l)
     let sg = select(-1.0, 1.0, isA);
     let r = select(ev.rBW, ev.rAW, isA);
     let l0 = basis[0] * sg;
@@ -500,15 +406,9 @@ ${sensorProof ? `      let count = pairCount(mf);
   return acc;
 }
 
-/** Solve body i's 6x6 system and apply the update (Eq. 4). */
 fn finishBody(i: u32, acc: Acc) {
   let pos = bodies[i].pos;
   let rot = bodies[i].rot;
-  // LDLᵀ solve of the 6x6 SPD system (maths.h solve), lower triangle only. Each pivot is floored
-  // at 1e-5 of its diagonal: in f32 a direction held only by a light body's inertia, under
-  // contacts near PENALTY_MAX (a sliver on its edge under a slab), cancels to noise and can come
-  // out negative, and the step then climbs until the body is Inf, then NaN. The floor stiffens
-  // just that direction, and only when it is that ill-conditioned (pivot.gpu.test.ts).
   let A11 = acc.lin[0][0];
   let A21 = acc.lin[0][1]; let A22 = acc.lin[1][1];
   let A31 = acc.lin[0][2]; let A32 = acc.lin[1][2]; let A33 = acc.lin[2][2];
@@ -552,12 +452,9 @@ fn finishBody(i: u32, acc: Acc) {
   let v2 = y2 / D2 - L32 * v3 - L42 * w1 - L52 * w2 - L62 * w3;
   let v1 = y1 / D1 - L21 * v2 - L31 * v3 - L41 * w1 - L51 * w2 - L61 * w3;
 
-  // dx = -A⁻¹ rhs (Eq. 4)
   bodies[i].pos = vec4f(pos.xyz - vec3f(v1, v2, v3), pos.w);
   bodies[i].rot = qadd(rot, -vec3f(w1, w2, w3));
 }
-
-// --- Dual -------------------------------------------------------------------------------------
 
 fn dualJoint(j: u32) {
   let t = info[j].x;
@@ -583,11 +480,6 @@ fn dualJoint(j: u32) {
     let C = jointAngRows(k, a, b, alpha);
     if (penAng.w >= HARD) {
       lamAng = vec4f(penAng.xyz * C + lamAng.xyz, lamAng.w);
-      // Yield (a plastic joint, see layout.ts J_YIELD): the force asked of a rigid angle lock
-      // is past yield but short of fracture, so the bend becomes the new rest (the error and
-      // the step's reference error with it: else stabilization, Eq. 18, would pull 99% of the
-      // bend back) and the force carried is cut back to yield. Perfectly plastic: the joint
-      // holds the bend with nothing more than yield, and lets the rest go on bending.
       let yieldForce = k.c0Ang.w;
       if (yieldForce < BIG) {
         let force = length(lamAng.xyz);
@@ -597,15 +489,10 @@ fn dualJoint(j: u32) {
         }
       }
     }
-    // A yielding row is at its bound, as a clamped force: its penalty is not ramped
     if (!yielded) {
       penAng = vec4f(min(penAng.xyz + abs(C) * params.betaAng, vec3f(min(penAng.w, PENALTY_MAX))), penAng.w);
     }
   }
-  // A joint that gave moves its rest to where the bodies are. If it has then bent past its limit
-  // (layout.ts J_BREAK_BEND: the turn from the rest it started with to this one) it breaks, which
-  // is how a sustained overload tears a plastic joint: yield cuts its force back before the
-  // fracture test below sees more than a sudden jump
   var rest = k.rest;
   var bentOff = false;
   if (yielded) {
@@ -615,8 +502,6 @@ fn dualJoint(j: u32) {
       bentOff = 2.0 * atan2(length(d.xyz), abs(d.w)) > k.rB.w;
     }
   }
-  // Fracture: the joint stops acting for good (the CPU deletes it). A negative threshold (not in
-  // the paper: GpuSolver3D.appendJoints) breaks on the linear force too, at the same limit
   let linear = frac < 0.0 && dot(lamLin.xyz, lamLin.xyz) > limit * limit;
   if ((limit < BIG && (dot(lamAng.xyz, lamAng.xyz) > limit * limit || linear)) || bentOff) {
     penLin = vec4f(0.0);
@@ -646,9 +531,7 @@ ${sensorProof ? `  let count = pairCount(mf);
   for (var c = mf.ids.z; c < end; c++) {
     let k = contacts[c];
     let e = evalContact(k, basis, mf.geo.w, A, B, pc.alpha);
-    // Write back only what changes (lambda, penalty, stick): the dual is bandwidth-bound
     contacts[c].lam = e.F;
-    // Ramp the penalty where the force is within its bounds (Eq. 16)
     var pen = k.pen;
     if (e.F.x < 0.0) { pen.x = min(pen.x + params.betaLin * abs(e.C.x), PENALTY_MAX); }
     if (e.frictionScale <= e.bounds) {
@@ -661,7 +544,6 @@ ${sensorProof ? `  let count = pairCount(mf);
   }
 }
 
-/** Dual update of every constraint: joints first, then contact pairs (one dispatch). */
 @compute @workgroup_size(64)
 fn dual(@builtin(global_invocation_id) gid: vec3u) {
   let id = gid.x;
@@ -673,7 +555,6 @@ fn dual(@builtin(global_invocation_id) gid: vec3u) {
 fn updateVelocities(@builtin(global_invocation_id) gid: vec3u) {
   let i = gid.x;
   if (i >= params.bodyCount || !bodyEnabled(i)) { return; }
-  // This step's starting velocity along up, for the next step's adaptive warm start
   let prevUp = dot(bodies[i].vel.xyz, params.up.xyz);
   if (bodies[i].size.w > 0.0) {
     bodies[i].vel = vec4f((bodies[i].pos.xyz - bodies[i].initialPos.xyz) / params.dt, prevUp);
@@ -685,13 +566,9 @@ fn updateVelocities(@builtin(global_invocation_id) gid: vec3u) {
 `;
 }
 
-/** Advanced custom-solve source: retain the established body/filter binding contract. */
 export const solveWGSL = makeSolveWGSL(false);
-/** @internal Built-in integrator variant; only warmStartBodies uses the aux binding. */
 export const solveBodyAuxWGSL = makeSolveWGSL(true);
 
-/** @internal Experimental standard-contact proof only. */
 export const sensorProofSolveWGSL = makeSolveWGSL(true, true);
 
-// Private native activation uses the same nonresponse guards as the bounded proof.
 export const nativeSensorSolveWGSL = makeSolveWGSL(true, true);

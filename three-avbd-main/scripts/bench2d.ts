@@ -1,5 +1,3 @@
-// CPU scaling baseline for the GPU-shaped 2D solver: ms per step by phase on the benchmark
-// scenes. Usage: node --experimental-transform-types scripts/bench2d.ts [frames]
 import { createSim, type SoaSim } from '../src/avbd2d/sim.ts';
 import { benchScenes } from '../src/avbd2d/bench-scenes.ts';
 

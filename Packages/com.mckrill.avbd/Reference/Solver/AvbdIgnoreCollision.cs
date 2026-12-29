@@ -1,9 +1,5 @@
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// A force with no physical effect. Its presence between two bodies stops the broadphase from
-    /// creating a manifold for them (see <see cref="AvbdBody.ConstrainedTo"/>).
-    /// </summary>
     public sealed class AvbdIgnoreCollision : AvbdForce
     {
         public AvbdIgnoreCollision(ReferenceSolver solver, AvbdBody bodyA, AvbdBody bodyB)

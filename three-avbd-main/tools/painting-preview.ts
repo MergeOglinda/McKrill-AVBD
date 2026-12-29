@@ -1,8 +1,3 @@
-// Headless run of the painting scene (src/avbd3d/painting.ts): pours the spheres, reports how
-// long it takes, whether anything overflowed or escaped the box, and writes the finished
-// picture (each sphere coloured by the painting at its final spot) as raw RGB. Run from the
-// repo root:
-//   node --experimental-transform-types tools/painting-preview.ts <image.rgb> <imgW> <imgH> [bodies] [out.rgb] [twice]
 import { readFileSync, writeFileSync } from 'node:fs';
 import { create, globals } from 'webgpu';
 
@@ -62,7 +57,6 @@ const run = await pour();
 const { bodies, first } = run;
 console.log(`poured ${layout.bodies} spheres in ${layout.steps} steps: ${(run.ms / 1000).toFixed(1)} s (${(run.ms / layout.steps).toFixed(2)} ms/step), overflow ${run.overflow}`);
 
-// Where they ended up
 const { width: w, boxHeight: bh, depth: d, radius: r } = layout;
 const zs: number[] = [];
 let escaped = 0;
@@ -87,7 +81,6 @@ if (twice) {
   console.log(differ === 0 ? 'second run: IDENTICAL' : `second run: ${differ} words differ`);
 }
 
-// The finished picture: discs coloured by the painting at their final spot
 const xs = new Float32Array(layout.bodies), zf = new Float32Array(layout.bodies);
 for (let k = 0; k < layout.bodies; k++) {
   xs[k] = bodies[(first + k) * BODY_FLOATS];

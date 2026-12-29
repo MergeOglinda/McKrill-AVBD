@@ -53,7 +53,6 @@ async function main() {
   }
   function setPaused(value: boolean) { frameQueue.resetTime(); paused = value; last = performance.now(); summary(); }
   const perf = browserPerformance({ canvas: renderer.domElement,
-    // This adapter exists across scene reloads; only the current world's queue is used at capture end.
     get device() { return simulation!.world.device; },
     context: () => ({ demo: 'released', scene: prepared!.capture.scene, sceneId: Number(select.value),
       profile: profile.value, comparison: comparison.checked, frameStart: frame,
@@ -120,7 +119,6 @@ async function main() {
         mesh.castShadow = !fixed; mesh.receiveShadow = true; group.add(mesh);
       }
       frame = 0; last = performance.now(); lastMeasured = 0;
-      // Reset and a change of settings rebuild the same scene: keep the camera the viewer set (the Frame button re-fits it)
       if (framing.needsFraming(id)) { frameView(); framing.markFramed(id); }
       summary(); dirty = true;
       document.querySelector<HTMLElement>('#reference-note')!.textContent = comparison.checked
@@ -156,7 +154,6 @@ async function main() {
   await load();
   renderer.setAnimationLoop((time: number) => {
     if (document.hidden) return;
-    // Preserve last: the next submitted frame consumes the deferred wall time.
     if (!paused && !comparison.checked && !frameQueue.available) return;
     perf.beginFrame(time);
     const dt = Math.max(0, (time - last) / 1000); last = time; controls.update();

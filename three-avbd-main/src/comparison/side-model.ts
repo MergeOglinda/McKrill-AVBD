@@ -1,19 +1,13 @@
-// DOM-free pieces of the side-by-side page (compare-side.html): scene families with a
-// body-count/scale choice, validity labels, URL settings and a rolling timing window.
 import { DEFAULTS } from './run.ts';
 import { CASES, SCENE_VALIDITY, type CaseName } from './scenes.ts';
 
-/** A scene family: cases that differ only in count or scale, e.g. rest-grid-100/1k/10k. */
 export interface Family { id: string; label: string; scaleLabel: string; members: { scale: string; name: CaseName }[]; }
 
 const SCALED = /^(.*)-(\d+k?)(-settled)?$/;
-/** Group `CASES` into families; single-case scenes are one-member families. Order follows `CASES`. */
 export function sceneFamilies(): Family[] {
   const families = new Map<string, Family>();
   for (const name of CASES) {
     const m = SCALED.exec(name);
-    // Names whose number is part of a fixed scene (sphere-pile-100, its HCP variant, stack-50,
-    // chain-20) have no siblings; they still end up as one-member families.
     const id = m ? `${m[1]}-N${m[3] ?? ''}` : name;
     const scale = m ? m[2] : '';
     const family = families.get(id) ?? { id, label: id, scaleLabel: id.startsWith('impact-') ? 'Mass ratio' : 'Bodies', members: [] };
@@ -30,7 +24,6 @@ export function familyOf(name: CaseName, families = sceneFamilies()): Family {
 }
 
 export type Validity = 'valid' | 'invalid' | 'unclassified';
-/** `valid`/`invalid` for resting and pile scenes per SCENE_VALIDITY; dynamics scenes are unclassified. */
 export function validity(name: CaseName): { kind: Validity; note: string } {
   const v = SCENE_VALIDITY[name];
   if (!v) return { kind: 'unclassified', note: 'dynamics scene; no resting claim' };
@@ -56,7 +49,6 @@ const positiveInt = (v: string | null, fallback: number) => {
   const n = Number(v);
   return v !== null && Number.isInteger(n) && n >= 1 && n <= 64 ? n : fallback;
 };
-/** Settings from a query string; unknown or invalid values fall back to the defaults. */
 export function parseSettings(query: string): SideSettings {
   const q = new URLSearchParams(query), d = SIDE_DEFAULTS;
   const scene = q.get('scene');
@@ -73,7 +65,6 @@ export function parseSettings(query: string): SideSettings {
     paused: flag(q.get('paused'), d.paused),
   };
 }
-/** The query string for `s`, listing only values that differ from the defaults. */
 export function formatSettings(s: SideSettings): string {
   const q = new URLSearchParams(), d = SIDE_DEFAULTS;
   if (s.scene !== d.scene) q.set('scene', s.scene);
@@ -88,7 +79,6 @@ export function formatSettings(s: SideSettings): string {
   return text ? `?${text}` : '';
 }
 
-/** Mean and p95 over the last `size` samples. */
 export class RollingStats {
   private readonly values: number[] = [];
   readonly size: number;

@@ -1,4 +1,3 @@
-// A standalone consumer: imports only the installed package and Three.js.
 import * as THREE from 'three/webgpu';
 import { BodyMesh, World } from 'three-avbd';
 
@@ -45,10 +44,8 @@ try {
     renderer.setPixelRatio(pixelRatio());
     renderer.setSize(innerWidth, innerHeight);
   });
-  // Useful for inspecting async state in DevTools; never read back every frame just to draw.
   Object.assign(window, { world, crate, ball });
 } catch (error) {
-  // Only resources created by this example are retired; never reload user state to recover.
   try { world?.destroy(); } catch (cleanupError) { console.error(cleanupError); }
   try { renderer?.dispose(); } catch (cleanupError) { console.error(cleanupError); }
   renderer?.domElement.remove();

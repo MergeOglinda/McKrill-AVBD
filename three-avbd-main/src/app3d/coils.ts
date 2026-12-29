@@ -1,8 +1,3 @@
-// Coil springs drawn between two moving points, built entirely in the vertex shader: a tube
-// template (u along the spring, psi around the wire) is wound into a helix about the line from
-// p0 to p1, so a spring stretches and turns with its bodies without any CPU work. The ends
-// taper onto the axis so the wire meets its anchors.
-
 import { abs, cos, cross, float, length, max, normalize, positionGeometry, select, sin, smoothstep, transformNormalToView, vec3 } from 'three/tsl';
 import * as THREE from 'three/webgpu';
 import { LOOK } from './look.ts';
@@ -11,7 +6,6 @@ type Vec3 = THREE.Node<'vec3'>;
 
 const TURNS = 10;
 
-/** The tube template: x = u in [0, 1] along the spring, y = psi around the wire. */
 export function coilGeometry(turns = TURNS, perTurn = 20, around = 8): THREE.BufferGeometry {
   const along = turns * perTurn;
   const positions: number[] = [];
@@ -30,7 +24,6 @@ export function coilGeometry(turns = TURNS, perTurn = 20, around = 8): THREE.Buf
   return geometry;
 }
 
-/** A steel material winding the template between `p0` and `p1` (world space, per instance). */
 export function coilMaterial(p0: Vec3, p1: Vec3, radius = 0.28, wire = 0.045, turns = TURNS): THREE.MeshStandardNodeMaterial {
   const u = positionGeometry.x;
   const psi = positionGeometry.y;

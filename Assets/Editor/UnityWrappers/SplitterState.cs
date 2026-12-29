@@ -5,9 +5,6 @@ using UnityEngine;
 
 namespace ProfilerDataExporter
 {
-    /// <summary>
-    /// Wrapper for unity internal SplitterState class
-    /// </summary>
     public class SplitterState
     {
         private static readonly Type SplitterStateType = typeof(Editor).Assembly.GetType("UnityEditor.SplitterState");

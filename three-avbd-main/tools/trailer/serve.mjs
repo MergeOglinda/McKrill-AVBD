@@ -1,6 +1,3 @@
-// The trailer rig's local server (see README.md): serves rig.js and shots.js for the page to
-// import, and saves what the page records into clips/ (clips, and the shots' numbers in
-// stats.json, merged so re-recording a few shots keeps the others').
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';

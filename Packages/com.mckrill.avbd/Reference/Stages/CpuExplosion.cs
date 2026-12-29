@@ -2,7 +2,6 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>One explosion for <see cref="CpuPredict"/>: what <see cref="AvbdSolver.Explode"/> queues, with the seed the solver gave it.</summary>
     internal struct CpuExplosion
     {
         public float3 center;
@@ -11,16 +10,10 @@ namespace McKrill.Avbd.Reference
         public uint seed;
     }
 
-    /// <summary>
-    /// CPU oracle for the explosions of stage P: the same arithmetic as ApplyExplosions in Shaders/Compute/AvbdPredict.compute and the hash in
-    /// Shaders/Include/AvbdExplosions.hlsl.
-    /// </summary>
     internal static class CpuExplosionMath
     {
-        /// <summary>Mirrors AVBD_EXPLOSION_KICK.</summary>
         public const float Kick = 0.25f;
 
-        /// <summary>Mirrors AvbdExplosionHash (PCG).</summary>
         public static uint Hash(uint x)
         {
             unchecked
@@ -31,7 +24,6 @@ namespace McKrill.Avbd.Reference
             }
         }
 
-        /// <summary>Mirrors AvbdExplosionRandom: three numbers in [-1, 1) for a body and an explosion.</summary>
         public static float3 Random(uint slot, uint seed)
         {
             unchecked
@@ -43,10 +35,6 @@ namespace McKrill.Avbd.Reference
             }
         }
 
-        /// <summary>
-        /// Mirrors ApplyExplosions: changes the velocities of the body (linear, previous linear and angular) for every explosion that reaches it.
-        /// Returns true if one did.
-        /// </summary>
         public static bool Apply(uint slot, float mass, float3 moments, float3 size, quaternion rotation, float3 position,
             CpuExplosion[] explosions, int count, ref float3 linearVel, ref float3 prevLinearVel, ref float3 angularVel)
         {

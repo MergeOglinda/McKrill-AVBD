@@ -1,12 +1,10 @@
-// Iteration-count sweep on the GPU: quality metrics (does the physics still hold?) and cost
-// per step, for choosing the default iteration count. Usage: pnpm sweep2d
 import { boxRain, pyramid } from '../src/avbd2d/bench-scenes.ts';
 import { BODY_FLOATS } from '../src/avbd2d/gpu/layout.ts';
 import { GpuSolver2D } from '../src/avbd2d/gpu/solver.ts';
 import { parallelParams, Solver } from '../src/avbd2d/ref/solver.ts';
 import { sceneByName } from '../src/avbd2d/sim.ts';
 import { SoaSolver2D } from '../src/avbd2d/soa/solver.ts';
-import { device, skip } from '../tests-gpu/device.ts';
+import { device, skip } from './gpu-device.ts';
 import { compare } from '../src/avbd2d/gpu/timing.ts';
 
 if (!device) {

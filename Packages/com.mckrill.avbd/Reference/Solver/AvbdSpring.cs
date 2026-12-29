@@ -2,10 +2,6 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// Standard spring between a point on A and a point on B (both in body space), a port of upstream's
-    /// Spring. It is a plain force: no multiplier, no penalty, nothing to update in the dual step.
-    /// </summary>
     public sealed class AvbdSpring : AvbdForce
     {
         public float3 rA;
@@ -13,7 +9,6 @@ namespace McKrill.Avbd.Reference
         public float rest;
         public float stiffness;
 
-        /// <param name="rest">Rest length. A negative value means "use the current distance".</param>
         public AvbdSpring(ReferenceSolver solver, AvbdBody bodyA, AvbdBody bodyB, float3 rA, float3 rB, float stiffness, float rest = -1f)
             : base(solver, bodyA, bodyB)
         {

@@ -1,11 +1,3 @@
-// Paper Fig. 6 (Giles & Andrews 2026, Sec. 4.3): bunny and cow dropped onto a ground plane
-// from randomized orientations; maximum penetration depth per frame, sweeping the cache size,
-// the stochastic sample budget and uniform vs curvature sampling. Runs on the production GPU
-// path with the released parameters. All rollouts of one configuration share a World, spaced
-// so that only body/ground pairs exist. Penetration is exact against the plane: the lowest
-// source mesh vertex below y = 0. A wide floor approximates the plane; any edge or bottom escape
-// invalidates the plane comparison and is retained in the report. 'dense' uses an independent
-// 1000-point mesh-surface plane-contact analogue; the paper's exact sample set is unavailable. Bounded and sequential; no timing claims.
 import { readFile, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { DensePlaneOracle, denseSurfacePoints } from './sdf-dense-plane.ts';
@@ -26,7 +18,6 @@ const gpu=create([]),adapter=await gpu.requestAdapter();if(!adapter)throw new Er
 const device=await adapter.requestDevice({requiredLimits:{maxStorageBuffersPerShaderStage:adapter.limits.maxStorageBuffersPerShaderStage,maxStorageBufferBindingSize:adapter.limits.maxStorageBufferBindingSize,maxBufferSize:adapter.limits.maxBufferSize}});
 (globalThis as typeof globalThis & {__fig6Gpu?:unknown}).__fig6Gpu=[gpu,adapter,device];
 const errors:string[]=[];device.onuncapturederror=e=>errors.push(e.error.message);
-// Deterministic orientations shared by every configuration (uniform on SO(3), Shoemake).
 let state=0x9e3779b9;const random=()=>{state=Math.imul(state^state>>>15,0x2c1b3c6d)+0x6d2b79f5>>>0;return state/2**32;};
 const orientations=Array.from({length:rollouts},()=>{const u=[random(),random(),random()],a=Math.sqrt(1-u[0]),b=Math.sqrt(u[0]);
   return new THREE.Quaternion(a*Math.sin(2*Math.PI*u[1]),a*Math.cos(2*Math.PI*u[1]),b*Math.sin(2*Math.PI*u[2]),b*Math.cos(2*Math.PI*u[2]));});
@@ -68,8 +59,6 @@ try{
             ...bodies.map(body=>({body,field:template.field,scale:template.original.scale,rotation:template.fieldRotation}))],
             {...scene.capture.params,...config},{maxPointsPerPair:dense?1000:points,maxPairs:rollouts*2});
           }
-          // Rest-gap intrusion: depth below the solver's target separation (margin - allowed
-          // penetration, 1 cm released), which separates configurations even when no geometry overlaps.
           const gap=scene.capture.params.margin-scene.capture.params.allowedPenetration;
           const mean:number[]=[],max:number[]=[],intrusionMean:number[]=[],intrusionMax:number[]=[];
           const escapes:{frame:number;body:number;position:number[];lowest:number;reason:string}[]=[];

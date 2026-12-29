@@ -5,25 +5,10 @@ using UnityEngine;
 
 namespace McKrill.Avbd.Samples
 {
-    /// <summary>
-    /// A pyramid of boxes on the GPU solver, and a camera you can shoot boxes from.
-    ///
-    /// The simulation runs entirely through the package's public API: <see cref="AvbdBodyBuffers"/> holds the bodies,
-    /// <see cref="AvbdSolver.Step"/> advances them. Collisions are part of that step: the solver finds the touching pairs
-    /// (broadphase) and their contacts (narrow phase) and solves them, so this demo contains no collision code.
-    ///
-    /// Drawing is the simple part: each frame the poses are read back from the GPU and copied to one cube per body. That is a
-    /// stall and a per-body GameObject, fine for a few hundred boxes and not what the package's own renderer will do.
-    ///
-    /// The scene is y-up (the package default), so solver positions and rotations are used as Unity world positions and rotations.
-    /// Input is read through IMGUI events, so it works with the Input Manager and with the Input System package.
-    /// </summary>
     [AddComponentMenu("McKrill AVBD/GPU Pyramid Demo")]
     [DisallowMultipleComponent]
     public sealed class GpuPyramidDemo : MonoBehaviour
     {
-        // Mirror of the package's state record (design doc, section 3): position, rotation, start-of-step position and rotation.
-        // The package keeps its own struct internal; the demo reads the public buffer with this copy and checks the stride.
         struct BodyStateRecord
         {
             public float4 position;
@@ -66,19 +51,17 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(0.1f)] float moveSpeed = 8f;
         [SerializeField, Min(0.01f)] float lookSensitivity = 0.2f;
 
-        // The broadphase finds the touching pairs and the narrow phase keeps a manifold slot for each of them (see ManifoldSlots below).
-        // Ten layers are 385 blocks; with the ground and 100 shots that fits.
         const int MaxLayers = 50;
         const float GroundHalfExtent = 100f;
-        const float BlockGap = 0.01f; // between neighbors; the pyramid starts almost at rest
+        const float BlockGap = 0.01f;
 
         AvbdBodyBuffers bodies;
         AvbdConstraintBuffers constraints;
         AvbdSolver solver;
         BodyStateRecord[] poses;
 
-        readonly List<Visual> staticVisuals = new List<Visual>(); // ground and pyramid
-        readonly List<Visual> shots = new List<Visual>();          // oldest first
+        readonly List<Visual> staticVisuals = new List<Visual>();
+        readonly List<Visual> shots = new List<Visual>();
         Shader boxShader;
         Mesh cubeMesh;
         GameObject meshSource;
@@ -96,11 +79,10 @@ namespace McKrill.Avbd.Samples
         float accumulator;
         bool paused;
         bool behindRealTime;
-        bool tunnelRisk; // set in Update, not in OnGUI: a control that appears or disappears between Layout and Repaint is an IMGUI error
+        bool tunnelRisk;
         float stepMs;
         float frameMs;
 
-        // Requests made from OnGUI, applied in Update so the IMGUI control count never changes between Layout and Repaint.
         bool requestShoot;
         bool requestReset;
         bool requestClearShots;
@@ -109,13 +91,10 @@ namespace McKrill.Avbd.Samples
         Rect panelScreenRect;
         GUIStyle boldLabel;
 
-        // ---- lifecycle ---------------------------------------------------------------------------------
-
         void OnEnable()
         {
             boxShader = FindShader("Universal Render Pipeline/Lit", "Standard", "Sprites/Default", "Hidden/Internal-Colored");
 
-            // The cube mesh comes from a primitive that is destroyed again: it keeps the demo free of mesh assets.
             meshSource = GameObject.CreatePrimitive(PrimitiveType.Cube);
             cubeMesh = meshSource.GetComponent<MeshFilter>().sharedMesh;
             meshSource.SetActive(false);
@@ -123,7 +102,6 @@ namespace McKrill.Avbd.Samples
             SetUpCameraAndLight();
             BuildSimulation();
 
-            // Camera: in front of the pyramid, a little above the ground, looking at its middle. Reset leaves the camera where it is.
             camPosition = new Vector3(0f, 1.5f + 0.3f * layers * (blockSize.y + BlockGap), -(layers * (blockSize.x + BlockGap) * 0.5f + 12f));
             yaw = 0f;
             pitch = 5f;
@@ -151,7 +129,7 @@ namespace McKrill.Avbd.Samples
         void OnApplicationFocus(bool focus)
         {
             if (!focus)
-                held.Clear(); // a key released while the window had no focus never sends its KeyUp
+                held.Clear();
         }
 
         void Update()
@@ -182,7 +160,6 @@ namespace McKrill.Avbd.Samples
             MoveCamera();
             tunnelRisk = shotSpeed * solver.Settings.dt > shotSize;
 
-            // The settings take effect at the next step.
             AvbdSolverSettings settings = solver.Settings;
             if (settings.iterations != iterations)
             {
@@ -190,7 +167,6 @@ namespace McKrill.Avbd.Samples
                 solver.Settings = settings;
             }
 
-            // Make spawns and removals visible to the readback below, also while paused.
             bodies.ApplyEdits();
 
             if (requestStep)
@@ -224,9 +200,6 @@ namespace McKrill.Avbd.Samples
             cam.transform.SetPositionAndRotation(camPosition, Quaternion.Euler(pitch, yaw, 0f));
         }
 
-        // ---- simulation --------------------------------------------------------------------------------
-
-        /// <summary>Number of blocks of a pyramid with the given layers: 1 + 4 + 9 + ... (layers^2).</summary>
         public static int BlockCount(int layers) => layers * (layers + 1) * (2 * layers + 1) / 6;
 
         void BuildSimulation()
@@ -235,7 +208,6 @@ namespace McKrill.Avbd.Samples
 
             layers = Mathf.Clamp(layers, 7, MaxLayers);
             int blocks = BlockCount(layers);
-            // Bodies: the ground, the blocks and the shots.
             maxShots = Mathf.Max(maxShots, 1);
             int capacity = 1 + blocks + maxShots + 8;
             bodies = new AvbdBodyBuffers(capacity);
@@ -243,20 +215,15 @@ namespace McKrill.Avbd.Samples
                 throw new System.InvalidOperationException("The package's body state record changed; update BodyStateRecord in GpuPyramidDemo.");
             poses = new BodyStateRecord[capacity];
 
-            AvbdSolverSettings settings = AvbdSolverSettings.Default; // 60 Hz, gravity (0, -10, 0): Unity's y-up
+            AvbdSolverSettings settings = AvbdSolverSettings.Default;
             settings.iterations = iterations;
-            // No joints or springs, so a capacity of 1. Manifold slots: a block touches about six others (four below, neighbors beside it) and
-            // a shot can lie on or inside a dozen, so this has room to spare; a pair that finds no slot just gets no contacts until one is free.
             int manifoldSlots = Mathf.Min(blocks * 8 + maxShots * 16 + 256, AvbdConstraintBuffers.MaxContactManifolds);
             constraints = new AvbdConstraintBuffers(bodies, 1, null, manifoldSlots);
             solver = new AvbdSolver(bodies, settings, null, constraints);
 
-            // Ground: a static slab whose top face is the plane y = 0.
             var ground = new float3(GroundHalfExtent * 2f, 1f, GroundHalfExtent * 2f);
             AddStaticVisual(bodies.Spawn(BodyDescriptor.Box(ground, 0f, new float3(0f, -0.5f, 0f))), ground, new Color(0.30f, 0.33f, 0.36f));
 
-            // Pyramid: layer k is a square grid of (layers - k) blocks per side, centered over the layer below, so every block rests
-            // on four blocks of the layer under it.
             float3 size = new float3(blockSize.x, blockSize.y, blockSize.z);
             float stepX = size.x + BlockGap;
             float stepZ = size.z + BlockGap;
@@ -332,7 +299,6 @@ namespace McKrill.Avbd.Samples
             float3 direction = t.forward;
             float size = shotSize;
 
-            // Start just in front of the camera, clear of the near plane, and fly the way the camera looks.
             BodyDescriptor descriptor = BodyDescriptor.Box(new float3(size), shotMass / (size * size * size), (float3)t.position + direction * (size + 0.6f));
             descriptor.rotation = t.rotation;
             descriptor.linearVelocity = direction * shotSpeed;
@@ -370,7 +336,6 @@ namespace McKrill.Avbd.Samples
             stepMs = stepMs <= 0f ? ms : Mathf.Lerp(stepMs, ms, 0.1f);
         }
 
-        // One readback of the used slots, then every visual takes the pose of its slot.
         void SyncVisuals()
         {
             int count = Mathf.Min(bodies.HighWaterMark, poses.Length);
@@ -394,8 +359,6 @@ namespace McKrill.Avbd.Samples
                     new Quaternion(s.rotation.x, s.rotation.y, s.rotation.z, s.rotation.w));
             }
         }
-
-        // ---- camera and light --------------------------------------------------------------------------
 
         void SetUpCameraAndLight()
         {
@@ -447,8 +410,6 @@ namespace McKrill.Avbd.Samples
             camPosition += move * (speed * Time.unscaledDeltaTime);
         }
 
-        // ---- IMGUI -------------------------------------------------------------------------------------
-
         void OnGUI()
         {
             if (bodies == null)
@@ -497,7 +458,6 @@ namespace McKrill.Avbd.Samples
             GUILayout.Label("Size: " + shotSize.ToString("0.00") + " m");
             shotSize = GUILayout.HorizontalSlider(shotSize, 0.2f, 2f);
 
-            // Mass on a log scale: 0.1 to 200.
             GUILayout.Label("Mass: " + shotMass.ToString(shotMass < 10f ? "0.0" : "0") + " kg   (density " + (shotMass / (shotSize * shotSize * shotSize)).ToString("0.#") + ")");
             float logMass = GUILayout.HorizontalSlider(Mathf.Log10(shotMass), -1f, Mathf.Log10(200f));
             shotMass = Mathf.Clamp(Mathf.Pow(10f, logMass), 0.1f, 200f);
@@ -555,7 +515,6 @@ namespace McKrill.Avbd.Samples
                     return;
             }
 
-            // Mouse events a panel control already used have the type Used and do not get here; the rest outside the panel are the scene's.
             if (panelScreenRect.Contains(e.mousePosition))
                 return;
 
@@ -572,14 +531,11 @@ namespace McKrill.Avbd.Samples
             }
             else if (controlCamera && e.type == EventType.ScrollWheel)
             {
-                // The wheel sets the speed of the camera: up is faster. IMGUI gives it as a delta of a few units per notch, negative when scrolled up.
                 if (e.delta.y != 0f)
                     moveSpeed = Mathf.Clamp(moveSpeed * (e.delta.y < 0f ? 1.2f : 1f / 1.2f), 0.1f, 1000f);
                 e.Use();
             }
         }
-
-        // ---- helpers -----------------------------------------------------------------------------------
 
         static Shader FindShader(params string[] names)
         {

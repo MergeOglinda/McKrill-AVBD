@@ -1,7 +1,3 @@
-// Results page: every machine report in docs/data/bench3d/ (written by bench3d.html's
-// "Download results" or `pnpm bench3d:gpu --json`), against the paper's reported times.
-// Reports pasted into the page are kept in this browser's storage only.
-
 import { BENCH_CASES, type BenchReport, type BenchResult, PAPER_SCENES, type PaperScene } from '../avbd3d/bench-cases.ts';
 import { PHASES } from '../avbd3d/gpu/solver.ts';
 
@@ -24,7 +20,6 @@ function savePasted(reports: BenchReport[]): void {
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(reports));
   } catch {
-    // Storage unavailable (private window): the report shows until the page reloads
   }
 }
 
@@ -56,17 +51,14 @@ function renderMachines(all: BenchReport[]): void {
     : '<p>No reports yet.</p>';
 }
 
-/** Horizontal bars: total per frame, the solve part darker. */
 function chart(paper: PaperScene, rows: { label: string; r: BenchResult }[]): string {
   const scale = Math.max(paper.totalMs, ...rows.map(({ r }) => (Number.isFinite(r.wallMs) ? r.wallMs : 0)));
-  // Leave room after the longest bar for its value
   const width = (v: number) => `calc((100% - 6.5em) * ${v / scale})`;
   const bar = (solve: number | undefined, total: number, kind: 'paper' | 'ours') => {
     const s = Math.min(solve ?? 0, total);
     const [a, b] = kind === 'paper' ? ['paper-solve', 'paper-rest'] : ['solve', 'rest'];
     return `<div class="bar"><div class="fill" style="width:${width(total)}"><div class="${a}" style="width:${(100 * s) / total}%"></div><div class="${b}" style="flex:1"></div></div><span>${ms(total)} ms</span></div>`;
   };
-  // Our solve share: GPU solve phase over GPU total, applied to the wall time
   const oursSolve = (r: BenchResult) => (r.gpu && r.gpu.total > 0 ? (r.wallMs * r.gpu.solve) / r.gpu.total : undefined);
   return `<div class="chart"><div class="label">paper, RTX 4090</div>${bar(paper.solveMs, paper.totalMs, 'paper')}${rows
     .map(({ label, r }) => `<div class="label" title="${esc(label)}">${esc(label)}</div>${bar(oursSolve(r), r.wallMs, 'ours')}`)
@@ -139,7 +131,6 @@ $<HTMLButtonElement>('#add').onclick = () => {
   try {
     const r = JSON.parse($<HTMLTextAreaElement>('#paste').value) as Partial<BenchReport> & { results?: BenchResult[] };
     if (!Array.isArray(r.results) || !r.results.length) throw new Error('no results in it');
-    // Reports copied before machine names existed carry only the adapter
     const report: BenchReport = {
       machine: r.machine ?? r.adapter ?? 'pasted machine',
       adapter: r.adapter ?? '',

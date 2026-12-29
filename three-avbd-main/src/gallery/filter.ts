@@ -1,5 +1,3 @@
-// DOM-free gallery filtering and URL state (examples/index.html via ./main.ts).
-
 import { type Engine, type Entry, ENGINE_LABELS, type GroupId, GROUPS, type Kind, KIND_LABELS, REQUIREMENT_LABELS } from './catalog.ts';
 
 export interface Filters {
@@ -10,12 +8,10 @@ export interface Filters {
 }
 export const NO_FILTERS: Filters = { query: '', group: null, kind: null, engine: null };
 
-/** Lower case, accents and punctuation folded to spaces, so "Brick-Ring (28k)" matches "brick ring 28k". */
 export function normalize(text: string): string {
   return text.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
 }
 
-/** Everything a search can match for an entry: its words, labels, and every named scene it contains. */
 export function searchText(e: Entry): string {
   const group = GROUPS.find(g => g.id === e.group)!;
   return normalize([
@@ -25,7 +21,6 @@ export function searchText(e: Entry): string {
   ].join(' '));
 }
 
-/** Every word of the query must appear (as a word prefix) somewhere in the entry. */
 export function matchesQuery(e: Entry, query: string): boolean {
   const words = normalize(query).split(' ').filter(Boolean);
   if (!words.length) return true;
@@ -33,7 +28,6 @@ export function matchesQuery(e: Entry, query: string): boolean {
   return words.every(w => hay.includes(` ${w}`));
 }
 
-/** `engine`: 'rapier' keeps entries that include Rapier; 'avbd' keeps three-avbd-only entries. */
 export function matches(e: Entry, f: Filters): boolean {
   const withRapier = e.engines.includes('rapier');
   return (!f.group || e.group === f.group) && (!f.kind || e.kind === f.kind)
@@ -43,7 +37,6 @@ export function matches(e: Entry, f: Filters): boolean {
 export const filterEntries = (entries: readonly Entry[], f: Filters) => entries.filter(e => matches(e, f));
 export const isFiltered = (f: Filters) => f.query.trim() !== '' || f.group !== null || f.kind !== null || f.engine !== null;
 
-/** Names inside an entry that the query matched, to highlight them on its card. */
 export function matchedItems(e: Entry, query: string): Set<string> {
   const words = normalize(query).split(' ').filter(Boolean);
   const hit = new Set<string>();
@@ -58,7 +51,6 @@ export function matchedItems(e: Entry, query: string): Set<string> {
 const pick = <T extends string>(value: string | null, allowed: readonly T[]): T | null =>
   value !== null && (allowed as readonly string[]).includes(value) ? value as T : null;
 
-/** Filters from the page's query string (?q=&group=&kind=&engine=); unknown values are ignored. */
 export function parseFilters(search: string): Filters {
   const q = new URLSearchParams(search);
   return {

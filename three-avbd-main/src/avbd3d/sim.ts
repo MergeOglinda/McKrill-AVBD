@@ -1,6 +1,3 @@
-// A common face over the 3D solvers (CPU reference, WebGPU in ./gpu) so the app and tests can
-// drive either, and the scene registry: the demo's scenes plus the GPU-only showcase scenes.
-
 import { type CameraView, gpuScenes3D, hangingRope, type Scene3D, type SceneOptions } from './bench-scenes.ts';
 import { starryNight } from './painting.ts';
 import { monaLisaTower } from './tower.ts';
@@ -18,31 +15,25 @@ export interface SimStats3D {
   contacts: number;
   kineticEnergy: number;
   maxJointError: number;
-  /** How far the most bent joint has bent (rad): the turn from the rest a plastic joint started with to the one it holds now. */
   maxBend: number;
 }
 
 export interface PickResult3D {
   body: number;
-  /** Hit point in the body's local frame. */
   local: [number, number, number];
-  /** Distance along the (unit) ray. */
   t: number;
 }
 
-/** A rope through a chain of bodies (for drawing). */
 export interface RopeView3D extends RopeStyle {
   links: number[];
   color: number;
 }
 
-/** A caption over body `bodies[0]`, or the midpoint of two (for drawing). */
 export interface LabelView3D {
   bodies: number[];
   text: string;
 }
 
-/** A spring between bodies `a` and `b`, anchored at body-local points (for drawing). */
 export interface SpringView3D {
   a: number;
   b: number;
@@ -50,7 +41,6 @@ export interface SpringView3D {
   rB: ArrayLike<number>;
 }
 
-/** Paint of shot cannonballs. */
 export const CANNONBALL: Visual = { color: 0x3a3d42 };
 
 export interface Sim3D {
@@ -59,40 +49,28 @@ export interface Sim3D {
   readonly bodyCount: number;
   step(): void;
   position(i: number): ArrayLike<number>;
-  /** Orientation quaternion (x, y, z, w). */
   orientation(i: number): ArrayLike<number>;
   size(i: number): ArrayLike<number>;
   isDynamic(i: number): boolean;
-  /** Spheres exist on the GPU solver only (../shapes.ts); everything else is a box. */
   isSphere?(i: number): boolean;
-  /** Level (unrotated) as built: a static slab that is can be the floor (a ramp can't). */
   isLevel(i: number): boolean;
-  /** How the scene asked for body `i` to be drawn (./visuals.ts). */
   visual(i: number): Visual | undefined;
   springs(): SpringView3D[];
-  /** Cloth sheets: grids of body indices. */
   cloths(): number[][][];
   ropes(): RopeView3D[];
   labels(): LabelView3D[];
   stats(): SimStats3D;
-  /** Cut loose the joints the scene offers for it (visuals.ts addCut): a weight taken off its beam. */
   cut(): void;
-  /** Ray-cast the dynamic bodies; `dir` must be unit length. */
   pick(origin: ArrayLike<number>, dir: ArrayLike<number>): PickResult3D | null;
   addBox(size: ArrayLike<number>, density: number, friction: number, position: ArrayLike<number>, velocity: ArrayLike<number>): void;
-  /** A cannonball: a sphere where the solver has them, else a box as wide. */
-  /** A cannonball of `mass` kg. */
   addBall(radius: number, mass: number, friction: number, position: ArrayLike<number>, velocity: ArrayLike<number>): void;
-  /** Mouse drag: a soft world joint from `target` to the body-local point `local`. */
   startDrag(body: number, local: ArrayLike<number>, target: ArrayLike<number>): void;
   moveDrag(target: ArrayLike<number>): void;
   endDrag(): void;
   readonly dragBody: number;
-  /** World-space segments (6 numbers each) for joints/springs, and contact points (3 each). */
   debugGeometry(lines: number[], points: number[]): void;
 }
 
-/** The demo's mouse spring: stiff linear rows, free rotation. */
 export const DRAG_STIFFNESS = 5000;
 
 export class RefSim3D implements Sim3D {
@@ -186,7 +164,6 @@ export class RefSim3D implements Sim3D {
     new Rigid(this.solver, size, density, friction, position, velocity);
   }
   addBall(radius: number, mass: number, friction: number, position: ArrayLike<number>, velocity: ArrayLike<number>): void {
-    // The reference has boxes only
     const d = 2 * radius;
     setVisual(new Rigid(this.solver, [d, d, d], mass / d ** 3, friction, position, velocity), CANNONBALL);
   }
@@ -208,7 +185,6 @@ export class RefSim3D implements Sim3D {
     const b = vec3();
     for (const f of this.solver.forces) {
       if (f instanceof Joint || f instanceof Spring) {
-        // Body centre to anchor on each side, so coincident joint anchors stay visible
         const bodyA = f.bodyA;
         if (bodyA) {
           transform(a, bodyA.positionLin, bodyA.positionAng, f.rA);
@@ -229,9 +205,7 @@ export class RefSim3D implements Sim3D {
 }
 
 const dynamic = (solver: Solver) => solver.bodies.filter((b) => b.mass > 0);
-/** Two significant digits at most: 0.275 → 0.28, 5 → 5. */
 const short = (x: number) => Number(x.toPrecision(2)).toString();
-/** Captions for what the demo's scenes vary: friction, mass, stiffness. */
 const LOOKS: Record<string, (solver: Solver) => void> = {
   'Dynamic Friction': (solver) => dynamic(solver).forEach((b) => addLabel(solver, [b], `μ ${short(b.friction)}`)),
   'Static Friction': (solver) => dynamic(solver).forEach((b) => addLabel(solver, [b], `μ ${short(b.friction)}`)),
@@ -240,7 +214,6 @@ const LOOKS: Record<string, (solver: Solver) => void> = {
     for (const f of solver.forces) if (f instanceof Spring) addLabel(solver, [f.bodyA!, f.bodyB], `k ${f.stiffness.toLocaleString('en')}`);
   },
 };
-/** Closer framings than the demo's one camera for its small scenes. */
 const CAMERAS: Record<string, CameraView> = {
   Rope: { distance: 48, target: [0.5, 0, 0] },
   'Heavy Rope': { distance: 58, target: [0.5, 0, -3] },
@@ -259,11 +232,9 @@ const CAMERAS: Record<string, CameraView> = {
 
 export const allScenes3D: Scene3D[] = [
   ...scenes.map((s): Scene3D => {
-    // The rope, adjustable, built by the viewer (at its defaults, the demo's with one more link)
     if (s.name === 'Rope') {
       return { ...s, build: (solver, o) => hangingRope(solver, o?.length, o?.links, o?.weight), options: { length: 20, links: 20, weight: 0 }, camera: CAMERAS[s.name] };
     }
-    // The demo's heavy rope: 18 links of 1 m and a 5 m block 500 times a link's mass
     if (s.name === 'Heavy Rope') return { ...s, build: (solver) => hangingRope(solver, 18, 18, 500, 5), camera: CAMERAS[s.name] };
     const look = LOOKS[s.name];
     return { ...s, build: look ? (solver: Solver) => (s.build(solver), look(solver)) : s.build, camera: CAMERAS[s.name] };
@@ -272,7 +243,6 @@ export const allScenes3D: Scene3D[] = [
   starryNight,
   monaLisaTower,
   {
-    // Any showcase scene at a chosen size (./custom.ts; the viewer's panel sets the options)
     name: 'Custom',
     build: (solver, o) => CUSTOM_3D[o?.kind ?? 0].build(solver, o?.bodies ?? 20_000),
     options: { kind: 0, bodies: 20_000 },
@@ -297,6 +267,5 @@ export function createSim3D(scene: string, params: Partial<SolverParams> = {}, o
   return new RefSim3D(solver);
 }
 
-/** Point `distance` along a ray. */
 export const along = (origin: ArrayLike<number>, dir: ArrayLike<number>, distance: number): Float64Array =>
   addScaled3(vec3(), origin, dir, distance);

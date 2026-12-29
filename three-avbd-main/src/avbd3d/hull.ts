@@ -1,31 +1,17 @@
-// Convex hulls for the GPU solver's hull shape (GPU-only, like spheres: ../shapes.ts). A hull is
-// built once on the CPU from a point set: the convex hull (incremental, triangles merged into
-// planar polygon faces), its edges with the two faces each separates (the narrowphase's Gauss-map
-// test), and its mass properties. Vertices are stored in the hull's principal frame, centred on
-// its centre of mass, since the solver keeps a body's inertia as three principal moments.
-
 export interface HullFace {
-  /** Outward unit normal and plane offset (n·x = d), principal frame. */
   normal: [number, number, number];
   d: number;
-  /** Vertex indices, counter-clockwise seen from outside. */
   verts: number[];
 }
 
 export interface HullShape {
-  /** Vertices, principal frame (x, y, z per vertex). */
   vertices: Float32Array;
   faces: HullFace[];
-  /** Edges: vertex a, vertex b, the face on each side (face with a→b, face with b→a). */
   edges: Array<[number, number, number, number]>;
-  /** Volume, and principal moments of inertia per unit density. */
   volume: number;
   moments: [number, number, number];
-  /** Full widths of the vertices' bounds along the principal axes (symmetric about the centre of mass). */
   size: [number, number, number];
-  /** Distance of the farthest vertex from the centre of mass. */
   radius: number;
-  /** Where the principal frame sits in the input points' frame: centre of mass and rotation (x, y, z, w). */
   center: [number, number, number];
   rotation: [number, number, number, number];
 }
@@ -42,29 +28,14 @@ interface Tri {
   d: number;
 }
 
-/**
- * Most vertices a hull keeps (bigger ones are simplified: see `convexHull`). The GPU narrowphase
- * costs faces × vertices and edges × edges per touching pair, in one thread, and its contact feature
- * keys hold face and point indices in 8 bits; 32 vertices means at most 60 faces and 90 edges (a
- * fracture piece has 10-30 vertices).
- */
 export const MAX_HULL_VERTICES = 32;
 
-/**
- * The convex hull of xyz points and its mass properties, or null when the points span no volume
- * (fewer than four, or all on a plane or line). Points closer together than 1e-5 of their size (or
- * of their distance from the origin, if greater) count as one, and the hull holds every point to
- * about that. A hull of more than MAX_HULL_VERTICES vertices is
- * replaced by the hull of that many of them, spread out (farthest-point sampling): slightly smaller,
- * much cheaper to collide.
- */
 export function convexHull(points: ArrayLike<number>): HullShape | null {
   const full = buildHull(points);
   if (!full || full.vertices.length / 3 <= MAX_HULL_VERTICES) return full;
   return buildHull(spreadVertices(full, MAX_HULL_VERTICES));
 }
 
-/** `count` of a hull's vertices, spread out, in the input points' frame. */
 function spreadVertices(h: HullShape, count: number): number[] {
   const [x, y, z, w] = h.rotation;
   const back = (v: V3): V3 => {
@@ -73,7 +44,6 @@ function spreadVertices(h: HullShape, count: number): number[] {
   };
   const verts: V3[] = [];
   for (let i = 0; i < h.vertices.length; i += 3) verts.push(back([h.vertices[i], h.vertices[i + 1], h.vertices[i + 2]]));
-  // Farthest-point sampling from the vertex farthest from the centre of mass
   let first = 0;
   verts.forEach((v, i) => { if (len(sub(v, h.center)) > len(sub(verts[first], h.center))) first = i; });
   const chosen = [first];
@@ -88,7 +58,6 @@ function spreadVertices(h: HullShape, count: number): number[] {
 }
 
 function buildHull(points: ArrayLike<number>): HullShape | null {
-  // Tolerances relative to the points' extent and their distance from the origin (rounding)
   const lo: V3 = [Infinity, Infinity, Infinity];
   const hi: V3 = [-Infinity, -Infinity, -Infinity];
   let magnitude = 0;
@@ -101,11 +70,7 @@ function buildHull(points: ArrayLike<number>): HullShape | null {
   }
   const extent = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]);
   if (!(extent > 0 && extent < Infinity)) return null;
-  // Plane tolerance: above the rounding of f32 coordinates (points on one flat face of a mesh are
-  // off its plane by that much), far below any feature
   const tol = Math.max(extent, magnitude) * 1e-7;
-  // Points closer than `weld` are one: split vertices repeat positions exactly, and fracture cells
-  // have clusters of nearly coincident corners
   const weld = 100 * tol;
   const cells = new Map<string, V3[]>();
   const cellKey = (x: number, y: number, z: number) => `${x},${y},${z}`;
@@ -126,7 +91,6 @@ function buildHull(points: ArrayLike<number>): HullShape | null {
   }
   if (p.length < 4) return null;
 
-  // Initial tetrahedron from extreme points
   let i0 = 0;
   for (let i = 1; i < p.length; i++) if (p[i][0] < p[i0][0]) i0 = i;
   let i1 = -1;
@@ -160,7 +124,6 @@ function buildHull(points: ArrayLike<number>): HullShape | null {
     const u: V3 = [n[0] / l, n[1] / l, n[2] / l];
     return { v: [a, b, c], n: u, d: dot(u, p[a]) };
   };
-  // Orient the tetrahedron's faces outward
   const flip = dot(n012, sub(p[i3], p[i0])) > 0;
   const base = flip ? [i0, i2, i1] : [i0, i1, i2];
   tris.push(make(base[0], base[1], base[2]));
@@ -168,10 +131,6 @@ function buildHull(points: ArrayLike<number>): HullShape | null {
   tris.push(make(base[1], i3, base[2]));
   tris.push(make(base[2], i3, base[0]));
 
-  // Quickhull order: next the point farthest in front of a face, always a corner of the final hull,
-  // so points on its edges and faces (most of a fracture piece's) end up inside instead of making
-  // needle triangles (below). Each point keeps the face it is farthest in front of, and is tested
-  // again when that face goes. A point leaves the set when visited, so each is visited once.
   const outside = new Map<number, { face: Tri; d: number }>();
   const assign = (j: number, faces: Tri[]) => {
     let face: Tri | null = null;
@@ -189,11 +148,7 @@ function buildHull(points: ArrayLike<number>): HullShape | null {
     let farthest = -Infinity;
     for (const [j, o] of outside) if (o.d > farthest) { farthest = o.d; i = j; }
     outside.delete(i);
-    // Faces the point is clearly in front of (its own among them)
     const seeds = tris.filter((t) => dot(t.n, p[i]) - t.d > tol);
-    // The visible region grows from those across neighbours the point is level with or in front
-    // of: coplanar triangles of one face are then removed together (with a strict test alone, one
-    // of two coplanar triangles could stay and the new fan would overlap it)
     const byEdge = new Map<string, Tri>();
     for (const t of tris) for (let k = 0; k < 3; k++) byEdge.set(`${t.v[k]},${t.v[(k + 1) % 3]}`, t);
     const region = new Set<Tri>(seeds);
@@ -205,7 +160,6 @@ function buildHull(points: ArrayLike<number>): HullShape | null {
         if (u && !region.has(u) && dot(u.n, p[i]) - u.d > -tol) { region.add(u); queue.push(u); }
       }
     }
-    // Horizon: directed edges of visible faces whose reverse is on a face that stays
     const horizonOf = () => {
       const onVisible = new Set<string>();
       for (const t of region) for (let k = 0; k < 3; k++) onVisible.add(`${t.v[k]},${t.v[(k + 1) % 3]}`);
@@ -219,13 +173,6 @@ function buildHull(points: ArrayLike<number>): HullShape | null {
       }
       return horizon;
     };
-    // The new fan must leave a closed convex surface. A point nearly in line with a horizon edge, or
-    // nearly on a horizon vertex, makes a needle triangle there, whose normal magnifies the plane
-    // tolerance into a fold (vertices well in front of it); left in, later points see split visible
-    // regions, their fans pinch and repeat edges, and the triangle list grows without bound. The
-    // needle's neighbour across the horizon is then nearly level with the point: take it into the
-    // region and try again. Each try adds a face, so this ends; if no fan closes convexly, the point
-    // is skipped (it is then just outside the hull).
     let fan: Tri[] = [];
     let ok = false;
     for (let tries = 0; tries <= tris.length && !ok; tries++) {
@@ -241,19 +188,13 @@ function buildHull(points: ArrayLike<number>): HullShape | null {
     }
     if (!ok) continue;
     tris = [...tris.filter((t) => !region.has(t)), ...fan];
-    if (tris.length > 2 * p.length) return null; // unreachable: a closed convex triangulation
+    if (tris.length > 2 * p.length) return null;
     for (const [j, o] of outside) if (region.has(o.face)) assign(j, tris);
   }
 
   return mergeTriangles(p.flat(), tris.flatMap((t) => t.v));
 }
 
-/**
- * Where the fan of triangles `fan` over the horizon `horizon` (one per directed edge), with the
- * triangles `kept`, fails to be a closed convex surface: -1 if it is one, else the first fan triangle
- * that is degenerate or has a vertex in front of it, or horizon.length if the horizon isn't one
- * simple loop.
- */
 function foldOf(horizon: Array<[number, number]>, fan: Tri[], kept: Tri[], p: V3[], tol: number): number {
   const next = new Map<number, number>();
   for (const [a, b] of horizon) {
@@ -277,15 +218,8 @@ function foldOf(horizon: Array<[number, number]>, fan: Tri[], kept: Tri[], p: V3
   });
 }
 
-/**
- * A hull from a closed, outward-wound triangulation of a convex point set (e.g. three.js's
- * ConvexHull, or `convexHull` above): coplanar neighbouring triangles merged into polygon faces,
- * the edges with their two faces, and the mass properties. Null when the triangles don't close up
- * (every edge on exactly two faces) or enclose no volume.
- */
 export function hullFromTriangles(positions: ArrayLike<number>, indices: ArrayLike<number>): HullShape | null {
   const h = mergeTriangles(positions, indices);
-  // Too many vertices for the GPU: simplify as convexHull does
   return h && h.vertices.length / 3 > MAX_HULL_VERTICES ? buildHull(spreadVertices(h, MAX_HULL_VERTICES)) : h;
 }
 
@@ -305,8 +239,6 @@ function mergeTriangles(positions: ArrayLike<number>, indices: ArrayLike<number>
     tris.push({ v, n, d: dot(n, p[v[0]]) });
   }
 
-  // Faces: regions grown from a seed triangle over neighbours on the seed's plane (a region grown
-  // pair by pair could bend along a curved surface into a face that isn't flat)
   const edgeTri = new Map<string, number>();
   tris.forEach((t, k) => {
     for (let j = 0; j < 3; j++) edgeTri.set(`${t.v[j]},${t.v[(j + 1) % 3]}`, k);
@@ -342,12 +274,11 @@ function mergeTriangles(positions: ArrayLike<number>, indices: ArrayLike<number>
         const a = tris[k].v[j];
         const b = tris[k].v[(j + 1) % 3];
         if (!inGroup.has(`${b},${a}`)) {
-          if (next.has(a)) return null; // the region's boundary isn't one loop
+          if (next.has(a)) return null;
           next.set(a, b);
         }
       }
     }
-    // Area-weighted normal of the group
     const n: V3 = [0, 0, 0];
     for (const k of members) {
       const t = tris[k];
@@ -359,28 +290,23 @@ function mergeTriangles(positions: ArrayLike<number>, indices: ArrayLike<number>
     const loop = [start];
     for (let v = next.get(start)!; v !== start && loop.length <= next.size; v = next.get(v)!) loop.push(v);
     if (loop.length !== next.size) return null;
-    // Vertices where the boundary runs straight on stay: a neighbouring face may have a corner
-    // there, and the two faces' edges must match (the edge list pairs them)
     polys.push({ n: [n[0] / l, n[1] / l, n[2] / l], verts: loop });
   }
 
-  // Keep the vertices the faces use
   const index = new Map<number, number>();
   const verts: V3[] = [];
   for (const poly of polys) for (const v of poly.verts) if (!index.has(v)) { index.set(v, verts.length); verts.push(p[v]); }
   for (const poly of polys) poly.verts = poly.verts.map((v) => index.get(v)!);
 
-  // A closed surface: every edge on exactly two faces, in opposite directions (V - E + F = 2)
   const directed = new Set<string>();
   let sides = 0;
   for (const poly of polys) poly.verts.forEach((v, k) => { directed.add(`${v},${poly.verts[(k + 1) % poly.verts.length]}`); sides++; });
   if (directed.size !== sides || ![...directed].every((e) => { const [a, b] = e.split(','); return directed.has(`${b},${a}`); })) return null;
   if (verts.length - directed.size / 2 + polys.length !== 2) return null;
 
-  // Mass properties: signed tetrahedra from the origin over fan-triangulated faces (Blow & Binstock)
   let volume = 0;
   const com: V3 = [0, 0, 0];
-  const C = [0, 0, 0, 0, 0, 0]; // covariance xx yy zz xy xz yz
+  const C = [0, 0, 0, 0, 0, 0];
   for (const poly of polys) {
     const a = verts[poly.verts[0]];
     for (let k = 1; k + 1 < poly.verts.length; k++) {
@@ -395,14 +321,12 @@ function mergeTriangles(positions: ArrayLike<number>, indices: ArrayLike<number>
   }
   if (!(volume > 0)) return null;
   for (let j = 0; j < 3; j++) com[j] /= volume;
-  // Covariance about the centre of mass, then the inertia tensor (per unit density)
   C[0] -= volume * com[0] * com[0]; C[1] -= volume * com[1] * com[1]; C[2] -= volume * com[2] * com[2];
   C[3] -= volume * com[0] * com[1]; C[4] -= volume * com[0] * com[2]; C[5] -= volume * com[1] * com[2];
   const tr = C[0] + C[1] + C[2];
   const I = [[tr - C[0], -C[3], -C[4]], [-C[3], tr - C[1], -C[5]], [-C[4], -C[5], tr - C[2]]];
   const { values, vectors } = eigenSymmetric(I);
 
-  // Principal frame: columns of `vectors` (right-handed); local = Rᵀ(x - com)
   const R = vectors;
   const toLocal = (v: V3): V3 => {
     const d = sub(v, com);
@@ -436,7 +360,6 @@ function mergeTriangles(positions: ArrayLike<number>, indices: ArrayLike<number>
   return { vertices, faces, edges, volume, moments: [values[0], values[1], values[2]], size, radius, center: com, rotation: quatFromBasis(R) };
 }
 
-/** Eigenvalues and eigenvectors (columns, right-handed) of a symmetric 3×3 matrix, by Jacobi rotations. */
 export function eigenSymmetric(m: number[][]): { values: V3; vectors: number[][] } {
   const a = m.map((r) => [...r]);
   const v = [[1, 0, 0], [0, 1, 0], [0, 0, 1]];
@@ -468,7 +391,6 @@ export function eigenSymmetric(m: number[][]): { values: V3; vectors: number[][]
       }
     }
   }
-  // Right-handed: third column = first × second
   const x: V3 = [v[0][0], v[1][0], v[2][0]];
   const y: V3 = [v[0][1], v[1][1], v[2][1]];
   const z = cross(x, y);
@@ -476,7 +398,6 @@ export function eigenSymmetric(m: number[][]): { values: V3; vectors: number[][]
   return { values: [a[0][0], a[1][1], a[2][2]], vectors };
 }
 
-/** Quaternion (x, y, z, w) of a rotation matrix given as rows. */
 export function quatFromBasis(m: number[][]): [number, number, number, number] {
   const tr = m[0][0] + m[1][1] + m[2][2];
   let x: number, y: number, z: number, w: number;

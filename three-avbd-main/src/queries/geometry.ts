@@ -54,7 +54,6 @@ export function rayTriangle(o: Vec3, d: Vec3, t: Triangle, limit: number): numbe
   }
   return Number.isFinite(best) ? best : null;
 }
-// Stable quadratic roots, including a tangent double root and parallel motion.
 function roots(a: number, b: number, c: number): number[] {
   if (a === 0) return b === 0 ? [] : [-c / b];
   let disc = b * b - 4 * a * c;

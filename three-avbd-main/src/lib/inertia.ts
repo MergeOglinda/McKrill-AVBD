@@ -1,8 +1,6 @@
 import { eigenSymmetric, quatFromBasis } from '../avbd3d/hull.ts';
 import type { Quat, Vec3 } from './world.ts';
 
-/** Diagonalize a row-major symmetric COM inertia tensor, without discarding products
- * of inertia. rotation maps principal-frame coordinates into the input frame. */
 export function principalInertia(tensor: ArrayLike<number>): { moments: Vec3; rotation: Quat } {
   if (tensor.length !== 9 || !Array.from(tensor).every(Number.isFinite)) throw new Error('Inertia tensor must contain nine finite values');
   const scale = Math.max(...Array.from(tensor, Math.abs));

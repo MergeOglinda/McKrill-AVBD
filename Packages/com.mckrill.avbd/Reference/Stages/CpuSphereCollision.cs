@@ -2,19 +2,8 @@ using Unity.Mathematics;
 
 namespace McKrill.Avbd.Reference
 {
-    /// <summary>
-    /// CPU oracle of Include/AvbdSphereCollision.hlsl: sphere against sphere and sphere against box, one contact each, after three-avbd's sphereSphere and
-    /// sphereBox (wgsl-collision.ts). The reference solver has no spheres, so this is not in <c>Reference/Solver</c>; <see cref="BoxCollision"/> stays the
-    /// box-box test. Bodies are given at the start-of-step pose (PositionLin, PositionAng), with Size the full size of the shape record (a sphere: its
-    /// diameter in every component).
-    /// </summary>
     internal static class CpuSphereCollision
     {
-        /// <summary>
-        /// Collides two bodies of which at least one is a sphere. Returns the number of contacts (0 or 1), writes the contact into
-        /// <paramref name="contacts"/> (offsets in the body spaces, the feature key <see cref="ContactLayout.SphereFeature"/>) and the contact basis,
-        /// whose first row is the normal from B to A.
-        /// </summary>
         public static int Collide(bool sphereA, bool sphereB, AvbdBody bodyA, AvbdBody bodyB, AvbdManifold.Contact[] contacts, ref float3x3 basis)
         {
             float3 normalBA;
@@ -44,7 +33,7 @@ namespace McKrill.Avbd.Reference
                 float3 p = AvbdQuat.Rotate(AvbdQuat.Conjugate(box.PositionAng), sphere.PositionLin - box.PositionLin);
                 float3 q = math.clamp(p, -half, half);
                 float3 onBoxLocal = q;
-                float3 nLocal; // from the box toward the sphere, in the box frame
+                float3 nLocal;
                 if (math.any(p != q))
                 {
                     float3 d = p - q;
@@ -67,7 +56,7 @@ namespace McKrill.Avbd.Reference
                     onBoxLocal[k] = s * half[k];
                 }
 
-                float3 n = AvbdQuat.Rotate(box.PositionAng, nLocal); // from the box toward the sphere
+                float3 n = AvbdQuat.Rotate(box.PositionAng, nLocal);
                 float3 onBox = box.PositionLin + AvbdQuat.Rotate(box.PositionAng, onBoxLocal);
                 float3 onSphere = sphere.PositionLin - n * radius;
                 if (sphereA)

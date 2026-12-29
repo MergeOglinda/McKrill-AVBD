@@ -1,4 +1,3 @@
-// Experimental SDF preparation; World.enableSdfCollisions accepts these fields.
 export type { SdfBodyBinding } from './world.ts';
 export { bakeVoxelSdf, bakeVoxelSdfAsync, type TriangleMesh, type BakeOptions, type BakedSdf } from '../avbd3d/ref/sdf/bake.ts';
 export { finalizeSdf, curvatureSeeds, type CurvatureSeedOptions, type MassProperties, type FinalizeOptions } from '../avbd3d/ref/sdf/finalize.ts';

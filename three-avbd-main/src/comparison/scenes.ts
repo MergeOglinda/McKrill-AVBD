@@ -1,5 +1,3 @@
-// A serializable scene shared by both engines. Existing showcase builders only supply initial
-// conditions; neither engine's stepping or collision code is used to generate the other input.
 import { boxPile, brickRing } from '../avbd3d/bench-scenes.ts';
 import { Joint, IgnoreCollision } from '../avbd3d/ref/forces.ts';
 import { Rigid } from '../avbd3d/ref/body.ts';
@@ -30,13 +28,6 @@ export interface Scene {
 export const CASES = ['impact-train', 'free-fall', 'slide', 'spin', 'rest-grid-100', 'rest-grid-1k', 'rest-grid-10k', 'stack-50', 'stack-heavy', 'chain-20', 'chain-heavy', 'sphere-pile-100', 'sphere-pile-hcp-100', 'impact-graze', 'impact-rotate', 'impact-1', 'impact-100', 'impact-1000', 'drop-box', 'rest-stack', 'pile-100', 'pile-1k', 'pile-10k', 'pile-1k-settled', 'pile-10k-settled', 'ring-9k', 'ring-110k'] as const;
 export type CaseName = (typeof CASES)[number];
 
-/**
- * What a resting or pile scene can support. `valid` scenes start with no interpenetration and
- * have a stable rest state, reached as built or (Rapier, CPU) within `lead` steps at 1/60 s;
- * only they back resting-quality claims. Whether an engine settles one is the measurement. `sphere-pile-100` is 25 single-file sphere columns, an unstable equilibrium that any
- * perturbation topples. The original piles start overlapping and their default 60 + 120 step
- * window ends mid-collapse in both engines. Both stay for continuity with earlier reports.
- */
 export const SCENE_VALIDITY: Partial<Record<CaseName, {
   kind: 'rest' | 'pile'; status: 'valid' | 'unstable equilibrium' | 'mid-collapse window'; lead?: number; steps?: number;
 }>> = {
@@ -111,19 +102,14 @@ export function makeScene(name: string, impactOffset = 0): Scene {
       break;
     }
     case 'sphere-pile-hcp-100': {
-      // A 100-sphere close-packed stack: triangular layers of side 8, 7, 6, 5, each sphere in a
-      // pocket of three below (ABC stacking). Fixed walls 1 mm outside the base hold its
-      // perimeter, as a cannonball stack's frame does; every upper sphere is then cradled.
       new Rigid(ref, [200, 200, 1], 0, 0.5, [0, 0, 0]);
       const side = 8, h = Math.sqrt(3) / 2, cx = (side - 1) / 2, cy = (side - 1) * h / 3;
       for (let k = 0; k < 4; k++) for (let j = 0; j < side - k; j++) for (let i = 0; i < side - k - j; i++) {
         sphere(ref, 0.5, 1, 0.5, [i + j / 2 + k / 2 - cx, j * h + k * h / 3 - cy, 1 + k * Math.sqrt(2 / 3)]);
       }
-      // Each wall's inner face lies 0.501 m outside a base edge's line of centres.
       const offset = 0.501, thickness = 0.5, length = side - 1 + 2 * Math.sqrt(3) * offset + 2 * thickness;
       for (let e = 0; e < 3; e++) {
         const angle = (2 * Math.PI * e) / 3, nx = Math.sin(angle), ny = -Math.cos(angle);
-        // Distance from the base centroid to an edge's line of centres is the inradius.
         const d = (side - 1) / (2 * Math.sqrt(3)) + offset + thickness / 2;
         const wall = new Rigid(ref, [length, thickness, 1], 0, 0.5, [nx * d, ny * d, 1]);
         wall.positionAng.set([0, 0, Math.sin(angle / 2), Math.cos(angle / 2)]);
@@ -134,7 +120,6 @@ export function makeScene(name: string, impactOffset = 0): Scene {
       ref.gravity = 0;
       new Rigid(ref, [200, 200, 1], 0, 0, [0, 0, 0]);
       new Rigid(ref, [1, 1, 1], 0, 0, [0, 0, 10]);
-      // The entire straight path clears the box by 0.01 m.
       sphere(ref, 0.2, 1, 0, [0.71, -2, 10], [0, 240, 0]);
       break;
     }
@@ -143,7 +128,6 @@ export function makeScene(name: string, impactOffset = 0): Scene {
       new Rigid(ref, [200, 200, 1], 0, 0, [0, 0, 0]);
       const blade = new Rigid(ref, [4, 0.2, 0.2], 1, 0, [0, 0, 10]);
       blade.velocityAng[2] = 120 * Math.tan(Math.PI / 8);
-      // No linear closing speed; the blade sweeps toward the stationary sphere.
       sphere(ref, 0.2, 1, 0, [1, 1, 10], [0, 0, 0]);
       break;
     }
@@ -167,7 +151,6 @@ export function makeScene(name: string, impactOffset = 0): Scene {
     case 'pile-100': boxPile(ref, 5, 4); break;
     case 'pile-1k': boxPile(ref, 10, 10); break;
     case 'pile-10k': boxPile(ref, 25, 16); break;
-    // 2.1 m spacing clears the largest box's diagonal (2 × 1.04 m): no initial overlap.
     case 'pile-1k-settled': boxPile(ref, 10, 10, 2.1); break;
     case 'pile-10k-settled': boxPile(ref, 25, 16, 2.1); break;
     case 'ring-9k': brickRing(ref, 12, 20, 2, 10); break;
@@ -185,10 +168,6 @@ export function makeScene(name: string, impactOffset = 0): Scene {
   };
 }
 
-/**
- * A copy with every dynamic body moved horizontally by up to `amount` m per axis (uniform,
- * seeded): enough to break a symmetric equilibrium that a symmetric solve would keep.
- */
 export function jitterScene(scene: Scene, amount: number, seed = 1): Scene {
   if (!amount) return scene;
   let s = seed >>> 0;
@@ -198,7 +177,6 @@ export function jitterScene(scene: Scene, amount: number, seed = 1): Scene {
   } : b) };
 }
 
-/** Rebuild from the manifest, including explicitly shared mass properties. */
 export function referenceFromScene(scene: Scene, dt: number, iterations: number): Solver {
   const ref = new Solver();
   Object.assign(ref, { dt, iterations, gravity: scene.gravity });
@@ -218,7 +196,6 @@ export function referenceFromScene(scene: Scene, dt: number, iterations: number)
   return ref;
 }
 
-/** Deterministic identity for accidental scene differences, not a cryptographic signature. */
 export function sceneHash(scene: Scene): string {
   let h = 2166136261;
   for (const c of JSON.stringify(scene)) h = Math.imul(h ^ c.charCodeAt(0), 16777619);

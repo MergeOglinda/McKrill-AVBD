@@ -1,5 +1,3 @@
-// Diagnostic-only timestamp splitting of the collision solver dispatches.
-// Extra pass boundaries affect timing; do not compare directly with unsplit totals.
 export function collisionDispatchProfiler(device:GPUDevice){
   let names=['beginFrame','prepareBodies','clearGrid','buildGrid','cachePairs','findPairs','narrowphase','exportContacts','argsContacts'];
 

@@ -1,8 +1,3 @@
-// Startup / same-device recreate diagnostic probe, Node + Dawn (STE-3003, docs/STARTUP_PROFILING.md).
-//   node --experimental-transform-types --no-warnings scripts/startup-profile.ts [--cycles 1..4 (default 4)] [--label node1] [--no-instrument] [--json <new file>]
-// Not a benchmark. Needs a real hardware adapter; fallback, software and unidentified adapters are refused
-// with no override. No rendering in Node: render phases are unavailable.
-// Exit codes: 0 completed · 1 probe failed (report emitted) · 2 usage/input refusal · 3 GPU refusal/unavailable.
 import { lstatSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { arch, cpus, platform, release } from 'node:os';
@@ -15,7 +10,6 @@ import {
 import { gitProvenance } from './git-provenance.ts';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-// Dawn's native runner can keep Node alive after release
 function exit(code: number): never { process.exit(code); }
 
 let args: ReturnType<typeof parseStartupArgs>;
@@ -62,7 +56,6 @@ async function emit(value: StartupReport) {
   return problems.length === 0;
 }
 
-// Dawn instance/adapter/device stay reachable for the whole process (see tests-gpu/device.ts).
 const keep: unknown[] = [];
 (globalThis as { __startupProfileDawn?: unknown }).__startupProfileDawn = keep;
 let device: GPUDevice | undefined, instrumentation: Instrumentation | null = null, code = 0;
@@ -81,7 +74,6 @@ try {
   }
   keep.push(adapter);
   const info = (adapter as { info?: GPUAdapterInfo }).info;
-  // Accessors read by name: GPUAdapterInfo fields are prototype getters, not own properties
   const infoRecord = info ? { vendor: info.vendor, architecture: info.architecture, device: info.device, description: info.description,
     isFallbackAdapter: (info as { isFallbackAdapter?: boolean }).isFallbackAdapter } : undefined;
   const assessment = assessAdapter(infoRecord, (adapter as { isFallbackAdapter?: unknown }).isFallbackAdapter);
@@ -92,7 +84,6 @@ try {
   const record: AdapterRecord = (assessment as { record: AdapterRecord }).record;
   environment.adapter = record;
   t = now();
-  // No optional feature is required; storage limits raised to the adapter's own, as in tests-gpu/device.ts.
   device = await adapter.requestDevice({ requiredLimits: { maxStorageBufferBindingSize: adapter.limits.maxStorageBufferBindingSize,
     maxBufferSize: adapter.limits.maxBufferSize, maxStorageBuffersPerShaderStage: adapter.limits.maxStorageBuffersPerShaderStage } });
   const deviceMs = now() - t;
@@ -129,7 +120,6 @@ try {
   console.error(sanitizeMessage(e));
   code = e instanceof StartupRefusal ? 3 : 1;
 } finally {
-  // Models were disposed per cycle (World before device); the script owns and releases the device last.
   try { instrumentation?.restore(); } catch (e) { teardownErrors.push(`Instrumentation restore failed: ${sanitizeMessage(e)}`); }
   try { if (device) { device.destroy(); await device.lost; } } catch (e) { teardownErrors.push(`Device cleanup failed: ${sanitizeMessage(e)}`); }
 }
