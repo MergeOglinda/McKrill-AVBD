@@ -86,7 +86,7 @@ namespace McKrill.Avbd.Samples
 
         [Header("Objects (applied on Reset)")]
         [SerializeField] bool smoothSurface = true;
-        [Tooltip("Off: every voxel is a box. On: every voxel is a sphere whose diameter is the edge of the box it replaces (the voxel size less the gap), with the same mass (the density follows from the volume). The joints are the same. The objects are drawn exactly as the box objects (a cube of the box's edge for every voxel, the smooth surface on the surface), so only the physics differs. The ground and the shots stay boxes.")]
+        [Tooltip("Off: every voxel is a box. On: every voxel is a sphere whose diameter is the edge of the box it replaces (the voxel size less the gap), with the same mass (the density follows from the volume). The joints are the same. The objects are drawn exactly as the box objects (a cube of the box's edge for every voxel, the smooth surface on the surface), so only the physics differs. The shots stay boxes, and the ground is the terrain.")]
         [SerializeField] bool sphereVoxels = false;
         [Tooltip("Mass of one voxel in kg.")]
         [SerializeField, Min(0.001f)] float voxelMass = 0.161f;
@@ -97,15 +97,17 @@ namespace McKrill.Avbd.Samples
         [SerializeField, Min(0.01f)] float fractureThreshold = 1000f;
 
         [Header("Ground (applied on Reset)")]
-        [Tooltip("The heights of the ground: the red channel of this texture, from 0 (black) to 1 (white), stretched over the ground. Empty: a flat ground at y = 0. The texture has to be readable (Read/Write Enabled in its import settings). The ground is a heightfield body (AVBD_KIND_HEIGHTFIELD): static, solid below its surface without a bottom, nothing beyond its edges. The objects stand on it at the height under their footprint.")]
+        [Tooltip("The ground: a Unity Terrain. Unity draws it and answers the game's questions about it (Terrain.SampleHeight, TerrainCollider), and the solver collides with a copy of its heights (HeightfieldData.FromTerrain: the same vertices and the same triangles). Empty: the active terrain of the scene, and without one the demo makes a Terrain from the fields below. The copy has no holes and is made at Reset: reset after you change the terrain. The solver has one heightfield, so of several terrain tiles only this one is solid.")]
+        [SerializeField] Terrain groundTerrain;
+        [Tooltip("For the terrain that the demo makes: its heights are the red channel of this texture, from 0 (black) to 1 (white), stretched over the ground. Empty: a flat ground at y = 0. The texture has to be readable (Read/Write Enabled in its import settings).")]
         [SerializeField] Texture2D heightMap;
-        [Tooltip("Width and depth of the ground in meters, centered on the origin.")]
+        [Tooltip("For the terrain that the demo makes: its width and depth in meters, centered on the origin.")]
         [SerializeField, Min(10f)] float groundSize = 2000f;
-        [Tooltip("Distance between the vertices of the height grid in meters (with a height map; a flat ground has one cell). The surface is bilinear in a cell, and a cell should be larger than a voxel of the objects: a box that has an edge on a sharp ridge and no corner under the surface gets no contact. At most 1025 vertices along a side.")]
+        [Tooltip("For the terrain that the demo makes from a height map: the largest distance between the vertices of its heightmap. A Unity heightmap has 33, 65, 129, 257, 513 or 1025 vertices along a side (the demo goes no higher), so the cells are usually a bit smaller than this. A cell should be larger than a voxel of the objects: a box that has an edge on a sharp ridge and no corner under the surface gets no contact.")]
         [SerializeField, Min(0.05f)] float groundCellSize = 4f;
-        [Tooltip("Height in meters of a black texel (with a height map).")]
+        [Tooltip("For the terrain that the demo makes from a height map: the height in meters of a black texel.")]
         [SerializeField] float groundHeightOffset = 0f;
-        [Tooltip("Meters from black to white (with a height map).")]
+        [Tooltip("For the terrain that the demo makes from a height map: meters from black to white.")]
         [SerializeField] float groundHeightScale = 10f;
 
         [Header("Plastic joints (applied on Reset)")]
@@ -254,11 +256,14 @@ namespace McKrill.Avbd.Samples
         readonly List<string> objectLines = new List<string>();                  // one line per file of the folder for the panel: what was read, or why not
         Material boxMaterial;
         Material chunkMaterial;
-        // The ground: the heights (the same ones the heightfield body collides with), and the mesh that draws them, one block of the chunk shader's kind (position relative to the body, the body's slot and color in a record of its own).
-        HeightfieldData terrain;
-        Material groundMaterial;
-        Mesh groundMesh;
-        GraphicsBuffer groundInstanceBuffer;
+        // The ground: the Unity terrain (drawn by Unity and asked for heights by the demo), and the copy of its heights that the heightfield body collides with.
+        Terrain ground;
+        HeightfieldData groundHeights;
+        // What the demo made itself when there was no terrain (CreateTerrain); null with a terrain of the scene.
+        Terrain madeTerrain;
+        TerrainData madeTerrainData;
+        TerrainLayer madeTerrainLayer;
+        Texture2D madeTerrainTexture;
         Mesh cubeMesh;
         // The smooth pieces: one record (slot, color) for each block that is drawn as a chunk, and one mesh of all the chunks.
         GraphicsBuffer chunkInstanceBuffer;
@@ -568,10 +573,7 @@ namespace McKrill.Avbd.Samples
             // Optional: without the chunk shader (or where it is not supported) every block is a cube.
             Shader chunkShader = AvbdShaderSet.Load()?.BlockChunks;
             if (chunkShader != null && chunkShader.isSupported)
-            {
                 chunkMaterial = new Material(chunkShader) { hideFlags = HideFlags.HideAndDontSave };
-                groundMaterial = new Material(chunkShader) { hideFlags = HideFlags.HideAndDontSave }; // its own buffers, so its own material
-            }
             else
                 Debug.LogWarning("JSON Mesh Import Demo: the package's block chunk shader is missing or not supported on this device, so every block is drawn as a cube.");
 
@@ -595,8 +597,6 @@ namespace McKrill.Avbd.Samples
             boxMaterial = null;
             if (chunkMaterial != null) Destroy(chunkMaterial);
             chunkMaterial = null;
-            if (groundMaterial != null) Destroy(groundMaterial);
-            groundMaterial = null;
 
             if (createdLight != null) Destroy(createdLight);
             createdLight = null;
@@ -921,7 +921,7 @@ namespace McKrill.Avbd.Samples
                 float3 boxMin = origin + min * data.voxelSize;
                 float3 boxMax = origin + (max + 1f) * data.voxelSize;
 
-                // Object i of n stands at x = (i - (n - 1) / 2) * spacing, centered on x = 0, with the middle of its bounding box on that spot in x and z and its
+                // Object i of n stands at x = (i - (n - 1) / 2) * spacing from the middle of the ground, with the middle of its bounding box on that spot in x and z and its
                 // lowest face on the ground. The count n is not known yet, so the offsets get their x in the pass below.
                 var item = new VoxelObject
                 {
@@ -946,118 +946,139 @@ namespace McKrill.Avbd.Samples
                     Debug.LogWarning("JSON Mesh Import Demo: \"" + name + "\" is wider than the " + ObjectSpacing + " m between the objects and will overlap its neighbor.");
             }
 
+            float3 middle = GroundMiddle();
             for (int i = 0; i < objects.Count; i++)
-                objects[i].offset.x += (i - (objects.Count - 1) * 0.5f) * ObjectSpacing;
+            {
+                objects[i].offset.x += middle.x + (i - (objects.Count - 1) * 0.5f) * ObjectSpacing;
+                objects[i].offset.z += middle.z;
+            }
 
             // Every object stands on the highest point of the ground under its footprint (its bounding box in x and z), with its lowest face there.
             foreach (VoxelObject o in objects)
                 o.offset.y += GroundTop(o.boxMin.x + o.offset.x, o.boxMax.x + o.offset.x, o.boxMin.z + o.offset.z, o.boxMax.z + o.offset.z);
         }
 
-        // The ground (the terrain of the heightfield body): flat at y = 0 without a height map, else the red channel of the texture over groundSize meters, as a grid of cells of about groundCellSize.
-        HeightfieldData BuildTerrain()
+        // The terrain the demo stands on: the one of the component, else the active one of the scene, else one that the demo makes.
+        Terrain FindGround()
+        {
+            Terrain found = groundTerrain != null ? groundTerrain : Terrain.activeTerrain;
+            if (found == null || found.terrainData == null)
+                return CreateTerrain();
+            if (Terrain.activeTerrains.Length > 1)
+                Debug.LogWarning("JSON Mesh Import Demo: the solver has one heightfield, so only the terrain \"" + found.name + "\" is solid. Bodies fall through the other terrains.");
+            return found;
+        }
+
+        // A Unity terrain centered on the origin: flat at y = 0 without a height map, else the red channel of the texture over groundSize meters.
+        Terrain CreateTerrain()
         {
             float size = Mathf.Max(groundSize, 10f);
+            int count = 33; // the smallest heightmap of a Unity terrain
+            float bottom = 0f, range = 1f;
+            float[,] heights = null; // [z, x], 0 to 1
             if (heightMap != null)
             {
                 try
                 {
-                    int count = Mathf.Clamp(Mathf.CeilToInt(size / Mathf.Max(groundCellSize, 0.05f)) + 1, 2, 1025);
-                    var heights = new float[count * count];
-                    for (int j = 0; j < count; j++)
-                        for (int i = 0; i < count; i++)
-                            heights[j * count + i] = groundHeightOffset + groundHeightScale * heightMap.GetPixelBilinear(i / (float)(count - 1), j / (float)(count - 1)).r;
-                    return HeightfieldData.CreateCentered(count, count, size / (count - 1), heights);
+                    int wanted = Mathf.CeilToInt(size / Mathf.Max(groundCellSize, 0.05f)) + 1;
+                    int n = count;
+                    while (n < wanted && n < 1025)
+                        n = 2 * n - 1;
+                    var values = new float[n, n];
+                    for (int j = 0; j < n; j++)
+                        for (int i = 0; i < n; i++)
+                        {
+                            float red = Mathf.Clamp01(heightMap.GetPixelBilinear(i / (float)(n - 1), j / (float)(n - 1)).r);
+                            values[j, i] = groundHeightScale >= 0f ? red : 1f - red; // a terrain's heights go up from its base
+                        }
+                    heights = values;
+                    count = n;
+                    bottom = groundHeightOffset + Mathf.Min(groundHeightScale, 0f);
+                    range = Mathf.Max(Mathf.Abs(groundHeightScale), 0.01f);
                 }
                 catch (UnityException ex)
                 {
                     Debug.LogError("JSON Mesh Import Demo: the height map \"" + heightMap.name + "\" cannot be read (turn on Read/Write Enabled in its import settings), so the ground is flat: " + ex.Message);
                 }
             }
-            return HeightfieldData.CreateFlat(size, size, size);
+
+            madeTerrainData = new TerrainData { name = "AVBD demo ground", hideFlags = HideFlags.HideAndDontSave };
+            madeTerrainData.heightmapResolution = count; // before the size: setting it changes the size
+            madeTerrainData.size = new Vector3(size, range, size);
+            if (heights != null)
+                madeTerrainData.SetHeights(0, 0, heights);
+
+            // One layer of one color.
+            madeTerrainTexture = new Texture2D(1, 1, TextureFormat.RGB24, false) { hideFlags = HideFlags.HideAndDontSave };
+            madeTerrainTexture.SetPixel(0, 0, new Color(0.30f, 0.33f, 0.36f));
+            madeTerrainTexture.Apply();
+            madeTerrainLayer = new TerrainLayer { diffuseTexture = madeTerrainTexture, tileSize = new Vector2(16f, 16f), smoothness = 0f, metallic = 0f, hideFlags = HideFlags.HideAndDontSave };
+            madeTerrainData.terrainLayers = new[] { madeTerrainLayer };
+
+            GameObject go = Terrain.CreateTerrainGameObject(madeTerrainData); // with a TerrainCollider, and the terrain material of the render pipeline
+            go.name = "AVBD Demo Ground";
+            go.layer = gameObject.layer;
+            go.transform.position = new Vector3(-size * 0.5f, bottom, -size * 0.5f);
+            madeTerrain = go.GetComponent<Terrain>();
+            if (heights == null)
+                madeTerrain.shadowCastingMode = ShadowCastingMode.Off; // a flat ground has nothing to cast a shadow on
+            return madeTerrain;
         }
 
-        // The highest point of the ground over the rectangle [xMin, xMax] x [zMin, zMax]: the vertices inside it and a sampling of the surface at a quarter of a cell. (The surface is bilinear in a cell, so its
-        // highest point over a rectangle is at a vertex, on the border of the rectangle or at a crossing of the border with a cell line; the border is sampled finely enough for a voxel's worth of error at most.)
+        void DestroyMadeTerrain()
+        {
+            if (madeTerrain != null)
+            {
+                madeTerrain.gameObject.SetActive(false); // at once out of Terrain.activeTerrains; Destroy waits for the end of the frame
+                Destroy(madeTerrain.gameObject);
+            }
+            if (madeTerrainData != null) Destroy(madeTerrainData);
+            if (madeTerrainLayer != null) Destroy(madeTerrainLayer);
+            if (madeTerrainTexture != null) Destroy(madeTerrainTexture);
+            madeTerrain = null;
+            madeTerrainData = null;
+            madeTerrainLayer = null;
+            madeTerrainTexture = null;
+        }
+
+        // The middle of the ground in x and z (y = 0).
+        float3 GroundMiddle()
+        {
+            Vector3 corner = ground.GetPosition();
+            Vector3 size = ground.terrainData.size;
+            return new float3(corner.x + 0.5f * size.x, 0f, corner.z + 0.5f * size.z);
+        }
+
+        // The height of the ground at (x, z) in the world; beyond the terrain, that of its nearest edge.
+        float GroundHeight(float x, float z) => ground.GetPosition().y + ground.SampleHeight(new Vector3(x, 0f, z));
+
+        // The highest point of the ground over the rectangle [xMin, xMax] x [zMin, zMax] (world): the vertices inside it, and the surface sampled at a quarter of a cell.
+        // (The surface is flat triangles, so its highest point over a rectangle is at a vertex inside it or on its border.)
         float GroundTop(float xMin, float xMax, float zMin, float zMax)
         {
-            if (terrain == null)
-                return 0f;
+            TerrainData data = ground.terrainData;
+            Vector3 corner = ground.GetPosition();
+            int last = data.heightmapResolution - 1;
+            float cellX = data.size.x / last;
+            float cellZ = data.size.z / last;
+            if (xMin < corner.x || xMax > corner.x + data.size.x || zMin < corner.z || zMax > corner.z + data.size.z)
+                Debug.LogWarning("JSON Mesh Import Demo: an object stands partly beyond the edge of the terrain, where there is no ground.");
+
             float top = float.NegativeInfinity;
-            float cell = terrain.CellSize;
-            int i0 = Mathf.Max(0, Mathf.CeilToInt((xMin - terrain.Origin.x) / cell));
-            int i1 = Mathf.Min(terrain.CountX - 1, Mathf.FloorToInt((xMax - terrain.Origin.x) / cell));
-            int j0 = Mathf.Max(0, Mathf.CeilToInt((zMin - terrain.Origin.y) / cell));
-            int j1 = Mathf.Min(terrain.CountZ - 1, Mathf.FloorToInt((zMax - terrain.Origin.y) / cell));
+            int i0 = Mathf.Max(0, Mathf.CeilToInt((xMin - corner.x) / cellX));
+            int i1 = Mathf.Min(last, Mathf.FloorToInt((xMax - corner.x) / cellX));
+            int j0 = Mathf.Max(0, Mathf.CeilToInt((zMin - corner.z) / cellZ));
+            int j1 = Mathf.Min(last, Mathf.FloorToInt((zMax - corner.z) / cellZ));
             for (int j = j0; j <= j1; j++)
                 for (int i = i0; i <= i1; i++)
-                    top = Mathf.Max(top, terrain.Height(i, j));
+                    top = Mathf.Max(top, corner.y + data.GetHeight(i, j));
 
-            int nx = Mathf.Clamp(Mathf.CeilToInt((xMax - xMin) / (cell * 0.25f)), 1, 256);
-            int nz = Mathf.Clamp(Mathf.CeilToInt((zMax - zMin) / (cell * 0.25f)), 1, 256);
+            int nx = Mathf.Clamp(Mathf.CeilToInt((xMax - xMin) / (cellX * 0.25f)), 1, 256);
+            int nz = Mathf.Clamp(Mathf.CeilToInt((zMax - zMin) / (cellZ * 0.25f)), 1, 256);
             for (int j = 0; j <= nz; j++)
                 for (int i = 0; i <= nx; i++)
-                    if (terrain.TrySample(Mathf.Lerp(xMin, xMax, i / (float)nx), Mathf.Lerp(zMin, zMax, j / (float)nz), out float h, out _))
-                        top = Mathf.Max(top, h);
-            return float.IsNegativeInfinity(top) ? 0f : top;
-        }
-
-        // The mesh of the ground, from the same heights as the body: a vertex for every grid point and one in the middle of every cell (position in the body's frame, the normal of the surface
-        // there), four triangles per cell around the middle. The surface is bilinear in a cell: the mesh meets it at the corners, along the edges and in the middle, and is off by at most a
-        // sixteenth of the cell's twist (h00 - h10 - h01 + h11) elsewhere. Drawn by the block chunk shader as one block, the ground's body.
-        void CreateGroundMesh(BodyHandle ground, Color color)
-        {
-            if (groundMaterial == null || terrain == null || !ground.IsValid)
-                return;
-            int nx = terrain.CountX;
-            int nz = terrain.CountZ;
-            var vertices = new ChunkVertex[nx * nz + (nx - 1) * (nz - 1)]; // the grid points, then the middles of the cells
-            for (int j = 0; j < nz; j++)
-                for (int i = 0; i < nx; i++)
-                {
-                    float hx0 = terrain.Height(Mathf.Max(i - 1, 0), j), hx1 = terrain.Height(Mathf.Min(i + 1, nx - 1), j);
-                    float hz0 = terrain.Height(i, Mathf.Max(j - 1, 0)), hz1 = terrain.Height(i, Mathf.Min(j + 1, nz - 1));
-                    float spanX = (Mathf.Min(i + 1, nx - 1) - Mathf.Max(i - 1, 0)) * terrain.CellSize;
-                    float spanZ = (Mathf.Min(j + 1, nz - 1) - Mathf.Max(j - 1, 0)) * terrain.CellSize;
-                    vertices[j * nx + i] = new ChunkVertex
-                    {
-                        position = terrain.Vertex(i, j),
-                        normal = math.normalize(new float3(-(hx1 - hx0) / spanX, 1f, -(hz1 - hz0) / spanZ)),
-                        block = 0u,
-                    };
-                }
-            var indices = new int[(nx - 1) * (nz - 1) * 12];
-            int n = 0;
-            for (int j = 0; j < nz - 1; j++)
-                for (int i = 0; i < nx - 1; i++)
-                {
-                    int v00 = j * nx + i, v10 = v00 + 1, v01 = v00 + nx, v11 = v01 + 1;
-                    int middle = nx * nz + j * (nx - 1) + i;
-                    float x = terrain.Origin.x + (i + 0.5f) * terrain.CellSize;
-                    float z = terrain.Origin.y + (j + 0.5f) * terrain.CellSize;
-                    terrain.TrySample(x, z, out float height, out float3 normal);
-                    vertices[middle] = new ChunkVertex { position = new float3(x, height, z), normal = normal, block = 0u };
-                    indices[n++] = middle; indices[n++] = v00; indices[n++] = v01; // clockwise seen from above, which is the front side in Unity
-                    indices[n++] = middle; indices[n++] = v01; indices[n++] = v11;
-                    indices[n++] = middle; indices[n++] = v11; indices[n++] = v10;
-                    indices[n++] = middle; indices[n++] = v10; indices[n++] = v00;
-                }
-
-            groundMesh = new Mesh { name = "AVBD ground", indexFormat = IndexFormat.UInt32, hideFlags = HideFlags.HideAndDontSave };
-            groundMesh.SetVertexBufferParams(vertices.Length,
-                new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3),
-                new VertexAttributeDescriptor(VertexAttribute.Normal, VertexAttributeFormat.Float32, 3),
-                new VertexAttributeDescriptor(VertexAttribute.TexCoord0, VertexAttributeFormat.UInt32, 1));
-            groundMesh.SetVertexBufferData(vertices, 0, 0, vertices.Length, 0, MeshUpdateFlags.DontRecalculateBounds);
-            groundMesh.SetIndexBufferParams(indices.Length, IndexFormat.UInt32);
-            groundMesh.SetIndexBufferData(indices, 0, 0, indices.Length, MeshUpdateFlags.DontRecalculateBounds);
-            groundMesh.SetSubMesh(0, new SubMeshDescriptor(0, indices.Length), MeshUpdateFlags.DontRecalculateBounds);
-            groundMesh.bounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f));
-
-            groundInstanceBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, UnsafeUtility.SizeOf<InstanceData>());
-            groundInstanceBuffer.SetData(new[] { MakeInstance(ground, float3.zero, color) });
-            groundMaterial.SetBuffer("_Poses", bodies.State);
-            groundMaterial.SetBuffer("_Instances", groundInstanceBuffer);
+                    top = Mathf.Max(top, GroundHeight(Mathf.Lerp(xMin, xMax, i / (float)nx), Mathf.Lerp(zMin, zMax, j / (float)nz)));
+            return top;
         }
 
         // The name shown in the panel: the asset name (Unity leaves out the ".json" of the file) without a ".voxels" from "engine.voxels.json".
@@ -1076,7 +1097,8 @@ namespace McKrill.Avbd.Samples
         void BuildSimulation()
         {
             DestroySimulation();
-            terrain = BuildTerrain();
+            ground = FindGround();
+            groundHeights = HeightfieldData.FromTerrain(ground.terrainData);
             LoadObjects();
 
             int jointsInFiles = 0;
@@ -1155,13 +1177,12 @@ namespace McKrill.Avbd.Samples
             var jointSetOfPair = new Dictionary<long, int>();
             var jointSetParameters = new List<JointParameters>();
 
-            // Ground: the heightfield body. It is drawn as a mesh of its heights (CreateGroundMesh), not as the box instance of element 0; without the chunk shader the instance stays,
-            // as a thin slab on the plane y = 0 (only a flat ground can be drawn that way).
-            BodyDescriptor groundBody = BodyDescriptor.Heightfield(terrain, float3.zero);
+            // Ground: the heightfield body, the physics copy of the terrain, at the terrain's position. Unity draws the terrain, so its instance (element 0) is empty.
+            BodyDescriptor groundBody = BodyDescriptor.Heightfield(groundHeights, ground.GetPosition());
             groundBody.groupMask = DemoGroup;
             descriptors.Add(groundBody);
-            instanceSizes.Add(groundMaterial != null ? terrain.BoundingSize : new float3(terrain.BoundingSize.x, 0.02f, terrain.BoundingSize.z));
-            instanceColors.Add(new Color(0.30f, 0.33f, 0.36f));
+            instanceSizes.Add(float3.zero);
+            instanceColors.Add(Color.black);
 
             int first = 0; // index in positions of the first voxel of the object
             int masterVoxel = -1, masterObjectFirst = 0, masterObjectCount = 0; // the master voxel of the F-18 (the voxel of the label master) and the range of the voxels of that object
@@ -1238,8 +1259,7 @@ namespace McKrill.Avbd.Samples
                 }
             }
             for (int i = 0; i < spawned.Length; i++)
-                AddStaticInstance(spawned[i], instanceSizes[i], instanceColors[i], i == 0, drawnAsChunk[i] || (i == 0 && groundMaterial != null)); // element 0 is the ground: drawn as a mesh, no cube
-            CreateGroundMesh(spawned[0], instanceColors[0]);
+                AddStaticInstance(spawned[i], instanceSizes[i], instanceColors[i], i == 0, drawnAsChunk[i]); // element 0 is the ground
             // Per descriptor, the faces of its cell that its drawing fills: all of a box, and for a block drawn as a chunk what the chunk's cut faces fill.
             var filledFaces = new byte[spawned.Length];
             for (int i = 0; i < filledFaces.Length; i++)
@@ -1925,11 +1945,9 @@ namespace McKrill.Avbd.Samples
             chunkNormals.Clear();
             chunkBlocks.Clear();
             chunkBlockCount = 0;
-            if (groundMesh != null) Destroy(groundMesh);
-            groundMesh = null;
-            if (groundInstanceBuffer != null) groundInstanceBuffer.Release();
-            groundInstanceBuffer = null;
-            terrain = null;
+            ground = null;
+            groundHeights = null;
+            DestroyMadeTerrain();
             grabActive = false;
             grabHeld = false;
             grabToken++;
@@ -2031,6 +2049,8 @@ namespace McKrill.Avbd.Samples
             BodyHandle bestShot = BodyHandle.Invalid;
             for (int i = 0; i < staticCount; i++)
             {
+                if (staticImmobileList[i])
+                    continue; // the ground: a terrain, not a box
                 float d = BoxDistance(state[staticHandleList[i].Slot], staticSizeList[i], point);
                 if (d < best)
                 {
@@ -2064,12 +2084,6 @@ namespace McKrill.Avbd.Samples
                 throwStatus = "Nothing selected: no body at the place the ray hit.";
                 return;
             }
-            if (staticImmobileList[bestStatic])
-            {
-                throwStatus = "Nothing selected: that body is immobile.";
-                return;
-            }
-
             // The joints that are intact now (read back from the GPU), as a graph over the body slots.
             var links = new List<int2>();
             constraints.ReadIntactJointLinks(links);
@@ -2495,8 +2509,6 @@ namespace McKrill.Avbd.Samples
             boxMaterial.SetBuffer("_Poses", bodies.RenderState);
             if (chunkMaterial != null)
                 chunkMaterial.SetBuffer("_Poses", bodies.RenderState);
-            if (groundMaterial != null && groundMesh != null)
-                groundMaterial.SetBuffer("_Poses", bodies.RenderState);
 
             // The corners of the surface from the poses that are drawn; off, the materials draw every body rigidly.
             if (surface != null && continuousSurface)
@@ -2546,14 +2558,6 @@ namespace McKrill.Avbd.Samples
             };
             Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, staticCount + shots.Count);
 
-            // The ground: the mesh of the heightfield, lit like the chunks.
-            if (groundMesh != null)
-            {
-                SetLight(groundMaterial, toLight, lightColor, ambient);
-                renderParams.material = groundMaterial;
-                Graphics.RenderMeshPrimitives(renderParams, groundMesh, 0, 1);
-            }
-
             // The smooth pieces of the blocks on the surface: the same light, one more draw call for all of them.
             if (chunkMesh != null)
             {
@@ -2585,7 +2589,10 @@ namespace McKrill.Avbd.Samples
                 depth = Mathf.Max(depth, o.extent.z);
             }
             width += Mathf.Max(objects.Count - 1, 0) * ObjectSpacing;
-            camPosition = new Vector3(0f, 1.5f + 0.4f * height, -(0.6f * width + 0.5f * depth + 3f));
+            float3 middle = GroundMiddle();
+            float back = 0.6f * width + 0.5f * depth + 3f;
+            float floor = Mathf.Max(GroundHeight(middle.x, middle.z), GroundHeight(middle.x, middle.z - back));
+            camPosition = new Vector3(middle.x, floor + 1.5f + 0.4f * height, middle.z - back);
             yaw = 0f;
             pitch = 5f;
         }

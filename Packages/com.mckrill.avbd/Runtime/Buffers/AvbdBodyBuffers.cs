@@ -43,7 +43,6 @@ namespace McKrill.Avbd
         static readonly int BodyColorId = Shader.PropertyToID("_BodyColor");
         static readonly int BodySolveId = Shader.PropertyToID("_BodySolve");
         static readonly int HeightfieldId = Shader.PropertyToID("_Heightfield");
-        static readonly int HeightfieldSlopesId = Shader.PropertyToID("_HeightfieldSlopes");
         static readonly int HeightfieldGridId = Shader.PropertyToID("_HeightfieldGrid");
         static readonly int HeightfieldRangeId = Shader.PropertyToID("_HeightfieldRange");
 
@@ -69,7 +68,6 @@ namespace McKrill.Avbd
         GraphicsBuffer solve;
         GraphicsBuffer commands;
         Texture2D heightfield;
-        Texture2D heightfieldSlopes;
         HeightfieldData heightfieldData;
         BodyHandle heightfieldBody;
         bool disposed;
@@ -203,9 +201,6 @@ namespace McKrill.Avbd
         /// </summary>
         public Texture2D Heightfield => heightfield;
 
-        /// <summary>The precomputed slopes of the terrain, which the narrow phase makes its normals from: R32G32_SFloat, one texel per vertex. It is replaced along with <see cref="Heightfield"/>.</summary>
-        internal Texture2D HeightfieldSlopes => heightfieldSlopes;
-
         /// <summary>The terrain of the heightfield body that is alive, or null.</summary>
         public HeightfieldData HeightfieldTerrain => heightfieldData;
 
@@ -223,9 +218,8 @@ namespace McKrill.Avbd
         {
             if (terrain.CountX > SystemInfo.maxTextureSize || terrain.CountZ > SystemInfo.maxTextureSize)
                 throw new InvalidOperationException("The heightfield has more vertices along a side than the largest texture of this device (" + SystemInfo.maxTextureSize + ").");
-            if (!SystemInfo.IsFormatSupported(GraphicsFormat.R32_SFloat, GraphicsFormatUsage.Linear)
-                || !SystemInfo.IsFormatSupported(GraphicsFormat.R32G32_SFloat, GraphicsFormatUsage.Linear))
-                throw new InvalidOperationException("This device cannot filter R32_SFloat and R32G32_SFloat textures, which a heightfield needs.");
+            if (!SystemInfo.IsFormatSupported(GraphicsFormat.R32_SFloat, GraphicsFormatUsage.Sample))
+                throw new InvalidOperationException("This device cannot read R32_SFloat textures, which a heightfield needs.");
         }
 
         // The terrain goes to the GPU when its body is spawned (not with ApplyEdits: the texture is not part of the edit commands). The kernels that read it are not running: the
@@ -239,38 +233,27 @@ namespace McKrill.Avbd
             ReplaceHeightfield(terrain);
         }
 
-        // Textures of the size of the terrain; for none, a single texel each (the parameters then say that there are no vertices).
+        // A texture of the size of the terrain; for none, a single texel (the parameters then say that there are no vertices).
         void ReplaceHeightfield(HeightfieldData terrain)
         {
-            int countX = terrain != null ? terrain.CountX : 1;
-            int countZ = terrain != null ? terrain.CountZ : 1;
-            Texture2D heights = HeightfieldTexture("AVBD heightfield", countX, countZ, TextureFormat.RFloat, terrain != null ? terrain.ToTexels() : new float[1]);
-            Texture2D slopes = HeightfieldTexture("AVBD heightfield slopes", countX, countZ, TextureFormat.RGFloat, terrain != null ? terrain.ToSlopeTexels() : new float2[1]);
-
-            ReleaseHeightfield();
-            heightfield = heights;
-            heightfieldSlopes = slopes;
-            heightfieldData = terrain;
-        }
-
-        static Texture2D HeightfieldTexture<T>(string name, int width, int height, TextureFormat format, T[] texels)
-        {
-            var texture = new Texture2D(width, height, format, false, true)
+            var texture = new Texture2D(terrain != null ? terrain.CountX : 1, terrain != null ? terrain.CountZ : 1, TextureFormat.RFloat, false, true)
             {
-                name = name,
+                name = "AVBD heightfield",
                 hideFlags = HideFlags.HideAndDontSave,
-                filterMode = FilterMode.Bilinear,
+                filterMode = FilterMode.Point,
                 wrapMode = TextureWrapMode.Clamp,
             };
-            texture.SetPixelData(texels, 0); // row by row, the row is z
+            texture.SetPixelData(terrain != null ? terrain.ToTexels() : new float[1], 0); // row by row, the row is z
             texture.Apply(false, true); // no mips; the CPU copy is in heightfieldData
-            return texture;
+
+            ReleaseHeightfield();
+            heightfield = texture;
+            heightfieldData = terrain;
         }
 
         void ReleaseHeightfield()
         {
             DestroyTexture(ref heightfield);
-            DestroyTexture(ref heightfieldSlopes);
         }
 
         static void DestroyTexture(ref Texture2D texture)
@@ -602,7 +585,7 @@ namespace McKrill.Avbd
 
         /// <summary>
         /// Binds all eleven body arrays to a kernel under the standard names (_BodyState, _BodyPose, _BodyInertial, _BodyMass,
-        /// _BodyMotion, _BodyShape, _BodyMeta, _BodyRange, _BodyFlags, _BodyColor, _BodySolve), and the terrain as the textures _Heightfield and _HeightfieldSlopes with the parameters of its grid. A kernel that does not declare one of them ignores it.
+        /// _BodyMotion, _BodyShape, _BodyMeta, _BodyRange, _BodyFlags, _BodyColor, _BodySolve), and the terrain as the texture _Heightfield with the parameters of its grid. A kernel that does not declare one of them ignores it.
         /// </summary>
         internal void BindTo(Cs target, int kernel)
         {
@@ -618,7 +601,6 @@ namespace McKrill.Avbd
             target.SetBuffer(kernel, BodyColorId, color);
             target.SetBuffer(kernel, BodySolveId, solve);
             target.SetTexture(kernel, HeightfieldId, heightfield);
-            target.SetTexture(kernel, HeightfieldSlopesId, heightfieldSlopes);
             target.SetVector(HeightfieldGridId, heightfieldData != null ? heightfieldData.GridParams : Vector4.zero);
             target.SetVector(HeightfieldRangeId, heightfieldData != null ? heightfieldData.RangeParams : Vector4.zero);
         }

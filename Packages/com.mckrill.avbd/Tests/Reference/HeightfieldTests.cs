@@ -19,18 +19,21 @@ namespace McKrill.Avbd.Tests
 
         // ---- scenes ---------------------------------------------------------------------------------------------------
 
-        // A bumpy terrain, 20 m x 20 m centered on the body, with slopes of up to about 40 degrees.
-        static HeightfieldData Bumpy(int count = 41, float cell = 0.5f)
+        // A bumpy terrain, 20 m x 20 m centered on the body, with slopes of up to about 40 degrees. The cells are not square (0.5 m along x, 0.4 m along z), so that a
+        // mix-up of the two axes shows.
+        static HeightfieldData Bumpy()
         {
-            var heights = new float[count * count];
-            for (int j = 0; j < count; j++)
-                for (int i = 0; i < count; i++)
+            const int countX = 41, countZ = 51;
+            var cell = new float2(0.5f, 0.4f);
+            var heights = new float[countX * countZ];
+            for (int j = 0; j < countZ; j++)
+                for (int i = 0; i < countX; i++)
                 {
-                    float x = (i - (count - 1) * 0.5f) * cell;
-                    float z = (j - (count - 1) * 0.5f) * cell;
-                    heights[j * count + i] = 0.35f * math.sin(0.9f * x) + 0.3f * math.cos(0.7f * z) + 0.15f * math.sin(2.1f * x + 1.3f * z);
+                    float x = (i - (countX - 1) * 0.5f) * cell.x;
+                    float z = (j - (countZ - 1) * 0.5f) * cell.y;
+                    heights[j * countX + i] = 0.35f * math.sin(0.9f * x) + 0.3f * math.cos(0.7f * z) + 0.15f * math.sin(2.1f * x + 1.3f * z);
                 }
-            return HeightfieldData.CreateCentered(count, count, cell, heights);
+            return HeightfieldData.CreateCentered(countX, countZ, cell, heights);
         }
 
         // Heights that rise by `slope` meters per meter along x, on a grid of 11 x 11 vertices, 1 m apart, centered.
@@ -99,35 +102,88 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual(math.sqrt(1.25f), ramp.ReachScale, 1e-5f, "1 / normal.y of the slope");
         }
 
-        [Test]
-        public void Data_SamplesACellBilinearly()
+        static void AssertSurface(HeightfieldData terrain, float x, float z, float height, float3 normal, string what)
         {
-            // One cell with one raised corner, at (1, 1).
-            HeightfieldData cell = HeightfieldData.Create(2, 2, 1f, float2.zero, new[] { 0f, 0f, 0f, 1f });
-
-            Assert.IsTrue(cell.TrySample(0.5f, 0.5f, out float height, out float3 normal));
-            Assert.AreEqual(0.25f, height, 1e-6f, "the mean of the four heights at the middle");
-            ContactTests.AssertNear(math.normalize(new float3(-0.5f, 1f, -0.5f)), normal, 1e-6f, "normal at the middle");
-            Assert.AreEqual(math.sqrt(3f), cell.ReachScale, 1e-6f, "the steepest place is the raised corner: a slope of 1 along both axes");
-
-            // The filtered height moves in steps of 1/256 of the cell.
-            Assert.IsTrue(cell.TrySampleFiltered(0.3f, 1f, out height, out _));
-            Assert.AreEqual(math.floor(0.3f * 256f + 0.5f) / 256f, height, 1e-6f);
+            Assert.IsTrue(terrain.TrySample(x, z, out float h, out float3 n), what);
+            Assert.AreEqual(height, h, 1e-6f, what);
+            ContactTests.AssertNear(math.normalize(normal), n, 1e-6f, what);
         }
 
         [Test]
-        public void Data_NormalsBlendThePrecomputedSlopesOfTheVertices()
+        public void Data_ACellIsTwoTriangles_SplitFromVertex00ToVertex11()
         {
-            // A peak: the middle vertex of 3 x 3 is raised.
-            var heights = new float[9];
-            heights[4] = 1f;
-            HeightfieldData peak = HeightfieldData.Create(3, 3, 1f, float2.zero, heights);
+            // One cell of 1 m with the corner (1, 0) raised: it is in the triangle below the diagonal only, the triangle above it stays flat.
+            HeightfieldData cell = HeightfieldData.Create(2, 2, 1f, float2.zero, new[] { 0f, 1f, 0f, 0f });
+            AssertSurface(cell, 0.75f, 0.25f, 0.5f, new float3(-1f, 1f, 1f), "the triangle with vertex (1, 0)");
+            AssertSurface(cell, 0.25f, 0.75f, 0f, new float3(0f, 1f, 0f), "the triangle with vertex (0, 1)");
+            Assert.IsTrue(cell.TrySample(0.5f, 0.5f, out float onDiagonal, out _));
+            Assert.AreEqual(0f, onDiagonal, 1e-6f, "on the diagonal: between the vertices (0, 0) and (1, 1), not bilinear");
+            Assert.AreEqual(math.sqrt(3f), cell.ReachScale, 1e-6f, "a slope of 1 along both axes");
 
-            Assert.IsTrue(peak.TrySample(1f, 1f, out _, out float3 normal));
-            ContactTests.AssertNear(new float3(0f, 1f, 0f), normal, 1e-6f, "the slopes on both sides of the peak cancel");
-            Assert.IsTrue(peak.TrySample(0.9999f, 1f, out _, out float3 before));
-            Assert.IsTrue(peak.TrySample(1.0001f, 1f, out _, out float3 after));
-            ContactTests.AssertNear(before, after, 1e-3f, "continuous from one cell to the next");
+            // The raised corner (1, 1) is an end of the diagonal, so both triangles have it.
+            cell = HeightfieldData.Create(2, 2, 1f, float2.zero, new[] { 0f, 0f, 0f, 1f });
+            AssertSurface(cell, 0.75f, 0.25f, 0.25f, new float3(0f, 1f, -1f), "below the diagonal");
+            AssertSurface(cell, 0.25f, 0.75f, 0.25f, new float3(-1f, 1f, 0f), "above the diagonal");
+            Assert.AreEqual(math.sqrt(2f), cell.ReachScale, 1e-6f);
+        }
+
+        [Test]
+        public void Data_CellsNeedNotBeSquare()
+        {
+            // A cell of 2 m along x and 0.5 m along z that rises by 1 m along x.
+            HeightfieldData cell = HeightfieldData.Create(2, 2, new float2(2f, 0.5f), float2.zero, new[] { 0f, 1f, 0f, 1f });
+            Assert.AreEqual(2f, cell.ExtentX);
+            Assert.AreEqual(0.5f, cell.ExtentZ);
+            AssertSurface(cell, 1f, 0.1f, 0.5f, new float3(-0.5f, 1f, 0f), "half way along x");
+            AssertSurface(cell, 0.5f, 0.4f, 0.25f, new float3(-0.5f, 1f, 0f), "a quarter of the way along x, on the other triangle");
+            Assert.IsFalse(cell.TrySample(1f, 0.6f, out _, out _), "beyond the grid in z");
+        }
+
+        // The point of HeightfieldData.FromTerrain: the physics has the surface that Unity draws and queries.
+        [Test]
+        public void Data_FromTerrain_HasTheSurfaceOfTheUnityTerrain()
+        {
+            const int count = 33;
+            var data = new TerrainData { heightmapResolution = count };
+            data.size = new Vector3(64f, 20f, 32f); // cells of 2 m x 1 m
+            var random = new System.Random(3);
+            var source = new float[count, count];
+            for (int z = 0; z < count; z++)
+                for (int x = 0; x < count; x++)
+                    source[z, x] = Range(random, 0f, 1f); // rough ground: the two diagonals of a cell differ by meters
+            data.SetHeights(0, 0, source);
+
+            GameObject go = Terrain.CreateTerrainGameObject(data);
+            try
+            {
+                var corner = new Vector3(5f, -3f, 7f);
+                go.transform.position = corner;
+                Physics.SyncTransforms();
+                var terrain = go.GetComponent<Terrain>();
+                var collider = go.GetComponent<TerrainCollider>();
+                HeightfieldData copy = HeightfieldData.FromTerrain(data);
+                Assert.AreEqual(count, copy.CountX);
+                Assert.AreEqual(count, copy.CountZ);
+                Assert.AreEqual(new float2(2f, 1f), copy.CellSize);
+                Assert.AreEqual(float2.zero, copy.Origin);
+
+                for (int n = 0; n < 500; n++)
+                {
+                    float x = Range(random, 0.01f, 63.99f);
+                    float z = Range(random, 0.01f, 31.99f);
+                    Assert.IsTrue(copy.TrySample(x, z, out float height, out float3 normal));
+                    Assert.AreEqual(terrain.SampleHeight(corner + new Vector3(x, 0f, z)), height, 0.01f, "Terrain.SampleHeight at " + x + ", " + z);
+                    var ray = new Ray(corner + new Vector3(x, 100f, z), Vector3.down);
+                    Assert.IsTrue(collider.Raycast(ray, out RaycastHit hit, 200f));
+                    Assert.AreEqual(hit.point.y - corner.y, height, 0.01f, "TerrainCollider at " + x + ", " + z);
+                    ContactTests.AssertNear(new float3(hit.normal.x, hit.normal.y, hit.normal.z), normal, 0.01f, "normal of the triangle at " + x + ", " + z);
+                }
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+                UnityEngine.Object.DestroyImmediate(data);
+            }
         }
 
         [Test]
@@ -177,6 +233,8 @@ namespace McKrill.Avbd.Tests
         {
             Assert.Throws<ArgumentException>(() => HeightfieldData.CreateCentered(1, 4, 1f, new float[4]));
             Assert.Throws<ArgumentException>(() => HeightfieldData.CreateCentered(2, 2, 0f, new float[4]));
+            Assert.Throws<ArgumentException>(() => HeightfieldData.CreateCentered(2, 2, new float2(1f, 0f), new float[4]));
+            Assert.Throws<ArgumentException>(() => HeightfieldData.FromTerrain(null));
             Assert.Throws<ArgumentException>(() => HeightfieldData.CreateCentered(2, 2, 1f, new float[3]));
             Assert.Throws<ArgumentException>(() => HeightfieldData.CreateCentered(2, 2, 1f, new[] { 0f, 0f, float.NaN, 0f }));
         }
@@ -711,7 +769,7 @@ namespace McKrill.Avbd.Tests
                 BodyHandle second = buffers.Spawn(BodyDescriptor.Heightfield(Bumpy(), float3.zero));
                 Assert.IsTrue(second.IsValid);
                 Assert.AreEqual(41, buffers.Heightfield.width);
-                Assert.AreEqual(41, buffers.Heightfield.height);
+                Assert.AreEqual(51, buffers.Heightfield.height);
             }
         }
     }

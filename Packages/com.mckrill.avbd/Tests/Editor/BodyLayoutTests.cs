@@ -677,16 +677,14 @@ namespace McKrill.Avbd.Tests
         public void HeightfieldGpuLayout_MatchesTheShader()
         {
             // The two uniforms, component by component as AvbdHfLoad reads them, and the texels row by row.
-            HeightfieldData terrain = HeightfieldData.Create(3, 4, 0.5f, new Unity.Mathematics.float2(-1f, 2f), new float[12] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 });
+            HeightfieldData terrain = HeightfieldData.Create(3, 4, new Unity.Mathematics.float2(0.5f, 0.25f), new Unity.Mathematics.float2(-1f, 2f), new float[12] { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 });
             UnityEngine.Vector4 grid = terrain.GridParams;
             UnityEngine.Vector4 range = terrain.RangeParams;
-            Assert.AreEqual(new float[] { 3f, 4f, 0.5f, -1f }, new[] { grid.x, grid.y, grid.z, grid.w });
-            Assert.AreEqual(new float[] { 2f, 0f, 11f }, new[] { range.x, range.y, range.z });
+            Assert.AreEqual(new float[] { 3f, 4f, 0.5f, 0.25f }, new[] { grid.x, grid.y, grid.z, grid.w });
+            Assert.AreEqual(new float[] { -1f, 2f, 11f }, new[] { range.x, range.y, range.z });
             Assert.GreaterOrEqual(range.w, 1f, "the reach scale");
             Assert.AreEqual(12, terrain.ToTexels().Length);
             Assert.AreEqual(5f, terrain.ToTexels()[5], "row by row: vertex (2, 1)");
-            Assert.AreEqual(12, terrain.ToSlopeTexels().Length);
-            Assert.AreEqual(new Unity.Mathematics.float2(2f, 6f), terrain.ToSlopeTexels()[5], "1 per cell along x and 3 along z, in cells of 0.5");
         }
 
         [Test]

@@ -8,7 +8,9 @@
         "com.unity.render-pipelines.universal": "17.6.0",
         "com.unity.burst": "2.0.0",
         "com.unity.collections": "6.6.0",
-        "com.unity.test-framework": "1.8.0"
+        "com.unity.test-framework": "1.8.0",
+        "com.unity.modules.terrain": "1.0.0",
+        "com.unity.modules.terrainphysics": "1.0.0"
       }
     },
     "com.unity.burst": {

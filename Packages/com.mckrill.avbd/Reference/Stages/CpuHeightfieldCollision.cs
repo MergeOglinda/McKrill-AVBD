@@ -53,7 +53,7 @@ namespace McKrill.Avbd.Reference
             {
                 float radius = other.Size.x * 0.5f;
                 float3 c = AvbdQuat.Rotate(inverse, other.PositionLin - hf.PositionLin);
-                if (!terrain.TrySampleFiltered(c.x, c.z, out float height, out float3 nLocal))
+                if (!terrain.TrySample(c.x, c.z, out float height, out float3 nLocal))
                     return 0;
                 float d = nLocal.y * (c.y - height);
                 if (!(d <= radius))
@@ -82,7 +82,7 @@ namespace McKrill.Avbd.Reference
             {
                 float3 corner = other.PositionLin + AvbdQuat.Rotate(other.PositionAng, Corner(k, half));
                 float3 c = AvbdQuat.Rotate(inverse, corner - hf.PositionLin);
-                if (terrain.TrySampleFiltered(c.x, c.z, out float height, out float3 nLocal))
+                if (terrain.TrySample(c.x, c.z, out float height, out float3 nLocal))
                 {
                     float depth = height - c.y;
                     if (depth >= 0f && depth > bestDepth)
@@ -101,7 +101,7 @@ namespace McKrill.Avbd.Reference
             {
                 float3 corner = other.PositionLin + AvbdQuat.Rotate(other.PositionAng, Corner(k, half));
                 float3 c = AvbdQuat.Rotate(inverse, corner - hf.PositionLin);
-                if (terrain.TrySampleFiltered(c.x, c.z, out float height, out _) && c.y <= height)
+                if (terrain.TrySample(c.x, c.z, out float height, out _) && c.y <= height)
                 {
                     float3 surface = hf.PositionLin + AvbdQuat.Rotate(hf.PositionAng, new float3(c.x, height, c.z));
                     float3 onTerrain = corner - normal * math.dot(normal, corner - surface);

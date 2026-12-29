@@ -41,22 +41,31 @@ BodyHandle ground = bodies.Spawn(BodyDescriptor.Heightfield(terrain, float3.zero
 The grid is in the local frame of the heightfield body. Vertex (i, j) is at this local position:
 
 ```
-x = Origin.x + i * CellSize
+x = Origin.x + i * CellSize.x
 y = the height of the vertex
-z = Origin.y + j * CellSize
+z = Origin.y + j * CellSize.y
 ```
 
-The index of vertex (i, j) in the array is `j * CountX + i`. The cells are square. `CountX` and `CountZ` can be different.
+The index of vertex (i, j) in the array is `j * CountX + i`. The cells can have different sizes along x and z. `CountX` and `CountZ` can be different.
 
 The position and the rotation of the body put the grid in the world.
 
 ## Surface
 
-In each cell, the surface is the bilinear interpolation of the four heights at the corners.
+Each cell is two flat triangles. The line from vertex (i, j) to vertex (i + 1, j + 1) divides the cell. A Unity terrain divides its cells in the same way.
 
-The package calculates a slope at each vertex. It blends the slopes of four vertices to get a normal. Thus the normal does not change suddenly between two cells. On curved ground, this normal is not exactly the normal of the surface.
+```
+(i, j+1) +----+ (i+1, j+1)
+         |   /|
+         |  / |
+         | /  |
+         |/   |
+  (i, j) +----+ (i+1, j)
+```
 
-The collision reads the heights through the texture filter of the GPU. The filter uses 8-bit fractions of a cell. Thus on a slope, a contact can be a small distance from the surface that `TrySample` returns.
+The collision, the ray casts and `TrySample` use this surface.
+
+The normal at a position is the normal of the triangle at that position. Thus the normal changes suddenly at the edge of a triangle. On rough ground, a sphere that rolls can show small bumps. Use smaller cells to make the changes of the normal smaller.
 
 ## HeightfieldData
 
@@ -65,7 +74,7 @@ The collision reads the heights through the texture filter of the GPU. The filte
 ### Create
 
 ```csharp
-public static HeightfieldData Create(int countX, int countZ, float cellSize,
+public static HeightfieldData Create(int countX, int countZ, float2 cellSize,
                                      float2 origin, float[] heights)
 ```
 
@@ -73,7 +82,7 @@ public static HeightfieldData Create(int countX, int countZ, float cellSize,
 | --- | --- |
 | `countX` | The number of vertices along the local x axis. The minimum is 2. |
 | `countZ` | The number of vertices along the local z axis. The minimum is 2. |
-| `cellSize` | The distance between adjacent vertices, in meters. It must be above 0. |
+| `cellSize` | The distance between adjacent vertices along x and z, in meters. Both values must be above 0. A `float` gives square cells. |
 | `origin` | The local x and z of vertex (0, 0). |
 | `heights` | The heights in meters. The array must have `countX * countZ` values. |
 
@@ -83,10 +92,20 @@ The function makes a copy of the array. It throws an `ArgumentException` if a va
 
 ```csharp
 public static HeightfieldData CreateCentered(int countX, int countZ,
-                                             float cellSize, float[] heights)
+                                             float2 cellSize, float[] heights)
 ```
 
 Makes a grid with its center at the local origin of the body.
+
+### FromTerrain
+
+```csharp
+public static HeightfieldData FromTerrain(TerrainData terrain)
+```
+
+Makes a copy of the surface of a Unity terrain. The copy has the same vertices and the same triangles as the heightmap. Vertex (0, 0) is at the local origin. The heights are from 0 to `size.y` of the terrain.
+
+Refer to [Use a Unity Terrain](#use-a-unity-terrain).
 
 ### CreateFlat
 
@@ -112,7 +131,7 @@ For a flat ground, a large `cellSize` uses less memory. The collision result is 
 | Member | Description |
 | --- | --- |
 | `CountX`, `CountZ` | The number of vertices along each axis. |
-| `CellSize` | The distance between adjacent vertices, in meters. |
+| `CellSize` | The distance between adjacent vertices along x (`.x`) and z (`.y`), in meters. |
 | `Origin` | The local x and z of vertex (0, 0). |
 | `ExtentX`, `ExtentZ` | The width of the grid along each axis, in meters. |
 | `MinHeight`, `MaxHeight` | The minimum and maximum height of the vertices. |
@@ -121,7 +140,7 @@ For a flat ground, a large `cellSize` uses less memory. The collision result is 
 | `BoundingSize` | The size of a box around the body position that contains the full grid. |
 | `Height(i, j)` | The height of one vertex. |
 | `Vertex(i, j)` | The local position of one vertex. |
-| `TrySample(x, z, out height, out normal)` | The height and the normal at a local position. Returns `false` outside the grid. |
+| `TrySample(x, z, out height, out normal)` | The height and the normal of the triangle at a local position. Returns `false` outside the grid. |
 | `HeightAt(x, z, outside)` | The height at a local position. Returns `outside` for a position outside the grid. |
 | `MaxOver(xMin, xMax, zMin, zMax)` | A height that is not below the surface in a local rectangle. |
 
@@ -191,47 +210,43 @@ If no slot is free, a body gets no ground contacts until a slot becomes free. Re
 
 ## Show the ground
 
-Use one of these two methods:
+The package does not draw the ground. Use one of these two methods:
 
-- Make a mesh from the vertices of the `HeightfieldData`. The JSON mesh import demo does this.
-- Use a Unity `Terrain` and copy its heights into a `HeightfieldData`.
+- Use a Unity `Terrain`. Copy its surface with `HeightfieldData.FromTerrain`. The JSON mesh import demo does this.
+- Make your own mesh from the vertices of the `HeightfieldData`. Use the triangles that [Surface](#surface) shows.
 
-### Copy a Unity Terrain
+### Use a Unity Terrain
 
-The terrain must be square, because the heightfield has only one cell size.
+Unity draws the terrain and gives your game code its usual tools, for example `Terrain.SampleHeight` and `TerrainCollider`. The solver uses a copy of the surface, only for its physics.
+
+1. Make a `HeightfieldData` from the `TerrainData`.
+2. Spawn the heightfield body at the position of the terrain.
 
 ```csharp
-TerrainData data = unityTerrain.terrainData;
-int n = data.heightmapResolution;                  // 4097 or less
-float[,] source = data.GetHeights(0, 0, n, n);     // [z, x], from 0 to 1
-Vector3 corner = unityTerrain.transform.position;
-
-var heights = new float[n * n];
-for (int z = 0; z < n; z++)
-    for (int x = 0; x < n; x++)
-        heights[z * n + x] = corner.y + source[z, x] * data.size.y;
-
-HeightfieldData terrain = HeightfieldData.Create(
-    n, n, data.size.x / (n - 1), new float2(corner.x, corner.z), heights);
-bodies.Spawn(BodyDescriptor.Heightfield(terrain, float3.zero));
+HeightfieldData copy = HeightfieldData.FromTerrain(unityTerrain.terrainData);
+BodyHandle ground = bodies.Spawn(
+    BodyDescriptor.Heightfield(copy, unityTerrain.GetPosition()));
 ```
 
-The copy and the Unity terrain have the same heights at the vertices. Between the vertices, they can be different. Unity draws two flat triangles in each cell, but the heightfield surface is curved.
+Do not set the `rotation` field of this descriptor. A Unity terrain ignores the rotation and the scale of its transform.
 
-At a large distance, Unity draws the terrain with less detail. Thus, far from the camera, you can see bodies above or below the ground.
+The copy has these limits:
 
-The physics does not get the holes, the trees or the objects of the Unity terrain.
+- The copy does not change when you change the terrain. Remove the body, make a new copy and spawn a new body.
+- The copy does not have the holes, the trees or the detail objects of the terrain.
+- One `AvbdBodyBuffers` has one heightfield. If your world has many terrain tiles, make one `HeightfieldData` from all of their heights.
+- At a large distance, Unity draws the terrain with less detail. Thus, far from the camera, you can see bodies a small distance above or below the ground. Decrease `Terrain.heightmapPixelError` to make this difference smaller.
 
 ## Memory
 
-The heights and the slopes use 12 bytes for each vertex on the GPU. The `HeightfieldData` object uses 12 more bytes for each vertex in main memory.
+The heights use 4 bytes for each vertex on the GPU. The `HeightfieldData` object uses 4 more bytes for each vertex in main memory.
 
 | Grid | GPU memory |
 | --- | --- |
-| 501 x 501 | 3 MB |
-| 1025 x 1025 | 13 MB |
-| 2049 x 2049 | 50 MB |
-| 4097 x 4097 | 201 MB |
+| 513 x 513 | 1 MB |
+| 1025 x 1025 | 4 MB |
+| 2049 x 2049 | 17 MB |
+| 4097 x 4097 | 67 MB |
 
 The ground contact slots use memory too. Refer to [Constraints](api-constraints.md).
 

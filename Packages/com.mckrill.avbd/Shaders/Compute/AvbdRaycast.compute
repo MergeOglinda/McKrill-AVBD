@@ -44,48 +44,46 @@ void Clear(uint3 id : SV_DispatchThreadID)
         _RayHit[i] = 0u;
 }
 
-// The ray against the surface of the cell (ci, cj), over the distances [tIn, tOut] where the ray is above that cell: the distance, or -1 for a miss. The surface is the bilinear patch of
-// the four heights (the texels themselves, not filtered), so along the ray the height of the ray above it is a quadratic k0 + k1 s + k2 s^2, with s = t - tIn. A ray that is not above
+// The height of a point of the ray above the surface of a cell: y at the fractions (fu, fv) of the cell, with the heights h = (h00, h10, h01, h11) of its corners.
+float RayHeightfieldGap(float4 h, float fu, float fv, float y)
+{
+    float height = fu > fv ? h.x + (h.y - h.x) * fu + (h.w - h.y) * fv
+                           : h.x + (h.w - h.z) * fu + (h.z - h.x) * fv;
+    return y - height;
+}
+
+// The ray against the surface of the cell (ci, cj), over the distances [tIn, tOut] where the ray is above that cell: the distance, or -1 for a miss. The surface is the two
+// triangles of the cell, so the height of the ray above it is linear over each, and changes its rate only where the ray crosses the diagonal (fu = fv). A ray that is not above
 // the surface at tIn hits there: that is a ray that starts below it, enters the grid below it, or crossed it at the edge of the cell before (within rounding).
 float RayHeightfieldCell(HfGrid g, float3 o, float3 d, float ci, float cj, float tIn, float tOut)
 {
-    float h00 = AvbdHfVertex(g, ci, cj);
-    float a = AvbdHfVertex(g, ci + 1.0, cj) - h00;
-    float b = AvbdHfVertex(g, ci, cj + 1.0) - h00;
-    float c = AvbdHfVertex(g, ci + 1.0, cj + 1.0) - h00 - a - b;
+    float4 h = float4(AvbdHfVertex(g, ci, cj), AvbdHfVertex(g, ci + 1.0, cj), AvbdHfVertex(g, ci, cj + 1.0), AvbdHfVertex(g, ci + 1.0, cj + 1.0));
 
     float3 p = o + d * tIn;
-    float fu = (p.x - (g.origin.x + ci * g.cell)) / g.cell;
-    float fv = (p.z - (g.origin.y + cj * g.cell)) / g.cell;
-    float du = d.x / g.cell;
-    float dv = d.z / g.cell;
+    float fu = (p.x - (g.origin.x + ci * g.cell.x)) / g.cell.x;
+    float fv = (p.z - (g.origin.y + cj * g.cell.y)) / g.cell.y;
+    float du = d.x / g.cell.x;
+    float dv = d.z / g.cell.y;
 
-    float k0 = p.y - (h00 + a * fu + b * fv + c * fu * fv);
-    if (k0 <= 0.0)
+    float gap = RayHeightfieldGap(h, fu, fv, p.y);
+    if (gap <= 0.0)
         return tIn;
-    float k1 = d.y - (a * du + b * dv + c * (fu * dv + fv * du));
-    float k2 = -c * du * dv;
-    float disc = k1 * k1 - 4.0 * k2 * k0;
-    if (disc < 0.0)
-        return -1.0;
 
-    // The smallest root in the cell, by the form that does not cancel (and that holds for a flat cell, k2 = 0).
-    float q = -0.5 * (k1 + (k1 >= 0.0 ? sqrt(disc) : -sqrt(disc)));
-    float length = tOut - tIn + 1e-5;
-    float s = 1e30;
-    if (q != 0.0)
+    float len = tOut - tIn + 1e-5;
+    float s = 0.0; // the start of the straight piece of the gap that is looked at
+    float diagonal = du != dv ? (fv - fu) / (du - dv) : -1.0;
+    if (diagonal > 0.0 && diagonal < len)
     {
-        float root = k0 / q;
-        if (root >= 0.0 && root <= length)
-            s = root;
+        float atDiagonal = RayHeightfieldGap(h, fu + du * diagonal, fv + dv * diagonal, p.y + d.y * diagonal);
+        if (atDiagonal <= 0.0)
+            return tIn + diagonal * gap / (gap - atDiagonal);
+        s = diagonal;
+        gap = atDiagonal;
     }
-    if (k2 != 0.0)
-    {
-        float root = q / k2;
-        if (root >= 0.0 && root <= length)
-            s = min(s, root);
-    }
-    return s < 1e30 ? tIn + s : -1.0;
+    float atEnd = RayHeightfieldGap(h, fu + du * len, fv + dv * len, p.y + d.y * len);
+    if (atEnd <= 0.0)
+        return tIn + s + (len - s) * gap / (gap - atEnd);
+    return -1.0;
 }
 
 // The ray (o, d: in the frame of the heightfield body, d a unit vector) against the terrain: solid below the surface without a bottom, nothing beyond the grid. The ray is clipped to the
@@ -140,14 +138,14 @@ bool RayHeightfield(float3 o, float3 d, out float t, out float3 localHit, out fl
     // The walk over the cells under the ray, starting in the cell of p.
     float cellsX = g.countX - 1.0;
     float cellsZ = g.countZ - 1.0;
-    float ci = clamp(floor((p.x - lo.x) / g.cell), 0.0, cellsX - 1.0);
-    float cj = clamp(floor((p.z - lo.y) / g.cell), 0.0, cellsZ - 1.0);
+    float ci = clamp(floor((p.x - lo.x) / g.cell.x), 0.0, cellsX - 1.0);
+    float cj = clamp(floor((p.z - lo.y) / g.cell.y), 0.0, cellsZ - 1.0);
     float stepX = d.x > 0.0 ? 1.0 : -1.0;
     float stepZ = d.z > 0.0 ? 1.0 : -1.0;
-    float tMaxX = abs(d.x) < 1e-8 ? 1e30 : (lo.x + (d.x > 0.0 ? ci + 1.0 : ci) * g.cell - o.x) / d.x;
-    float tMaxZ = abs(d.z) < 1e-8 ? 1e30 : (lo.y + (d.z > 0.0 ? cj + 1.0 : cj) * g.cell - o.z) / d.z;
-    float tDeltaX = abs(d.x) < 1e-8 ? 1e30 : g.cell / abs(d.x);
-    float tDeltaZ = abs(d.z) < 1e-8 ? 1e30 : g.cell / abs(d.z);
+    float tMaxX = abs(d.x) < 1e-8 ? 1e30 : (lo.x + (d.x > 0.0 ? ci + 1.0 : ci) * g.cell.x - o.x) / d.x;
+    float tMaxZ = abs(d.z) < 1e-8 ? 1e30 : (lo.y + (d.z > 0.0 ? cj + 1.0 : cj) * g.cell.y - o.z) / d.z;
+    float tDeltaX = abs(d.x) < 1e-8 ? 1e30 : g.cell.x / abs(d.x);
+    float tDeltaZ = abs(d.z) < 1e-8 ? 1e30 : g.cell.y / abs(d.z);
 
     float steps = g.countX + g.countZ;
     float tIn = tNear; // where the ray comes over the cell

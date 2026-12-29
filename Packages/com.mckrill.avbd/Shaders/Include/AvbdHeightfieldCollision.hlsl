@@ -41,14 +41,14 @@ int AvbdCollideHeightfield(bool hfIsA, bool boxOther, float3 posA, float4 rotA, 
 
     HfGrid grid = AvbdHfLoad();
     float height;
+    float3 nLocal; // the normal of the triangle under a point, in the terrain's frame
 
     if (!boxOther)
     {
         float radius = sizeX.x * 0.5;
         float3 c = AvbdQuatRotate(invH, posX - posH);
-        if (!AvbdHfHeight(grid, c.x, c.z, height))
+        if (!AvbdHfSample(grid, c.x, c.z, height, nLocal))
             return 0;
-        float3 nLocal = AvbdHfNormal(grid, c.x, c.z);
         float d = nLocal.y * (c.y - height); // the distance of the center from the tangent plane under it (negative below it)
         if (!(d <= radius))
             return 0;
@@ -73,26 +73,26 @@ int AvbdCollideHeightfield(bool hfIsA, bool boxOther, float3 posA, float4 rotA, 
 
     // The deepest corner (the lowest above the surface, by the height difference) gives the normal.
     float bestDepth = -1.0;
-    float2 deepest = float2(0.0, 0.0); // the local x and z of that corner
+    float3 deepest = float3(0.0, 1.0, 0.0); // the normal of the surface under that corner
     [unroll]
     for (uint k = 0u; k < 8u; k++)
     {
         float3 corner = posX + AvbdQuatRotate(rotX, AvbdHfCorner(k, half));
         float3 c = AvbdQuatRotate(invH, corner - posH);
-        if (AvbdHfHeight(grid, c.x, c.z, height))
+        if (AvbdHfSample(grid, c.x, c.z, height, nLocal))
         {
             float depth = height - c.y;
             if (depth >= 0.0 && depth > bestDepth)
             {
                 bestDepth = depth;
-                deepest = c.xz;
+                deepest = nLocal;
             }
         }
     }
     if (bestDepth < 0.0)
         return 0;
 
-    float3 n = AvbdQuatRotate(rotH, AvbdHfNormal(grid, deepest.x, deepest.y)); // from the terrain toward the box
+    float3 n = AvbdQuatRotate(rotH, deepest); // from the terrain toward the box
     g_normalBA = hfIsA ? -n : n;
 
     [unroll]
@@ -100,7 +100,7 @@ int AvbdCollideHeightfield(bool hfIsA, bool boxOther, float3 posA, float4 rotA, 
     {
         float3 corner = posX + AvbdQuatRotate(rotX, AvbdHfCorner(k2, half));
         float3 c = AvbdQuatRotate(invH, corner - posH);
-        if (AvbdHfHeight(grid, c.x, c.z, height) && c.y <= height)
+        if (AvbdHfSample(grid, c.x, c.z, height, nLocal) && c.y <= height)
         {
             float3 surface = posH + AvbdQuatRotate(rotH, float3(c.x, height, c.z));
             float3 onTerrain = corner - n * dot(n, corner - surface);
