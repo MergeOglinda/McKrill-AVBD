@@ -99,6 +99,8 @@ namespace McKrill.Avbd.Samples
         [Header("Ground (applied on Reset)")]
         [Tooltip("The ground: a Unity Terrain. Unity draws it and answers the game's questions about it (Terrain.SampleHeight, TerrainCollider), and the solver collides with a copy of its heights (HeightfieldData.FromTerrain: the same vertices and the same triangles). Empty: the active terrain of the scene, and without one the demo makes a Terrain from the fields below. The copy has no holes and is made at Reset: reset after you change the terrain. The solver has one heightfield, so of several terrain tiles only this one is solid.")]
         [SerializeField] Terrain groundTerrain;
+        [Tooltip("Off: Unity draws the terrain. On: the demo draws the ground itself, as a mesh of the heights that the solver collides with, in one color and lit like the objects, and Unity does not draw the terrain's surface (its trees and details are still drawn). The physics is the same. Needs the block chunk shader and at most 1025 heightmap vertices along a side, else Unity draws the terrain.")]
+        [SerializeField] bool demoGroundRendering = false;
         [Tooltip("For the terrain that the demo makes: its heights are the red channel of this texture, from 0 (black) to 1 (white), stretched over the ground. Empty: a flat ground at y = 0. The texture has to be readable (Read/Write Enabled in its import settings).")]
         [SerializeField] Texture2D heightMap;
         [Tooltip("For the terrain that the demo makes: its width and depth in meters, centered on the origin.")]
@@ -262,6 +264,11 @@ namespace McKrill.Avbd.Samples
         TerrainData madeTerrainData;
         TerrainLayer madeTerrainLayer;
         Texture2D madeTerrainTexture;
+        // The demo's own drawing of the ground (demoGroundRendering): a mesh of the heights for the block chunk shader, as one block of the ground's body.
+        Material groundMaterial;
+        Mesh groundMesh;
+        GraphicsBuffer groundInstanceBuffer;
+        bool terrainDrewHeightmap; // what the terrain had before the demo turned its drawing off
         Mesh cubeMesh;
         // The smooth pieces: one record (slot, color) for each block that is drawn as a chunk, and one mesh of all the chunks.
         GraphicsBuffer chunkInstanceBuffer;
@@ -1079,6 +1086,83 @@ namespace McKrill.Avbd.Samples
             return top;
         }
 
+        // The mesh of the demo's own ground drawing: a vertex for every grid point (position in the body's frame) and the two triangles of each cell, split as the terrain and the
+        // heightfield split them. The normals are smoothed over the neighboring vertices. Drawn by the block chunk shader as one block, the ground's body.
+        void CreateGroundMesh(BodyHandle body, Color color)
+        {
+            if (!demoGroundRendering || !body.IsValid)
+                return;
+            int nx = groundHeights.CountX;
+            int nz = groundHeights.CountZ;
+            if (chunkMaterial == null || nx > 1025 || nz > 1025)
+            {
+                Debug.LogWarning("JSON Mesh Import Demo: the ground cannot be drawn by the demo (no block chunk shader, or more than 1025 heightmap vertices along a side), so Unity draws the terrain.");
+                return;
+            }
+
+            float2 cell = groundHeights.CellSize;
+            var vertices = new ChunkVertex[nx * nz];
+            for (int j = 0; j < nz; j++)
+                for (int i = 0; i < nx; i++)
+                {
+                    int iLow = Mathf.Max(i - 1, 0), iHigh = Mathf.Min(i + 1, nx - 1);
+                    int jLow = Mathf.Max(j - 1, 0), jHigh = Mathf.Min(j + 1, nz - 1);
+                    float slopeX = (groundHeights.Height(iHigh, j) - groundHeights.Height(iLow, j)) / ((iHigh - iLow) * cell.x);
+                    float slopeZ = (groundHeights.Height(i, jHigh) - groundHeights.Height(i, jLow)) / ((jHigh - jLow) * cell.y);
+                    vertices[j * nx + i] = new ChunkVertex
+                    {
+                        position = groundHeights.Vertex(i, j),
+                        normal = math.normalize(new float3(-slopeX, 1f, -slopeZ)),
+                        block = 0u,
+                    };
+                }
+            var indices = new int[(nx - 1) * (nz - 1) * 6];
+            int n = 0;
+            for (int j = 0; j < nz - 1; j++)
+                for (int i = 0; i < nx - 1; i++)
+                {
+                    int v00 = j * nx + i, v10 = v00 + 1, v01 = v00 + nx, v11 = v01 + 1;
+                    indices[n++] = v00; indices[n++] = v01; indices[n++] = v11; // clockwise seen from above, which is the front side in Unity
+                    indices[n++] = v00; indices[n++] = v11; indices[n++] = v10;
+                }
+
+            groundMesh = new Mesh { name = "AVBD ground", indexFormat = IndexFormat.UInt32, hideFlags = HideFlags.HideAndDontSave };
+            groundMesh.SetVertexBufferParams(vertices.Length,
+                new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3),
+                new VertexAttributeDescriptor(VertexAttribute.Normal, VertexAttributeFormat.Float32, 3),
+                new VertexAttributeDescriptor(VertexAttribute.TexCoord0, VertexAttributeFormat.UInt32, 1));
+            groundMesh.SetVertexBufferData(vertices, 0, 0, vertices.Length, 0, MeshUpdateFlags.DontRecalculateBounds);
+            groundMesh.SetIndexBufferParams(indices.Length, IndexFormat.UInt32);
+            groundMesh.SetIndexBufferData(indices, 0, 0, indices.Length, MeshUpdateFlags.DontRecalculateBounds);
+            groundMesh.SetSubMesh(0, new SubMeshDescriptor(0, indices.Length), MeshUpdateFlags.DontRecalculateBounds);
+            groundMesh.bounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f));
+
+            groundInstanceBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, UnsafeUtility.SizeOf<InstanceData>());
+            groundInstanceBuffer.SetData(new[] { MakeInstance(body, float3.zero, color) });
+            groundMaterial = new Material(chunkMaterial.shader) { hideFlags = HideFlags.HideAndDontSave }; // its own buffers, so its own material
+            groundMaterial.SetBuffer("_Poses", bodies.State);
+            groundMaterial.SetBuffer("_Instances", groundInstanceBuffer);
+
+            terrainDrewHeightmap = ground.drawHeightmap;
+            ground.drawHeightmap = false;
+        }
+
+        // Removes the demo's own ground drawing and lets Unity draw the terrain again. Call it while `ground` is still set.
+        void DestroyGroundMesh()
+        {
+            if (groundMesh != null)
+            {
+                if (ground != null)
+                    ground.drawHeightmap = terrainDrewHeightmap;
+                Destroy(groundMesh);
+            }
+            groundMesh = null;
+            if (groundInstanceBuffer != null) groundInstanceBuffer.Release();
+            groundInstanceBuffer = null;
+            if (groundMaterial != null) Destroy(groundMaterial);
+            groundMaterial = null;
+        }
+
         // The name shown in the panel: the asset name (Unity leaves out the ".json" of the file) without a ".voxels" from "engine.voxels.json".
         static string DisplayName(string assetName)
         {
@@ -1175,7 +1259,7 @@ namespace McKrill.Avbd.Samples
             var jointSetOfPair = new Dictionary<long, int>();
             var jointSetParameters = new List<JointParameters>();
 
-            // Ground: the heightfield body, the physics copy of the terrain, at the terrain's position. Unity draws the terrain, so its instance (element 0) is empty.
+            // Ground: the heightfield body, the physics copy of the terrain, at the terrain's position. Unity or CreateGroundMesh draws it, so its instance (element 0) is empty.
             BodyDescriptor groundBody = BodyDescriptor.Heightfield(groundHeights, ground.GetPosition());
             groundBody.groupMask = DemoGroup;
             descriptors.Add(groundBody);
@@ -1258,6 +1342,7 @@ namespace McKrill.Avbd.Samples
             }
             for (int i = 0; i < spawned.Length; i++)
                 AddStaticInstance(spawned[i], instanceSizes[i], instanceColors[i], i == 0, drawnAsChunk[i]); // element 0 is the ground
+            CreateGroundMesh(spawned[0], new Color(0.30f, 0.33f, 0.36f));
             // Per descriptor, the faces of its cell that its drawing fills: all of a box, and for a block drawn as a chunk what the chunk's cut faces fill.
             var filledFaces = new byte[spawned.Length];
             for (int i = 0; i < filledFaces.Length; i++)
@@ -1942,6 +2027,7 @@ namespace McKrill.Avbd.Samples
             chunkNormals.Clear();
             chunkBlocks.Clear();
             chunkBlockCount = 0;
+            DestroyGroundMesh();
             ground = null;
             groundHeights = null;
             DestroyMadeTerrain();
@@ -2506,6 +2592,8 @@ namespace McKrill.Avbd.Samples
             boxMaterial.SetBuffer("_Poses", bodies.RenderState);
             if (chunkMaterial != null)
                 chunkMaterial.SetBuffer("_Poses", bodies.RenderState);
+            if (groundMaterial != null)
+                groundMaterial.SetBuffer("_Poses", bodies.RenderState);
 
             // The corners of the surface from the poses that are drawn; off, the materials draw every body rigidly.
             if (surface != null && continuousSurface)
@@ -2554,6 +2642,14 @@ namespace McKrill.Avbd.Samples
                 layer = gameObject.layer,
             };
             Graphics.RenderMeshPrimitives(renderParams, cubeMesh, 0, staticCount + shots.Count);
+
+            // The demo's own ground drawing (demoGroundRendering), lit like the chunks.
+            if (groundMesh != null)
+            {
+                SetLight(groundMaterial, toLight, lightColor, ambient);
+                renderParams.material = groundMaterial;
+                Graphics.RenderMeshPrimitives(renderParams, groundMesh, 0, 1);
+            }
 
             // The smooth pieces of the blocks on the surface: the same light, one more draw call for all of them.
             if (chunkMesh != null)
