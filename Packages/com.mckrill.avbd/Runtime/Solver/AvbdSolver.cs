@@ -124,6 +124,8 @@ namespace McKrill.Avbd
         static readonly int RecordsId = Shader.PropertyToID("_Constraints");
         static readonly int ListId = Shader.PropertyToID("_ConstraintList");
         static readonly int ColorBodiesId = Shader.PropertyToID("_ColorBodies");
+        static readonly int ColorRangesId = Shader.PropertyToID("_ColorRanges");
+        static readonly int ListOtherId = Shader.PropertyToID("_ConstraintOther");
         static readonly int ColorWorkId = Shader.PropertyToID("_ColorWork");
         static readonly int ColorId = Shader.PropertyToID("_Color");
         static readonly int DualSweepId = Shader.PropertyToID("_DualSweep");
@@ -862,6 +864,8 @@ namespace McKrill.Avbd
             shader.SetBuffer(primalKernel, ContactPointsId, constraints.ContactPointsBuffer);
             shader.SetBuffer(primalKernel, ListId, constraints.List);
             shader.SetBuffer(primalKernel, ColorBodiesId, constraints.ColorBodies);
+            shader.SetBuffer(primalKernel, ColorRangesId, constraints.ColorRanges);
+            shader.SetBuffer(primalKernel, ListOtherId, constraints.ListOther);
             shader.SetBuffer(primalKernel, ColorWorkId, constraints.ColorWork);
             shader.SetBuffer(primalKernel, StatusId, constraints.Status);
         }

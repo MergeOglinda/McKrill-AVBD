@@ -83,6 +83,7 @@ StructuredBuffer<uint>              _ConstraintOther; // per list entry: the bod
                                                                 // contiguous array and not a constraint record per entry; the contacts of a pair are consecutive entries with
                                                                 // the same body, and the loops skip the repeats of the entry before)
 RWStructuredBuffer<uint>            _ColorBodies;
+RWStructuredBuffer<uint2>           _ColorRanges; // per entry of _ColorBodies: offset and count of the body's constraint list (ColorBucket, read by the primal sweep)
 RWStructuredBuffer<uint>            _ColorWork;
 RWByteAddressBuffer                 _ColorArgs;  // AVBD_COLOR_MAX x (groups x, groups y, 1): an indirect arguments buffer
 RWStructuredBuffer<uint>            _ColorScratch; // persistent coloring: one flag word per body (ColorMark, ColorRelease)
@@ -521,6 +522,7 @@ void ColorBucket(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
             if (gsBucketColor[j] == color)
             {
                 _ColorBodies[entry] = chunkStart + j;
+                _ColorRanges[entry] = _BodyRange[chunkStart + j].range.xy;
                 entry++;
             }
         }
