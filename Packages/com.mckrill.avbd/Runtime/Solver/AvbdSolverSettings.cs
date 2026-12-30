@@ -37,22 +37,12 @@ namespace McKrill.Avbd
         public float penaltyMax;
 
         /// <summary>
-        /// Rolling resistance of spheres: the rate in 1/s at which the angular velocity of a sphere body decays while the sphere touches another body (a manifold
-        /// with at least one contact point in its constraint list). Joints and springs do not exempt a sphere, so the spheres of a jointed object that touch each other
-        /// or the ground are damped too. At the end of each step the angular velocity is multiplied by exp(-rate dt). A rolling sphere then slips a little against the
-        /// ground, friction takes the slip out of its linear velocity, and it comes to rest instead of rolling on. 0 is off (the default; with
-        /// <see cref="sphereContactLinearDamping"/> 0 too, the velocity update is then exactly the plain stage U). Boxes, and spheres without a contact, are not damped.
+        /// Rolling resistance coefficient of sphere bodies on the ground, the heightfield body (no unit; 0 is off, the default). A sphere loses velocity along its contact
+        /// with the ground, and spin, in proportion to the normal force of the contact, so a ball that rolls on flat ground slows at <c>5/7 * sphereRollingResistance * g</c>
+        /// (for a solid sphere), comes to rest in a finite time and stays on a slope with <c>tan(angle) &lt;= sphereRollingResistance</c>. Contacts with other bodies,
+        /// static ones too, do not count. Boxes are not affected.
         /// </summary>
-        public float sphereContactAngularDamping;
-
-        /// <summary>
-        /// Linear velocity damping of spheres: the rate in 1/s at which the linear velocity of a sphere body decays while the sphere touches another body, under
-        /// the same conditions as <see cref="sphereContactAngularDamping"/>. At the end of each step the linear velocity is multiplied by exp(-rate dt). The whole
-        /// velocity is damped, in the world frame: a sphere that falls while it touches another body, or rides on a moving one, is slowed as well. It does not
-        /// hold a sphere still on a slope (gravity moves it within each step), it only lowers the speed of the creep. 0 is off (the default). Boxes, and spheres
-        /// without a contact, are not damped.
-        /// </summary>
-        public float sphereContactLinearDamping;
+        public float sphereRollingResistance;
 
         /// <summary>
         /// Lets bodies fall asleep (off by default: every other stage then runs exactly as without sleeping). A body is quiet in a step if its position has not moved further than
@@ -118,8 +108,7 @@ namespace McKrill.Avbd
             gamma = 0.999f,
             penaltyMin = 1f,
             penaltyMax = 1e10f,
-            sphereContactAngularDamping = 0f,
-            sphereContactLinearDamping = 0f,
+            sphereRollingResistance = 0f,
             enableSleeping = false,
             sleepMinSteps = 30,
             sleepDistance = 0.01f,
@@ -150,10 +139,8 @@ namespace McKrill.Avbd
                 throw new ArgumentException("penaltyMin must be finite and positive.", nameof(penaltyMin));
             if (!(penaltyMax >= penaltyMin) || !math.isfinite(penaltyMax))
                 throw new ArgumentException("penaltyMax must be finite and at least penaltyMin.", nameof(penaltyMax));
-            if (!(sphereContactAngularDamping >= 0f) || !math.isfinite(sphereContactAngularDamping))
-                throw new ArgumentException("sphereContactAngularDamping must be finite and not negative.", nameof(sphereContactAngularDamping));
-            if (!(sphereContactLinearDamping >= 0f) || !math.isfinite(sphereContactLinearDamping))
-                throw new ArgumentException("sphereContactLinearDamping must be finite and not negative.", nameof(sphereContactLinearDamping));
+            if (!(sphereRollingResistance >= 0f) || !math.isfinite(sphereRollingResistance))
+                throw new ArgumentException("sphereRollingResistance must be finite and not negative.", nameof(sphereRollingResistance));
             if (islandIterations < 0)
                 throw new ArgumentException("islandIterations must not be negative.", nameof(islandIterations));
             if (enableSleeping)

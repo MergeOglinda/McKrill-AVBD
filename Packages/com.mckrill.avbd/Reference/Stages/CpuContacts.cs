@@ -56,20 +56,26 @@ namespace McKrill.Avbd.Reference
         }
 
         /// <summary>
-        /// For every body slot below <paramref name="bodyCount"/>: does it have a manifold with at least one contact point? What the velocity kernel finds in the
-        /// constraint lists and the pairs (<c>VelocityContact</c>), for the rolling resistance of spheres. Joints and springs do not count and do not exempt a body.
+        /// For every body slot below <paramref name="bodyCount"/>: xyz = the normal of its contact manifold with the heightfield body, w = the normal force of that
+        /// manifold's first point (the only one of a sphere's), 0 without one. What the velocity kernel finds through the ground slots (<c>VelocityContact</c>), for the
+        /// rolling resistance of spheres.
         /// </summary>
-        public bool[] Touching(int bodyCount)
+        public float4[] RollingContacts(CpuBodyArrays bodies, int bodyCount, ConstraintRecord[] constraints)
         {
-            var touching = new bool[bodyCount];
+            var result = new float4[bodyCount];
             for (int a = 0; a < bodyCount && a < ContactBodies; a++)
                 for (int b = 0; b < a; b++)
-                    if (PairCounts[ContactLayout.PairIndex(a, b)] > 0u)
-                    {
-                        touching[a] = true;
-                        touching[b] = true;
-                    }
-            return touching;
+                {
+                    int pair = (int)ContactLayout.PairIndex(a, b);
+                    bool groundA = CpuBroadphase.IsHeightfield(bodies, a);
+                    if (PairCounts[pair] == 0u || (!groundA && !CpuBroadphase.IsHeightfield(bodies, b)))
+                        continue;
+                    ConstraintRecord c = constraints[ContactBase + pair * ContactLayout.MaxContactsPerPair];
+                    float force = -c.lambdaLin.x;
+                    if (force > 0f)
+                        result[groundA ? b : a] = new float4(c.c0Ang.xyz, force);
+                }
+            return result;
         }
 
         /// <summary>A spawned or removed slot does not keep the manifolds of its previous body.</summary>

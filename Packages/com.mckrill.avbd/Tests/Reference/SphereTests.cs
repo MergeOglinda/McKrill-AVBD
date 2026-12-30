@@ -60,23 +60,6 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
-        public void Oracle_Touching_IsASphereWithAContact()
-        {
-            // A sphere on the ground and one in the air.
-            CpuContacts contacts = Narrowphase(new[]
-            {
-                Ground(),
-                BodyDescriptor.Sphere(0.5f, 1f, new float3(0f, 0.45f, 0f)),
-                BodyDescriptor.Sphere(0.5f, 1f, new float3(5f, 3f, 0f)),
-            }, out SceneArrays arrays, out _);
-
-            bool[] touching = contacts.Touching(arrays.bodyCount);
-
-            Assert.IsTrue(touching[1], "the sphere on the ground");
-            Assert.IsFalse(touching[2], "the sphere in the air");
-        }
-
-        [Test]
         public void Oracle_TwoSpheres_ContactAlongTheLineOfCenters()
         {
             CpuContacts contacts = Narrowphase(new[]
@@ -442,16 +425,16 @@ namespace McKrill.Avbd.Tests
 
         // Rolls a sphere on the ground for the given number of steps with the given rolling resistance. Returns the speed and the spin at the end, and
         // how far it got along x.
-        static void RollForSteps(float rate, int steps, float spinInTheAir, out float speed, out float spin, out float distance, float linearRate = 0f)
+        static void RollForSteps(float coefficient, int steps, float spinInTheAir, out float speed, out float spin, out float distance, bool boxFloor = false)
         {
             const float radius = 0.5f;
             AvbdSolverSettings settings = AvbdSolverSettings.Default;
-            settings.sphereContactAngularDamping = rate;
-            settings.sphereContactLinearDamping = linearRate;
+            settings.sphereRollingResistance = coefficient;
             using (var buffers = new AvbdBodyBuffers(Capacity))
             using (var constraints = new AvbdConstraintBuffers(buffers, 4, null, ContactSlots))
             {
-                buffers.Spawn(Ground());
+                // the resistance acts on the heightfield only; a static box of the same size is the floor that it leaves alone
+                buffers.Spawn(boxFloor ? Ground() : BodyDescriptor.Heightfield(HeightfieldData.CreateFlat(20f, 20f, 1f), float3.zero));
                 // spinInTheAir > 0: the sphere starts high, and spins, and is not in contact for the first steps
                 BodyDescriptor d = BodyDescriptor.Sphere(radius, 1f, new float3(0f, spinInTheAir > 0f ? 20f : radius, 0f));
                 d.linearVelocity = spinInTheAir > 0f ? float3.zero : new float3(4f, 0f, 0f);
@@ -474,28 +457,23 @@ namespace McKrill.Avbd.Tests
         public void Gpu_Step_RollingResistance_BringsARollingSphereToRest()
         {
             ContactTests.RequireCompute();
-            // Two seconds. Rolling at v = w r, each step takes a share of the spin away, friction takes the same share of angular momentum out of the linear
-            // velocity again: v decays at about rate / 3.5 (3.5 = 1 + 1 / (the inertia factor 0.4) of a solid ball), so about 1.7 per second for a rate of 6,
-            // and a sphere that went 4 m/s * 5/7 does not roll off the 10 m of ground in either run.
-            RollForSteps(0f, 120, 0f, out float plainSpeed, out _, out float plainDistance);
-            RollForSteps(6f, 120, 0f, out float speed, out float spin, out float distance);
+            // Three seconds. With a coefficient of 0.3 the ball slows at 5/7 * 0.3 * 10 = 2.1 m/s^2, so from 4 * 5/7 m/s it stands after about 1.4 s, about 2 m on.
+            RollForSteps(0f, 180, 0f, out float plainSpeed, out _, out float plainDistance);
+            RollForSteps(0.3f, 180, 0f, out float speed, out float spin, out float distance);
 
-            Assert.Greater(plainSpeed, 1.5f, "without the damping it is still rolling after two seconds (the same as the test above)");
-            Assert.Less(speed, 0.3f, "with it the sphere has come (nearly) to rest");
-            Assert.Less(spin, 0.6f, "and does not spin");
+            Assert.Greater(plainSpeed, 1.5f, "without the resistance it is still rolling");
+            Assert.Less(speed, 0.05f, "with it the sphere is at rest");
+            Assert.Less(spin, 0.1f, "and does not spin");
             Assert.Less(distance, 0.5f * plainDistance, "it got much less far");
         }
 
         [Test]
-        public void Gpu_Step_LinearDamping_BringsARollingSphereToRest()
+        public void Gpu_Step_RollingResistance_LeavesASphereOnAStaticBox()
         {
             ContactTests.RequireCompute();
-            // Linear damping alone (the contact kernel has to be picked for it): a rolling ball slows at about rate / 1.4.
-            RollForSteps(0f, 120, 0f, out _, out _, out float plainDistance);
-            RollForSteps(0f, 120, 0f, out float speed, out _, out float distance, 6f);
+            RollForSteps(0.3f, 180, 0f, out float speed, out _, out _, true);
 
-            Assert.Less(speed, 0.3f, "the sphere has come (nearly) to rest");
-            Assert.Less(distance, 0.5f * plainDistance, "it got much less far");
+            Assert.Greater(speed, 1.5f, "a box is not the ground: the ball is still rolling");
         }
 
         [Test]
@@ -503,9 +481,9 @@ namespace McKrill.Avbd.Tests
         {
             ContactTests.RequireCompute();
             // 20 m up, 30 steps (0.5 s, about 1.25 m of fall): no contact, so the spin is what it was given.
-            RollForSteps(6f, 30, 8f, out _, out float spin, out _);
+            RollForSteps(0.3f, 30, 8f, out _, out float spin, out _);
 
-            Assert.AreEqual(8f, spin, 0.05f, "no damping in free fall");
+            Assert.AreEqual(8f, spin, 0.05f, "no resistance in free fall");
         }
     }
 }

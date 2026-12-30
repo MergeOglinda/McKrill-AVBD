@@ -4,11 +4,12 @@
 //
 // Two kernels, the same arithmetic:
 //   Velocity         the plain update. Needs only the body arrays.
-//   VelocityContact  the same, and then the velocity of a sphere that touches another body (a manifold of its list with at least one contact point) is damped:
-//                    the linear velocity is multiplied by exp(-rate dt) of sphereContactLinearDamping, the angular velocity by that of
-//                    sphereContactAngularDamping (both of the solver settings). The angular one is the rolling resistance that lets a ball come to rest. Joints and
-//                    springs do not exempt a sphere. The host picks this kernel only with a rate above 0 and a manifold pool, because it also reads the
-//                    constraint lists and the pairs.
+//   VelocityContact  the same, with the rolling resistance of spheres (sphereRollingResistance of the solver settings, the coefficient crr): a sphere on the ground (the
+//                    heightfield body) whose contact carries a normal force F (the multiplier of this step) loses up to dv = 5/7 crr F / m * dt of its velocity along the
+//                    contact and up to dv / radius of its spin. A rolling solid ball then slows as with a resisting torque of crr F radius, at 5/7 crr g on flat ground.
+//                    A sphere that this takes all the way to rest does not keep the step's move along the contact and the step's turn either, so it stays on a slope
+//                    with tan(angle) <= crr. Contacts with other bodies, static ones too, do not count. The host picks this kernel only with a coefficient above 0, a
+//                    manifold pool and a heightfield body, because it also reads the ground slots, the pairs and the points, and writes poses.
 
 #pragma kernel Velocity
 #pragma kernel VelocityContact AVBD_VELOCITY_CONTACT
@@ -18,10 +19,14 @@
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdMath.hlsl"
 #ifdef AVBD_VELOCITY_CONTACT
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContactRecords.hlsl"
-#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdListParams.hlsl"
+#include "Packages/com.mckrill.avbd/Shaders/Include/AvbdContacts.hlsl"
 #endif
 
+#ifdef AVBD_VELOCITY_CONTACT
+RWStructuredBuffer<BodyStateRecord> _BodyState;      // written only for a sphere that the rolling resistance holds
+#else
 StructuredBuffer<BodyStateRecord>   _BodyState;
+#endif
 RWStructuredBuffer<BodyMotionRecord> _BodyMotion;
 StructuredBuffer<BodyMassRecord>    _BodyMass;
 StructuredBuffer<uint>               _BodyFlags;
@@ -33,14 +38,47 @@ StructuredBuffer<float2>            _BodyResidual;
 // One float4 per body (AvbdSleep.Anchor): xyz = the position that the sleep test compares the body with, w = 1 once it has been written (0: never seen). Written when the body is not quiet.
 RWStructuredBuffer<float4>          _SleepAnchor;
 #ifdef AVBD_VELOCITY_CONTACT
-StructuredBuffer<BodyRangeRecord>   _BodyRange;      // z = the contacts among the entries of the body's list (the first z)
-StructuredBuffer<uint>               _ConstraintList; // the list entries, grouped per body
-StructuredBuffer<ContactPairRecord> _ContactPairs;   // ident.z = number of points of a manifold
+StructuredBuffer<uint>               _GroundSlot;     // per body: the slot of its manifold with the ground (the heightfield), or AVBD_INVALID
+StructuredBuffer<ContactPairRecord> _ContactPairs;   // normalFriction.xyz = the normal of a manifold
+StructuredBuffer<ContactPointRecord> _ContactPoints; // a sphere's manifold has one point; penaltyLambda.y = the normal force (not above 0)
 #endif
 
 uint _Base;
 uint _Count; // slots to process: [0, _Count)
 uint _SleepRebase; // 1 in every (2 * sleepMinSteps)th step with sleeping on: the awake bodies take a new anchor and count from the start again
+
+#ifdef AVBD_VELOCITY_CONTACT
+// The rolling resistance of one sphere (see the top of the file). `v` holds the velocities that the step's move gives.
+void ApplyRollingResistance(uint slot, float dt, inout BodyMotionRecord v)
+{
+    // A body has at most one manifold with the ground, so no list is walked. A slot it holds has contact points (an empty one is given back).
+    uint manifold = _GroundSlot[slot];
+    if (manifold == AVBD_INVALID)
+        return;
+    float force = -_ContactPoints[manifold * AVBD_MAX_CONTACTS].penaltyLambda.y;
+    if (!(force > 0.0))
+        return;
+    float3 n = _ContactPairs[manifold].normalFriction.xyz;
+
+    float loss = (5.0 / 7.0) * AVBD_SPHERE_ROLLING_RESISTANCE * force / _BodyMass[slot].momentMass.w * dt;
+    float spinLoss = loss / (0.5 * _BodyShape[slot].sizeFriction.x);
+    float3 along = v.linearVel.xyz - n * dot(v.linearVel.xyz, n);
+    float speed = length(along);
+    float spin = length(v.angularVel.xyz);
+
+    if (speed <= loss && spin <= spinLoss)
+    {
+        // At rest: take back the move along the contact and the turn of the step, else gravity walks the sphere down a slope a little in every step.
+        BodyStateRecord s = _BodyState[slot];
+        float3 move = s.position.xyz - s.startPosition.xyz;
+        s.position.xyz -= move - n * dot(move, n);
+        s.rotation = s.startRotation;
+        _BodyState[slot] = s;
+    }
+    v.linearVel.xyz -= speed > loss ? along * (loss / speed) : along;
+    v.angularVel.xyz *= spin > spinLoss ? 1.0 - spinLoss / spin : 0.0;
+}
+#endif
 
 void UpdateVelocity(uint slot)
 {
@@ -76,21 +114,7 @@ void UpdateVelocity(uint slot)
 
 #ifdef AVBD_VELOCITY_CONTACT
         if (AvbdBodyKind(flags) == AVBD_KIND_SPHERE)
-        {
-            // The sphere touches something if one of its manifolds has points. Its contacts are the first range.z entries of its list.
-            uint4 range = _BodyRange[slot].range;
-            bool touching = false;
-            for (uint e = 0u; e < range.z && !touching; e++)
-            {
-                uint entry = _ConstraintList[range.x + e];
-                touching = (entry & AVBD_LIST_CONTACT_FLAG) != 0u && _ContactPairs[entry & ~AVBD_LIST_CONTACT_FLAG].ident.z > 0u;
-            }
-            if (touching)
-            {
-                v.linearVel.xyz *= exp(-AVBD_SPHERE_CONTACT_LINEAR_DAMPING * dt);
-                v.angularVel.xyz *= exp(-AVBD_SPHERE_CONTACT_ANGULAR_DAMPING * dt);
-            }
-        }
+            ApplyRollingResistance(slot, dt, v);
 #endif
     }
 
