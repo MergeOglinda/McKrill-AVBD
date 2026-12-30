@@ -124,6 +124,7 @@ RWStructuredBuffer<uint>             _RotateFlood;    // [0]: 1 once the marks a
 RWStructuredBuffer<float4>           _RotatePivot;    // [0]: xyz = the center of rotation in world space, w = 1 if it was found (0: the pivot body is free, nothing rotates); [1]: the rotation R in world space (unit quaternion)
 
 RWStructuredBuffer<ConstraintRecord> _Constraints;
+StructuredBuffer<float4>             _JointExtra;  // by joint index: z = the plastic slot (as bits)
 RWStructuredBuffer<PlasticHotRecord>  _PlasticHot;    // by joint index; bound to a placeholder without plastic joints (then _RotateJointControl.y = 0)
 RWStructuredBuffer<PlasticColdRecord> _PlasticCold;   // by plastic slot
 
@@ -250,13 +251,13 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
         return; // the rotator does not check the list unless ValidateInput is on
 
     ConstraintRecord c = _Constraints[j];
-    uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
-    uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
+    uint kind = AvbdConstraintKindOf(c);
+    uint flags = AvbdConstraintFlags(c);
     if (flags & AVBD_CONSTRAINT_FLAG_BROKEN)
         return;
 
-    uint a = c.ident.x;
-    uint b = c.ident.y;
+    uint a = c.head.x;
+    uint b = c.head.y;
     bool inA = a != AVBD_INVALID && IsMember(a);
     bool inB = IsMember(b);
     if (inA == inB)
@@ -273,15 +274,15 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
     MovedPose(before.position.xyz, before.rotation, pivot, r, position2, rotation2);
     float4 inverse2 = AvbdQuatConjugate(rotation2);
 
-    float3 anchor = inA ? c.anchorA.xyz : c.anchorB.xyz;
+    float3 anchor = inA ? AvbdAnchorA(c) : AvbdAnchorB(c);
     float3 world = before.position.xyz + AvbdQuatRotate(before.rotation, anchor);
     float3 anchor2 = AvbdQuatRotate(inverse2, world - position2);
     if (inA)
-        c.anchorA.xyz = anchor2;
+        c.wordA.xyz = asuint(anchor2);
     else
-        c.anchorB.xyz = anchor2;
-    _Constraints[j].anchorA = c.anchorA;
-    _Constraints[j].anchorB = c.anchorB;
+        c.wordB.xyz = asuint(anchor2);
+    _Constraints[j].wordA.xyz = c.wordA.xyz;
+    _Constraints[j].wordB.xyz = c.wordB.xyz;
 
     if (_RotateJointControl.y == 0u || kind != AVBD_CONSTRAINT_KIND_JOINT)
         return;
@@ -289,10 +290,10 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
     // The origin of the stretch of a linearly plastic joint follows the anchor on A, which is in the frame of A, when A is the body that moved.
     if (inA && (flags & AVBD_CONSTRAINT_FLAG_PLASTIC_LIN))
     {
-        PlasticColdRecord cold = _PlasticCold[c.ident.w];
+        PlasticColdRecord cold = _PlasticCold[asuint(_JointExtra[j].z)];
         float3 originWorld = before.position.xyz + AvbdQuatRotate(before.rotation, cold.reserved.xyz);
         cold.reserved.xyz = AvbdQuatRotate(inverse2, originWorld - position2);
-        _PlasticCold[c.ident.w].reserved = cold.reserved;
+        _PlasticCold[asuint(_JointExtra[j].z)].reserved = cold.reserved;
     }
 
     // The angular row: rest' = conj(rotA') rotA rest conj(rotB) rotB', so that the angular error rotA * rest ~ rotB is what it was.
@@ -308,8 +309,8 @@ void PatchJoints(uint3 id : SV_DispatchThreadID)
         float4 right = AvbdQuatMul(AvbdQuatConjugate(rotB), rotB2);
 
         _PlasticHot[j].rest = normalize(AvbdQuatMul(AvbdQuatMul(left, _PlasticHot[j].rest), right));
-        PlasticColdRecord cold = _PlasticCold[c.ident.w];
-        _PlasticCold[c.ident.w].restStart = normalize(AvbdQuatMul(AvbdQuatMul(left, cold.restStart), right));
+        PlasticColdRecord cold = _PlasticCold[asuint(_JointExtra[j].z)];
+        _PlasticCold[asuint(_JointExtra[j].z)].restStart = normalize(AvbdQuatMul(AvbdQuatMul(left, cold.restStart), right));
     }
 }
 
@@ -435,13 +436,13 @@ void PatchJointsTranslate(uint3 id : SV_DispatchThreadID)
         return; // the rotator does not check the list unless ValidateInput is on
 
     ConstraintRecord c = _Constraints[j];
-    uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
-    uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
+    uint kind = AvbdConstraintKindOf(c);
+    uint flags = AvbdConstraintFlags(c);
     if (flags & AVBD_CONSTRAINT_FLAG_BROKEN)
         return;
 
-    uint a = c.ident.x;
-    uint b = c.ident.y;
+    uint a = c.head.x;
+    uint b = c.head.y;
     bool inA = a != AVBD_INVALID && IsMember(a);
     bool inB = IsMember(b);
     if (inA == inB)
@@ -453,23 +454,19 @@ void PatchJointsTranslate(uint3 id : SV_DispatchThreadID)
     float3 shift = AvbdQuatRotate(inverse, offsetWord.xyz);
     if (inA)
     {
-        float4 anchor = c.anchorA;
-        anchor.xyz -= shift;
-        _Constraints[j].anchorA = anchor;
+        _Constraints[j].wordA.xyz = asuint(AvbdAnchorA(c) - shift);
     }
     else
     {
-        float4 anchor = c.anchorB;
-        anchor.xyz -= shift;
-        _Constraints[j].anchorB = anchor;
+        _Constraints[j].wordB.xyz = asuint(AvbdAnchorB(c) - shift);
     }
 
     // The origin of the stretch of a linearly plastic joint follows the anchor on A, which is in the frame of A, when A is the body that moved.
     if (inA && _RotateJointControl.y != 0u && kind == AVBD_CONSTRAINT_KIND_JOINT && (flags & AVBD_CONSTRAINT_FLAG_PLASTIC_LIN))
     {
-        float4 origin = _PlasticCold[c.ident.w].reserved;
+        float4 origin = _PlasticCold[asuint(_JointExtra[j].z)].reserved;
         origin.xyz -= shift;
-        _PlasticCold[c.ident.w].reserved = origin;
+        _PlasticCold[asuint(_JointExtra[j].z)].reserved = origin;
     }
 }
 
@@ -548,12 +545,12 @@ bool LiveLink(uint item, out uint a, out uint b)
     b = 0u;
     uint j = _RotateLinks[item];
 
-    uint4 ident = _Constraints[j].ident;
-    if ((ident.z >> AVBD_CONSTRAINT_KIND_SHIFT) != AVBD_CONSTRAINT_KIND_JOINT || ((ident.z & AVBD_CONSTRAINT_FLAGS_MASK) & AVBD_CONSTRAINT_FLAG_BROKEN))
+    uint4 head = _Constraints[j].head;
+    if (((head.z >> AVBD_CONSTRAINT_INFO_KIND_SHIFT) & 1u) != AVBD_CONSTRAINT_KIND_JOINT || (head.z & AVBD_CONSTRAINT_FLAG_BROKEN))
         return false;
 
-    a = ident.x;
-    b = ident.y;
+    a = head.x;
+    b = head.y;
     uint capacity = _RotateFloodControl.w;
     if (a >= capacity || b >= capacity)
         return false;

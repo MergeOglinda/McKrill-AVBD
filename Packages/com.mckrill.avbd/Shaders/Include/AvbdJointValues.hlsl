@@ -31,13 +31,13 @@ void AvbdJointValues(ConstraintRecord c, uint flags, float3 anchorA, float3 anch
     {
         cLin = anchorA - anchorB;
         if (flags & AVBD_CONSTRAINT_FLAG_HARD_LIN)
-            cLin -= c.c0Lin.xyz * alpha;
+            cLin -= AvbdC0Lin(c) * alpha;
     }
     if (dot(AvbdPenaltyAng(c), AvbdPenaltyAng(c)) > 0.0)
     {
-        cAng = AvbdJointAngularError(rotA, rotB, rest) * c.c0Lin.w; // times the torque arm; rotA is the identity for a world joint
+        cAng = AvbdJointAngularError(rotA, rotB, rest) * AvbdTorqueArm(c); // times the torque arm; rotA is the identity for a world joint
         if (flags & AVBD_CONSTRAINT_FLAG_HARD_ANG)
-            cAng -= c.c0Ang.xyz * alpha;
+            cAng -= AvbdC0Ang(c) * alpha;
     }
 }
 

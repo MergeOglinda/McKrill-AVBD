@@ -95,7 +95,7 @@ void SurfaceLabels(uint3 id : SV_DispatchThreadID)
         uint b = LabelOf(labels, memberB);
         if (a == b)
             continue;
-        uint flags = _Constraints[link.x].ident.z;
+        uint flags = _Constraints[link.x].head.z;
         if ((flags & AVBD_CONSTRAINT_FLAG_BROKEN) != 0u)
             continue;
         if (!SurfaceVoxelIsAlive(range.x + memberA) || !SurfaceVoxelIsAlive(range.x + memberB))

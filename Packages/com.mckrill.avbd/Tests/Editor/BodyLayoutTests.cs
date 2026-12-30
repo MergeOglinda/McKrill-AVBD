@@ -187,9 +187,9 @@ namespace McKrill.Avbd.Tests
         [Test]
         public void ConstraintRecord_HasTheDocumentedSize_AndFollowsRuleP3()
         {
-            // The GPU record is 128 B: eight 16 B words, four whole sectors, one cache line. The CPU form the oracles compute with is the 160 B one.
+            // The GPU record is 96 B: six 16 B words, three whole sectors. The CPU form the oracles compute with is the 160 B one.
             Assert.AreEqual(ConstraintRecordStrides.Constraint, UnsafeUtility.SizeOf<GpuConstraintRecord>());
-            Assert.AreEqual(128, ConstraintRecordStrides.Constraint);
+            Assert.AreEqual(96, ConstraintRecordStrides.Constraint);
             Assert.AreEqual(0, ConstraintRecordStrides.Constraint % 32, "constraints are gathered by id, so the stride must be a multiple of 32 (rule P3)");
             Assert.Less(ConstraintRecordStrides.Constraint, 2048);
             Assert.AreEqual(ConstraintRecordStrides.Logical, UnsafeUtility.SizeOf<ConstraintRecord>());
@@ -197,74 +197,68 @@ namespace McKrill.Avbd.Tests
         }
 
         [Test]
-        public void ConstraintRecordCodec_RoundTripsARecord_AndKeepsTheFractureThresholdsInTheAnchorWords()
+        public void ConstraintRecordCodec_RoundTripsARecord()
         {
-            // A joint with two hard rows and both fracture flags: the thresholds take the words of the stiffness, which a hard row does not use (stored as 0).
+            // A joint with two hard rows and both fracture flags. The values are exact in 16 bits where the record holds 16.
             var record = new ConstraintRecord
             {
                 ident = new uint4(1u, 2u,
                     ConstraintFlagLayout.Pack(ConstraintFlags.HardLinear | ConstraintFlags.HardAngular | ConstraintFlags.Fracturable | ConstraintFlags.FracturableLinear, ConstraintKind.Joint), 7u),
-                anchorA = new float4(1f, 2f, 3f, 0f),
-                anchorB = new float4(5f, 6f, 7f, 0f),
-                c0Lin = new float4(9f, 10f, 11f, 12f),
-                c0Ang = new float4(13f, 14f, 15f, 16f),    // w = angular fracture threshold
+                anchorA = new float4(1.1f, 2.2f, 3.3f, 0f),
+                anchorB = new float4(5.5f, 6.6f, 7.7f, 0f),
+                c0Lin = new float4(9f, -10f, 0.25f, 12f),
+                c0Ang = new float4(13f, -0.5f, 15f, 16f),  // w = angular fracture threshold
                 penaltyLin = new float4(17f, 18f, 19f, 0f),
                 penaltyAng = new float4(20f, 21f, 22f, 0f),
                 lambdaLin = new float4(23f, 24f, 25f, 0f),
                 lambdaAng = new float4(26f, 27f, 28f, 0f),
-                reserved = new float4(29f, 0f, 0f, 30f),   // x = linear fracture threshold, w = mark of the fused dual update
+                reserved = new float4(29f, 0f, 0f, math.asfloat(30u)), // x = linear fracture threshold, w = mark of the fused dual update
             };
 
             GpuConstraintRecord gpu = ConstraintRecordCodec.Pack(record);
-            // The words the HLSL reads: the thresholds are the w of the anchors (linear in A, angular in B), the mark takes the w of c0Ang, and the penalties and
-            // multipliers are 12 floats in three words with no padding.
-            Assert.AreEqual(new float4(1f, 2f, 3f, 29f), gpu.anchorA);
-            Assert.AreEqual(new float4(5f, 6f, 7f, 16f), gpu.anchorB);
-            Assert.AreEqual(new float4(13f, 14f, 15f, 30f), gpu.c0Ang);
+            float4 extra = ConstraintRecordCodec.Extra(record);
+            Assert.AreEqual(new float4(29f, 16f, math.asfloat(7u), 0f), extra);
+            Assert.AreEqual(record.anchorA.xyz, math.asfloat(gpu.wordA.xyz), "the anchors keep 32 bits");
             Assert.AreEqual(new float4(17f, 18f, 19f, 20f), gpu.state0);
             Assert.AreEqual(new float4(21f, 22f, 23f, 24f), gpu.state1);
             Assert.AreEqual(new float4(25f, 26f, 27f, 28f), gpu.state2);
-            Assert.AreEqual(record, ConstraintRecordCodec.Unpack(gpu));
+            Assert.AreEqual(record, ConstraintRecordCodec.Unpack(gpu, extra));
 
-            // A joint with only one of the flags keeps the other word as it is (a soft row has its stiffness there).
+            // A soft row keeps its stiffness in the word of its first multiplier.
             ConstraintRecord soft = record;
-            soft.ident.z = ConstraintFlagLayout.Pack(ConstraintFlags.HardLinear | ConstraintFlags.FracturableLinear, ConstraintKind.Joint);
-            soft.anchorB.w = 8f; // angular stiffness
-            soft.c0Ang.w = 0f;
+            soft.ident.z = ConstraintFlagLayout.Pack(ConstraintFlags.HardLinear, ConstraintKind.Joint);
+            soft.anchorB.w = 8f;
+            soft.lambdaAng = float4.zero;
             gpu = ConstraintRecordCodec.Pack(soft);
-            Assert.AreEqual(29f, gpu.anchorA.w);
-            Assert.AreEqual(8f, gpu.anchorB.w);
-            Assert.AreEqual(soft, ConstraintRecordCodec.Unpack(gpu));
+            Assert.AreEqual(8f, gpu.state2.y);
+            Assert.AreEqual(soft, ConstraintRecordCodec.Unpack(gpu, ConstraintRecordCodec.Extra(soft)));
 
-            // A fracturable joint with a soft angular row cannot break (its multiplier is zero): there is no threshold in the GPU form, and the stiffness stays.
-            ConstraintRecord softFracturable = record;
-            softFracturable.ident.z = ConstraintFlagLayout.Pack(ConstraintFlags.HardLinear | ConstraintFlags.Fracturable, ConstraintKind.Joint);
-            softFracturable.anchorA.w = 0f;
-            softFracturable.anchorB.w = 8f;
-            softFracturable.reserved.x = 0f;
-            gpu = ConstraintRecordCodec.Pack(softFracturable);
-            Assert.AreEqual(8f, gpu.anchorB.w);
-            ConstraintRecord back = ConstraintRecordCodec.Unpack(gpu);
-            Assert.AreEqual(0f, back.c0Ang.w, "the threshold is not in the GPU form: the buffers put it back from their CPU copy");
-            back.c0Ang.w = softFracturable.c0Ang.w;
-            Assert.AreEqual(softFracturable, back);
-
-            // A spring is not touched.
-            ConstraintRecord spring = record;
-            spring.ident.z = ConstraintFlagLayout.Pack(ConstraintFlags.None, ConstraintKind.Spring);
-            spring.anchorA.w = 100f;
-            spring.anchorB.w = 4f;
-            spring.c0Ang.w = 0f;
-            spring.reserved.x = 0f;
+            // A spring keeps its stiffness and rest length in the words of the linear multiplier.
+            var spring = new ConstraintRecord
+            {
+                ident = new uint4(1u, 2u, ConstraintFlagLayout.Pack(ConstraintFlags.None, ConstraintKind.Spring), 0u),
+                anchorA = new float4(1f, 2f, 3f, 100000f),
+                anchorB = new float4(5f, 6f, 7f, 4f),
+            };
             gpu = ConstraintRecordCodec.Pack(spring);
-            Assert.AreEqual(100f, gpu.anchorA.w);
-            Assert.AreEqual(4f, gpu.anchorB.w);
-            Assert.AreEqual(spring, ConstraintRecordCodec.Unpack(gpu));
+            Assert.AreEqual(100000f, gpu.state1.z);
+            Assert.AreEqual(4f, gpu.state1.w);
+            Assert.AreEqual(spring, ConstraintRecordCodec.Unpack(gpu, ConstraintRecordCodec.Extra(spring)));
 
-            // A linear threshold needs a hard linear row: the word is the stiffness of a soft one.
+            // A linear threshold needs a hard linear row.
             ConstraintRecord bad = record;
             bad.ident.z = ConstraintFlagLayout.Pack(ConstraintFlags.FracturableLinear, ConstraintKind.Joint);
             Assert.Throws<InvalidOperationException>(() => ConstraintRecordCodec.Pack(bad));
+        }
+
+        [Test]
+        public void ConstraintRecordCodec_HalvesRoundTowardZeroAndStayFinite()
+        {
+            Assert.AreEqual(29f, ConstraintRecordCodec.Quantize(29f));
+            Assert.AreEqual(1f, ConstraintRecordCodec.Quantize(1.0009f));
+            Assert.AreEqual(-1f, ConstraintRecordCodec.Quantize(-1.0009f));
+            Assert.AreEqual(65504f, ConstraintRecordCodec.Quantize(1e6f));
+            Assert.AreEqual(1e-5f, ConstraintRecordCodec.Quantize(1e-5f), 1e-7f);
         }
 
         [Test]
@@ -304,8 +298,11 @@ namespace McKrill.Avbd.Tests
             Assert.AreEqual((uint)ConstraintFlags.FracturableLinear, d["AVBD_CONSTRAINT_FLAG_FRACTURABLE_LIN"]);
             Assert.AreEqual((uint)ConstraintFlags.PlasticLinear, d["AVBD_CONSTRAINT_FLAG_PLASTIC_LIN"]);
             Assert.AreEqual((uint)ConstraintFlags.StretchBreak, d["AVBD_CONSTRAINT_FLAG_STRETCH_BREAK"]);
-            Assert.AreEqual(ConstraintFlagLayout.FlagsMask, d["AVBD_CONSTRAINT_FLAGS_MASK"]);
-            Assert.AreEqual((uint)ConstraintFlagLayout.KindShift, d["AVBD_CONSTRAINT_KIND_SHIFT"]);
+            Assert.AreEqual(ConstraintRecordCodec.InfoFlagsMask, d["AVBD_CONSTRAINT_INFO_FLAGS_MASK"]);
+            Assert.AreEqual((uint)ConstraintRecordCodec.InfoKindShift, d["AVBD_CONSTRAINT_INFO_KIND_SHIFT"]);
+            Assert.AreEqual((uint)ConstraintRecordCodec.InfoMarkShift, d["AVBD_CONSTRAINT_INFO_MARK_SHIFT"]);
+            Assert.AreEqual(ConstraintRecordCodec.InfoMarkMask, d["AVBD_CONSTRAINT_INFO_MARK_MASK"]);
+            Assert.AreEqual((uint)ConstraintRecordCodec.InfoTorqueShift, d["AVBD_CONSTRAINT_INFO_TORQUE_SHIFT"]);
             Assert.AreEqual((uint)ConstraintKind.Joint, d["AVBD_CONSTRAINT_KIND_JOINT"]);
             Assert.AreEqual((uint)ConstraintKind.Spring, d["AVBD_CONSTRAINT_KIND_SPRING"]);
 

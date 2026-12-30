@@ -122,6 +122,7 @@ namespace McKrill.Avbd
         static readonly int PlasticHotId = Shader.PropertyToID("_PlasticHot");
         static readonly int PlasticColdId = Shader.PropertyToID("_PlasticCold");
         static readonly int RecordsId = Shader.PropertyToID("_Constraints");
+        static readonly int JointExtraId = Shader.PropertyToID("_JointExtra");
         static readonly int ListId = Shader.PropertyToID("_ConstraintList");
         static readonly int ColorBodiesId = Shader.PropertyToID("_ColorBodies");
         static readonly int ColorRangesId = Shader.PropertyToID("_ColorRanges");
@@ -858,6 +859,7 @@ namespace McKrill.Avbd
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, primalKernel);
             shader.SetBuffer(primalKernel, RecordsId, constraints.Records);
+            shader.SetBuffer(primalKernel, JointExtraId, constraints.JointExtra);
             BindPlastic(shader, primalKernel);
             shader.SetBuffer(primalKernel, ContactPairsId, constraints.ContactPairsBuffer);
             shader.SetBuffer(primalKernel, ContactPointsId, constraints.ContactPointsBuffer);
@@ -880,8 +882,8 @@ namespace McKrill.Avbd
             if (runsDual)
             {
                 // A joint that a sweep has updated holds this id, so the next sweep does not take it for updated. The marks are cleared at the end of every
-                // step, so a wrap-around cannot meet an old one. The ids fit the 24 bits of the mark of a contact pair (and a joint's mark is a float word, so they
-                // keep clear of the exponent bits that make a NaN).
+                // step, so a wrap-around cannot meet an old one. The ids fit the 24 bits of the mark of a contact pair; the 5-bit mark of a joint is the id
+                // folded to 1..31 (AvbdJointMarkOfSweep), which differs for consecutive sweeps, also across the wrap.
                 dualSweepCounter = dualSweepCounter >= MaxSweepId ? 1u : dualSweepCounter + 1u;
                 sweepId = dualSweepCounter;
                 lastDualSweep = sweepId;
@@ -1025,6 +1027,7 @@ namespace McKrill.Avbd
             SolverUniforms.Bind(shader, settings);
             bodies.BindTo(shader, kernel);
             shader.SetBuffer(kernel, RecordsId, constraints.Records);
+            shader.SetBuffer(kernel, JointExtraId, constraints.JointExtra);
             BindPlastic(shader, kernel);
             AvbdDispatch.Linear(shader, kernel, constraints.RecordCount);
         }

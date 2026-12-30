@@ -92,8 +92,8 @@ namespace McKrill.Avbd.Tests
                     ci += force is AvbdSpring ? 1 : 0;
                     continue;
                 }
-                AssertNear(j.C0Lin, scene.constraints[ci].c0Lin.xyz, 1e-4f, what + ", joint " + ci + " C0Lin");
-                AssertNear(j.C0Ang, scene.constraints[ci].c0Ang.xyz, 1e-4f, what + ", joint " + ci + " C0Ang");
+                AssertNear(j.C0Lin, scene.constraints[ci].c0Lin.xyz, 1e-4f + 1e-3f * math.cmax(math.abs(j.C0Lin)), what + ", joint " + ci + " C0Lin");
+                AssertNear(j.C0Ang, scene.constraints[ci].c0Ang.xyz, 1e-4f + 1e-3f * math.cmax(math.abs(j.C0Ang)), what + ", joint " + ci + " C0Ang");
                 ci++;
             }
             return biggestMove;

@@ -55,6 +55,8 @@ uint _ClearMarks;  // Dual: nonzero after a step whose sweeps ran the dual updat
 uint _LastSweep;   // Dual, with _ClearMarks: the id of the last sweep that ran a dual update (0 if none did)
 uint _FinalUpdates; // Dual, with _ClearMarks: the number of iterations of the step: the updates that a joint no sweep touched has missed
 
+StructuredBuffer<float4> _JointExtra; // by joint index: fracture thresholds, plastic slot (see AvbdJointDual.hlsl)
+
 // The dual update of one joint, shared with the primal kernel. Needs _Constraints, _PlasticHot and _PlasticCold, declared above.
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdJointDual.hlsl"
 
@@ -95,30 +97,28 @@ void ConstraintInit(uint3 id : SV_DispatchThreadID)
 #if defined(AVBD_PLASTIC_JOINTS)
     float4 plasticRest = _PlasticHot[index].rest; // requested with the record: it depends on the joint's index, not on the record (a joint without the flag ignores it)
 #endif
-    uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-    uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
+    uint flags = AvbdConstraintFlags(c);
+    uint kind = AvbdConstraintKindOf(c);
     if (kind != AVBD_CONSTRAINT_KIND_JOINT || (flags & AVBD_CONSTRAINT_FLAG_BROKEN))
         return;
 
-    bool hasA = c.ident.x != AVBD_INVALID;
+    bool hasA = c.head.x != AVBD_INVALID;
 
     float3 posA, posB;
     float4 rotA, rotB;
-    LoadPose(c.ident.x, true, posA, rotA);
-    LoadPose(c.ident.y, true, posB, rotB);
+    LoadPose(c.head.x, true, posA, rotA);
+    LoadPose(c.head.y, true, posB, rotB);
 
-    float3 anchorA = hasA ? AvbdQuatRotate(rotA, c.anchorA.xyz) + posA : c.anchorA.xyz; // world joint: a fixed world point
-    float3 anchorB = AvbdQuatRotate(rotB, c.anchorB.xyz) + posB;
+    float3 anchorA = hasA ? AvbdQuatRotate(rotA, AvbdAnchorA(c)) + posA : AvbdAnchorA(c); // world joint: a fixed world point
+    float3 anchorB = AvbdQuatRotate(rotB, AvbdAnchorB(c)) + posB;
 
-    // Constraint function at the start of the step, C(x-). The w lanes (torque arm, mark of the fused dual update) stay.
+    // Constraint function at the start of the step, C(x-).
     float4 rest = float4(0.0, 0.0, 0.0, 1.0);
 #if defined(AVBD_PLASTIC_JOINTS)
     if (flags & AVBD_CONSTRAINT_FLAG_PLASTIC)
         rest = plasticRest;
 #endif
-    float torqueArm = c.c0Lin.w;
-    c.c0Lin.xyz = anchorA - anchorB;
-    c.c0Ang.xyz = AvbdJointAngularError(rotA, rotB, rest) * torqueArm;
+    AvbdSetC0(c, anchorA - anchorB, AvbdJointAngularError(rotA, rotB, rest) * AvbdTorqueArm(c));
 
     // Warm start the multipliers and penalties (Eq. 19); penalties are clamped to a safe range.
     float3 lambdaLin = AvbdLambdaLin(c) * AVBD_ALPHA * AVBD_GAMMA;
@@ -128,16 +128,16 @@ void ConstraintInit(uint3 id : SV_DispatchThreadID)
 
     // Clamp to the material stiffness. A hard constraint has no cap here: its penalty is already limited by the maximum.
     if (!(flags & AVBD_CONSTRAINT_FLAG_HARD_LIN))
-        penaltyLin = min(penaltyLin, c.anchorA.www);
+        penaltyLin = min(penaltyLin, AvbdStiffnessLin(c));
     if (!(flags & AVBD_CONSTRAINT_FLAG_HARD_ANG))
-        penaltyAng = min(penaltyAng, c.anchorB.www);
+        penaltyAng = min(penaltyAng, AvbdStiffnessAng(c));
 
     AvbdSetConstraintState(c, penaltyLin, penaltyAng, lambdaLin, lambdaAng);
 
-    // Only five of the eight words change (the constraint values at the start of the step, with their w lanes as they were, and the three state words):
-    // the identity and the two anchors, 48 B of the 128 B, are not written back.
-    _Constraints[index].c0Lin = c.c0Lin;
-    _Constraints[index].c0Ang = c.c0Ang;
+    // The bodies, the info word and the anchors are not written back: only C0 (three words, a part of each of the first three) and the three state words.
+    _Constraints[index].head.w = c.head.w;
+    _Constraints[index].wordA.w = c.wordA.w;
+    _Constraints[index].wordB.w = c.wordB.w;
     _Constraints[index].state0 = c.state0;
     _Constraints[index].state1 = c.state1;
     _Constraints[index].state2 = c.state2;
@@ -156,43 +156,43 @@ void Dual(uint3 id : SV_DispatchThreadID)
     JointPlasticRead plasticRead = AvbdJointPlasticLoad(index);
 
     // The last update of a step whose sweeps ran the dual update themselves (AVBD_FUSED_DUAL in AvbdPrimal.compute). The sweeps marked every joint they
-    // updated with the id of the sweep in c0Ang.w, and the records leave the step without a mark: cleared before the test below, because a joint that
+    // updated with the mark of the sweep (AvbdJointMarkOfSweep), and the records leave the step without a mark: cleared before the test below, because a joint that
     // broke is marked too. A joint that the last sweep did not mark was not touched by any sweep (no solved body is on it, so its poses did not change
     // and no sweep updated it): it gets the updates of all the iterations now, one after the other, which is what separate dispatches would have given it.
     uint updates = 1u;
     if (_ClearMarks != 0u)
     {
-        uint mark = asuint(c.c0Ang.w);
+        uint mark = AvbdJointMark(c);
         if (mark != 0u)
         {
-            // The local copy too: the update below stores the whole c0Ang (with its w) back when a joint yields in its angle.
-            c.c0Ang.w = 0.0;
-            _Constraints[index].c0Ang.w = 0.0;
+            // The local copy too: the update below stores the info word back when a joint breaks.
+            AvbdSetJointMark(c, 0u);
+            _Constraints[index].head.z = c.head.z;
         }
-        if (_LastSweep != 0u && mark != _LastSweep)
+        if (_LastSweep != 0u && mark != AvbdJointMarkOfSweep(_LastSweep))
             updates = max(_FinalUpdates, 1u);
     }
 
-    uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-    uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
+    uint flags = AvbdConstraintFlags(c);
+    uint kind = AvbdConstraintKindOf(c);
     if (kind != AVBD_CONSTRAINT_KIND_JOINT || (flags & AVBD_CONSTRAINT_FLAG_BROKEN))
         return;
 
     float3 posA, posB;
     float4 rotA, rotB;
-    LoadPose(c.ident.x, false, posA, rotA);
-    LoadPose(c.ident.y, false, posB, rotB);
+    LoadPose(c.head.x, false, posA, rotA);
+    LoadPose(c.head.y, false, posB, rotB);
 
     [loop]
     for (uint k = 0u; k < updates; k++)
     {
-        flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
+        flags = AvbdConstraintFlags(c);
         if (flags & AVBD_CONSTRAINT_FLAG_BROKEN)
             break; // it broke in an earlier one of the updates
         if (k > 0u)
             plasticRead = AvbdJointPlasticLoad(index); // an earlier update may have moved the rest rotation (the record is written back each time)
         float4 rest;
-        JointDualResult result = AvbdJointDual(c, flags, posA, rotA, posB, rotB, plasticRead, rest);
+        JointDualResult result = AvbdJointDual(index, c, flags, posA, rotA, posB, rotB, plasticRead, rest);
         AvbdJointDualStore(index, c, result, rest);
     }
 }

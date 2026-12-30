@@ -127,8 +127,11 @@ namespace McKrill.Avbd.Tests
                     continue;
                 j.penaltyLin = LogUniform3(rng, 10f, 1e4f);
                 j.penaltyAng = LogUniform3(rng, 10f, 1e4f);
-                j.lambdaLin = Uniform3(rng, 100f);
-                j.lambdaAng = Uniform3(rng, 100f);
+                // Only hard rows have multipliers (the GPU record keeps the stiffness of a soft row in their place).
+                float3 lambdaLin = Uniform3(rng, 100f);
+                float3 lambdaAng = Uniform3(rng, 100f);
+                j.lambdaLin = float.IsPositiveInfinity(j.stiffnessLin) ? lambdaLin : float3.zero;
+                j.lambdaAng = float.IsPositiveInfinity(j.stiffnessAng) ? lambdaAng : float3.zero;
             }
         }
 

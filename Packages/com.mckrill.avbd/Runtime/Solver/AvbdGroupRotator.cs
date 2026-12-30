@@ -171,6 +171,7 @@ namespace McKrill.Avbd
         static readonly int PivotId = Shader.PropertyToID("_RotatePivot");
         static readonly int MarksId = Shader.PropertyToID("_RotateMarks");
         static readonly int ConstraintsId = Shader.PropertyToID("_Constraints");
+        static readonly int JointExtraId = Shader.PropertyToID("_JointExtra");
         static readonly int PlasticHotId = Shader.PropertyToID("_PlasticHot");
         static readonly int PlasticColdId = Shader.PropertyToID("_PlasticCold");
         static readonly int QuatId = Shader.PropertyToID("_RotateQuat");
@@ -583,6 +584,7 @@ namespace McKrill.Avbd
                 shader.SetBuffer(patchTranslateKernel, PivotId, pivot);
                 shader.SetBuffer(patchTranslateKernel, JointsId, jointList);
                 shader.SetBuffer(patchTranslateKernel, ConstraintsId, constraints.Records);
+                shader.SetBuffer(patchTranslateKernel, JointExtraId, constraints.JointExtra);
                 shader.SetBuffer(patchTranslateKernel, PlasticHotId, plastic ? constraints.PlasticHotBuffer : noHot);
                 shader.SetBuffer(patchTranslateKernel, PlasticColdId, plastic ? constraints.PlasticColdBuffer : noCold);
                 AvbdDispatch.Linear(shader, patchTranslateKernel, jointCount);
@@ -754,6 +756,7 @@ namespace McKrill.Avbd
                 shader.SetBuffer(patchKernel, PivotId, pivot);
                 shader.SetBuffer(patchKernel, JointsId, jointList);
                 shader.SetBuffer(patchKernel, ConstraintsId, constraints.Records);
+                shader.SetBuffer(patchKernel, JointExtraId, constraints.JointExtra);
                 shader.SetBuffer(patchKernel, PlasticHotId, plastic ? constraints.PlasticHotBuffer : noHot);
                 shader.SetBuffer(patchKernel, PlasticColdId, plastic ? constraints.PlasticColdBuffer : noCold);
                 AvbdDispatch.Linear(shader, patchKernel, jointCount);

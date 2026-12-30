@@ -54,7 +54,7 @@ namespace McKrill.Avbd
                 ident = new uint4(slotA, slotB, ConstraintFlagLayout.Pack(flags, ConstraintKind.Joint), 0u),
                 anchorA = new float4(rA, storedLin),
                 anchorB = new float4(rB, storedAng),
-                c0Lin = new float4(0f, 0f, 0f, torqueArm),
+                c0Lin = new float4(0f, 0f, 0f, ConstraintRecordCodec.Quantize(torqueArm)), // 16 bits on the GPU: the CPU uses the same value
                 c0Ang = new float4(0f, 0f, 0f, storedFracture),
                 reserved = new float4(storedFractureLinear, 0f, 0f, 0f),
             };

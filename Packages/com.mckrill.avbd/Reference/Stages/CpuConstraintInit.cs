@@ -40,9 +40,9 @@ namespace McKrill.Avbd.Reference
                 float3 anchorB = AvbdQuat.Transform(b.startPosition.xyz, rotB, rB);
 
                 float torqueArm = c.c0Lin.w;
-                c.c0Lin = new float4(anchorA - anchorB, torqueArm);
+                c.c0Lin = new float4(ConstraintRecordCodec.Quantize(anchorA - anchorB), torqueArm); // C0 has 16 bits on the GPU
                 quaternion rest = CpuPlastic.RestOf(plastic, c, flags);
-                c.c0Ang = new float4(AvbdQuat.JointAngularError(rotA, rotB, rest) * torqueArm, c.c0Ang.w);
+                c.c0Ang = new float4(ConstraintRecordCodec.Quantize(AvbdQuat.JointAngularError(rotA, rotB, rest) * torqueArm), c.c0Ang.w);
 
                 // Warm start (Eq. 19), penalties clamped to a safe range.
                 float3 lambdaLin = c.lambdaLin.xyz * settings.alpha * settings.gamma;

@@ -59,6 +59,7 @@ RWStructuredBuffer<ConstraintRecord>   _Constraints;    // joints and springs (w
 RWStructuredBuffer<PlasticHotRecord>   _PlasticHot;     // rest rotation and limits of every joint, by the joint's index (requested with its record; the dual update writes the rest rotation)
 StructuredBuffer<PlasticColdRecord>    _PlasticCold;    // restStart and the stretch origin of the joints with a PLASTIC flag, by ident.w (read when a joint yields)
 #endif
+StructuredBuffer<float4>               _JointExtra;     // by the joint's index: fracture thresholds and plastic slot, for the dual update
 #else
 StructuredBuffer<ConstraintRecord>     _Constraints;    // joints and springs
 #if defined(AVBD_PLASTIC_JOINTS)
@@ -102,7 +103,7 @@ struct PrimalSystem
 // state record has, so StampManifold reads the state record of both bodies.
 void JointPoses(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, BodyPoseRecord other, out float3 posA, out float4 rotA, out float3 posB, out float4 rotB)
 {
-    bool isA = c.ident.x == slot;
+    bool isA = c.head.x == slot;
     posA = isA ? selfPos : other.position.xyz;
     rotA = isA ? selfRot : other.rotation;
     posB = isA ? other.position.xyz : selfPos;
@@ -115,8 +116,8 @@ void JointPoses(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, B
 // needs too, are in the record (the w of the anchors of a hard row), so they cost no read.
 void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, float3 selfPos, float4 selfRot, BodyPoseRecord other, JointPlasticRead plasticRead, inout PrimalSystem sys)
 {
-    bool hasA = c.ident.x != AVBD_INVALID;
-    bool isA = c.ident.x == slot;
+    bool hasA = c.head.x != AVBD_INVALID;
+    bool isA = c.head.x == slot;
 
     float3 posA, posB;
     float4 rotA, rotB;
@@ -129,9 +130,9 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
     // The world points of the anchors, the lever arms and the constraint values of the two rows (with the stabilization of a hard row), computed here once: the
     // dual update below needs the same ones, and so does the stamp after it. Before, the update computed its own (two rotations, the angular error and the
     // differences) and the stamp computed them again from the same poses and the same record. A row with no penalty has neither update nor stamp.
-    float3 rWorldA = AvbdQuatRotate(rotA, c.anchorA.xyz);
-    float3 rWorldB = AvbdQuatRotate(rotB, c.anchorB.xyz);
-    float3 anchorA = hasA ? rWorldA + posA : c.anchorA.xyz; // world joint: the anchor is the fixed world point
+    float3 rWorldA = AvbdQuatRotate(rotA, AvbdAnchorA(c));
+    float3 rWorldB = AvbdQuatRotate(rotB, AvbdAnchorB(c));
+    float3 anchorA = hasA ? rWorldA + posA : AvbdAnchorA(c); // world joint: the anchor is the fixed world point
     float3 anchorB = rWorldB + posB;
     float3 cLin, cAng;
     AvbdJointValues(c, flags, anchorA, anchorB, rotA, rotB, rest, cLin, cAng);
@@ -139,26 +140,26 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
 #if defined(AVBD_FUSED_DUAL)
     // The dual update of the sweep before, with the poses read above: neither body of the joint has moved in this sweep (see the keyword above). A joint
     // that is broken has none. The record is stored with the mark in the word that no other stage uses; the stamp below reads the updated joint.
-    if (_DualSweep != 0u && !(flags & AVBD_CONSTRAINT_FLAG_BROKEN) && asuint(c.c0Ang.w) != _DualSweep)
+    if (_DualSweep != 0u && !(flags & AVBD_CONSTRAINT_FLAG_BROKEN) && AvbdJointMark(c) != AvbdJointMarkOfSweep(_DualSweep))
     {
-        JointDualResult result = AvbdJointDualFromValues(c, flags, cLin, cAng, anchorB, posA, rotA, rotB, plasticRead, rest);
-        AvbdJointDualStore(entry, c, result, rest); // may store c0Ang (a yield in the angle), whose w is the old mark: the mark is set after it
-        c.c0Ang.w = asfloat(_DualSweep);
-        _Constraints[entry].c0Ang.w = c.c0Ang.w;
-        flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
+        JointDualResult result = AvbdJointDualFromValues(entry, c, flags, cLin, cAng, anchorB, posA, rotA, rotB, plasticRead, rest);
+        AvbdJointDualStore(entry, c, result, rest); // may store the info word (a break) with the old mark: the mark is set after it
+        AvbdSetJointMark(c, AvbdJointMarkOfSweep(_DualSweep));
+        _Constraints[entry].head.z = c.head.z;
+        flags = AvbdConstraintFlags(c);
 
         // The update leaves the values as they were unless the joint yielded: a yield moves the anchor on A (the stretch), the rest rotation (the bend) and C0
         // of the row, and the stamp below must see the joint as it is now. Rare: the joint is in the step in which it gives way.
         if (result.yielded || result.yieldedLin)
         {
-            rWorldA = AvbdQuatRotate(rotA, c.anchorA.xyz);
-            anchorA = hasA ? rWorldA + posA : c.anchorA.xyz;
+            rWorldA = AvbdQuatRotate(rotA, AvbdAnchorA(c));
+            anchorA = hasA ? rWorldA + posA : AvbdAnchorA(c);
             AvbdJointValues(c, flags, anchorA, anchorB, rotA, rotB, rest, cLin, cAng);
         }
     }
 #endif
 
-    float torqueArm = c.c0Lin.w;
+    float torqueArm = AvbdTorqueArm(c);
 
     float3 penaltyLin = AvbdPenaltyLin(c);
     float3 penaltyAng = AvbdPenaltyAng(c);
@@ -215,17 +216,17 @@ void StampJoint(inout ConstraintRecord c, uint flags, uint entry, uint slot, flo
 
 void StampSpring(ConstraintRecord c, uint slot, float3 selfPos, float4 selfRot, BodyPoseRecord other, inout PrimalSystem sys)
 {
-    bool isA = c.ident.x == slot;
+    bool isA = c.head.x == slot;
 
     float3 posA, posB;
     float4 rotA, rotB;
     JointPoses(c, slot, selfPos, selfRot, other, posA, rotA, posB, rotB);
 
-    float stiffness = c.anchorA.w;
-    float rest = c.anchorB.w;
+    float stiffness = AvbdSpringStiffness(c);
+    float rest = AvbdSpringRestLength(c);
 
-    float3 rWorldA = AvbdQuatRotate(rotA, c.anchorA.xyz);
-    float3 rWorldB = AvbdQuatRotate(rotB, c.anchorB.xyz);
+    float3 rWorldA = AvbdQuatRotate(rotA, AvbdAnchorA(c));
+    float3 rWorldB = AvbdQuatRotate(rotB, AvbdAnchorB(c));
     float3 d = (rWorldA + posA) - (rWorldB + posB);
     float dLen = length(d);
     if (dLen <= 1.0e-6)
@@ -721,7 +722,7 @@ void WaveReduceTerms(inout float terms[AVBD_PRIMAL_TERMS], uint lanes, uint lane
 
 // Entries of the body's list that a lane reads before it stamps any of them: the entries and the joint or spring records of the whole batch are requested
 // together, so their latencies overlap instead of following one another (list entry and neighbor id, then record and neighbor pose, per stamp). Each record in
-// flight is 128 B of registers: 1 gives the plain one-at-a-time loop, and a larger batch buys more loads in flight with more registers.
+// flight is 96 B of registers: 1 gives the plain one-at-a-time loop, and a larger batch buys more loads in flight with more registers.
 #define AVBD_PRIMAL_BATCH 1u
 
 // `lanes` threads solve one body (the same for every body of a color, so it is uniform in a dispatch). Lane l stamps the entries l, l + lanes, ... of
@@ -878,8 +879,8 @@ void Primal(uint3 id : SV_DispatchThreadID, uint tid : SV_GroupIndex)
                     else
                     {
                         ConstraintRecord c = records[b2];
-                        uint flags = c.ident.z & AVBD_CONSTRAINT_FLAGS_MASK;
-                        uint kind = c.ident.z >> AVBD_CONSTRAINT_KIND_SHIFT;
+                        uint flags = AvbdConstraintFlags(c);
+                        uint kind = AvbdConstraintKindOf(c);
                         if (kind == AVBD_CONSTRAINT_KIND_JOINT)
                             StampJoint(c, flags, entry, slot, position, rotation, otherPoses[b2], plasticReads[b2], sys);
                         else if (kind == AVBD_CONSTRAINT_KIND_SPRING)

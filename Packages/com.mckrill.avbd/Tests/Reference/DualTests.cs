@@ -522,8 +522,8 @@ namespace McKrill.Avbd.Tests
                 ConstraintRecord r = scene.constraints[ci];
                 string name = what + ", joint " + ci;
                 Assert.AreEqual(j.broken, (ConstraintFlagLayout.FlagsOf(r.ident.z) & ConstraintFlags.Broken) != 0, name + " broken");
-                AssertNear(j.C0Lin, r.c0Lin.xyz, 1e-4f, name + " C0Lin");
-                AssertNear(j.C0Ang, r.c0Ang.xyz, 1e-4f, name + " C0Ang");
+                AssertNear(j.C0Lin, r.c0Lin.xyz, 1e-4f + 1e-3f * math.cmax(math.abs(j.C0Lin)), name + " C0Lin");
+                AssertNear(j.C0Ang, r.c0Ang.xyz, 1e-4f + 1e-3f * math.cmax(math.abs(j.C0Ang)), name + " C0Ang");
                 float tol = DualTolerance * iterations;
                 AssertNear(j.penaltyLin, r.penaltyLin.xyz, tol, name + " penaltyLin");
                 AssertNear(j.penaltyAng, r.penaltyAng.xyz, tol, name + " penaltyAng");
@@ -680,8 +680,8 @@ namespace McKrill.Avbd.Tests
                     AssertNear(expected.anchorA, actual.anchorA, PositionTolerance * iterations, name + " anchorA (it moves when a linear row yields)");
                     Assert.AreEqual(expected.reserved, actual.reserved, name + " reserved (the linear fracture value never changes)");
                     float tol = DualTolerance * iterations;
-                    AssertNear(expected.c0Lin, actual.c0Lin, 1e-4f, name + " c0Lin");
-                    AssertNear(expected.c0Ang, actual.c0Ang, 1e-4f, name + " c0Ang");
+                    AssertNear(expected.c0Lin, actual.c0Lin, 1e-4f + 1e-3f * math.cmax(math.abs(expected.c0Lin.xyz)), name + " c0Lin");
+                    AssertNear(expected.c0Ang, actual.c0Ang, 1e-4f + 1e-3f * math.cmax(math.abs(expected.c0Ang.xyz)), name + " c0Ang");
                     AssertNear(expected.penaltyLin, actual.penaltyLin, tol, name + " penaltyLin");
                     AssertNear(expected.penaltyAng, actual.penaltyAng, tol, name + " penaltyAng");
                     AssertNear(expected.lambdaLin, actual.lambdaLin, tol, name + " lambdaLin");

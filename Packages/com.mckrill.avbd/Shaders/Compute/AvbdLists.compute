@@ -76,7 +76,7 @@ bool IsSolved(uint slot)
 
 bool IsBroken(ConstraintRecord r)
 {
-    return (r.ident.z & AVBD_CONSTRAINT_FLAG_BROKEN) != 0u;
+    return (r.head.z & AVBD_CONSTRAINT_FLAG_BROKEN) != 0u;
 }
 
 // Orders the entries of one list, see the key above: contacts by (A, B), then joints and springs by falling id.
@@ -130,8 +130,8 @@ void ListCountRecords(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    uint a = r.ident.x;
-    uint b = r.ident.y;
+    uint a = r.head.x;
+    uint b = r.head.y;
     bool hasA = a != AVBD_INVALID;
 
     uint old;
@@ -242,8 +242,8 @@ void ListFillRecords(uint3 id : SV_DispatchThreadID)
     if (IsBroken(r))
         return;
 
-    uint a = r.ident.x;
-    uint b = r.ident.y;
+    uint a = r.head.x;
+    uint b = r.head.y;
     bool hasA = a != AVBD_INVALID;
 
     uint at;

@@ -71,6 +71,8 @@ namespace McKrill.Avbd
         GraphColoringOrder coloringOrder = GraphColoringOrder.Hashed;
 
         GraphicsBuffer recordBuffer;
+        GraphicsBuffer jointExtraBuffer;
+        float4[] extraStaging;
         GraphicsBuffer listBuffer;
         GraphicsBuffer colorBuffer;
         GraphicsBuffer colorRangeBuffer;
@@ -158,6 +160,7 @@ namespace McKrill.Avbd
             try
             {
                 recordBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, ConstraintRecordStrides.Constraint);
+                jointExtraBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, capacity, ConstraintRecordStrides.JointExtra);
                 listBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, (capacity + contactSlots) * 2, sizeof(uint));
                 contactPairBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, slotCount, ContactRecordStrides.Pair);
                 contactPointBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, slotCount * ContactLayout.MaxContactsPerPair, ContactRecordStrides.Point);
@@ -319,16 +322,16 @@ namespace McKrill.Avbd
             if (uploadedCount == 0)
                 return 0;
 
-            var all = new GpuConstraintRecord[uploadedCount]; // only the ident is needed, so there is nothing to unpack
+            var all = new GpuConstraintRecord[uploadedCount]; // only the bodies and flags are needed, so there is nothing to unpack
             recordBuffer.GetData(all, 0, 0, uploadedCount);
             for (int i = 0; i < all.Length; i++)
             {
                 GpuConstraintRecord r = all[i];
-                if (ConstraintFlagLayout.KindOf(r.ident.z) != ConstraintKind.Joint || (ConstraintFlagLayout.FlagsOf(r.ident.z) & ConstraintFlags.Broken) != 0)
+                if (r.Kind != ConstraintKind.Joint || (r.Flags & ConstraintFlags.Broken) != 0)
                     continue;
-                if (r.ident.x == AvbdConst.Invalid || r.ident.y == AvbdConst.Invalid)
+                if (r.head.x == AvbdConst.Invalid || r.head.y == AvbdConst.Invalid)
                     continue;
-                links.Add(new int2((int)r.ident.x, (int)r.ident.y));
+                links.Add(new int2((int)r.head.x, (int)r.head.y));
             }
             return links.Count;
         }
@@ -424,14 +427,17 @@ namespace McKrill.Avbd
 
         /// <summary>The joints and springs (the contacts are in <see cref="ContactPairsBuffer"/> and <see cref="ContactPointsBuffer"/>).</summary>
         /// <remarks>
-        /// The records are in the 128 B GPU form, <see cref="GpuConstraintRecord"/>, not <see cref="ConstraintRecord"/>: read them back with <see cref="ReadRecords(ConstraintRecord[], int, int)"/>
+        /// The records are in the 96 B GPU form, <see cref="GpuConstraintRecord"/>, not <see cref="ConstraintRecord"/>: read them back with <see cref="ReadRecords(ConstraintRecord[], int, int)"/>
         /// and write them with <see cref="WriteRecords(ConstraintRecord[], int, int)"/>, which convert.
         /// </remarks>
         internal GraphicsBuffer Records => recordBuffer;
 
+        /// <summary>One float4 per joint beside <see cref="Records"/> (<see cref="ConstraintRecordCodec.Extra"/>): the fracture thresholds and the plastic slot.</summary>
+        internal GraphicsBuffer JointExtra => jointExtraBuffer;
+
         /// <summary>
         /// Reads records [first, first + count) back from the GPU in the CPU form, into the same places of <paramref name="destination"/>. Waits for the GPU.
-        /// The angular fracture threshold of a joint with a soft angular row, which the GPU record does not hold (it cannot break), comes from the CPU copy.
+        /// The fracture thresholds and the plastic slot, which the GPU record does not hold and no kernel writes, come from the CPU copy.
         /// </summary>
         internal void ReadRecords(ConstraintRecord[] destination, int first, int count)
         {
@@ -445,11 +451,7 @@ namespace McKrill.Avbd
                 recordBuffer.GetData(packStaging, 0, first + done, n);
                 for (int i = 0; i < n; i++)
                 {
-                    ConstraintRecord r = ConstraintRecordCodec.Unpack(packStaging[i]);
-                    ConstraintFlags flags = ConstraintFlagLayout.FlagsOf(r.ident.z);
-                    if ((flags & ConstraintFlags.Fracturable) != 0 && (flags & ConstraintFlags.HardAngular) == 0)
-                        r.c0Ang.w = records[first + done + i].c0Ang.w;
-                    destination[first + done + i] = r;
+                    destination[first + done + i] = ConstraintRecordCodec.Unpack(packStaging[i], ConstraintRecordCodec.Extra(records[first + done + i]));
                 }
             }
         }
@@ -487,10 +489,13 @@ namespace McKrill.Avbd
         void EnsureStaging(int count)
         {
             if (packStaging == null || packStaging.Length < count)
+            {
                 packStaging = new GpuConstraintRecord[count];
+                extraStaging = new float4[count];
+            }
         }
 
-        // Packs records [first, first + count) of the CPU array into the GPU form (the fracture thresholds go into the record, see ConstraintRecordCodec.Pack)
+        // Packs records [first, first + count) of the CPU array into the GPU form (and the joints' extra words, see ConstraintRecordCodec)
         // and uploads them, in chunks (the staging array stays small).
         void UploadRecords(int first, int count)
         {
@@ -505,8 +510,10 @@ namespace McKrill.Avbd
                 {
                     int index = first + done + i;
                     packStaging[i] = ConstraintRecordCodec.Pack(records[index]);
+                    extraStaging[i] = ConstraintRecordCodec.Extra(records[index]);
                 }
                 recordBuffer.SetData(packStaging, 0, first + done, n);
+                jointExtraBuffer.SetData(extraStaging, 0, first + done, n);
             }
         }
         internal GraphicsBuffer List => listBuffer;
@@ -1162,6 +1169,7 @@ namespace McKrill.Avbd
             disposed = true;
 
             Release(ref recordBuffer);
+            Release(ref jointExtraBuffer);
             Release(ref listBuffer);
             Release(ref colorBuffer);
             Release(ref colorRangeBuffer);
