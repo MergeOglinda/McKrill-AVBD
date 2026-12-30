@@ -1,8 +1,7 @@
 // Stage D: the constraints' own variables (multiplier, penalty, constraint value C0, broken flag).
 //
-// ConstraintInit  Once per step, before stage P. Evaluates each joint at the start-of-step pose (C0) and warm-starts the multipliers
-//                 and penalties (Eq. 19). The reference solver's Joint.Initialize. Before stage P the pose array still holds the start-of-step
-//                 pose of every body that P moves, so that is what it reads; a kinematic body is read from the state record (LoadStartPose).
+// ConstraintInit  Once per step, after stage P. Evaluates each joint at the start-of-step pose (C0) and warm-starts the multipliers
+//                 and penalties (Eq. 19). The reference solver's Joint.Initialize.
 // Dual            After every primal sweep (with AVBD_FUSED_DUAL in the primal kernel: once, after the last one; the sweeps do the others). Updates the multiplier of hard constraints, ramps the penalty (Eqs. 11 and 16) and breaks
 //                 joints whose angular multiplier exceeds the fracture threshold. The reference solver's Joint.UpdateDual.
 //                 A joint with FRACTURABLE_LIN breaks in the same way when its linear multiplier exceeds the linear threshold (anchorA.w of the record).
@@ -40,7 +39,6 @@
 
 StructuredBuffer<BodyStateRecord>      _BodyState;
 StructuredBuffer<BodyPoseRecord>       _BodyPose;      // the current pose of every body, 32 B per body (a copy of the pose in _BodyState)
-StructuredBuffer<uint>                 _BodyFlags;     // ConstraintInit: the Kinematic bit
 RWStructuredBuffer<ConstraintRecord>   _Constraints;
 #if defined(AVBD_PLASTIC_JOINTS)
 RWStructuredBuffer<PlasticHotRecord>   _PlasticHot;    // rest rotation and limits of every joint, by the joint's index (read with its record; the rest rotation is written by the dual update)
@@ -60,9 +58,9 @@ uint _FinalUpdates; // Dual, with _ClearMarks: the number of iterations of the s
 // The dual update of one joint, shared with the primal kernel. Needs _Constraints, _PlasticHot and _PlasticCold, declared above.
 #include "Packages/com.mckrill.avbd/Shaders/Include/AvbdJointDual.hlsl"
 
-// Current pose of body slot `id`, from the compact pose array (32 B per body, twice as many bodies per cache line as the 64 B state record). A body of
-// AVBD_INVALID is the world.
-void LoadPose(uint id, out float3 pos, out float4 rot)
+// Pose of body slot `id`: the start-of-step pose or the current pose. A body of AVBD_INVALID is the world. The current pose comes from the compact pose array
+// (32 B per body, twice as many bodies per cache line as the 64 B state record); only the start-of-step pose needs the state record.
+void LoadPose(uint id, bool atStart, out float3 pos, out float4 rot)
 {
     if (id == AVBD_INVALID)
     {
@@ -71,29 +69,18 @@ void LoadPose(uint id, out float3 pos, out float4 rot)
     }
     else
     {
-        BodyPoseRecord p = _BodyPose[id];
-        pos = p.position.xyz;
-        rot = p.rotation;
-    }
-}
-
-// Start-of-step pose of body slot `id`, for ConstraintInit, which runs before predict. Predict takes the current pose of a body that it moves as its
-// start pose, so for such a body (and for a static one) the pose array has it. Predict does not touch a kinematic body, and a move that leaves the start
-// pose alone (GroupRotateOptions.KeepStart) makes its two poses differ: a kinematic body is read from the state record.
-void LoadStartPose(uint id, out float3 pos, out float4 rot)
-{
-    if (id == AVBD_INVALID)
-    {
-        LoadPose(id, pos, rot);
-        return;
-    }
-    uint flags = _BodyFlags[id];
-    LoadPose(id, pos, rot); // requested with the flags, not after them
-    if (flags & AVBD_BODY_FLAG_KINEMATIC)
-    {
-        BodyStateRecord s = _BodyState[id];
-        pos = s.startPosition.xyz;
-        rot = s.startRotation;
+        if (atStart)
+        {
+            BodyStateRecord s = _BodyState[id];
+            pos = s.startPosition.xyz;
+            rot = s.startRotation;
+        }
+        else
+        {
+            BodyPoseRecord p = _BodyPose[id];
+            pos = p.position.xyz;
+            rot = p.rotation;
+        }
     }
 }
 
@@ -117,8 +104,8 @@ void ConstraintInit(uint3 id : SV_DispatchThreadID)
 
     float3 posA, posB;
     float4 rotA, rotB;
-    LoadStartPose(c.ident.x, posA, rotA);
-    LoadStartPose(c.ident.y, posB, rotB);
+    LoadPose(c.ident.x, true, posA, rotA);
+    LoadPose(c.ident.y, true, posB, rotB);
 
     float3 anchorA = hasA ? AvbdQuatRotate(rotA, c.anchorA.xyz) + posA : c.anchorA.xyz; // world joint: a fixed world point
     float3 anchorB = AvbdQuatRotate(rotB, c.anchorB.xyz) + posB;
@@ -193,8 +180,8 @@ void Dual(uint3 id : SV_DispatchThreadID)
 
     float3 posA, posB;
     float4 rotA, rotB;
-    LoadPose(c.ident.x, posA, rotA);
-    LoadPose(c.ident.y, posB, rotB);
+    LoadPose(c.ident.x, false, posA, rotA);
+    LoadPose(c.ident.y, false, posB, rotB);
 
     [loop]
     for (uint k = 0u; k < updates; k++)
