@@ -99,7 +99,7 @@ namespace McKrill.Avbd.Samples
         [Header("Ground (applied on Reset)")]
         [Tooltip("The ground: a Unity Terrain. Unity draws it and answers the game's questions about it (Terrain.SampleHeight, TerrainCollider), and the solver collides with a copy of its heights (HeightfieldData.FromTerrain: the same vertices and the same triangles). Empty: the active terrain of the scene, and without one the demo makes a Terrain from the fields below. The copy has no holes and is made at Reset: reset after you change the terrain. The solver has one heightfield, so of several terrain tiles only this one is solid.")]
         [SerializeField] Terrain groundTerrain;
-        [Tooltip("Off: Unity draws the terrain. On: the demo draws the ground itself, as a mesh of the heights that the solver collides with, in one color and lit like the objects, and Unity does not draw the terrain's surface (its trees and details are still drawn). The physics is the same. Needs the block chunk shader and at most 1025 heightmap vertices along a side, else Unity draws the terrain.")]
+        [Tooltip("Off: Unity draws the terrain. On: the demo draws the ground itself, as a mesh of the heights that the solver collides with, with the textures and normal maps of the terrain's layers (at most 8) and lit like the objects, and Unity does not draw the terrain's surface (its trees and details are still drawn). The physics is the same. Needs the demo's ground shader and at most 1025 heightmap vertices along a side, else Unity draws the terrain.")]
         [SerializeField] bool demoGroundRendering = false;
         [Tooltip("For the terrain that the demo makes: its heights are the red channel of this texture, from 0 (black) to 1 (white), stretched over the ground. Empty: a flat ground at y = 0. The texture has to be readable (Read/Write Enabled in its import settings).")]
         [SerializeField] Texture2D heightMap;
@@ -264,10 +264,11 @@ namespace McKrill.Avbd.Samples
         TerrainData madeTerrainData;
         TerrainLayer madeTerrainLayer;
         Texture2D madeTerrainTexture;
-        // The demo's own drawing of the ground (demoGroundRendering): a mesh of the heights for the block chunk shader, as one block of the ground's body.
+        // The demo's own drawing of the ground (demoGroundRendering): a mesh of the heights in world space, and a material with the terrain's layers.
+        const string GroundShaderResource = "JsonMeshImportDemoGround";
+        const int MaxGroundLayers = 8;
         Material groundMaterial;
         Mesh groundMesh;
-        GraphicsBuffer groundInstanceBuffer;
         bool terrainDrewHeightmap; // what the terrain had before the demo turned its drawing off
         Mesh cubeMesh;
         // The smooth pieces: one record (slot, color) for each block that is drawn as a chunk, and one mesh of all the chunks.
@@ -1086,22 +1087,25 @@ namespace McKrill.Avbd.Samples
             return top;
         }
 
-        // The mesh of the demo's own ground drawing: a vertex for every grid point (position in the body's frame) and the two triangles of each cell, split as the terrain and the
-        // heightfield split them. The normals are smoothed over the neighboring vertices. Drawn by the block chunk shader as one block, the ground's body.
-        void CreateGroundMesh(BodyHandle body, Color color)
+        // The mesh of the demo's own ground drawing: a vertex for every grid point (world space; the ground does not move) and the two triangles of each cell, split as the
+        // terrain and the heightfield split them. The normals are smoothed over the neighboring vertices.
+        void CreateGroundMesh()
         {
-            if (!demoGroundRendering || !body.IsValid)
+            if (!demoGroundRendering)
                 return;
             int nx = groundHeights.CountX;
             int nz = groundHeights.CountZ;
-            if (chunkMaterial == null || nx > 1025 || nz > 1025)
+            Shader shader = Resources.Load<Shader>(GroundShaderResource);
+            if (shader == null || !shader.isSupported || nx > 1025 || nz > 1025)
             {
-                Debug.LogWarning("JSON Mesh Import Demo: the ground cannot be drawn by the demo (no block chunk shader, or more than 1025 heightmap vertices along a side), so Unity draws the terrain.");
+                Debug.LogWarning("JSON Mesh Import Demo: the ground cannot be drawn by the demo (the shader Resources/" + GroundShaderResource + " is missing or not supported, or there are more than 1025 heightmap vertices along a side), so Unity draws the terrain.");
                 return;
             }
 
             float2 cell = groundHeights.CellSize;
-            var vertices = new ChunkVertex[nx * nz];
+            float3 corner = ground.GetPosition();
+            var vertices = new Vector3[nx * nz];
+            var normals = new Vector3[nx * nz];
             for (int j = 0; j < nz; j++)
                 for (int i = 0; i < nx; i++)
                 {
@@ -1109,12 +1113,8 @@ namespace McKrill.Avbd.Samples
                     int jLow = Mathf.Max(j - 1, 0), jHigh = Mathf.Min(j + 1, nz - 1);
                     float slopeX = (groundHeights.Height(iHigh, j) - groundHeights.Height(iLow, j)) / ((iHigh - iLow) * cell.x);
                     float slopeZ = (groundHeights.Height(i, jHigh) - groundHeights.Height(i, jLow)) / ((jHigh - jLow) * cell.y);
-                    vertices[j * nx + i] = new ChunkVertex
-                    {
-                        position = groundHeights.Vertex(i, j),
-                        normal = math.normalize(new float3(-slopeX, 1f, -slopeZ)),
-                        block = 0u,
-                    };
+                    vertices[j * nx + i] = corner + groundHeights.Vertex(i, j);
+                    normals[j * nx + i] = math.normalize(new float3(-slopeX, 1f, -slopeZ));
                 }
             var indices = new int[(nx - 1) * (nz - 1) * 6];
             int n = 0;
@@ -1127,24 +1127,62 @@ namespace McKrill.Avbd.Samples
                 }
 
             groundMesh = new Mesh { name = "AVBD ground", indexFormat = IndexFormat.UInt32, hideFlags = HideFlags.HideAndDontSave };
-            groundMesh.SetVertexBufferParams(vertices.Length,
-                new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3),
-                new VertexAttributeDescriptor(VertexAttribute.Normal, VertexAttributeFormat.Float32, 3),
-                new VertexAttributeDescriptor(VertexAttribute.TexCoord0, VertexAttributeFormat.UInt32, 1));
-            groundMesh.SetVertexBufferData(vertices, 0, 0, vertices.Length, 0, MeshUpdateFlags.DontRecalculateBounds);
-            groundMesh.SetIndexBufferParams(indices.Length, IndexFormat.UInt32);
-            groundMesh.SetIndexBufferData(indices, 0, 0, indices.Length, MeshUpdateFlags.DontRecalculateBounds);
-            groundMesh.SetSubMesh(0, new SubMeshDescriptor(0, indices.Length), MeshUpdateFlags.DontRecalculateBounds);
-            groundMesh.bounds = new Bounds(Vector3.zero, new Vector3(100000f, 100000f, 100000f));
-
-            groundInstanceBuffer = new GraphicsBuffer(GraphicsBuffer.Target.Structured, 1, UnsafeUtility.SizeOf<InstanceData>());
-            groundInstanceBuffer.SetData(new[] { MakeInstance(body, float3.zero, color) });
-            groundMaterial = new Material(chunkMaterial.shader) { hideFlags = HideFlags.HideAndDontSave }; // its own buffers, so its own material
-            groundMaterial.SetBuffer("_Poses", bodies.State);
-            groundMaterial.SetBuffer("_Instances", groundInstanceBuffer);
+            groundMesh.vertices = vertices;
+            groundMesh.normals = normals;
+            groundMesh.SetIndices(indices, MeshTopology.Triangles, 0);
+            groundMaterial = CreateGroundMaterial(shader, ground);
 
             terrainDrewHeightmap = ground.drawHeightmap;
             ground.drawHeightmap = false;
+        }
+
+        // The layers of the terrain for the ground shader: the alphamaps, and each layer's textures, tiling and tint. A terrain without layers is drawn in one color.
+        static Material CreateGroundMaterial(Shader shader, Terrain terrain)
+        {
+            var material = new Material(shader) { hideFlags = HideFlags.HideAndDontSave };
+            TerrainData data = terrain.terrainData;
+            TerrainLayer[] layers = data.terrainLayers;
+            Texture2D[] controls = data.alphamapTextures;
+            if (layers.Length > MaxGroundLayers)
+                Debug.LogWarning("JSON Mesh Import Demo: the terrain has " + layers.Length + " layers; the demo's ground drawing shows the first " + MaxGroundLayers + ".");
+            int count = Mathf.Min(layers.Length, MaxGroundLayers, controls.Length * 4);
+
+            var tiling = new Vector4[MaxGroundLayers];
+            var tint = new Vector4[MaxGroundLayers];
+            for (int i = 0; i < MaxGroundLayers; i++)
+            {
+                TerrainLayer layer = i < count ? layers[i] : null;
+                Texture2D diffuse = layer != null ? layer.diffuseTexture : null;
+                Texture2D normalMap = layer != null ? layer.normalMapTexture : null;
+                material.SetTexture("_Diffuse" + i, diffuse != null ? diffuse : Texture2D.whiteTexture);
+                material.SetTexture("_Normal" + i, normalMap != null ? normalMap : Texture2D.whiteTexture);
+                if (layer == null)
+                    continue;
+                float x = 1f / Mathf.Max(layer.tileSize.x, 0.001f), z = 1f / Mathf.Max(layer.tileSize.y, 0.001f);
+                tiling[i] = new Vector4(x, z, layer.tileOffset.x * x, layer.tileOffset.y * z);
+                Vector4 color = layer.diffuseRemapMax;
+                tint[i] = new Vector4(color.x, color.y, color.z, normalMap != null ? layer.normalScale : 0f);
+            }
+            if (count == 0)
+            {
+                Color color = new Color(0.30f, 0.33f, 0.36f);
+                if (QualitySettings.activeColorSpace == ColorSpace.Linear)
+                    color = color.linear;
+                tiling[0] = new Vector4(1f, 1f, 0f, 0f);
+                tint[0] = new Vector4(color.r, color.g, color.b, 0f);
+            }
+
+            material.SetTexture("_Control0", count > 0 ? controls[0] : Texture2D.redTexture);
+            material.SetTexture("_Control1", count > 4 ? controls[1] : Texture2D.redTexture); // not read without a fifth layer
+            if (count > 4)
+                material.EnableKeyword("AVBD_GROUND_8_LAYERS");
+            material.SetFloat("_LayerCount", Mathf.Max(count, 1));
+            material.SetVectorArray("_LayerTiling", tiling);
+            material.SetVectorArray("_LayerTint", tint);
+            material.SetVector("_GroundPosition", terrain.GetPosition());
+            float resolution = data.alphamapResolution;
+            material.SetVector("_ControlTiling", new Vector4((resolution - 1f) / (resolution * data.size.x), (resolution - 1f) / (resolution * data.size.z), 0.5f / resolution, 0.5f / resolution));
+            return material;
         }
 
         // Removes the demo's own ground drawing and lets Unity draw the terrain again. Call it while `ground` is still set.
@@ -1157,8 +1195,6 @@ namespace McKrill.Avbd.Samples
                 Destroy(groundMesh);
             }
             groundMesh = null;
-            if (groundInstanceBuffer != null) groundInstanceBuffer.Release();
-            groundInstanceBuffer = null;
             if (groundMaterial != null) Destroy(groundMaterial);
             groundMaterial = null;
         }
@@ -1342,7 +1378,7 @@ namespace McKrill.Avbd.Samples
             }
             for (int i = 0; i < spawned.Length; i++)
                 AddStaticInstance(spawned[i], instanceSizes[i], instanceColors[i], i == 0, drawnAsChunk[i]); // element 0 is the ground
-            CreateGroundMesh(spawned[0], new Color(0.30f, 0.33f, 0.36f));
+            CreateGroundMesh();
             // Per descriptor, the faces of its cell that its drawing fills: all of a box, and for a block drawn as a chunk what the chunk's cut faces fill.
             var filledFaces = new byte[spawned.Length];
             for (int i = 0; i < filledFaces.Length; i++)
@@ -2592,8 +2628,6 @@ namespace McKrill.Avbd.Samples
             boxMaterial.SetBuffer("_Poses", bodies.RenderState);
             if (chunkMaterial != null)
                 chunkMaterial.SetBuffer("_Poses", bodies.RenderState);
-            if (groundMaterial != null)
-                groundMaterial.SetBuffer("_Poses", bodies.RenderState);
 
             // The corners of the surface from the poses that are drawn; off, the materials draw every body rigidly.
             if (surface != null && continuousSurface)
