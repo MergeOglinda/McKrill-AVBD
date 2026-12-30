@@ -173,7 +173,7 @@ The solver checks the `sleep...` fields only if `enableSleeping` is `true`.
 - One body that moves keeps its full island awake. A pile and a jointed object are each one island.
 - Check the force fields. A field that acts on a body does not let it sleep.
 - If bodies at rest shake a small amount, make `sleepDistance` larger.
-- If spheres roll for a long time, set `sphereContactAngularDamping`. If they continue to move slowly on a slope, set `sphereContactLinearDamping` also. See [Solver](api-solver.md).
+- If spheres roll for a long time, set `sphereRollingResistance`. See [Solver](api-solver.md).
 - An awake body near a sleeping island wakes it in each step. Find why the near body does not fall asleep.
 
 ### Bodies fall asleep while they move slowly

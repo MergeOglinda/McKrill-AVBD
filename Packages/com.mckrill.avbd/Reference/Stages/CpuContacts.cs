@@ -56,20 +56,35 @@ namespace McKrill.Avbd.Reference
         }
 
         /// <summary>
-        /// For every body slot below <paramref name="bodyCount"/>: does it have a manifold with at least one contact point? What the velocity kernel finds in the
-        /// constraint lists and the pairs (<c>VelocityContact</c>), for the rolling resistance of spheres. Joints and springs do not count and do not exempt a body.
+        /// For every body slot below <paramref name="bodyCount"/>: xyz = the normal of its strongest contact manifold, w = the sum of the normal forces of its manifolds
+        /// (the first point of each, which is the only one of a sphere's), 0 without one. What the velocity kernel finds in the constraint lists, the pairs and the points
+        /// (<c>VelocityContact</c>), for the rolling resistance of spheres.
         /// </summary>
-        public bool[] Touching(int bodyCount)
+        public float4[] RollingContacts(int bodyCount, ConstraintRecord[] constraints)
         {
-            var touching = new bool[bodyCount];
+            var result = new float4[bodyCount];
+            var strongest = new float[bodyCount];
             for (int a = 0; a < bodyCount && a < ContactBodies; a++)
                 for (int b = 0; b < a; b++)
-                    if (PairCounts[ContactLayout.PairIndex(a, b)] > 0u)
+                {
+                    int pair = (int)ContactLayout.PairIndex(a, b);
+                    if (PairCounts[pair] == 0u)
+                        continue;
+                    ConstraintRecord c = constraints[ContactBase + pair * ContactLayout.MaxContactsPerPair];
+                    float force = -c.lambdaLin.x;
+                    if (!(force > 0f))
+                        continue;
+                    foreach (int body in new[] { a, b })
                     {
-                        touching[a] = true;
-                        touching[b] = true;
+                        result[body].w += force;
+                        if (force > strongest[body])
+                        {
+                            strongest[body] = force;
+                            result[body].xyz = c.c0Ang.xyz;
+                        }
                     }
-            return touching;
+                }
+            return result;
         }
 
         /// <summary>A spawned or removed slot does not keep the manifolds of its previous body.</summary>

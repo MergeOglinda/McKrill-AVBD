@@ -24,8 +24,7 @@ settings.iterations = 20;
 | `gamma` | 0.999 | The decay of the multipliers and penalties that the solver keeps from the last step (warm start). It must be from 0 to 1. |
 | `penaltyMin` | 1 | The lowest penalty that a constraint row can have. It must be finite and above 0. |
 | `penaltyMax` | 1e10 | The highest penalty that a constraint row can have. It must be finite and not less than `penaltyMin`. |
-| `sphereContactAngularDamping` | 0 | The rolling resistance of spheres. See below. |
-| `sphereContactLinearDamping` | 0 | The linear velocity damping of spheres. See below. |
+| `sphereRollingResistance` | 0 | The rolling resistance coefficient of spheres. See below. |
 | `enableSleeping` | `false` | Lets bodies that are at rest sleep. See [Sleeping](sleeping.md). |
 | `sleepMinSteps` | 30 | The number of quiet steps before a body can sleep. |
 | `sleepDistance` | 0.01 | The largest distance, in meters, that a quiet body moves from its reference position. |
@@ -38,20 +37,18 @@ The defaults of `alpha`, `betaLin`, `betaAng`, `gamma`, `penaltyMin` and `penalt
 
 ### Rolling resistance of spheres
 
-`sphereContactAngularDamping` is a rate in 1/s. A sphere body that touches another body loses angular velocity at this rate. At the end of each step, the solver multiplies the angular velocity of the sphere by `exp(-rate * dt)`. A rolling sphere then slips a little on the ground. Friction removes the slip from the linear velocity, and the sphere comes to rest.
+`sphereRollingResistance` is a coefficient with no unit. It slows a sphere body that touches another body. The force of the resistance is in proportion to the normal force of the contacts.
 
-- The value 0 switches the damping off. This is the default.
-- The damping does not act on boxes.
-- The damping does not act on a sphere in the air.
-- The damping also acts on a sphere that has a joint or a spring, if the sphere touches another body.
+- A solid sphere that rolls on flat ground slows at `5/7 * sphereRollingResistance * g`.
+- The sphere stops after a finite time.
+- The sphere stays on a slope if the tangent of the slope angle is not more than the coefficient.
+- The resistance does not act on a sphere in the air or on a box.
+- The resistance also acts between two spheres, and on a sphere that has a joint or a spring.
+- The solver compares the velocity of the sphere with the world, not with the other body. Thus a sphere follows a moving body less well.
 
-### Linear velocity damping of spheres
+Typical values are 0.01 to 0.1. The value 0 is off.
 
-`sphereContactLinearDamping` is a rate in 1/s. A sphere body that touches another body loses linear velocity at this rate. At the end of each step, the solver multiplies the linear velocity of the sphere by `exp(-rate * dt)`. The value 0 switches the damping off. This is the default.
-
-The damping acts on the same spheres as `sphereContactAngularDamping`. It decreases the velocity in all directions. Thus a sphere also falls more slowly while it touches another body, and it follows a moving body less well.
-
-On a slope, a sphere does not stop fully, because gravity moves it in each step. The two damping values only decrease its speed. With large values of both, the speed is approximately `g * sin(angle) * dt / 1.4` for a solid sphere. At 60 Hz and 5 degrees, this is approximately 1 cm/s. A sphere this slow can fall asleep. See [Sleeping](sleeping.md).
+When the coefficient is above 0, the end of the step does not run at the same time as rendering with `OverlapTailWithRendering`, because it changes positions.
 
 ### Validate
 

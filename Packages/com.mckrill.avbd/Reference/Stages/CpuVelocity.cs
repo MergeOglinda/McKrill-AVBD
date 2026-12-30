@@ -8,14 +8,9 @@ namespace McKrill.Avbd.Reference
     /// </summary>
     internal static class CpuVelocity
     {
-        public static void Run(CpuBodyArrays bodies, in AvbdSolverSettings settings, int count, bool[] touching = null)
+        public static void Run(CpuBodyArrays bodies, in AvbdSolverSettings settings, int count, float4[] rolling = null)
         {
             float dt = settings.dt;
-            // The contact damping of spheres (settings.sphereContactLinearDamping and sphereContactAngularDamping): a sphere that touches another body
-            // (touching[slot], from CpuContacts.Touching) loses velocity and spin at those rates. Without the mask there is no contact data, and nothing is damped.
-            float velocityKeep = touching != null && settings.sphereContactLinearDamping > 0f ? math.exp(-settings.sphereContactLinearDamping * dt) : 1f;
-            float spinKeep = touching != null && settings.sphereContactAngularDamping > 0f ? math.exp(-settings.sphereContactAngularDamping * dt) : 1f;
-
             for (int slot = 0; slot < count; slot++)
             {
                 uint flags = bodies.Flags[slot];
@@ -30,15 +25,34 @@ namespace McKrill.Avbd.Reference
                     BodyStateRecord s = bodies.State[slot];
                     v.linearVel = new float4((s.position.xyz - s.startPosition.xyz) / dt, 0f);
                     v.angularVel = new float4(AvbdQuat.DifferenceRaw(new quaternion(s.rotation), new quaternion(s.startRotation)) / dt, 0f);
-                    if ((velocityKeep != 1f || spinKeep != 1f) && touching[slot] && BodyFlagLayout.KindOf(flags) == ShapeKind.Sphere)
-                    {
-                        v.linearVel = new float4(v.linearVel.xyz * velocityKeep, 0f);
-                        v.angularVel = new float4(v.angularVel.xyz * spinKeep, 0f);
-                    }
+                    if (rolling != null && settings.sphereRollingResistance > 0f && rolling[slot].w > 0f && BodyFlagLayout.KindOf(flags) == ShapeKind.Sphere)
+                        ApplyRollingResistance(bodies, slot, rolling[slot], settings, ref v);
                 }
 
                 bodies.Motion[slot] = v;
             }
+        }
+
+        // The rolling resistance of the velocity kernel (VelocityContact). `contact`: xyz = the contact normal, w = the normal force.
+        static void ApplyRollingResistance(CpuBodyArrays bodies, int slot, float4 contact, in AvbdSolverSettings settings, ref BodyMotionRecord v)
+        {
+            float3 n = contact.xyz;
+            float loss = 5f / 7f * settings.sphereRollingResistance * contact.w / bodies.Mass[slot].momentMass.w * settings.dt;
+            float spinLoss = loss / (0.5f * bodies.Shape[slot].sizeFriction.x);
+            float3 along = v.linearVel.xyz - n * math.dot(v.linearVel.xyz, n);
+            float speed = math.length(along);
+            float spin = math.length(v.angularVel.xyz);
+
+            if (speed <= loss && spin <= spinLoss)
+            {
+                BodyStateRecord s = bodies.State[slot];
+                float3 move = s.position.xyz - s.startPosition.xyz;
+                s.position.xyz -= move - n * math.dot(move, n);
+                s.rotation = s.startRotation;
+                bodies.State[slot] = s;
+            }
+            v.linearVel = new float4(v.linearVel.xyz - (speed > loss ? along * (loss / speed) : along), 0f);
+            v.angularVel = new float4(v.angularVel.xyz * (spin > spinLoss ? 1f - spinLoss / spin : 0f), 0f);
         }
     }
 }

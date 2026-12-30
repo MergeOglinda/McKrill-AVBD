@@ -303,7 +303,7 @@ namespace McKrill.Avbd
             if (delayedRendering)
                 RenderStateReady?.Invoke(); // a step that runs inline: the copy is made, the stages are still to be issued
             // A handler of BeforeVelocityUpdate moves bodies (writes poses) in the tail, which the renderer reads while the tail runs on the async queue: with a handler the tail runs inline.
-            RunStages(false, OverlapTailWithRendering && AsyncComputeSupported && BeforeVelocityUpdate == null);
+            RunStages(false, OverlapTailWithRendering && AsyncComputeSupported && BeforeVelocityUpdate == null && !RollingResistanceActive);
         }
 
         /// <summary>
@@ -860,23 +860,27 @@ namespace McKrill.Avbd
             }
         }
 
+        // With rolling resistance the velocity update also writes poses, which the renderer may be reading while an asynchronous tail runs.
+        bool RollingResistanceActive => settings.sphereRollingResistance > 0f && constraints != null && constraints.HasContacts;
+
         // Stage U over every slot that has ever been used. Reads the pose and the start-of-step pose, writes the Motion record.
-        // With sphereContactLinearDamping or sphereContactAngularDamping above 0 and a manifold pool, the kernel that also damps the spheres that touch something (it reads the
-        // constraint lists and the pairs, which the plain kernel does not need, so the plain one stays the one that every other scene runs).
+        // With rolling resistance, the kernel that also applies it to the spheres with contacts (it reads the constraint lists, the pairs and the points, which the
+        // plain kernel does not need, so the plain one stays the one that every other scene runs).
         internal void DispatchVelocity()
         {
             Cs shader = shaders.Velocity;
             SolverUniforms.Bind(shader, settings);
-            bool damping = (settings.sphereContactLinearDamping > 0f || settings.sphereContactAngularDamping > 0f) && constraints != null && constraints.HasContacts;
-            int kernel = damping ? velocityContactKernel : velocityKernel;
+            bool rolling = RollingResistanceActive;
+            int kernel = rolling ? velocityContactKernel : velocityKernel;
             bodies.BindTo(shader, kernel);
             shader.SetBuffer(kernel, BodyResidualId, ResidualBuffer()); // read with sleeping on only, bound always
             shader.SetBuffer(kernel, SleepAnchorId, sleep.Anchor);      // (made by the call above)
             shader.SetInt(SleepRebaseId, sleepRebase ? 1 : 0);
-            if (damping)
+            if (rolling)
             {
                 shader.SetBuffer(kernel, ListId, constraints.List);
                 shader.SetBuffer(kernel, ContactPairsId, constraints.ContactPairsBuffer);
+                shader.SetBuffer(kernel, ContactPointsId, constraints.ContactPointsBuffer);
             }
             AvbdDispatch.Linear(shader, kernel, bodies.HighWaterMark);
         }
