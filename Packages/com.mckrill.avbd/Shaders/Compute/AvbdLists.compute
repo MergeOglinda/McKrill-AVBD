@@ -125,11 +125,7 @@ void ListCountRecords(uint3 id : SV_DispatchThreadID)
 
     ConstraintRecord r = _Constraints[i];
     if (IsBroken(r))
-    {
-        uint ignored;
-        InterlockedAdd(_ListControl[AVBD_LIST_CONTROL_BROKEN], 1u, ignored);
         return;
-    }
 
     uint a = r.ident.x;
     uint b = r.ident.y;

@@ -80,7 +80,7 @@ See [Bodies do not fall asleep](sleeping.md#bodies-do-not-fall-asleep).
 
 ### The CPU waits for the GPU
 
-These functions read data back from the GPU, and the CPU waits for it: `AvbdConstraintBuffers.Rebuild`, `BrokenCount`, `ReadIntactJointLinks`, `ReadSolveFailures`, `AvbdConnectivity.ReadMarks`, `AvbdConnectivity.ReadStatus`, the `Read` functions of `AvbdIslands` and `GraphicsBuffer.GetData` on a body buffer. Do not call them in every frame in a large scene.
+These functions read data back from the GPU, and the CPU waits for it: `AvbdConstraintBuffers.Rebuild`, `ReadIntactJointLinks`, `ReadSolveFailures`, `AvbdConnectivity.ReadMarks`, `AvbdConnectivity.ReadStatus`, the `Read` functions of `AvbdIslands` and `GraphicsBuffer.GetData` on a body buffer. Do not call them in every frame in a large scene.
 
 ### The data that I read back is not current
 

@@ -37,7 +37,6 @@ The project needs a render pipeline that draws a `Universal Render Pipeline/Lit`
 | Skin | 1 to 4 voxels (0.2 to 0.8 m). 2 is the test's scene (34 880 voxels, 241 872 joints); 1 has 19 264 voxels and 92 592 joints, 3 has 46 304 and 352 864, 4 has 53 760 and 428 528. **Reset to apply** |
 | Plastic yield, Linear fracture, Linear yield | The joint options of the test. The thresholds are serialized fields of the component (**Reset to apply**) |
 | Play / Pause, Step, Clear shots, Reset | |
-| Count broken | Reads the number of broken joints back from the GPU. It waits for the GPU, so it is a button and not a live number |
 
 The panel also shows the number of voxels and joints, the step number and the simulated time, the build time, and the CPU-side step and frame times.
 

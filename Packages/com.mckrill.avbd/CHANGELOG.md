@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [0.1.0] - Unreleased
 
+### Removed
+
+- `AvbdConstraintBuffers.BrokenCount` and the GPU counter behind it. Fractured joints are still left out of the constraint lists. To find which joints are intact, use `ReadIntactJointLinks`. The demos no longer show a count of broken joints. Compiled with DXC, not compiled or run in Unity.
+
 ### Added
 
 - Voxelizer (`voxelize_stl.py`): `--min-fill F` makes a voxel only where at least the share `F` of the cell's volume is inside the mesh. It takes the place of `--surface`; the file then has `"surface": "fill"` and the optional key `minFill`.

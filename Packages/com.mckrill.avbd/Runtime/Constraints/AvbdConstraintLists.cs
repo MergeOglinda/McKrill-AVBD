@@ -9,14 +9,7 @@ namespace McKrill.Avbd
         /// <summary>Entries in the list.</summary>
         public readonly int Total;
 
-        /// <summary>Joints and springs left out because they are fractured.</summary>
-        public readonly int Broken;
-
-        public ConstraintListControl(int total, int broken)
-        {
-            Total = total;
-            Broken = broken;
-        }
+        public ConstraintListControl(int total) => Total = total;
     }
 
     /// <summary>
@@ -31,8 +24,7 @@ namespace McKrill.Avbd
     {
         // Mirror AVBD_LIST_*.
         public const int ControlTotal = 0;
-        public const int ControlBroken = 1;
-        public const int ControlWords = 4;
+        public const int ControlWords = 1;
         public const int ScanGroup = 1024;
 
         /// <summary>Mirrors AVBD_LIST_CONTACT_FLAG: a list entry with this bit is a manifold slot, not a constraint id.</summary>
@@ -67,9 +59,6 @@ namespace McKrill.Avbd
         static readonly int BodyCountId = Shader.PropertyToID("_BodyCount");
         static readonly int WorkStrideId = Shader.PropertyToID("_WorkStride");
         static readonly int GroundSlotStartId = Shader.PropertyToID("_GroundSlotStart");
-
-        /// <summary>Number of builds so far. Anything cached from <see cref="ReadControl"/> is out of date when this changes.</summary>
-        public int Version { get; private set; }
 
         /// <summary>For each list entry, the body on the other side of the constraint (AVBD_INVALID for a world pin); the same layout as the list.</summary>
         public GraphicsBuffer Other => other;
@@ -122,7 +111,6 @@ namespace McKrill.Avbd
         {
             if (disposed) throw new ObjectDisposedException(nameof(AvbdConstraintLists));
             if (bodyCount > bodyCapacity) throw new ArgumentOutOfRangeException(nameof(bodyCount));
-            Version++;
             if (bodyCount <= 0)
                 return;
 
@@ -173,7 +161,7 @@ namespace McKrill.Avbd
             if (disposed) throw new ObjectDisposedException(nameof(AvbdConstraintLists));
             var words = new uint[ControlWords];
             control.GetData(words);
-            return new ConstraintListControl((int)words[ControlTotal], (int)words[ControlBroken]);
+            return new ConstraintListControl((int)words[ControlTotal]);
         }
 
         public void Dispose()

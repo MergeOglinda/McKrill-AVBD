@@ -680,6 +680,14 @@ namespace McKrill.Avbd.Tests
             return slot;
         }
 
+        // Whether the first joint has fractured (reads its record back).
+        static bool IsBroken(AvbdConstraintBuffers constraints)
+        {
+            var record = new ConstraintRecord[1];
+            constraints.ReadRecords(record);
+            return ConstraintTopology.IsBroken(record[0]);
+        }
+
         [Test]
         public void Gpu_Step_AFracturedJointStopsExcludingItsPairFromCollisions()
         {
@@ -704,9 +712,9 @@ namespace McKrill.Avbd.Tests
                 // The joint breaks on the GPU in some step k. In step k + 1 the broadphase still finds the pair joined (the reference solver
                 // removes a broken joint at the initialize of that step), and the list build (stage G) after the narrow phase leaves the
                 // joint out. From step k + 2 the pair is a candidate.
-                for (int i = 0; i < 10 && constraints.BrokenCount == 0; i++)
+                for (int i = 0; i < 10 && !IsBroken(constraints); i++)
                     solver.Step();
-                Assert.AreEqual(1, constraints.BrokenCount, "the joint fractured");
+                Assert.IsTrue(IsBroken(constraints), "the joint fractured");
                 Assert.AreEqual(0u, constraints.ReadContacts().CountOf(a.Slot, b.Slot), "the step that sees the fracture still has the pair joined");
 
                 solver.Step();

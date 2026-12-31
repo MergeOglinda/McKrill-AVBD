@@ -40,12 +40,11 @@ namespace McKrill.Avbd.Tests
                 constraints.Rebuild();
 
                 AssertListsMatchOracle(buffers, constraints, "joints and springs");
-                Assert.AreEqual(0, constraints.ReadListControl().Broken);
             }
         }
 
         [Test]
-        public void Gpu_Lists_LeaveOutAFracturedJoint_AndCountIt()
+        public void Gpu_Lists_LeaveOutAFracturedJoint()
         {
             RequireCompute();
             using (var buffers = new AvbdBodyBuffers(Capacity))
@@ -68,8 +67,6 @@ namespace McKrill.Avbd.Tests
 
                 AssertListsMatchOracle(buffers, constraints, "a fractured joint");
                 ConstraintListControl control = constraints.ReadListControl();
-                Assert.AreEqual(1, control.Broken, "one joint is left out");
-                Assert.AreEqual(1, constraints.BrokenCount);
                 Assert.AreEqual(4, control.Total, "two intact joints, two bodies each");
 
                 // c has only the fractured joint: its list is empty.

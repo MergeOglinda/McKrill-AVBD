@@ -1,3 +1,5 @@
+using Unity.Mathematics;
+using System.Collections.Generic;
 using System.Diagnostics;
 using NUnit.Framework;
 using Unity.PerformanceTesting;
@@ -67,7 +69,7 @@ namespace McKrill.Avbd.Tests.Performance
 
                 PerformanceHarness.Report("Bodies", bodies.AliveCount);
                 PerformanceHarness.Report("Joints", scene.JointCount);
-                PerformanceHarness.Report("Joints broken", scene.Constraints.BrokenCount);
+                PerformanceHarness.Report("Joints intact", scene.Constraints.ReadIntactJointLinks(new List<int2>()));
                 ContactSnapshot contacts = scene.Constraints.ReadContacts();
                 PerformanceHarness.Report("Manifold slots in use", contacts.UsedSlots);
                 PerformanceHarness.Report("Manifold overflow", contacts.Overflow);

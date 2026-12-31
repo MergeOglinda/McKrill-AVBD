@@ -931,7 +931,7 @@ namespace McKrill.Avbd.Samples
             GUILayout.Space(4f);
             GUILayout.Space(4f);
             GUILayout.Label("bodies " + (staticCount + sphereCount + shots.Count) + "   shots " + shots.Count + "/" + maxShots);
-            GUILayout.Label("joints broken " + (constraints != null ? constraints.BrokenCount : 0) + " / " + jointCount);
+            GUILayout.Label("joints " + jointCount);
             GUILayout.Label("step " + stepMs.ToString("0.00") + " ms (CPU side)   frame " + frameMs.ToString("0.0") + " ms");
             if (behindRealTime)
                 GUILayout.Label("running slower than real time");

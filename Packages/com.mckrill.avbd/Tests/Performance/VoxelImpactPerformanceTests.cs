@@ -1,3 +1,5 @@
+using Unity.Mathematics;
+using System.Collections.Generic;
 using System.Diagnostics;
 using NUnit.Framework;
 using Unity.PerformanceTesting;
@@ -15,7 +17,7 @@ namespace McKrill.Avbd.Tests.Performance
     /// <item><description><c>Step, first</c>: the first step. It completes the joints (torque arms), builds the lists and the coloring, and compiles the kernels.</description></item>
     /// <item><description><c>Step, approach</c>: the next 12 steps. The objects are in the air and nothing touches but the joints.</description></item>
     /// <item><description><c>Step, impact</c>: the 300 steps (5 s of simulated time) after that. The first voxels touch at about step 13 (the ones of neighboring objects on the ring), all six objects touch by step 22; they break up and fall on the ground.</description></item>
-    /// <item><description>Counts: bodies, joints, joints broken at the end, and the manifold pool (slots in use and overflow at the end).</description></item>
+    /// <item><description>Counts: bodies, joints, intact joints at the end, and the manifold pool (slots in use and overflow at the end).</description></item>
     /// </list>
     /// It runs in the Play Mode tab of the Test Runner on a GPU. The results go to the Performance Test Report window (Window > Analysis > Performance
     /// Test Report) and to the test result XML. <see cref="Scene_HasAbout35kVoxelsAnd240kJoints"/> checks the size of the scene and needs no GPU.
@@ -62,7 +64,7 @@ namespace McKrill.Avbd.Tests.Performance
 
                 PerformanceHarness.Report("Bodies", bodies.AliveCount);
                 PerformanceHarness.Report("Joints", scene.JointCount);
-                PerformanceHarness.Report("Joints broken", scene.Constraints.BrokenCount);
+                PerformanceHarness.Report("Joints intact", scene.Constraints.ReadIntactJointLinks(new List<int2>()));
                 ContactSnapshot contacts = scene.Constraints.ReadContacts();
                 PerformanceHarness.Report("Manifold slots in use", contacts.UsedSlots);
                 PerformanceHarness.Report("Manifold overflow", contacts.Overflow);

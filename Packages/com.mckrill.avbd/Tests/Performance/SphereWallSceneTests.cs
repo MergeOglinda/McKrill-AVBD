@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using NUnit.Framework;
 using Unity.Mathematics;
 
@@ -30,6 +31,8 @@ namespace McKrill.Avbd.Tests.Performance
                 Assert.AreEqual(0, scene.Constraints.OverflowCount, "the joint buffers must hold every joint");
 
                 var state = new StateElement[scene.Bodies.State.count];
+                var links = new List<int2>();
+                int intact = scene.Constraints.ReadIntactJointLinks(links);
                 for (int i = 0; i < 60; i++)
                     scene.Solver.Step();
                 scene.Bodies.State.GetData(state);
@@ -38,14 +41,14 @@ namespace McKrill.Avbd.Tests.Performance
                 for (int i = 0; i < scene.SphereCount; i++)
                     worst = math.max(worst, math.length(state[scene.Spheres[i].Slot].position.xyz - scene.SpherePositions[i]));
                 Assert.Less(worst, 0.05f, "no sphere moves more than 5 cm in a second at rest");
-                Assert.AreEqual(0, scene.Constraints.BrokenCount, "no joint breaks at rest");
+                Assert.AreEqual(intact, scene.Constraints.ReadIntactJointLinks(links), "no joint breaks at rest");
                 Assert.AreEqual(0, scene.Constraints.ReadSolveFailures(), "no solve failure at rest");
 
                 Assert.AreEqual(config.volleySize, scene.ShootVolley());
                 for (int i = 0; i < 240; i++)
                     scene.Solver.Step();
 
-                Assert.Greater(scene.Constraints.BrokenCount, 0, "the volley (15 cubes of 200 kg at 30 m/s) breaks joints of a wall of spheres of 0.26 kg");
+                Assert.Less(scene.Constraints.ReadIntactJointLinks(links), intact, "the volley (15 cubes of 200 kg at 30 m/s) breaks joints of a wall of spheres of 0.26 kg");
                 Assert.AreEqual(0, scene.Constraints.ReadSolveFailures(), "no solve failure under the volley");
                 Assert.AreEqual(0, scene.Bodies.OverflowCount);
             }
