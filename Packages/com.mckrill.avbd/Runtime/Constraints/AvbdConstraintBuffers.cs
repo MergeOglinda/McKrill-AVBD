@@ -104,8 +104,6 @@ namespace McKrill.Avbd
         int uploadedCount; // records already on the GPU
         bool topologyDirty;
         int builtSolvedSetVersion;
-        int brokenCountVersion = -1; // list build that BrokenCount was last read for
-        int brokenCount;
         bool disposed;
 
         /// <param name="bodies">The body arrays the constraints refer to.</param>
@@ -280,24 +278,6 @@ namespace McKrill.Avbd
         }
 
         /// <summary>
-        /// Number of joints and springs that have fractured, as of the last list build (stage G): every step with contacts, otherwise
-        /// <see cref="Rebuild"/>. Reading it waits for the GPU the first time after a build, so do not read it every frame in a hot loop.
-        /// </summary>
-        public int BrokenCount
-        {
-            get
-            {
-                ThrowIfDisposed();
-                if (brokenCountVersion != lists.Version)
-                {
-                    brokenCount = lists.ReadControl().Broken;
-                    brokenCountVersion = lists.Version;
-                }
-                return brokenCount;
-            }
-        }
-
-        /// <summary>
         /// The joints that are still intact, as pairs of body slots (<see cref="BodyHandle.Slot"/>): every joint (springs do not count) that has not
         /// fractured and joins two bodies. Joints to the world are left out. <paramref name="links"/> is cleared first; it gets one entry per joint, x
         /// and y being the slots of its two bodies. It reads the constraint records back, so it waits for the GPU and costs a copy of every
@@ -330,7 +310,7 @@ namespace McKrill.Avbd
             return links.Count;
         }
 
-        /// <summary>What the last list build counted: entries, and fractured joints left out. Waits for the GPU.</summary>
+        /// <summary>What the last list build counted: the number of entries. Waits for the GPU.</summary>
         internal ConstraintListControl ReadListControl()
         {
             ThrowIfDisposed();

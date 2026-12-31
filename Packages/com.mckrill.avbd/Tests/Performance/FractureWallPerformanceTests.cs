@@ -1,3 +1,5 @@
+using Unity.Mathematics;
+using System.Collections.Generic;
 using System.Diagnostics;
 using NUnit.Framework;
 using Unity.PerformanceTesting;
@@ -14,7 +16,7 @@ namespace McKrill.Avbd.Tests.Performance
     /// <item><description><c>Step, first</c>: the first step. It completes the joints (torque arms), builds the lists and the coloring, and compiles the kernels.</description></item>
     /// <item><description><c>Step, wall at rest</c>: the next 29 steps, before the shots.</description></item>
     /// <item><description><c>Step, after shots</c>: the 180 steps (3 s of simulated time) after the volley is fired: the shots arrive after about 20 steps, and the wall breaks up.</description></item>
-    /// <item><description>Counts: bodies, joints, joints broken at the end, and the manifold pool (slots in use and overflow).</description></item>
+    /// <item><description>Counts: bodies, joints, intact joints at the end, and the manifold pool (slots in use and overflow).</description></item>
     /// </list>
     /// They run in the Play Mode tab of the Test Runner (the assembly has no platform restriction) and on a GPU. They take a while: a few minutes each on a large GPU.
     /// The results go to the Performance Test Report window (Window > Analysis > Performance Test Report) and to the test result XML.
@@ -73,7 +75,7 @@ namespace McKrill.Avbd.Tests.Performance
 
                 PerformanceHarness.Report("Bodies", bodies.AliveCount);
                 PerformanceHarness.Report("Joints", scene.JointCount);
-                PerformanceHarness.Report("Joints broken", scene.Constraints.BrokenCount);
+                PerformanceHarness.Report("Joints intact", scene.Constraints.ReadIntactJointLinks(new List<int2>()));
                 ContactSnapshot contacts = scene.Constraints.ReadContacts();
                 PerformanceHarness.Report("Manifold slots in use", contacts.UsedSlots);
                 PerformanceHarness.Report("Manifold overflow", contacts.Overflow);

@@ -133,7 +133,6 @@ namespace McKrill.Avbd.Samples
         int voxelCount;
         int jointCount;
         int stepCount;
-        int brokenJoints = -1;  // read back on request: the readback waits for the GPU
         bool shotsChanged;
         float buildMs;
 
@@ -165,7 +164,6 @@ namespace McKrill.Avbd.Samples
         bool requestReset;
         bool requestClearShots;
         bool requestStep;
-        bool requestCountBroken;
 
         Rect panelScreenRect;
         GUIStyle boldLabel;
@@ -239,7 +237,6 @@ namespace McKrill.Avbd.Samples
                 requestReset = false;
                 requestShoot = false;
                 requestClearShots = false;
-                requestCountBroken = false;
             }
             if (requestClearShots)
             {
@@ -250,11 +247,6 @@ namespace McKrill.Avbd.Samples
             {
                 Shoot();
                 requestShoot = false;
-            }
-            if (requestCountBroken)
-            {
-                brokenJoints = constraints.BrokenCount;
-                requestCountBroken = false;
             }
 
             MoveCamera();
@@ -464,7 +456,6 @@ namespace McKrill.Avbd.Samples
             accumulator = 0f;
             stepMs = 0f;
             stepCount = 0;
-            brokenJoints = -1;
             watch.Stop();
             buildMs = (float)watch.Elapsed.TotalMilliseconds;
         }
@@ -768,10 +759,6 @@ namespace McKrill.Avbd.Samples
 
             GUILayout.Space(4f);
             GUILayout.Label("voxels " + voxelCount + "   joints " + jointCount + "   shots " + shots.Count + "/" + maxShots);
-            GUILayout.BeginHorizontal();
-            GUILayout.Label("broken " + (brokenJoints < 0 ? "-" : brokenJoints.ToString()), GUILayout.Width(120f));
-            if (GUILayout.Button("Count broken (waits for the GPU)")) requestCountBroken = true;
-            GUILayout.EndHorizontal();
             GUILayout.Label("step " + stepCount + "   time " + (stepCount * solver.Settings.dt).ToString("0.00") + " s");
             GUILayout.Label("build " + buildMs.ToString("0") + " ms (CPU side, with the batch spawn and the joints)");
             GUILayout.Label("step " + stepMs.ToString("0.00") + " ms (CPU side)   frame " + frameMs.ToString("0.0") + " ms");

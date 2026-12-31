@@ -212,7 +212,6 @@ Applies the pending body edits. Then it completes and uploads the new constraint
 | `HasPlasticJoints` | `true` if the object has a plastic capacity above 0. |
 | `PlasticCapacity` | The number of joints that can be plastic. |
 | `PlasticCount` | The number of plastic joints that you added. |
-| `BrokenCount` | The number of joints and springs that broke, as of the last list build. The first read after a build waits for the GPU. Do not read it in every frame. |
 | `ReadIntactJointLinks(List<int2> links)` | Clears `links` and fills it with one entry for each joint that is not broken and joins two bodies. `x` and `y` are the slots of the two bodies. Springs and joints to the world are not in the list. Returns the number of joints. It reads all constraint records back from the GPU. Use it for a click, not in every frame. |
 | `ReadSolveFailures()` | Returns the number of primal solves that the solver skipped since the last `ClearStatus`, because the 6x6 system was not positive definite. |
 | `ClearStatus()` | Sets the solve failure count to 0. |

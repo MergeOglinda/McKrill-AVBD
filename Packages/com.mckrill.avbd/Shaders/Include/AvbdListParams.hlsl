@@ -5,8 +5,7 @@
 
 // Words of the control buffer.
 #define AVBD_LIST_CONTROL_TOTAL   0 // entries in the list: the sum of the per-body counts. Written by the scan
-#define AVBD_LIST_CONTROL_BROKEN  1 // joints and springs left out because they are fractured
-#define AVBD_LIST_CONTROL_WORDS   4
+#define AVBD_LIST_CONTROL_WORDS   1
 
 // Threads of a scan group: a group scans the counts of AVBD_LIST_SCAN_GROUP bodies, and one group scans the sums of the groups, so the scan
 // handles at most AVBD_LIST_SCAN_GROUP * AVBD_LIST_SCAN_GROUP bodies.

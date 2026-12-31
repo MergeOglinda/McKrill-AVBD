@@ -72,7 +72,7 @@ Force fields, the group mover and the group labeler use group masks. The group r
 
 All package calls that use the GPU submit their work in the order of the calls. The GPU runs the work in this order. For example, a ray cast that you start after `Step` sees the poses that this step made.
 
-Functions that read data back from the GPU wait for the GPU. Examples are `AvbdConstraintBuffers.BrokenCount` and `AvbdConnectivity.ReadMarks`. These functions are slow. Use them for a click or a test. Do not use them in every frame.
+Functions that read data back from the GPU wait for the GPU. Examples are `AvbdConstraintBuffers.ReadIntactJointLinks` and `AvbdConnectivity.ReadMarks`. These functions are slow. Use them for a click or a test. Do not use them in every frame.
 
 Results of the ray caster come back asynchronously. A few frames can pass between the cast and the callback.
 

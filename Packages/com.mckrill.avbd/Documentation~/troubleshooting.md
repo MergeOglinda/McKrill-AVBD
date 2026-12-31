@@ -64,7 +64,7 @@ The default gravity is (0, -10, 0). Unity uses y up. If you use data from the up
 
 ### The CPU waits for the GPU
 
-These functions read data back from the GPU, and the CPU waits for it: `AvbdConstraintBuffers.Rebuild`, `BrokenCount`, `ReadIntactJointLinks`, `ReadSolveFailures`, `AvbdConnectivity.ReadMarks`, `AvbdConnectivity.ReadStatus` and `GraphicsBuffer.GetData` on a body buffer. Do not call them in every frame in a large scene.
+These functions read data back from the GPU, and the CPU waits for it: `AvbdConstraintBuffers.Rebuild`, `ReadIntactJointLinks`, `ReadSolveFailures`, `AvbdConnectivity.ReadMarks`, `AvbdConnectivity.ReadStatus` and `GraphicsBuffer.GetData` on a body buffer. Do not call them in every frame in a large scene.
 
 ### The data that I read back is not current
 
